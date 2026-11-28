@@ -1,4 +1,4 @@
-import type { AppConfig, PayloadOf } from '@ericminassian/platform-core';
+import type { AppConfig, PayloadOf, TrackProps } from '@ericminassian/platform-core';
 
 /**
  * Each app's `plat.config.ts` registers its config here:
@@ -29,6 +29,8 @@ type Events = App extends { events: infer E } ? E : readonly [];
 type Channels = App extends { realtime: { channels: infer C } } ? C : never;
 type Stores = App extends { storage: infer S } ? S : never;
 type ChannelPattern = Keys<Channels>;
+type Tracked = App extends { analytics: { events: infer E } } ? E : never;
+type Flags = App extends { flags: infer F } ? F : never;
 /** The concrete channels a declared pattern covers: `board` → `board`; `boards/*` → `boards/${string}`. */
 type ChannelsOf<P extends string> = P extends `${infer Prefix}/*` ? `${Prefix}/${string}` : P;
 
@@ -87,3 +89,42 @@ type SubscriptionsOf<P extends string> = ChannelsOf<P> | Extract<P, `${string}/*
 export type ChannelEvent<C extends string> = Registered extends true
   ? { [P in ChannelPattern]: C extends ChannelsOf<P> ? PayloadOf<Channels[P]> : never }[ChannelPattern]
   : AnyPayload;
+
+/** A `track()` event declared under `analytics.events`. */
+export type TrackedEventName = Registered extends true ? Keys<Tracked> : string;
+
+/** Props declared with `tracked<P>()`; events declared without any take none. */
+export type TrackedProps<E extends string> = Registered extends true
+  ? E extends Keys<Tracked>
+    ? unknown extends PayloadOf<Tracked[E]>
+      ? // No props: `{}` here, and `track()` takes no props argument for it (`TrackArgs`).
+        {}
+      : PayloadOf<Tracked[E]>
+    : never
+  : TrackProps;
+
+/**
+ * `track()`'s props: required when the event declares props (`tracked<P>()`),
+ * left out when it declares none.
+ */
+export type TrackArgs<E extends string> = string extends keyof TrackedProps<E>
+  ? [props?: TrackedProps<E>]
+  : [keyof TrackedProps<E>] extends [never]
+    ? []
+    : Partial<TrackedProps<E>> extends TrackedProps<E>
+      ? [props?: TrackedProps<E>]
+      : [props: TrackedProps<E>];
+
+/** A flag declared under `flags`. */
+export type FlagName = Registered extends true ? Keys<Flags> : string;
+
+/** What a flag reads as: its variants' union, or a boolean for an on/off flag. */
+export type FlagValue<F extends string> = Registered extends true
+  ? F extends Keys<Flags>
+    ? Flags[F] extends { readonly variants?: readonly (infer V extends string)[] }
+      ? [V] extends [never]
+        ? boolean
+        : V
+      : boolean
+    : never
+  : boolean | string;

@@ -1,4 +1,4 @@
-import { defineApp, event, queue } from '@ericminassian/platform/config';
+import { defineApp, event, flag, queue, tracked } from '@ericminassian/platform/config';
 import type { EmailJob, TodoCreated } from './src/domain.ts';
 
 // Everything this app needs from the platform. `plat` evaluates this file and
@@ -21,6 +21,9 @@ const app = defineApp({
   crons: { cleanup: '0 3 * * *' },
   storage: ['uploads'],
   email: { name: 'Todo' },
+  // Page views, vitals, errors and sessions come without code; `events` are the app's own.
+  analytics: { events: { 'todo.completed': tracked<{ open: number }>() } },
+  flags: { 'open-count': flag() },
 });
 
 export default app;

@@ -30,6 +30,14 @@ const PAGES: Record<string, string> = {
   traces: '/apps/atlas/traces',
   errors: '/apps/atlas/errors',
   alerts: '/apps/atlas/alerts?rule=a_jobs',
+  vitals: '/apps/atlas/vitals',
+  analytics: '/apps/atlas/analytics',
+  events: '/apps/atlas/events',
+  funnels: '/apps/atlas/events?tab=funnels',
+  retention: '/apps/atlas/events?tab=retention',
+  sessions: '/apps/atlas/sessions',
+  flags: '/apps/atlas/flags',
+  flag: '/apps/atlas/flags/search-layout',
   jobs: '/apps/atlas/jobs',
   email: '/apps/inbox/email',
   realtime: '/apps/notes/realtime',
@@ -44,16 +52,32 @@ const PAGES: Record<string, string> = {
   login: '/login',
 };
 
+/**
+ * Pages whose path comes from the demo's data, which moves with the time the
+ * demo started: looked up from it once it answers.
+ */
+const LOOKUPS: Record<string, (api: string) => Promise<string>> = {
+  /** A recorded session with an error, for the replay and a timeline with every kind of moment. */
+  session: async (api) => {
+    const f = encodeURIComponent(JSON.stringify({ replay: true, errors: true }));
+    const r = await fetch(`${api}/v1/apps/atlas/sessions?stage=prod&range=24h&f=${f}&limit=1`);
+    const { sessions } = (await r.json()) as { sessions: ReadonlyArray<{ sid: string; start: string }> };
+    const s = sessions[0];
+    return s ? `/apps/atlas/sessions/${s.sid}?at=${Date.parse(s.start)}` : '/apps/atlas/sessions';
+  },
+};
+
 const { values, positionals } = parseArgs({
   options: { out: { type: 'string', default: 'shots' }, theme: { type: 'string', default: 'light' } },
   allowPositionals: true,
 });
-const unknown = positionals.filter((p) => !(p in PAGES));
+const known = [...Object.keys(PAGES), ...Object.keys(LOOKUPS)];
+const unknown = positionals.filter((p) => !known.includes(p));
 if (unknown.length) {
-  console.error(`Unknown pages: ${unknown.join(', ')}. Pages: ${Object.keys(PAGES).join(', ')}`);
+  console.error(`Unknown pages: ${unknown.join(', ')}. Pages: ${known.join(', ')}`);
   process.exit(1);
 }
-const pages = positionals.length ? positionals : Object.keys(PAGES);
+const pages = positionals.length ? positionals : known;
 const themes =
   values.theme === 'both'
     ? (['light', 'dark'] as const)
@@ -129,7 +153,8 @@ try {
     await page.emulateMedia({ colorScheme: theme });
     for (const name of pages) {
       problems.length = 0;
-      await page.goto(`${base}${PAGES[name]}`, { waitUntil: 'networkidle' });
+      const path = PAGES[name] ?? (await LOOKUPS[name]!(process.env.PLATFORM_DEV_API));
+      await page.goto(`${base}${path}`, { waitUntil: 'networkidle' });
       // Charts draw after their data arrives.
       await page.waitForTimeout(1500);
       const file = join(out, themes.length > 1 ? `${name}-${theme}.png` : `${name}.png`);

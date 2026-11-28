@@ -32,6 +32,7 @@ import { ensureLocal } from './local.ts';
 import { deployStage, destroyStage, expireStorage, listStageResources, rollbackStage } from './stage.ts';
 import type { EngineContext } from './util.ts';
 
+export { type AgentFile, agentBundle } from './agent-bundle.ts';
 export type { AwsClients } from './clients.ts';
 export * from './drivers/index.ts';
 export * from './emulator.ts';
@@ -93,6 +94,12 @@ export interface DeployStageInput {
   /** Extra environment variables for web + worker (merged over manifest `env`). */
   extraEnv?: Record<string, string>;
   logRetentionDays?: number;
+  /**
+   * Days the stage's browser log group keeps analytics' raw lines
+   * (platform.config.ts `telemetry.analyticsRetentionDays`). Default
+   * `ANALYTICS_RETENTION_DAYS` for prod or other stages.
+   */
+  analyticsRetentionDays?: number;
 }
 
 export interface ResourceRef {

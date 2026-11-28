@@ -57,6 +57,8 @@ export interface StartLocalStageOptions {
   stage: 'local' | 'test';
   /** Public port of the local router (used in URLs, auth redirects). */
   port: number;
+  /** Every declared flag's value for the run (`plat dev --flag`): the SDK reads these instead of the table. */
+  flags?: Record<string, boolean | string>;
   log?: (e: EngineLogEntry) => void;
   onEmulatorLog?: (line: string) => void;
 }
@@ -83,6 +85,8 @@ export async function startLocalStage(opts: StartLocalStageOptions): Promise<Loc
       webMode: 'external',
       logRetentionDays: 1,
     });
+    if (result.bindings.flags && opts.flags)
+      result.bindings.flags = { ...result.bindings.flags, local: opts.flags };
     await seedSecrets(conn, result.bindings, opts.root);
     const realtime = await setUpRealtime(engine, platform, opts.manifest, result.bindings);
     return {

@@ -1,4 +1,5 @@
 import { Layer } from 'effect';
+import { Analytics, Flags } from './analytics.ts';
 import type { Authentication } from './api.ts';
 import { Db } from './db.ts';
 import { AuthenticationLayer } from './http.ts';
@@ -18,6 +19,7 @@ import {
 } from './services.ts';
 
 export {
+  type FlagExposure,
   type InvokedJob,
   type MemoryOptions,
   PlatformMemory as Memory,
@@ -26,16 +28,19 @@ export {
   type RecordedMetric,
   type SentEmail,
   type SentMessage,
+  type TrackedEvent,
 } from './memory.ts';
 
 /** Every platform service an app can use. */
 export type Services =
+  | Analytics
   | AppInfo
   | Auth
   | Authentication
   | Db
   | Email
   | Events
+  | Flags
   | Jobs
   | Metrics
   | Queues
@@ -46,10 +51,12 @@ export type Services =
 
 /** The stage's real resources, through its bindings. Provide it once, at the entry point. */
 export const layer: Layer.Layer<Services> = Layer.mergeAll(
+  Analytics.layer,
   AppInfo.layer,
   Db.layer,
   Email.layer,
   Events.layer,
+  Flags.layer,
   Jobs.layer,
   Metrics.layer,
   Queues.layer,
@@ -62,7 +69,7 @@ export const layer: Layer.Layer<Services> = Layer.mergeAll(
 /**
  * Every service in memory, for unit tests: no emulator, no AWS. `Memory`
  * exposes what was sent (queue messages and email), published (events and
- * realtime), invoked and counted.
+ * realtime), invoked, counted and tracked, and the flags read.
  */
 export const layerMemory = (options?: MemoryOptions): Layer.Layer<Services | PlatformMemory> =>
   AuthenticationLayer.pipe(Layer.provideMerge(memory(options)));

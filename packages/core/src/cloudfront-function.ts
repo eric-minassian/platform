@@ -1,4 +1,12 @@
 import { readFileSync } from 'node:fs';
+import {
+  AGENT_CACHE_HOST,
+  ANALYTICS_APP_HEADER,
+  ANALYTICS_KVS_KEY,
+  ANALYTICS_ORIGIN_HEADER,
+  ANALYTICS_REPLAY_HEADER,
+  ANALYTICS_STAGE_HEADER,
+} from './analytics.ts';
 import { HOST_HEADER, NOT_FOUND_ORIGIN_ID, ORIGIN_HEADER, SITES_ORIGIN_ID } from './constants.ts';
 import { APPSYNC_REALTIME_PATH, REALTIME_KVS_KEY } from './realtime.ts';
 import { PUBLIC_STORAGE_ROOT, STORAGE_CACHE_HOST, STORAGE_PATH } from './storage.ts';
@@ -12,6 +20,8 @@ import { PUBLIC_STORAGE_ROOT, STORAGE_CACHE_HOST, STORAGE_PATH } from './storage
  * `REALTIME_PATH` is answered here (the browser's config) or passed to the
  * AppSync realtime endpoint (a WebSocket). The `STORAGE_PATH` behavior runs
  * it too: a public store's file is rewritten into that behavior's origin.
+ * Browser analytics' agent is a file in the sites bucket shared by every
+ * host, and its beacons go to the ingest's function URL with its secret.
  *
  * A host from platform.config.ts `hosts` has a `HostRecord` instead: a
  * redirect is answered here, and an alias reads the app's own host's record
@@ -63,6 +73,30 @@ async function realtime(req, rec) {
   return json(cfg);
 }
 
+// The ingest's function URL takes requests from anyone, so it answers only those carrying its
+// secret, and takes the app and stage from the route, never from the viewer.
+async function beacon(req, rec) {
+  var raw;
+  try { raw = await kvs.get(${JSON.stringify(ANALYTICS_KVS_KEY)}); } catch (e) { return notFound(); }
+  var an;
+  try { an = JSON.parse(raw); } catch (e) { return notFound(); }
+  var headers = { ${JSON.stringify(ANALYTICS_ORIGIN_HEADER)}: an.k, ${JSON.stringify(ANALYTICS_APP_HEADER)}: rec.app, ${JSON.stringify(ANALYTICS_STAGE_HEADER)}: rec.stage };
+  if (rec.an.r) headers[${JSON.stringify(ANALYTICS_REPLAY_HEADER)}] = String(rec.an.r);
+  delete req.headers[${JSON.stringify(ANALYTICS_ORIGIN_HEADER)}];
+  delete req.headers[${JSON.stringify(ANALYTICS_APP_HEADER)}];
+  delete req.headers[${JSON.stringify(ANALYTICS_STAGE_HEADER)}];
+  delete req.headers[${JSON.stringify(ANALYTICS_REPLAY_HEADER)}];
+  delete req.headers['authorization'];
+  cf.updateRequestOrigin({
+    domainName: an.o,
+    originAccessControlConfig: { enabled: false },
+    customOriginConfig: { port: 443, protocol: 'https', sslProtocols: ['TLSv1.2'] },
+    customHeaders: headers,
+    timeouts: { readTimeout: 10 }
+  });
+  return req;
+}
+
 // Query values arrive as the viewer sent them (still encoded), so they're joined as they are.
 function query(qs) {
   var parts = [];
@@ -91,15 +125,26 @@ async function handler(event) {
   try { rec = JSON.parse(raw); } catch (e) { return notFound(); }
   if (rec.x) return redirect(req, rec.x);
   var own = host;
+  // An alias names the app's own host.
   if (rec.a) {
     own = rec.a;
     try { raw = await kvs.get(own); } catch (e) { return notFound(); }
     try { rec = JSON.parse(raw); } catch (e) { return notFound(); }
   }
-  var d = decide(rec, req.uri);
+  var d = decide(rec, req.uri, req.method);
   if (d.t === 'notfound') return notFound();
   if (d.t === 'health') return health(rec);
   if (d.t === 'realtime') return await realtime(req, rec);
+  if (d.t === 'beacon') return await beacon(req, rec);
+  // Every deployment of every app loads the same few files: one cache entry each (as storage's).
+  if (d.t === 'agent') {
+    req.headers[${JSON.stringify(HOST_HEADER)}] = { value: ${JSON.stringify(AGENT_CACHE_HOST)} };
+    req.uri = d.key;
+    req.querystring = {};
+    req.cookies = {};
+    delete req.headers['authorization'];
+    return req;
+  }
   // A server sees the host the viewer asked for; an alias's files share the own host's cache entries.
   req.headers[${JSON.stringify(HOST_HEADER)}] = { value: d.t === 'static' ? own : host };
   if (d.t === 'static') {

@@ -13,8 +13,11 @@
 //   spa - 1 to serve index.html for unknown non-file paths
 //   rt  - realtime: { n: channel namespace, m: 'p' | 's' }, optional
 //   p   - public store names, optional
+//   an  - browser analytics: { r: replay share }, optional
+// method: the request's (GET when absent)
 // returns { t: 'server' } | { t: 'static', key: '/<prefix>/<path>' } | { t: 'health' } | { t: 'realtime' }
-//         | { t: 'storage', key: '/<app>/<stage>/<store>/<key>' } | { t: 'notfound' }
+//         | { t: 'storage', key: '/<app>/<stage>/<store>/<key>' } | { t: 'agent', key: '/_platform/page.<hash>.js' }
+//         | { t: 'beacon' } | { t: 'notfound' }
 //   health   - the router answers /__platform/health itself (HealthResponse with rec.d as the
 //              revision): a stage without a server has nothing else to report what it serves.
 //   realtime - /__platform/realtime is the router's own: it answers the browser's config, or passes
@@ -23,11 +26,22 @@
 //              (whose origin path adds `_public`); every other path below /__platform/storage/ is
 //              not found, so it never reaches the server. The key stays percent-encoded, as S3
 //              decodes it, and keys with `.` or `..` segments (also encoded) are refused.
+//   agent    - GET or HEAD /__platform/page.<hash>.js (AGENT_PATH_PREFIX in analytics.ts): the analytics
+//              agent's file in the sites bucket under `_platform/`, which no app's prefix can be.
+//   beacon   - POST /__platform/page or /__platform/page/frames (BEACON_PATH, REPLAY_PATH): for the
+//              analytics ingest. These paths belong to the router: without `an`, and for any other
+//              method, they are not found, so they never reach the server.
 
-export function decide(rec, uri) {
+export function decide(rec, uri, method) {
   if (!rec || (!rec.o && !rec.s && !rec.p)) return { t: 'notfound' };
   if (uri.indexOf('/__platform/') === 0) {
     if (uri.indexOf('/__platform/storage/') === 0) return storage(rec, uri.substring(20));
+    if (
+      uri === '/__platform/page' ||
+      uri === '/__platform/page/frames' ||
+      uri.indexOf('/__platform/page.') === 0
+    )
+      return analytics(rec, uri, method || 'GET');
     if (uri === '/__platform/realtime' && rec.rt) return { t: 'realtime' };
     if (rec.o) return { t: 'server' };
     return uri === '/__platform/health' ? { t: 'health' } : { t: 'notfound' };
@@ -47,6 +61,15 @@ export function decide(rec, uri) {
   if (rec.o) return { t: 'server' };
   var dir = uri.charAt(uri.length - 1) === '/' ? uri : uri + '/';
   return { t: 'static', key: '/' + rec.s + dir + 'index.html' };
+}
+
+function analytics(rec, uri, method) {
+  if (!rec.an) return { t: 'notfound' };
+  if (uri.charAt(16) !== '.') return method === 'POST' ? { t: 'beacon' } : { t: 'notfound' };
+  var file = uri.substring(17);
+  if ((method === 'GET' || method === 'HEAD') && /^[A-Za-z0-9_-]{1,64}\.js$/.test(file))
+    return { t: 'agent', key: '/_platform/page.' + file };
+  return { t: 'notfound' };
 }
 
 function storage(rec, rest) {

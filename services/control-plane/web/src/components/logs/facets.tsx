@@ -73,17 +73,22 @@ function Option({
   );
 }
 
+const NO_STREAMS: readonly string[] = [];
+
 export function Facets({
   stats,
   filters,
   onChange,
   note,
+  streams = NO_STREAMS,
 }: {
   stats: LogStatsResponse | undefined;
   filters: LogFilters;
   onChange: (filters: LogFilters) => void;
   /** Said above the facets, e.g. why there are no counts. */
   note?: string;
+  /** The stage's streams (`web`, `worker`, `browser`), listed even when the range has none of their lines. */
+  streams?: readonly string[];
 }) {
   const filtered = Object.values(filters).some((v) => (Array.isArray(v) ? v.length > 0 : !!v));
   return (
@@ -116,10 +121,13 @@ export function Facets({
       {FACETS.map((facet) => {
         const counts: readonly FacetCount[] = stats?.facets[facet.stat] ?? [];
         const selected: readonly string[] = filters[facet.key] ?? [];
-        // Picked values stay listed even when this range has none of them.
+        // Picked values stay listed even when this range has none of them, and so do the stage's streams.
+        const always = facet.key === 'streams' ? [...selected, ...streams] : selected;
         const values = [
           ...counts,
-          ...selected.filter((v) => !counts.some((c) => c.value === v)).map((value) => ({ value, count: 0 })),
+          ...[...new Set(always)]
+            .filter((v) => !counts.some((c) => c.value === v))
+            .map((value) => ({ value, count: 0 })),
         ];
         const ordered =
           facet.key === 'levels'

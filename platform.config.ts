@@ -46,5 +46,5 @@ export default definePlatformConfig({
     edgeRequestsPerMinute: 1000,
     edgeFloorAt: 1000,
   },
-  telemetry: { logRetentionDays: { prod: 30, other: 7 } },
+  telemetry: { logRetentionDays: { prod: 30, other: 7 }, analyticsRetentionDays: { prod: 90, other: 7 } },
 });

@@ -32,6 +32,9 @@ export interface Bindings {
   email?: EmailBindings;
   /** Worker function name: direct `invoke` jobs, and every handler not in `jobs.fns`. */
   worker?: string;
+  analytics?: AnalyticsBindings;
+  /** Present when the app declares `flags`. */
+  flags?: FlagsBindings;
   /**
    * The stage's secret (32 random bytes, base64url), kept in SSM at
    * `names.stageKeyParameter`. The SDK derives a key per purpose from it, e.g.
@@ -108,6 +111,20 @@ export interface EmailBindings {
   dailyLimit: number;
   /** Table holding the stage's usage rows (the platform's telemetry table; `telemetryKeys.email`). */
   usageTable: string;
+}
+
+export interface AnalyticsBindings {
+  /** The agent's script path (`agentPath`): server-rendered HTML gets the same tag the deploy puts in static pages. */
+  agent: string;
+  /** Share of sessions recorded for replay (absent: none). */
+  replay?: number;
+}
+
+export interface FlagsBindings {
+  /** Table holding the stage's `FlagsDocument` (the platform's telemetry table; `telemetryKeys.flags`). */
+  table: string;
+  /** Under `plat dev`: fixed values (`plat dev --flag name=value`), and no table read. */
+  local?: Record<string, boolean | string>;
 }
 
 export function encodeBindings(b: Bindings): string {

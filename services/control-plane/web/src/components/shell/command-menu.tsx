@@ -1,8 +1,9 @@
 /**
- * ⌘K: jump to any app, any page of the current app, a time range, or a
- * trace by its id, or switch the color scheme.
+ * ⌘K: jump to any app, any page of the current app, a time range, a trace or
+ * (with analytics) a browser session by its id, or switch the color scheme.
  */
 import { useAtomValue } from '@effect/atom-react';
+import { SESSION_ID_PATTERN } from '@ericminassian/platform-core';
 import { useNavigate } from '@tanstack/react-router';
 import {
   Dialog,
@@ -13,7 +14,7 @@ import {
 } from '@ui-sdk/react/dialog';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Boxes, ChartGantt, Clock, Monitor, Moon, Shield, Sun } from 'lucide-react';
+import { Boxes, ChartGantt, Clock, Monitor, MonitorPlay, Moon, Shield, Sun } from 'lucide-react';
 import { useState } from 'react';
 import { appsAtom } from '../../data/atoms.ts';
 import { useLiveManifest } from '../../data/hooks.ts';
@@ -62,6 +63,8 @@ export function CommandMenu({
     const [kind, rest] = [value.slice(0, value.indexOf(':')), value.slice(value.indexOf(':') + 1)];
     if (kind === 'trace' && app)
       void navigate({ to: '/apps/$app/traces/$trace', params: { app, trace: rest } });
+    else if (kind === 'session' && app)
+      void navigate({ to: '/apps/$app/sessions/$sid', params: { app, sid: rest } });
     else if (kind === 'page' && app) void navigate({ to: rest as never, params: { app } as never });
     else if (kind === 'app') void navigate({ to: '/apps/$app', params: { app: rest } });
     else if (kind === 'go') void navigate({ to: rest as '/' | '/platform' });
@@ -80,8 +83,8 @@ export function CommandMenu({
         <DialogTitle className="sr-only">Search</DialogTitle>
         <Command query={query} onQueryChange={setQuery} onAction={run}>
           <CommandInput
-            aria-label="Search pages, apps and traces"
-            placeholder="Search pages, apps, a time range, or paste a trace id…"
+            aria-label="Search pages, apps, traces and sessions"
+            placeholder="Search pages, apps, a time range, or paste a trace or session id…"
           />
           <CommandEmpty>Nothing matches.</CommandEmpty>
           <CommandList>
@@ -91,6 +94,19 @@ export function CommandMenu({
                 <CommandItem value={`trace:${trace.toLowerCase()}`} label={trace} keywords={[trace]}>
                   <ChartGantt />
                   Open trace <span className="font-mono text-[13px]">{trace}</span>
+                </CommandItem>
+              </CommandGroup>
+            )}
+            {app && manifest?.analytics && SESSION_ID_PATTERN.test(trace.toLowerCase()) && (
+              <CommandGroup>
+                <CommandGroupLabel>Session</CommandGroupLabel>
+                <CommandItem
+                  value={`session:${trace.toLowerCase()}`}
+                  label={trace}
+                  keywords={[trace, 'session']}
+                >
+                  <MonitorPlay />
+                  Open session <span className="font-mono text-[13px]">{trace}</span>
                 </CommandItem>
               </CommandGroup>
             )}

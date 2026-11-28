@@ -48,6 +48,13 @@ export interface PlatformRuntimeConfig {
   realtime?: RealtimeRuntimeConfig;
   /** The SES domain every stage sends from (absent on platforms that predate email). */
   email?: EmailRuntimeConfig;
+  /** Browser analytics (absent on platforms that predate it). */
+  analytics?: AnalyticsRuntimeConfig;
+}
+
+export interface AnalyticsRuntimeConfig {
+  /** Where session replay chunks go (`platformNames.replayBucket`). */
+  replayBucket: string;
 }
 
 /**

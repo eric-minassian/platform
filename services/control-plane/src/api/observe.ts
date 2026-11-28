@@ -18,7 +18,7 @@ import { AppEmail } from '../email.ts';
 import { checkLogFilters } from '../insights.ts';
 import { AppQueues } from '../jobs/queues.ts';
 import { AppRealtime } from '../jobs/realtime.ts';
-import { Logs, logGroupOf } from '../logs.ts';
+import { Logs, logGroupOf, STREAM_MESSAGE } from '../logs.ts';
 import { type DeploymentItem, type StageItem, stageCompute } from '../records.ts';
 import { Store } from '../store.ts';
 import { parseRange, parseSeriesRange, storedHorizonMs, TelemetryQuery } from '../telemetry/query.ts';
@@ -270,7 +270,7 @@ export const ObserveLive = HttpApiBuilder.group(
           const { app, stage } = yield* scope(params.app, query.stage);
           // Refused before the event stream opens, so a bad name is a 400 rather than an `error` event.
           for (const stream of [...(query.stream ? [query.stream] : []), ...(query.f?.streams ?? [])])
-            if (!logGroupOf(app, stage, stream)) return yield* BadRequest.of('stream must be web or worker');
+            if (!logGroupOf(app, stage, stream)) return yield* BadRequest.of(STREAM_MESSAGE);
           const problem = checkLogFilters(query.f);
           if (problem) return yield* BadRequest.of(problem);
           return logs.tail({ app, stage, q: query.q, stream: query.stream, filters: query.f }).pipe(

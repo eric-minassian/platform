@@ -5,11 +5,14 @@
  */
 import type { ResolvedManifest } from '@ericminassian/platform-core';
 import {
+  Activity,
   Bell,
   ChartGantt,
   ChartSpline,
   CircleDollarSign,
   Database,
+  Flag,
+  Gauge,
   HardDrive,
   KeyRound,
   LayoutDashboard,
@@ -17,6 +20,8 @@ import {
   ListChecks,
   type LucideIcon,
   Mail,
+  MonitorPlay,
+  MousePointerClick,
   Radio,
   ScrollText,
   Settings,
@@ -31,6 +36,11 @@ export type AppPage =
   | '/apps/$app/metrics'
   | '/apps/$app/errors'
   | '/apps/$app/alerts'
+  | '/apps/$app/vitals'
+  | '/apps/$app/analytics'
+  | '/apps/$app/events'
+  | '/apps/$app/sessions'
+  | '/apps/$app/flags'
   | '/apps/$app/jobs'
   | '/apps/$app/email'
   | '/apps/$app/realtime'
@@ -54,6 +64,9 @@ export interface NavGroup {
   readonly items: readonly NavItem[];
 }
 
+/** The stage's pages are measured in browsers (`analytics` in plat.config.ts). */
+export const hasAnalytics = (m: ResolvedManifest): boolean => m.analytics !== undefined;
+
 export const APP_NAV: readonly NavGroup[] = [
   {
     items: [
@@ -68,7 +81,17 @@ export const APP_NAV: readonly NavGroup[] = [
       { page: '/apps/$app/traces', label: 'Traces', icon: ChartGantt },
       { page: '/apps/$app/metrics', label: 'Metrics', icon: ChartSpline },
       { page: '/apps/$app/errors', label: 'Errors', icon: TriangleAlert },
+      { page: '/apps/$app/vitals', label: 'Vitals', icon: Gauge, when: hasAnalytics },
       { page: '/apps/$app/alerts', label: 'Alerts', icon: Bell },
+    ],
+  },
+  {
+    label: 'Product',
+    items: [
+      { page: '/apps/$app/analytics', label: 'Analytics', icon: Activity, when: hasAnalytics },
+      { page: '/apps/$app/events', label: 'Events', icon: MousePointerClick, when: hasAnalytics },
+      { page: '/apps/$app/sessions', label: 'Sessions', icon: MonitorPlay, when: hasAnalytics },
+      { page: '/apps/$app/flags', label: 'Flags', icon: Flag, when: (m) => Object.keys(m.flags).length > 0 },
     ],
   },
   {

@@ -10,7 +10,8 @@
  * as a regular Lambda function (request mode) Lambda calls `handler` per
  * request. Both add the `/__platform/*` routes (health, auth, realtime
  * token), instrument every request (telemetry `req`/`err`/`span` lines,
- * traces) and map `x-platform-host` to the public URL the app sees.
+ * traces, the analytics agent's session) and map `x-platform-host` to the
+ * public URL the app sees. With `analytics`, HTML pages get the agent's tag.
  *
  * CONTRACT: used by the CLI build (`serve`) and `plat dev` (`startServer`). Keep stable.
  */
@@ -19,7 +20,10 @@ import {
   HEALTH_PATH,
   type HealthResponse,
   HOST_HEADER,
+  normalizePath,
   PLATFORM_PATH_PREFIX,
+  SESSION_HEADER,
+  SESSION_ID_PATTERN,
   TRACE_HEADER,
   VIEWER_COUNTRY_HEADER,
 } from '@ericminassian/platform-core';
@@ -27,6 +31,7 @@ import { authGate, handleAuthRoute } from './auth/index.ts';
 import { getBindings, tryBindings } from './bindings.ts';
 import { parseTraceparent, runWithContext, startRoot } from './context.ts';
 import { createNodeServer, parseEndpoint } from './http.ts';
+import { withAgent } from './inject.ts';
 import { createRequestModeHandler, type LambdaStreaming, type RequestModeHandler } from './lambda-http.ts';
 import { handleRealtimeRoute } from './realtime.ts';
 import {
@@ -51,8 +56,13 @@ export function createPlatformFetch(handler: FetchHandlerLike): (request: Reques
 
   return async (incoming: Request): Promise<Response> => {
     const t0 = performance.now();
-    const trace = incoming.headers.get(TRACE_HEADER) ?? parseTraceparent(incoming.headers.get('traceparent'));
-    const ctx = startRoot(trace);
+    // The platform's own header names a trace only; a W3C traceparent (the analytics
+    // agent's, from a page view) also names the span the request belongs under.
+    const platformTrace = incoming.headers.get(TRACE_HEADER);
+    const traceparent = platformTrace ? undefined : parseTraceparent(incoming.headers.get('traceparent'));
+    const ctx = startRoot(platformTrace ?? traceparent?.trace, traceparent?.parent);
+    const sid = incoming.headers.get(SESSION_HEADER);
+    if (sid && SESSION_ID_PATTERN.test(sid)) ctx.sid = sid;
     const wasCold = cold;
     cold = false;
 
@@ -66,6 +76,8 @@ export function createPlatformFetch(handler: FetchHandlerLike): (request: Reques
           response = await platformRoute(request);
         } else {
           response = (await authGate(request)) ?? (await appFetch(request));
+          const b = tryBindings();
+          if (b?.analytics) response = withAgent(request, response, b.analytics, b.revision);
         }
       } catch (e) {
         // `toFetchHandler` answers the app's own failures; this is the wrapper's.
@@ -98,6 +110,7 @@ export function createPlatformFetch(handler: FetchHandlerLike): (request: Reques
           ? { country: incoming.headers.get(VIEWER_COUNTRY_HEADER)! }
           : {}),
         ...(ctx.user ? { user: fingerprint([ctx.user.id]) } : {}),
+        ...(ctx.sid ? { sid: ctx.sid } : {}),
         ...(wasCold ? { cold: true } : {}),
       });
       return response;
@@ -155,16 +168,8 @@ function lengthOf(r: Response): number | undefined {
 
 // ---------------------------------------------------------------- route patterns
 
-const ID_SEGMENT =
-  /^(\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{12,}|[0-9a-hjkmnp-tv-z]{26}|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,})$/i;
-
 /** `/api/todos/42` → `/api/todos/:id`, for requests whose route pattern wasn't recorded (no route matched). */
-export function normalizePath(path: string): string {
-  return path
-    .split('/')
-    .map((seg) => (seg && ID_SEGMENT.test(seg) ? ':id' : seg))
-    .join('/');
-}
+export { normalizePath } from '@ericminassian/platform-core';
 
 // ---------------------------------------------------------------- server
 

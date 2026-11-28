@@ -17,6 +17,7 @@ import {
   type SeriesMetric,
   type SeriesStat,
   STATUS_CLASSES,
+  VITALS,
 } from '@ericminassian/platform-core';
 import { Option } from 'effect';
 import { AsyncResult, Atom } from 'effect/reactivity';
@@ -25,6 +26,7 @@ import { useState } from 'react';
 import { ApiClient, fresh, timeToLive } from '../../client.ts';
 import { family } from '../../data/atoms.ts';
 import { fmtNum } from '../../format.ts';
+import { VITAL_LABELS } from '../../lib/analytics.ts';
 import { parseExpr } from '../../lib/expr.ts';
 import { apiTime, type TimeSearch } from '../../lib/time.ts';
 import { cn } from '../../lib/utils.ts';
@@ -45,6 +47,13 @@ export const METRIC_LABELS: Record<SeriesMetric, string> = {
   custom: 'Custom metric',
   rate_limit: 'Rate limit checks',
   realtime: 'Realtime',
+  visitors: 'Visitors',
+  sessions: 'Sessions',
+  browser_views: 'Browser page views',
+  browser_errors: 'Browser errors',
+  failed_calls: 'Failed calls',
+  vitals: 'Web vitals',
+  events: 'Events',
 };
 
 export const STAT_LABELS: Record<SeriesStat, string> = {
@@ -55,6 +64,7 @@ export const STAT_LABELS: Record<SeriesStat, string> = {
   avg: 'average',
   max: 'max',
   p50: 'p50',
+  p75: 'p75',
   p90: 'p90',
   p95: 'p95',
   p99: 'p99',
@@ -89,11 +99,12 @@ function resetFor(q: NamedSeriesQuery, metric: SeriesMetric): NamedSeriesQuery {
     metric,
     stat: METRIC_STATS[metric][0]!,
     ...(metric === 'realtime' ? { filter: { measure: 'events' } } : {}),
+    ...(metric === 'vitals' ? { filter: { vital: 'lcp' } } : {}),
     ...(q.hidden ? { hidden: q.hidden } : {}),
   };
 }
 
-type KnownKind = 'routes' | 'jobs' | 'custom' | 'limits';
+type KnownKind = 'routes' | 'jobs' | 'custom' | 'limits' | 'events';
 
 /** Where each metric's filter values come from. */
 const KNOWN_KIND: Partial<Record<SeriesMetric, KnownKind>> = {
@@ -104,6 +115,7 @@ const KNOWN_KIND: Partial<Record<SeriesMetric, KnownKind>> = {
   job_duration: 'jobs',
   custom: 'custom',
   rate_limit: 'limits',
+  events: 'events',
 };
 
 const nothing = Atom.make(AsyncResult.initial<PickerOption[]>());
@@ -132,6 +144,10 @@ const knownValuesAtom = family((k: { app: string; stage: string; time: TimeSearc
     limits: () =>
       options(fresh(ApiClient.query('observe', 'limits', { params, query, timeToLive })), (r) =>
         r.limits.map((l) => ({ value: l.name, hint: fmtNum(l.allowed + l.denied) })),
+      ),
+    events: () =>
+      options(fresh(ApiClient.query('analytics', 'events', { params, query, timeToLive })), (r) =>
+        r.events.map((e) => ({ value: e.name, hint: fmtNum(e.count) })),
       ),
   };
   return read[k.kind]();
@@ -301,6 +317,25 @@ export function QueryRow({
           selected={f.names ?? []}
           onChange={(v) => setFilter({ names: v })}
           allowCustom
+        />
+      )}
+      {query.metric === 'events' && (
+        <ValuePicker
+          label="All events"
+          name={`Events${of}`}
+          options={known}
+          selected={f.names ?? []}
+          onChange={(v) => setFilter({ names: v })}
+          allowCustom
+        />
+      )}
+      {query.metric === 'vitals' && (
+        <Choice
+          label={`Vital${of}`}
+          value={f.vital ?? 'lcp'}
+          options={VITALS.map((v) => ({ value: v, label: VITAL_LABELS[v] }))}
+          onChange={(vital) => setFilter({ vital })}
+          className="min-w-24"
         />
       )}
       {query.metric === 'realtime' && (

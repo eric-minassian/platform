@@ -33,6 +33,7 @@ export async function ensureLocal(
   const artifactsBucket = platformNames.artifactsBucket(accountId, region);
   const sitesBucket = platformNames.sitesBucket(accountId, region);
   const storageBucket = platformNames.storageBucket(accountId, region);
+  const replayBucket = platformNames.replayBucket(accountId, region);
   const domain = opts.domain ?? 'localhost';
 
   await ensureBucket(ctx, { name: artifactsBucket, versioned: true, tags });
@@ -50,6 +51,8 @@ export async function ensureLocal(
       },
     ],
   });
+  // Session replay chunks (`plat dev`'s ingest writes them, as the platform's does).
+  await ensureBucket(ctx, { name: replayBucket, tags });
   await ensureTable(ctx, {
     name: platformNames.stateTable,
     pk: 'pk',
@@ -89,6 +92,7 @@ export async function ensureLocal(
     jwksBaseUrl: opts.jwksBaseUrl,
     realtime,
     email: { domain: mail.domain, identityArn: mail.arn },
+    analytics: { replayBucket },
   };
 }
 

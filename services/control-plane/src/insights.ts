@@ -87,8 +87,10 @@ const TELEMETRY = '`_p` = 1';
 
 /**
  * The level the console shows a telemetry line at (`toLogLine`): a `log`
- * line's own, `error` for `err` lines and 5xx requests, `info` for the rest.
- * `LEVEL_CONDITIONS` is the same rule as a query.
+ * line's own, `error` for `err` lines (browser ones too) and 5xx requests,
+ * a browser's failed call at `error` when the server answered 5xx and `warn`
+ * when no answer came, `info` for the rest. `LEVEL_CONDITIONS` is the same
+ * rule as a query.
  */
 export function telemetryLevel(e: TelemetryEvent): Exclude<LogLevelName, 'system'> {
   switch (e.t) {
@@ -98,16 +100,26 @@ export function telemetryLevel(e: TelemetryEvent): Exclude<LogLevelName, 'system
       return 'error';
     case 'req':
       return e.status >= 500 ? 'error' : 'info';
+    case 'call':
+      return e.status >= 500 ? 'error' : 'warn';
     case 'job':
     case 'span':
     case 'metric':
     case 'limit':
     case 'env':
+    case 'view':
+    case 'leave':
+    case 'track':
+    case 'exposure':
+    case 'replay':
       return 'info';
     default:
       return absurd(e);
   }
 }
+
+/** Kinds that are always `info`. */
+const INFO_KINDS = ['job', 'span', 'metric', 'limit', 'env', 'view', 'leave', 'track', 'exposure', 'replay'];
 
 /**
  * Selects the lines `toLogLine` labels with each level:
@@ -122,9 +134,9 @@ export function telemetryLevel(e: TelemetryEvent): Exclude<LogLevelName, 'system
  */
 export const LEVEL_CONDITIONS: Record<LogLevelName, string> = {
   system: '(type like /^platform\\./ and not ispresent(`_p`))',
-  error: `(${TELEMETRY} and ((t = "log" and level = "error") or t = "err" or (t = "req" and status >= 500)))`,
-  warn: `(${TELEMETRY} and t = "log" and level = "warn")`,
-  info: `(${TELEMETRY} and ((t = "log" and level = "info") or (t = "req" and status < 500) or t in ["job", "span", "metric", "limit", "env"]))`,
+  error: `(${TELEMETRY} and ((t = "log" and level = "error") or t = "err" or (t in ["req", "call"] and status >= 500)))`,
+  warn: `(${TELEMETRY} and ((t = "log" and level = "warn") or (t = "call" and status < 500)))`,
+  info: `(${TELEMETRY} and ((t = "log" and level = "info") or (t = "req" and status < 500) or t in ${list(INFO_KINDS)}))`,
   debug: `(${TELEMETRY} and t = "log" and level = "debug")`,
 };
 
@@ -157,14 +169,10 @@ export function levelOfRow(r: LevelRow): LogLevelName | undefined {
       return 'error';
     case 'req':
       return Number(r.sclass) >= 5 ? 'error' : 'info';
-    case 'job':
-    case 'span':
-    case 'metric':
-    case 'limit':
-    case 'env':
-      return 'info';
+    case 'call':
+      return Number(r.sclass) >= 5 ? 'error' : 'warn';
     default:
-      return undefined;
+      return INFO_KINDS.includes(r.tkind) ? 'info' : undefined;
   }
 }
 
@@ -522,10 +530,16 @@ export function checkTraceFilters(f: TraceFilters | undefined): string | undefin
   return undefined;
 }
 
+/** Whether trace filters pick requests and jobs by what they did (so page views can't match). */
+const narrowsCalls = (f: TraceFilters) =>
+  Boolean(f.routes?.length || f.jobs?.length || f.outcome || f.minMs !== undefined || f.recorded);
+
 /**
- * Root lines of traces: requests and jobs (`parent` is only ever on spans,
- * and a job continuing a request's trace is a root of its own hop), newest
- * first.
+ * Root lines of traces, newest first, one row each: page views (a page load's
+ * calls share its trace), requests and jobs. A trace shows as each of its
+ * root lines, as a request and the job it queued always have: a page load as
+ * its view and its requests, which name the view as `parent`. Filters on
+ * routes, jobs, outcome, duration or recorded spans select requests and jobs.
  *
  * `recorded` keeps lines that name their own `span` id: the SDK writes it
  * exactly when the request or job kept its spans (it failed, took
@@ -540,12 +554,12 @@ export function tracesQuery(o: {
   readonly limit: number;
 }): string {
   const f = o.filters ?? {};
+  const kinds = f.kind ? [f.kind] : narrowsCalls(f) ? ['req', 'job'] : ['view', 'req', 'job'];
   const conds = [
     timeBounds(o.from, o.to),
     TELEMETRY,
-    f.kind ? `t = ${str(f.kind)}` : 't in ["req", "job"]',
+    kinds.length === 1 ? `t = ${str(kinds[0]!)}` : `t in ${list(kinds)}`,
     'ispresent(trace)',
-    'not ispresent(parent)',
   ];
   const which = [
     ...(f.routes ?? []).map((r) => {
@@ -571,9 +585,25 @@ export function tracesQuery(o: {
   ].join('\n| ');
 }
 
-/** A trace list's row for a root line; undefined for any other line. */
+/**
+ * A trace list's row for a root line (a request, job or page view);
+ * undefined for any other line. A page view lasts until its first
+ * contentful paint (0 for a route change in a single-page app), and its
+ * calls are rows of their own.
+ */
 export function traceSummary(e: TelemetryEvent): TraceSummary | undefined {
-  if ((e.t !== 'req' && e.t !== 'job') || !e.trace || e.parent) return undefined;
+  if ((e.t !== 'req' && e.t !== 'job' && e.t !== 'view') || !e.trace) return undefined;
+  if (e.t === 'view')
+    return {
+      trace: e.trace,
+      ts: new Date(e.ts).toISOString(),
+      kind: 'view',
+      name: `view ${e.route}`,
+      failed: false,
+      dur: Math.round(e.fcp ?? 0),
+      recorded: true,
+      rev: e.rev,
+    };
   const common = {
     trace: e.trace,
     ts: new Date(Math.round(e.ts - e.dur)).toISOString(),

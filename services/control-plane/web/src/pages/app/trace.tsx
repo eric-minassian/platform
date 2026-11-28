@@ -77,6 +77,8 @@ const LEVEL_TEXT: Record<string, string> = {
   warn: 'text-warn',
   info: 'text-muted-foreground',
   debug: 'text-subtle',
+  page: 'text-info',
+  event: 'text-foreground',
 };
 
 export function TracePage() {
@@ -204,7 +206,7 @@ function TraceView({
 
       <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_24rem]">
         <SpanWaterfall layout={layout} selected={span?.value ?? null} onSelect={setSelected} />
-        {span && <SpanDetails layout={layout} span={span} />}
+        {span && <SpanDetails app={app} layout={layout} span={span} />}
       </div>
 
       {layout.lines.length > 0 && <TraceLines layout={layout} />}
@@ -396,6 +398,14 @@ const SHOWN_BY_KIND: Record<TraceSpan['event']['t'], readonly string[]> = {
   req: ['method', 'route', 'status', 'calls', 'callMs'],
   job: ['kind', 'name', 'status', 'calls', 'callMs'],
   span: ['op', 'name', 'status'],
+  view: ['path', 'route', 'view', 'sid'],
+};
+
+const ROOT_KIND: Record<TraceSpan['event']['t'], string> = {
+  req: 'Request',
+  job: 'Job',
+  span: 'Call',
+  view: 'Page view',
 };
 
 function attributesOf(s: TraceSpan): Array<[string, string]> {
@@ -405,7 +415,7 @@ function attributesOf(s: TraceSpan): Array<[string, string]> {
     .map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]);
 }
 
-function SpanDetails({ layout, span }: { layout: TraceLayout; span: TraceSpan }) {
+function SpanDetails({ app, layout, span }: { app: string; layout: TraceLayout; span: TraceSpan }) {
   const parent = span.event.parent ? layout.byValue.get(span.event.parent) : undefined;
   const attributes = attributesOf(span);
   const errors = layout.lines.filter((l) => l.span === span.value && l.event.t === 'err');
@@ -418,13 +428,7 @@ function SpanDetails({ layout, span }: { layout: TraceLayout; span: TraceSpan })
           <span className="truncate">{span.name || span.op}</span>
         </span>
       }
-      description={
-        span.depth === 0
-          ? span.event.t === 'req'
-            ? 'Request'
-            : 'Job'
-          : `In ${parent?.label ?? 'its caller'}`
-      }
+      description={span.depth === 0 ? ROOT_KIND[span.event.t] : `In ${parent?.label ?? 'its caller'}`}
       actions={<StatusPill tone={toneOf(span)}>{statusWord(span)}</StatusPill>}
       className="xl:sticky xl:top-4"
     >
@@ -449,6 +453,18 @@ function SpanDetails({ layout, span }: { layout: TraceLayout; span: TraceSpan })
               <span className="tabular">
                 {fmtNum(logs)} {logs === 1 ? 'line' : 'lines'}
               </span>
+            </Fact>
+          )}
+          {span.event.t === 'view' && span.event.sid && (
+            <Fact label="Session">
+              <Link
+                to="/apps/$app/sessions/$sid"
+                params={{ app, sid: span.event.sid }}
+                search={(prev) => ({ ...prev, at: span.event.ts })}
+                className="rounded-sm font-mono text-[12px] outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+              >
+                {span.event.sid}
+              </Link>
             </Fact>
           )}
           {span.event.span && (

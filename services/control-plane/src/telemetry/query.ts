@@ -36,11 +36,14 @@ import {
   type SeriesGroupBy,
   type SeriesQuery,
   type SeriesResponse,
-  type SeriesStat,
   seriesUnit,
   STATUS_CLASSES,
   type StatusClass,
   type UptimePoint,
+  VITAL_SPECS,
+  type Vital,
+  vitalAttr,
+  vitalPercentile,
 } from '@ericminassian/platform-core';
 import { absurd, Clock, Context, Duration, Effect, Exit, Layer, Option, Schema } from 'effect';
 import { Aws, AwsError, tryAws } from '../aws.ts';
@@ -57,6 +60,18 @@ export function histogramOf(item: Item): number[] {
 
 function addHist(into: number[], from: readonly number[]): void {
   for (let i = 0; i < HIST_LEN; i++) into[i] = (into[i] ?? 0) + (from[i] ?? 0);
+}
+
+/** Buckets of a vital's histogram (every vital has the same number). */
+export const VITAL_HIST_LEN = VITAL_SPECS.lcp.bounds.length + 1;
+
+/** A browser rollup row's histogram of one vital (`vitalAttr` counters). */
+export function vitalHistogramOf(item: Item, vital: Vital): number[] {
+  return Array.from({ length: VITAL_HIST_LEN }, (_, i) => num(item[vitalAttr(vital, i)]));
+}
+
+export function addVitalHist(into: number[], from: readonly number[]): void {
+  for (let i = 0; i < VITAL_HIST_LEN; i++) into[i] = (into[i] ?? 0) + (from[i] ?? 0);
 }
 
 /** Picks a resolution that keeps a chart to a few hundred points. */
@@ -441,7 +456,7 @@ export function seriesPlan(
 }
 
 /** The rollup family a query reads (`telemetryKeys`); none for the CloudWatch metrics. */
-export type SeriesFamily = 'stage' | 'route' | 'job' | 'metric' | 'limit' | 'edge';
+export type SeriesFamily = 'stage' | 'route' | 'job' | 'metric' | 'limit' | 'edge' | 'browser' | 'event';
 
 export function seriesFamily(q: SeriesQuery): SeriesFamily | undefined {
   switch (q.metric) {
@@ -461,6 +476,15 @@ export function seriesFamily(q: SeriesQuery): SeriesFamily | undefined {
       return 'limit';
     case 'realtime':
       return undefined;
+    case 'visitors':
+    case 'sessions':
+    case 'browser_views':
+    case 'browser_errors':
+    case 'failed_calls':
+    case 'vitals':
+      return 'browser';
+    case 'events':
+      return 'event';
     default:
       return absurd(q.metric);
   }
@@ -473,13 +497,15 @@ const FAMILY_KEY: Record<SeriesFamily, (app: string, stage: string, res: Resolut
   metric: telemetryKeys.metric,
   limit: telemetryKeys.limit,
   edge: telemetryKeys.edge,
+  browser: telemetryKeys.browser,
+  event: telemetryKeys.browserEvent,
 };
 
 /**
  * What rows add up to for one line in one bucket: `num` events that match
  * (the count; for latency, every request), `den` all events in scope (what a
- * percentage divides by), recorded values' `cnt`, `sum` and `max`, and the
- * latency histogram.
+ * percentage divides by), recorded values' `cnt`, `sum` and `max`, the
+ * latency histogram, and a vital's (`vhist`, whose buckets are the vital's).
  */
 interface Acc {
   num: number;
@@ -488,6 +514,7 @@ interface Acc {
   sum: number;
   max: number | null;
   hist: number[];
+  vhist: number[];
 }
 
 const emptyAcc = (): Acc => ({
@@ -497,9 +524,13 @@ const emptyAcc = (): Acc => ({
   sum: 0,
   max: null,
   hist: Array.from({ length: HIST_LEN }, () => 0),
+  vhist: Array.from({ length: VITAL_HIST_LEN }, () => 0),
 });
 
-type Contribution = Partial<Omit<Acc, 'hist'>> & { readonly hist?: readonly number[] };
+type Contribution = Partial<Omit<Acc, 'hist' | 'vhist'>> & {
+  readonly hist?: readonly number[];
+  readonly vhist?: readonly number[];
+};
 
 function addAcc(into: Acc, c: Contribution): void {
   into.num += c.num ?? 0;
@@ -508,6 +539,7 @@ function addAcc(into: Acc, c: Contribution): void {
   into.sum += c.sum ?? 0;
   if (c.max !== undefined && c.max !== null) into.max = into.max === null ? c.max : Math.max(into.max, c.max);
   if (c.hist) addHist(into.hist, c.hist);
+  if (c.vhist) addVitalHist(into.vhist, c.vhist);
 }
 
 /**
@@ -627,10 +659,39 @@ function rowContributions(
     }
     case 'realtime':
       return [];
+    case 'visitors':
+    case 'sessions':
+    case 'browser_views':
+    case 'browser_errors':
+    case 'failed_calls': {
+      const n = num(i[BROWSER_COUNTER[q.metric]]);
+      return [[ALL_SERIES, { num: n, den: n }]];
+    }
+    case 'vitals': {
+      if (!f.vital) return [];
+      const vhist = vitalHistogramOf(i, f.vital);
+      const n = vhist.reduce((a, b) => a + b, 0);
+      return [[ALL_SERIES, { num: n, den: n, vhist }]];
+    }
+    case 'events': {
+      const name = str(i.name, key);
+      if (!keep(f.names, name)) return [];
+      const count = num(i.count);
+      return [[q.groupBy === 'name' ? name : ALL_SERIES, { num: count, den: count }]];
+    }
     default:
       return absurd(q.metric);
   }
 }
+
+/** The `b#` counter each browser count reads. */
+const BROWSER_COUNTER = {
+  visitors: 'visitors',
+  sessions: 'sessions',
+  browser_views: 'views',
+  browser_errors: 'errors',
+  failed_calls: 'calls',
+} as const;
 
 /** Six significant digits are plenty for a chart, and keep `33.333333333333336` off the wire. */
 const tidy = (v: number): number => Number(v.toPrecision(6));
@@ -639,9 +700,17 @@ const tidy = (v: number): number => Number(v.toPrecision(6));
  * A statistic of what a line's rows add up to over `seconds`. Counts and sums
  * are 0 with nothing behind them; shares, averages, maxima and percentiles
  * are null. `histogram` answers the event count (its buckets go in the
- * response's `histogram`).
+ * response's `histogram`). A vital's percentiles are interpolated in its own
+ * buckets; latency's are the upper bound of the bucket holding them.
  */
-function statValue(a: Acc, stat: SeriesStat, seconds: number): number | null {
+function statValue(
+  a: Acc,
+  q: Pick<SeriesQuery, 'stat' | 'metric' | 'filter'>,
+  seconds: number,
+): number | null {
+  const { stat } = q;
+  const vital = q.metric === 'vitals' ? q.filter?.vital : undefined;
+  const pct = (p: number) => (vital ? vitalPct(vital, a.vhist, p) : percentile(a.hist, p));
   switch (stat) {
     case 'count':
     case 'histogram':
@@ -657,16 +726,25 @@ function statValue(a: Acc, stat: SeriesStat, seconds: number): number | null {
     case 'max':
       return a.max;
     case 'p50':
-      return percentile(a.hist, 50);
+      return pct(50);
+    case 'p75':
+      return pct(75);
     case 'p90':
-      return percentile(a.hist, 90);
+      return pct(90);
     case 'p95':
-      return percentile(a.hist, 95);
+      return pct(95);
     case 'p99':
-      return percentile(a.hist, 99);
+      return pct(99);
     default:
       return absurd(stat);
   }
+}
+
+/** A vital's percentile, to a precision its unit shows (whole ms, CLS to three places); null when empty. */
+export function vitalPct(vital: Vital, hist: readonly number[], p: number): number | null {
+  const v = vitalPercentile(vital, hist, p);
+  if (v === null) return null;
+  return VITAL_SPECS[vital].unit === 'score' ? Math.round(v * 1000) / 1000 : Math.round(v);
 }
 
 /** Groups a chart keeps, by volume; the rest are left out with a `note`. */
@@ -750,7 +828,7 @@ export function toSeriesResponse(
   const empty = emptyAcc();
   const series = keys.map((key) => ({
     key,
-    values: groups.get(key)!.buckets.map((b) => statValue(b ?? empty, q.stat, seconds)),
+    values: groups.get(key)!.buckets.map((b) => statValue(b ?? empty, q, seconds)),
   }));
   // A custom metric's values are in its own unit, when every line records the same one.
   const units = new Set(keys.map((k) => groups.get(k)!.unit));
@@ -772,7 +850,7 @@ export function toSeriesResponse(
               const b = groups.get(k)!.buckets[index];
               if (b) addAcc(merged, b);
             }
-            return merged.hist;
+            return q.metric === 'vitals' ? merged.vhist : merged.hist;
           }),
         }
       : {}),
@@ -802,7 +880,7 @@ export function windowValue(
     if (ts < from || ts >= to) continue;
     for (const [, c] of rowContributions(ungrouped, family, i)) addAcc(acc, c);
   }
-  return statValue(acc, q.stat, (to - from) / 1000);
+  return statValue(acc, q, (to - from) / 1000);
 }
 
 // ------------------------------------------------------------------ I/O

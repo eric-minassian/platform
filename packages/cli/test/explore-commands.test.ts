@@ -93,9 +93,9 @@ describe('output', () => {
     });
     const r = { lines: [line('a'), line('runtime: init', 'system'), line('b'), line('c')], anchor: 2 };
     expect(plain(formatContext(r, { runtime: false })).split('\n')).toEqual([
-      '  2026-11-16 10:00:00Z web    a',
-      '> 2026-11-16 10:00:00Z web    b',
-      '  2026-11-16 10:00:00Z web    c',
+      '  2026-11-16 10:00:00Z web     a',
+      '> 2026-11-16 10:00:00Z web     b',
+      '  2026-11-16 10:00:00Z web     c',
     ]);
     expect(plain(formatContext(r, { runtime: true })).split('\n')).toHaveLength(4);
   });

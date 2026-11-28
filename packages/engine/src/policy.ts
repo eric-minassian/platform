@@ -1,4 +1,5 @@
 import {
+  type AnalyticsRuntimeConfig,
   type EmailRuntimeConfig,
   emailFromAddress,
   IAM_APP_PATH,
@@ -223,6 +224,20 @@ export function stageRolePolicy(input: StagePolicyInput): PolicyDocument {
     );
   }
 
+  // Flags (core flags.ts): the stage's rules, as the control plane writes them for the SDK. One row
+  // of the platform's telemetry table, under this stage's own partition key only.
+  if (Object.keys(manifest.flags).length) {
+    statements.push({
+      Sid: 'Flags',
+      Effect: 'Allow',
+      Action: 'dynamodb:GetItem',
+      Resource: `arn:aws:dynamodb:${region}:${acct}:table/${input.platform.telemetryTable}`,
+      Condition: {
+        'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': [telemetryKeys.flags(app, stage)] },
+      },
+    });
+  }
+
   // The SDK sends queue messages and `invokeJob` to the worker's function and handlers' own, and
   // Scheduler (crons, retries, delayed sends) calls them as this role.
   if (manifest.worker) {
@@ -258,8 +273,23 @@ export function boundaryPolicy(input: {
    * a stage tenant and count what they send.
    */
   email?: { identityArn: string; usageTable: string };
+  /** The table holding stages' flags rows, which stage roles may read. */
+  telemetryTable?: string;
 }): PolicyDocument {
   const { region, accountId: acct } = input;
+  const flags: PolicyStatement[] = input.telemetryTable
+    ? [
+        {
+          Sid: 'StageFlags',
+          Effect: 'Allow',
+          Action: 'dynamodb:GetItem',
+          Resource: `arn:aws:dynamodb:${region}:${acct}:table/${input.telemetryTable}`,
+          Condition: {
+            'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [telemetryKeys.flags('*', '*')] },
+          },
+        },
+      ]
+    : [];
   const email: PolicyStatement[] = input.email
     ? [
         {
@@ -368,6 +398,7 @@ export function boundaryPolicy(input: {
     },
     ...realtime,
     ...email,
+    ...flags,
   );
 }
 
@@ -392,6 +423,7 @@ export function controlPlanePolicy(input: {
   > & {
     realtime?: Pick<NonNullable<PlatformRuntimeConfig['realtime']>, 'apiId'>;
     email?: Pick<EmailRuntimeConfig, 'identityArn'>;
+    analytics?: Pick<AnalyticsRuntimeConfig, 'replayBucket'>;
   };
 }): PolicyDocument {
   const { region, accountId: acct, runtime } = input;
@@ -476,13 +508,17 @@ export function controlPlanePolicy(input: {
       Resource: '*',
     },
     {
+      // The replay bucket too: the console's player reads chunks through presigned URLs, and a
+      // destroyed stage's replays are deleted.
       Sid: 'PlatformBuckets',
       Effect: 'Allow',
       Action: ['s3:*'],
-      Resource: [runtime.artifactsBucket, runtime.sitesBucket, runtime.storageBucket].flatMap((b) => [
-        `arn:aws:s3:::${b}`,
-        `arn:aws:s3:::${b}/*`,
-      ]),
+      Resource: [
+        runtime.artifactsBucket,
+        runtime.sitesBucket,
+        runtime.storageBucket,
+        ...(runtime.analytics ? [runtime.analytics.replayBucket] : []),
+      ].flatMap((b) => [`arn:aws:s3:::${b}`, `arn:aws:s3:::${b}/*`]),
     },
     {
       // PutParameter with Tags (secrets are created tagged) is also authorized

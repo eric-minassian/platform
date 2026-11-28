@@ -1,0 +1,560 @@
+/**
+ * Browser analytics (`plat.config.ts` `analytics`): the agent the deploy
+ * injects into every HTML page, the beacons it sends to the app's own host,
+ * and what the shared ingest function (`platformNames.analyticsFunction`)
+ * makes of them. Shared by the SDK's agent, the engine, the router, the
+ * ingest, `plat dev` and the control plane, so it stays isomorphic and free
+ * of Effect.
+ *
+ *   page    <script async src="/__platform/page.<hash>.js" data-rev=… data-flags=…>
+ *   agent   POST /__platform/page         a `Beacon` (text/plain JSON, ≤ 64 KB)
+ *           POST /__platform/page/frames  one gzipped replay chunk (`?sid=&seq=&start=`)
+ *   router  → the ingest's function URL, with `ANALYTICS_ORIGIN_HEADER` and the stage from the route
+ *   ingest  → telemetry lines (`view`, `leave`, `track`, `err`, `call`, `exposure`, `replay`) in the
+ *             stage's `browser` log group; a view answers `ViewResponse`
+ *
+ * Paths and file names avoid every word ad-block lists match on (analytics,
+ * collect, track, rum, telemetry, stats, web-vitals, rrweb): EasyPrivacy
+ * blocks paths on any domain, so same-origin alone isn't enough.
+ */
+
+/** The agent's script, by content hash: `/__platform/page.<hash>.js`. */
+export const AGENT_PATH_PREFIX = '/__platform/page.';
+/** Where the router finds an agent file in the sites bucket: `_platform/page.<hash>.js` (no app name starts with `_`). */
+export const AGENT_SITES_PREFIX = '_platform/';
+/** Beacons. */
+export const BEACON_PATH = '/__platform/page';
+/**
+ * Replay chunks: `?sid=<sid>&seq=<seq>&start=<epoch ms of the chunk's first event>`, the body a
+ * gzipped JSON array of rrweb events. `seq` is `n * 1000 + i`: `n` is `ViewResponse.n` of the view
+ * whose page started recording, `i` the chunk's place in that page's recording (0-998), so the pages
+ * of a multi-page session never reuse one and sort in order.
+ */
+export const REPLAY_PATH = '/__platform/page/frames';
+/** A recording's chunk numbers per page: `seq` is `n * REPLAY_SEQ_PER_PAGE + i`. */
+export const REPLAY_SEQ_PER_PAGE = 1000;
+
+/**
+ * The router's `x-platform-host` for an agent file, in place of the host: its
+ * key is the same for every app, so every host shares one cache entry. No
+ * routed host has this value.
+ */
+export const AGENT_CACHE_HOST = '__agent';
+
+/** The agent script's URL path for a content hash. */
+export const agentPath = (hash: string): string => `${AGENT_PATH_PREFIX}${hash}.js`;
+/** Its key in the sites bucket. */
+export const agentSitesKey = (hash: string): string => `${AGENT_SITES_PREFIX}page.${hash}.js`;
+
+/**
+ * The value the router sends the ingest with every beacon, from the
+ * `ANALYTICS_KVS_KEY` entry: the ingest's function URL takes requests from
+ * anyone, so it answers 403 to any without it. A viewer's copy is deleted first.
+ */
+export const ANALYTICS_ORIGIN_HEADER = 'x-platform-origin';
+/** The app and stage a beacon is for, set by the router from the route record (viewer copies are replaced). */
+export const ANALYTICS_APP_HEADER = 'x-platform-app';
+export const ANALYTICS_STAGE_HEADER = 'x-platform-stage';
+/** The stage's replay share (`RouteRecord.an.r`), when it records replays. */
+export const ANALYTICS_REPLAY_HEADER = 'x-platform-replay';
+
+/**
+ * The route store entry the router reads for beacons: the ingest's function
+ * URL domain and the secret it expects. Written by the platform deploy.
+ */
+export const ANALYTICS_KVS_KEY = '__platform/analytics';
+export interface AnalyticsKvsEntry {
+  /** The ingest function URL's domain. */
+  o: string;
+  /** The secret (`ANALYTICS_ORIGIN_HEADER`). */
+  k: string;
+}
+
+/**
+ * Sent by the agent on every same-origin call, with a W3C `traceparent`: the
+ * SDK writes it on the call's `req` line (`sid`), so a session's timeline
+ * reads its API calls from the server's own lines.
+ */
+export const SESSION_HEADER = 'x-platform-session';
+/** A session id (`ViewResponse.sid`, `SESSION_HEADER`): 16 lowercase hex characters. */
+export const SESSION_ID_PATTERN = /^[0-9a-f]{16}$/;
+
+/** A page view more than this long after the session's last one starts a new session. */
+export const SESSION_IDLE_MS = 30 * 60_000;
+/** No session lasts longer. */
+export const SESSION_MAX_MS = 24 * 3_600_000;
+/** A session stops counting as a bounce once a page has been visible this long. */
+export const BOUNCE_ENGAGED_MS = 10_000;
+/** Sessions are split into this many sample buckets (`sb` on view lines), so big queries can sample. */
+export const SAMPLE_BUCKETS = 100;
+
+/** Beacon limits, enforced by the agent and again by the ingest. */
+export const BEACON_LIMITS = {
+  /** Bytes per beacon (the browser's keepalive quota is 64 KiB in flight). */
+  bytes: 60_000,
+  events: 50,
+  /** `track()` props per event, and their JSON size. */
+  props: 20,
+  propsBytes: 1_024,
+  /** Characters kept of any string (paths, messages, selectors). */
+  string: 1_000,
+  /** Characters kept of a stack. */
+  stack: 8_000,
+  /** Errors per page view. */
+  errorsPerView: 20,
+  /** Replay: bytes per chunk, and the longest a session is recorded. */
+  replayChunkBytes: 1_000_000,
+  replayMs: 3_600_000,
+} as const;
+
+/** Event names `track()` takes: declared in `analytics.events`. Names starting with `$` are the platform's. */
+export const ANALYTICS_EVENT_PATTERN = /^[a-zA-Z][a-zA-Z0-9._:-]{0,63}$/;
+export const ANALYTICS_EVENT_MESSAGE =
+  'must be 1-64 chars of letters, digits, . _ : -, starting with a letter';
+/** The platform's own events (frustration signals), counted like declared ones. */
+export const SYSTEM_EVENTS = ['$rage_click', '$dead_click'] as const;
+
+export type TrackProps = Readonly<Record<string, string | number | boolean>>;
+
+// ---------------------------------------------------------------------------
+// Beacons (agent → ingest)
+// ---------------------------------------------------------------------------
+
+export interface Utm {
+  source?: string;
+  medium?: string;
+  campaign?: string;
+  term?: string;
+  content?: string;
+}
+
+/** A page loaded or an SPA route changed. */
+export interface BeaconView {
+  t: 'view';
+  ts: number;
+  /** This view's id (16 hex), also its span id in `trace`. */
+  view: string;
+  /** The view's trace (32 hex): API calls made while it loads share it. */
+  trace: string;
+  /** Path without query or fragment. */
+  path: string;
+  /** The referrer's host, only when it isn't this site. */
+  ref?: string;
+  utm?: Utm;
+  /** Screen width in CSS px. */
+  sw?: number;
+  /** Navigation timing of a page load (not SPA views), ms. */
+  ttfb?: number;
+  fcp?: number;
+}
+
+/**
+ * Time on a view: sent when it ends (the next route change, or pagehide),
+ * each time the page is hidden (mobile browsers may never fire pagehide),
+ * and once it passes `BOUNCE_ENGAGED_MS` visible. A view can so have several,
+ * which add up: `ms`, `rage` and `dead` count since the view's previous
+ * leave, `scroll` is the deepest so far, and each vital comes at most once
+ * per view (in the first leave after web-vitals reports it, other than the
+ * `engaged` one).
+ */
+export interface BeaconLeave {
+  t: 'leave';
+  ts: number;
+  view: string;
+  path: string;
+  /** Ms the page was visible since the view's previous leave. */
+  ms: number;
+  /** Deepest scroll reached in the view so far, 0–100. */
+  scroll?: number;
+  lcp?: number;
+  inp?: number;
+  cls?: number;
+  /** CSS selectors of what each vital points at (web-vitals attribution). */
+  lcpEl?: string;
+  inpEl?: string;
+  clsEl?: string;
+  /** Rage and dead clicks since the view's previous leave (each also a `$rage_click`/`$dead_click` track with `el`). */
+  rage?: number;
+  dead?: number;
+  /** This view passed `BOUNCE_ENGAGED_MS` visible (the agent says so once per view). */
+  engaged?: true;
+}
+
+export interface BeaconTrack {
+  t: 'track';
+  ts: number;
+  view?: string;
+  name: string;
+  props?: TrackProps;
+}
+
+export interface BeaconError {
+  t: 'err';
+  ts: number;
+  view?: string;
+  path: string;
+  name: string;
+  message: string;
+  stack?: string;
+  /** `window.onerror`, `unhandledrejection` or `captureError()`. */
+  via: 'error' | 'rejection' | 'capture';
+}
+
+/** A same-origin call that failed in the browser. */
+export interface BeaconCall {
+  t: 'call';
+  ts: number;
+  view?: string;
+  method: string;
+  path: string;
+  /** HTTP status, or 0 when no response arrived. */
+  status: number;
+  ms: number;
+  reason: 'network' | 'abort' | 'timeout' | 'http';
+  trace?: string;
+}
+
+/** A flag was read in the browser (once per view and flag). */
+export interface BeaconExposure {
+  t: 'exposure';
+  ts: number;
+  view?: string;
+  flag: string;
+  variant: string;
+}
+
+export type BeaconEvent = BeaconView | BeaconLeave | BeaconTrack | BeaconError | BeaconCall | BeaconExposure;
+
+/** The body of `POST BEACON_PATH`, sent as `text/plain` JSON. */
+export interface Beacon {
+  v: 1;
+  /** The deployment the page came from (`data-rev` on the script tag). */
+  rev: string;
+  /** The session the page is in, once a view answered one. */
+  sid?: string;
+  /** `navigator.webdriver`: an automated browser (CI's Playwright), whose beacons are dropped. */
+  wd?: true;
+  e: readonly BeaconEvent[];
+}
+
+/** What the ingest answers a beacon holding a view (else 204). */
+export interface ViewResponse {
+  sid: string;
+  /** The view's place in its session (1 = it started the session). */
+  n: number;
+  /** Every declared flag's value for this session or user. */
+  flags?: Record<string, boolean | string>;
+  /** Record this session's replay (the stage records replays and the session is sampled). */
+  replay?: true;
+}
+
+// ---------------------------------------------------------------------------
+// Attribution
+// ---------------------------------------------------------------------------
+
+export const CHANNELS = ['direct', 'search', 'social', 'ai', 'email', 'paid', 'referral'] as const;
+export type Channel = (typeof CHANNELS)[number];
+
+const SEARCH =
+  /(^|\.)(google|bing|duckduckgo|yahoo|baidu|yandex|ecosia|startpage|qwant|search\.brave|kagi)\./;
+const SOCIAL =
+  /(^|\.)(facebook|fb|instagram|twitter|x|t|linkedin|lnkd|reddit|youtube|tiktok|pinterest|threads|bsky|mastodon|news\.ycombinator|discord|whatsapp|telegram)\.(com|co|in|app|social|net|me|org)$/;
+const AI =
+  /(^|\.)(chatgpt\.com|chat\.openai\.com|perplexity\.ai|claude\.ai|gemini\.google\.com|copilot\.microsoft\.com|you\.com|phind\.com)$/;
+const PAID_MEDIUM = /^(cpc|ppc|paid|paidsearch|paid_search|paid-social|paidsocial|display|cpm|banner|ads?)$/i;
+const EMAIL = /^(e-?mail|newsletter)$/i;
+
+/**
+ * The channel a session came from, as PostHog and GA name them: UTM tags
+ * first, then the referrer's host. `ref` is absent for direct visits (and
+ * for the site's own pages, which the agent leaves out).
+ */
+export function channelOf(ref: string | undefined, utm: Utm | undefined): Channel {
+  const medium = utm?.medium ?? '';
+  if (PAID_MEDIUM.test(medium)) return 'paid';
+  if (EMAIL.test(medium) || EMAIL.test(utm?.source ?? '')) return 'email';
+  const host = (ref ?? '').toLowerCase();
+  if (!host) return utm?.source ? 'referral' : 'direct';
+  if (AI.test(host)) return 'ai';
+  if (SEARCH.test(host)) return 'search';
+  if (SOCIAL.test(host)) return 'social';
+  if (/(^|\.)mail\./.test(host) || host.startsWith('outlook.')) return 'email';
+  return 'referral';
+}
+
+// ---------------------------------------------------------------------------
+// Web vitals
+// ---------------------------------------------------------------------------
+
+export const VITALS = ['lcp', 'inp', 'cls', 'fcp', 'ttfb'] as const;
+export type Vital = (typeof VITALS)[number];
+
+export interface VitalSpec {
+  /** Upper bounds of the histogram's buckets; the last bucket is open-ended. Includes both thresholds. */
+  bounds: readonly number[];
+  /** Good up to this value (inclusive). */
+  good: number;
+  /** Poor above this value. */
+  poor: number;
+  unit: 'ms' | 'score';
+}
+
+/**
+ * Fixed histogram buckets per vital, so rollups add with DynamoDB `ADD`
+ * (as latency's do). Each includes Google's thresholds, so the good,
+ * needs-improvement and poor shares are exact.
+ */
+export const VITAL_SPECS: Record<Vital, VitalSpec> = {
+  lcp: {
+    bounds: [500, 1000, 1500, 2000, 2500, 3000, 3500, 4000, 5000, 6000, 8000, 10000, 15000, 20000],
+    good: 2500,
+    poor: 4000,
+    unit: 'ms',
+  },
+  inp: {
+    bounds: [50, 100, 150, 200, 250, 300, 400, 500, 600, 800, 1000, 1500, 2000, 4000],
+    good: 200,
+    poor: 500,
+    unit: 'ms',
+  },
+  cls: {
+    bounds: [0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1, 2],
+    good: 0.1,
+    poor: 0.25,
+    unit: 'score',
+  },
+  fcp: {
+    bounds: [500, 1000, 1500, 1800, 2000, 2500, 3000, 3500, 4000, 5000, 6000, 8000, 10000, 15000],
+    good: 1800,
+    poor: 3000,
+    unit: 'ms',
+  },
+  ttfb: {
+    bounds: [100, 200, 300, 400, 500, 600, 800, 1000, 1200, 1500, 1800, 2500, 4000, 6000],
+    good: 800,
+    poor: 1800,
+    unit: 'ms',
+  },
+};
+
+/** Index of the histogram bucket holding `value`. */
+export function vitalBucket(vital: Vital, value: number): number {
+  const { bounds } = VITAL_SPECS[vital];
+  for (let i = 0; i < bounds.length; i++) if (value <= bounds[i]!) return i;
+  return bounds.length;
+}
+
+/** The rollup attribute of a vital's histogram bucket: `lcp3`. */
+export const vitalAttr = (vital: Vital, bucket: number): string => `${vital}${bucket}`;
+
+export type VitalRating = 'good' | 'needs-improvement' | 'poor';
+
+export function vitalRating(vital: Vital, value: number): VitalRating {
+  const s = VITAL_SPECS[vital];
+  return value <= s.good ? 'good' : value <= s.poor ? 'needs-improvement' : 'poor';
+}
+
+/**
+ * A percentile from a vital's histogram (`hist[i]` = count in bucket i),
+ * interpolated linearly inside the bucket that holds it; null when empty.
+ */
+export function vitalPercentile(vital: Vital, hist: readonly number[], p: number): number | null {
+  const { bounds } = VITAL_SPECS[vital];
+  const total = hist.reduce((a, b) => a + b, 0);
+  if (total === 0) return null;
+  const target = (p / 100) * total;
+  let seen = 0;
+  for (let i = 0; i <= bounds.length; i++) {
+    const n = hist[i] ?? 0;
+    if (n > 0 && seen + n >= target) {
+      const lo = i === 0 ? 0 : bounds[i - 1]!;
+      const hi = bounds[i] ?? lo * 2;
+      return lo + (hi - lo) * ((target - seen) / n);
+    }
+    seen += n;
+  }
+  return bounds[bounds.length - 1]! * 2;
+}
+
+/** The good, needs-improvement and poor shares (0–1) of a vital's histogram; null when empty. */
+export function vitalShares(
+  vital: Vital,
+  hist: readonly number[],
+): { good: number; needsImprovement: number; poor: number } | null {
+  const { bounds, good, poor } = VITAL_SPECS[vital];
+  const total = hist.reduce((a, b) => a + b, 0);
+  if (total === 0) return null;
+  let g = 0;
+  let p = 0;
+  for (let i = 0; i <= bounds.length; i++) {
+    const upper = bounds[i] ?? Number.POSITIVE_INFINITY;
+    const n = hist[i] ?? 0;
+    if (upper <= good) g += n;
+    else if (i > 0 && bounds[i - 1]! >= poor) p += n;
+  }
+  return { good: g / total, needsImprovement: (total - g - p) / total, poor: p / total };
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+const ID_SEGMENT =
+  /^(\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{12,}|[0-9a-hjkmnp-tv-z]{26}|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,})$/i;
+
+/**
+ * `/api/todos/42` → `/api/todos/:id`: a path with its ids replaced, for rows
+ * keyed by route (server requests without a matched pattern, browser pages).
+ */
+export function normalizePath(path: string): string {
+  return path
+    .split('/')
+    .map((seg) => (seg && ID_SEGMENT.test(seg) ? ':id' : seg))
+    .join('/');
+}
+
+/** UTC day of an epoch ms, `YYYY-MM-DD`: the visitor salt's and the daily counters' key. */
+export const utcDay = (ts: number): string => new Date(ts).toISOString().slice(0, 10);
+
+// ---------------------------------------------------------------------------
+// The agent's tag
+// ---------------------------------------------------------------------------
+
+const escapeAttr = (v: string): string =>
+  v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/**
+ * The `<script>` the engine puts in every static HTML page and the SDK in
+ * server-rendered ones. The agent reads `data-rev` (the deployment) and
+ * `data-flags` (declared flags' defaults, for when it can't reach the ingest)
+ * from its own tag (`document.currentScript`).
+ */
+export function agentScriptTag(opts: {
+  path: string;
+  rev: string;
+  flags?: Record<string, boolean | string>;
+  nonce?: string;
+}): string {
+  const attrs = [
+    'async',
+    `src="${escapeAttr(opts.path)}"`,
+    `data-rev="${escapeAttr(opts.rev)}"`,
+    ...(opts.flags && Object.keys(opts.flags).length
+      ? [`data-flags="${escapeAttr(JSON.stringify(opts.flags))}"`]
+      : []),
+    ...(opts.nonce ? [`nonce="${escapeAttr(opts.nonce)}"`] : []),
+  ];
+  return `<script ${attrs.join(' ')}></script>`;
+}
+
+/** Declared flags' defaults: `false`, or the first variant. */
+export function flagDefaults(flags: Readonly<Record<string, { readonly variants?: readonly string[] }>>) {
+  return Object.fromEntries(
+    Object.entries(flags).map(([name, f]) => [name, f.variants?.[0] ?? false]),
+  ) as Record<string, boolean | string>;
+}
+
+/**
+ * The agent's tag goes in a page's first 64 KB or not at all, so a server
+ * streaming a page holds at most this much of it.
+ */
+export const AGENT_TAG_WITHIN_BYTES = 65_536;
+
+// Pure: the browser agent bundles this module, and leaves out what it doesn't use.
+const HEAD_END = /* @__PURE__ */ new TextEncoder().encode('</head');
+const BODY_START = /* @__PURE__ */ new TextEncoder().encode('<body');
+
+/** ASCII letters lowercased; every other byte as it is. */
+const lower = (b: number) => (b >= 0x41 && b <= 0x5a ? b | 0x20 : b);
+
+/**
+ * Whether `bytes` at `i` start with `word` (lowercase; `caseless` matches
+ * ASCII letters of either case); undefined when the bytes end first.
+ */
+function startsWith(bytes: Uint8Array, i: number, word: Uint8Array, caseless = true): boolean | undefined {
+  for (let k = 0; k < word.length; k++) {
+    const b = bytes[i + k];
+    if (b === undefined) return undefined;
+    if ((caseless ? lower(b) : b) !== word[k]) return false;
+  }
+  return true;
+}
+
+const isSpace = (b: number) => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0c || b === 0x0d;
+
+/**
+ * Where the agent's tag goes in the start of an HTML page, as UTF-8 bytes:
+ * before `</head>`, or after the opening `<body…>` when that comes first
+ * (a page without a head). Matching is on bytes, so a split multi-byte
+ * character is never touched.
+ *
+ * - `{ at }`: insert the tag at that byte.
+ * - `{ wait }`: undecided; scan again from `wait` once more bytes arrive.
+ * - undefined: leave the page alone: it has an agent tag already, it's a
+ *   fragment (neither), or neither is in its first `AGENT_TAG_WITHIN_BYTES`.
+ *
+ * `final` says no more bytes are coming, so an unfinished tag at the end is no match.
+ */
+export function agentTagPlace(
+  bytes: Uint8Array,
+  from = 0,
+  final = false,
+): { at: number } | { wait: number } | undefined {
+  const end = Math.min(bytes.length, AGENT_TAG_WITHIN_BYTES);
+  let at: number | undefined;
+  let wait: number | undefined;
+  for (let i = from; i < end && at === undefined && wait === undefined; i++) {
+    if (bytes[i] !== 0x3c) continue;
+    const head = startsWith(bytes, i, HEAD_END);
+    if (head) {
+      let j = i + HEAD_END.length;
+      while (j < bytes.length && isSpace(bytes[j]!)) j++;
+      if (j >= bytes.length) wait = i;
+      // `</head>`, not `</header>`.
+      else if (bytes[j] === 0x3e) at = i;
+      continue;
+    }
+    const body = startsWith(bytes, i, BODY_START);
+    if (body) {
+      const next = bytes[i + BODY_START.length];
+      if (next === undefined) wait = i;
+      // `<body>` or `<body class=…>`, not `<bodyguard>`.
+      else if (isSpace(next) || next === 0x3e || next === 0x2f) {
+        const close = bytes.indexOf(0x3e, i + BODY_START.length);
+        if (close === -1) wait = i;
+        else at = close + 1;
+      }
+      continue;
+    }
+    if (head === undefined || body === undefined) wait = i;
+  }
+  if (at !== undefined) {
+    if (at > AGENT_TAG_WITHIN_BYTES || hasAgentSrc(bytes, at)) return undefined;
+    return { at };
+  }
+  if (final || bytes.length >= AGENT_TAG_WITHIN_BYTES) return undefined;
+  return { wait: wait ?? end };
+}
+
+/** The page's own agent tag before `end` (an old deploy's, or one the app wrote). */
+function hasAgentSrc(bytes: Uint8Array, end: number): boolean {
+  const AGENT_SRC = new TextEncoder().encode(`src="${AGENT_PATH_PREFIX}`);
+  for (let i = bytes.indexOf(AGENT_SRC[0]!); i !== -1 && i < end; i = bytes.indexOf(AGENT_SRC[0]!, i + 1))
+    if (startsWith(bytes, i, AGENT_SRC, false)) return true;
+  return false;
+}
+
+/**
+ * `html` with `tag` inserted where `agentTagPlace` says: before `</head>`,
+ * else after the opening `<body>`. A fragment (neither), a page whose head
+ * runs past `AGENT_TAG_WITHIN_BYTES`, and a page that already has an agent
+ * tag are left alone.
+ */
+export function injectAgentTag(html: string, tag: string): string {
+  const bytes = new TextEncoder().encode(html);
+  const place = agentTagPlace(bytes, 0, true);
+  if (!place || !('at' in place)) return html;
+  // The place is at an ASCII byte, so the prefix decodes whole: its length is the string index.
+  const i = new TextDecoder().decode(bytes.subarray(0, place.at)).length;
+  return html.slice(0, i) + tag + html.slice(i);
+}

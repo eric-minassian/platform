@@ -599,6 +599,13 @@ export const ErrorGroup = Schema.Struct({
     job: optional(Schema.String),
     trace: optional(Schema.String),
     rev: optional(Schema.String),
+    /** A browser error's page, session and view (its session's timeline and replay), browser, OS and device. */
+    path: optional(Schema.String),
+    sid: optional(Schema.String),
+    view: optional(Schema.String),
+    br: optional(Schema.String),
+    os: optional(Schema.String),
+    dev: optional(Schema.String),
   }),
 });
 export type ErrorGroup = typeof ErrorGroup.Type;
@@ -606,7 +613,7 @@ export type ErrorGroup = typeof ErrorGroup.Type;
 export const UpdateErrorRequest = Schema.Struct({ status: ErrorStatus });
 export type UpdateErrorRequest = typeof UpdateErrorRequest.Type;
 
-/** Log stream of a line: `web` or `worker`. */
+/** Log stream of a line: `web`, `worker`, or `browser` (the analytics agent's lines). */
 export const LogStream = Schema.String;
 export type LogStream = typeof LogStream.Type;
 
@@ -670,13 +677,15 @@ export const TraceSummary = Schema.Struct({
   trace: Schema.String,
   /** When it started, ISO. */
   ts: Schema.String,
-  kind: Schema.Literals(['req', 'job']),
-  /** `GET /api/items/:id` or `queue refresh`. */
+  /** `view`: a page view; the calls its page made while it loaded share its trace and are rows of their own. */
+  kind: Schema.Literals(['req', 'job', 'view']),
+  /** `GET /api/items/:id`, `queue refresh` or `view /board`. */
   name: Schema.String,
   /** The HTTP status of a request. */
   status: optional(Schema.Finite),
-  /** A 5xx request or a failed job. */
+  /** A 5xx request or a failed job (never a page view). */
   failed: Schema.Boolean,
+  /** Ms; a page view's is its first contentful paint (0 for a single-page app's route change). */
   dur: Schema.Finite,
   /** Its spans were written (it failed, was slow, or its trace was sampled). */
   recorded: Schema.Boolean,
@@ -942,3 +951,5 @@ export const ApiErrorBody = Schema.Struct({
   error: Schema.Struct({ code: Schema.String, message: Schema.String }),
 });
 export type ApiErrorBody = typeof ApiErrorBody.Type;
+
+export * from './analytics-api.ts';

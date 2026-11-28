@@ -62,9 +62,25 @@ export interface PlatformConfig {
      * this rate. Set both or neither; without them there is no floor.
      */
     edgeFloorAt?: number;
+    /** Sessions one stage records for replay per UTC day (`analytics.replay`). Default 1,000. */
+    replaySessionsPerDay?: number;
   };
-  telemetry: { logRetentionDays: { prod: number; other: number } };
+  telemetry: {
+    logRetentionDays: { prod: number; other: number };
+    /**
+     * How long a stage's browser log group (analytics' raw lines: sessions,
+     * funnels, retention) is kept. Default prod 90, other 7. Rollups keep
+     * their own resolutions' times.
+     */
+    analyticsRetentionDays?: { prod: number; other: number };
+  };
 }
+
+/** Defaults for the optional limits and retention above. */
+export const REPLAY_SESSIONS_PER_DAY = 1_000;
+export const ANALYTICS_RETENTION_DAYS = { prod: 90, other: 7 } as const;
+/** How long replay chunks are kept (the replay bucket's lifecycle rule). */
+export const REPLAY_RETENTION_DAYS = 30;
 
 export function definePlatformConfig(config: PlatformConfig): PlatformConfig {
   const { edgeRequestsPerMinute: perClient, edgeFloorAt: at } = config.limits;

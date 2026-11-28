@@ -49,6 +49,20 @@ describe('explorer queries from flags', () => {
     expect(() => parseSeriesFilter(['path=/x'])).toThrow(/not "path"/);
   });
 
+  it('reads a vitals query’s vital, once', () => {
+    expect(parseSeriesFilter(['vital=lcp'])).toEqual({ vital: 'lcp' });
+    expect(() => parseSeriesFilter(['vital=speed'])).toThrow(
+      'vital is one of lcp, inp, cls, fcp, ttfb, not "speed"',
+    );
+    expect(() => parseSeriesFilter(['vital=lcp', 'vital=cls'])).toThrow('--filter vital can be given once');
+    expect(seriesQueryOf({ metric: 'vitals', filter: ['vital=inp'] })).toEqual({
+      metric: 'vitals',
+      stat: 'p75',
+      filter: { vital: 'inp' },
+    });
+    expect(() => seriesQueryOf({ metric: 'vitals' })).toThrow(/names its vital/);
+  });
+
   it('defaults the statistic to the metric’s own and checks the query as the API does', () => {
     expect(seriesQueryOf({ metric: 'latency', by: 'route' })).toEqual({
       metric: 'latency',

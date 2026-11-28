@@ -37,6 +37,13 @@ export const RouteRecordSchema = Schema.Struct({
   rt: Schema.optional(Schema.Struct({ n: Schema.String, m: Schema.Literals(['p', 's']) })),
   /** Public stores, which the router serves from the storage bucket at `STORAGE_PATH`. */
   p: Schema.optional(Schema.Array(Schema.String)),
+  /**
+   * Browser analytics (`plat.config.ts` `analytics`): the router serves the
+   * agent (`AGENT_PATH_PREFIX`) and passes beacons (`BEACON_PATH`,
+   * `REPLAY_PATH`) to the ingest only for records that have it. `r` is the
+   * share of sessions recorded for replay, when any.
+   */
+  an: Schema.optional(Schema.Struct({ r: Schema.optional(Schema.Finite) })),
 });
 export type RouteRecord = typeof RouteRecordSchema.Type;
 

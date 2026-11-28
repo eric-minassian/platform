@@ -1,4 +1,11 @@
-import { type CapturedEmail, isTelemetryEvent, type TelemetryEvent } from '@ericminassian/platform-core';
+import {
+  type CapturedEmail,
+  isTelemetryEvent,
+  type TelemetryEvent,
+  type Vital,
+  VITAL_SPECS,
+  vitalRating,
+} from '@ericminassian/platform-core';
 import pc from 'picocolors';
 
 /**
@@ -73,11 +80,44 @@ export function formatEvent(e: TelemetryEvent, opts: { spans?: boolean } = {}): 
       return opts.spans
         ? pc.dim(`  span ${e.op}${e.name ? ` ${e.name}` : ''} ${Math.round(e.dur)}ms ${e.status}`)
         : null;
+    // Browser analytics: what needs a look (poor vitals, failed calls), and product events.
+    case 'view':
+      return poorVitals(e, ['ttfb', 'fcp'], e.route);
+    case 'leave':
+      return poorVitals(e, ['lcp', 'inp', 'cls'], e.route);
+    case 'call': {
+      const outcome = e.reason === 'http' ? String(e.status) : e.reason;
+      return `${pc.red('✗')} ${pc.bold(e.method.padEnd(6))} ${e.route} ${pc.red(outcome)} ${pc.dim(`${Math.round(e.ms)}ms`)}${trace}`;
+    }
+    case 'track':
+      return `${pc.cyan('event')} ${e.name}${e.props ? pc.dim(` ${JSON.stringify(e.props)}`) : ''}`;
+    case 'exposure':
+      return pc.dim(`flag ${e.flag} = ${e.variant}`);
+    case 'replay':
+      return null;
     default:
       // Every type this CLI knows is handled above; one from a newer SDK prints nothing.
       e satisfies never;
       return null;
   }
+}
+
+const VITAL_NAMES: Record<Vital, string> = { lcp: 'LCP', inp: 'INP', cls: 'CLS', fcp: 'FCP', ttfb: 'TTFB' };
+
+/** `poor LCP 4.6s (img.hero) on /board`, or null when none of `vitals` is poor. */
+function poorVitals(
+  e: Partial<Record<Vital, number>> & { lcpEl?: string; inpEl?: string; clsEl?: string },
+  vitals: readonly Vital[],
+  route: string,
+): string | null {
+  const els: Partial<Record<Vital, string | undefined>> = { lcp: e.lcpEl, inp: e.inpEl, cls: e.clsEl };
+  const poor = vitals.flatMap((v) => {
+    const value = e[v];
+    if (value === undefined || vitalRating(v, value) !== 'poor') return [];
+    const shown = VITAL_SPECS[v].unit === 'score' ? value.toFixed(2) : formatDuration(value);
+    return [`${VITAL_NAMES[v]} ${shown}${els[v] ? pc.dim(` (${els[v]})`) : ''}`];
+  });
+  return poor.length ? `${pc.yellow('poor')} ${poor.join(', ')} ${pc.dim('on')} ${route}` : null;
 }
 
 /** One captured message, for the dev terminal: who it's to, its subject, and where to read it. */

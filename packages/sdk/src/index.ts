@@ -19,6 +19,7 @@
  * CONTRACT: documented in templates/app/AGENTS.md and used by every app.
  */
 export type { PlatformUser } from '@ericminassian/platform-core';
+export { Analytics, Flags } from './analytics.ts';
 export {
   Authentication,
   CurrentUser,
@@ -66,12 +67,16 @@ export type {
   CronName,
   EventDetail,
   EventType,
+  FlagName,
+  FlagValue,
   PublicStoreName,
   QueueBody,
   QueueName,
   Register,
   SecretName,
   StoreName,
+  TrackedEventName,
+  TrackedProps,
 } from './register.ts';
 export type { JobContext, LogsBatch, PlatformEvent, QueueMessage } from './runtime/worker.ts';
 export {

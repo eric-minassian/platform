@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import {
   createServer,
   request as httpRequest,
@@ -10,12 +10,19 @@ import { connect, type Socket } from 'node:net';
 import { join, normalize, sep } from 'node:path';
 import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import {
+  ANALYTICS_APP_HEADER,
+  ANALYTICS_ORIGIN_HEADER,
+  ANALYTICS_REPLAY_HEADER,
+  ANALYTICS_STAGE_HEADER,
   APPSYNC_REALTIME_PATH,
+  BEACON_LIMITS,
   contentTypeFor,
   decide,
   type HealthResponse,
   HOST_HEADER,
+  injectAgentTag,
   NOT_FOUND_FILE,
   PUBLIC_STORAGE_ROOT,
   type RealtimeClientConfig,
@@ -26,6 +33,7 @@ import {
   STORAGE_RESPONSE_HEADERS,
   VIEWER_ADDRESS_HEADER,
 } from '@ericminassian/platform-core';
+import type { Ingest } from '@ericminassian/platform-engine/analytics';
 import { isInboxPath, type LocalInbox } from './mail.ts';
 
 /**
@@ -72,6 +80,20 @@ export type PublicFiles = (
   conditions: { range?: string; ifNoneMatch?: string },
 ) => Promise<StoredFile | undefined>;
 
+/**
+ * Browser analytics as the edge serves it: the agent's files, the tag every
+ * page gets, and the ingest beacons go to with its secret (what the edge
+ * reads from the route store's `ANALYTICS_KVS_KEY` entry).
+ */
+export interface LocalAnalytics {
+  /** The agent's and its recorder's code, by their key in the sites bucket (`agentSitesKey`). */
+  files: Readonly<Record<string, string>>;
+  /** The tag (`agentScriptTag`) HTML from the frontend dev server and `web.static` gets. */
+  tag: string;
+  ingest: Ingest;
+  secret: string;
+}
+
 export interface LocalRouterState {
   record: RouteRecord;
   server?: Target;
@@ -82,24 +104,38 @@ export interface LocalRouterState {
   realtime?: LocalRealtime;
   /** Present when the stage has public stores. */
   publicFiles?: PublicFiles;
+  /** Present when the stage has analytics. */
+  analytics?: LocalAnalytics;
 }
 
 export type LocalDecision =
   | { kind: 'server'; target: Target }
-  | { kind: 'webdev'; target: Target }
+  /** `tag`: the analytics agent's, for HTML. */
+  | { kind: 'webdev'; target: Target; tag?: string }
   /** `notFound`: the build's 404 page, served with status 404 when `path` isn't a file, as the edge does. */
-  | { kind: 'file'; path: string; notFound?: string }
+  | { kind: 'file'; path: string; notFound?: string; tag?: string }
   | { kind: 'health'; body: HealthResponse }
   | { kind: 'realtime'; realtime: LocalRealtime }
   | { kind: 'storage'; key: string; files: PublicFiles }
+  | { kind: 'agent'; code: string }
+  | { kind: 'beacon'; analytics: LocalAnalytics }
   | { kind: 'unavailable'; reason: string }
   | { kind: 'notfound' };
 
 /** Pure routing decision, shared by the router and tests. */
-export function localDecision(state: LocalRouterState, uri: string): LocalDecision {
+export function localDecision(state: LocalRouterState, uri: string, method = 'GET'): LocalDecision {
   const pathname = uri.split('?')[0] ?? '/';
-  const d = decide(state.record, pathname);
+  const d = decide(state.record, pathname, method);
   if (d.t === 'notfound') return { kind: 'notfound' };
+  if (d.t === 'agent') {
+    const code = state.analytics?.files[d.key.slice(1)];
+    return code === undefined ? { kind: 'notfound' } : { kind: 'agent', code };
+  }
+  if (d.t === 'beacon') {
+    return state.analytics
+      ? { kind: 'beacon', analytics: state.analytics }
+      : { kind: 'unavailable', reason: 'analytics is not set up in the emulator' };
+  }
   if (d.t === 'health') {
     const { app, stage, d: revision } = state.record;
     return { kind: 'health', body: { ok: true, app, stage, revision } };
@@ -123,7 +159,8 @@ export function localDecision(state: LocalRouterState, uri: string): LocalDecisi
       ? { kind: 'server', target: state.server }
       : { kind: 'unavailable', reason: 'the web server is starting' };
   }
-  if (state.webDev) return { kind: 'webdev', target: state.webDev };
+  const tag = state.analytics ? { tag: state.analytics.tag } : {};
+  if (state.webDev) return { kind: 'webdev', target: state.webDev, ...tag };
   if (state.webDevStarting) return { kind: 'unavailable', reason: 'the frontend dev server is starting' };
   if (!state.staticDir)
     return { kind: 'unavailable', reason: 'no frontend: set web.static or web.dev in plat.config.ts' };
@@ -131,7 +168,7 @@ export function localDecision(state: LocalRouterState, uri: string): LocalDecisi
   const rel = d.key.startsWith(prefix) ? d.key.slice(prefix.length) : d.key;
   const file = safeJoin(state.staticDir, decodeURIComponent(rel));
   return file
-    ? { kind: 'file', path: file, notFound: join(state.staticDir, NOT_FOUND_FILE) }
+    ? { kind: 'file', path: file, notFound: join(state.staticDir, NOT_FOUND_FILE), ...tag }
     : { kind: 'notfound' };
 }
 
@@ -154,6 +191,8 @@ export function localRouteRecord(opts: {
   spa: boolean;
   realtime?: { namespace: string; subscribe: RealtimeSubscribe };
   publicStores?: readonly string[];
+  /** The stage's analytics: the share of sessions it records. */
+  analytics?: { replay: number };
 }): RouteRecord {
   return {
     v: 1,
@@ -168,6 +207,7 @@ export function localRouteRecord(opts: {
       ? { rt: { n: opts.realtime.namespace, m: opts.realtime.subscribe === 'signed-in' ? 's' : 'p' } }
       : {}),
     ...(opts.publicStores?.length ? { p: opts.publicStores } : {}),
+    ...(opts.analytics ? { an: opts.analytics.replay > 0 ? { r: opts.analytics.replay } : {} } : {}),
   };
 }
 
@@ -232,15 +272,21 @@ export function startLocalRouter(opts: LocalRouterOptions): Promise<Server> {
       return;
     }
     for (const fn of opts.intercept ?? []) if (await fn(req, res, url)) return;
-    const d = localDecision(opts.state(), req.url ?? '/');
+    const state = opts.state();
+    const d = localDecision(state, req.url ?? '/', req.method ?? 'GET');
     kind = d.kind;
     switch (d.kind) {
       case 'server':
         return proxy(req, res, d.target, true);
       case 'webdev':
-        return proxy(req, res, d.target, false);
+        return proxy(req, res, d.target, false, d.tag);
       case 'file':
-        return serveFile(res, d.path, d.notFound);
+        return serveFile(res, d.path, d.notFound, d.tag);
+      case 'agent':
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
+        return res.end(d.code);
+      case 'beacon':
+        return relayBeacon(req, res, url, d.analytics, state.record);
       case 'health':
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
         return res.end(JSON.stringify(d.body));
@@ -311,20 +357,49 @@ export function viewerAddress(ip: string | undefined, port: number | undefined):
   return `${mapped ?? ip}:${port}`;
 }
 
-function proxy(req: IncomingMessage, res: ServerResponse, target: Target, toServer: boolean): Promise<void> {
+/**
+ * Passes the request on. With `tag`, HTML that comes back gets the analytics
+ * agent's tag, as the deploy gives static pages (asked for uncompressed, and
+ * decoded if it comes compressed anyway).
+ */
+function proxy(
+  req: IncomingMessage,
+  res: ServerResponse,
+  target: Target,
+  toServer: boolean,
+  tag?: string,
+): Promise<void> {
   return new Promise((resolve) => {
+    const headers = forwardedHeaders(req, toServer);
+    if (tag) delete headers['accept-encoding'];
     const upstream = httpRequest(
-      {
-        host: target.host,
-        port: target.port,
-        method: req.method,
-        path: req.url,
-        headers: forwardedHeaders(req, toServer),
-      },
+      { host: target.host, port: target.port, method: req.method, path: req.url, headers },
       (up) => {
-        res.writeHead(up.statusCode ?? 502, up.statusMessage, up.headers);
-        up.pipe(res);
-        up.once('end', resolve);
+        const type = up.headers['content-type'] ?? '';
+        if (!tag || !type.startsWith('text/html') || req.method === 'HEAD') {
+          res.writeHead(up.statusCode ?? 502, up.statusMessage, up.headers);
+          up.pipe(res);
+          up.once('end', resolve);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        up.on('data', (c: Buffer) => chunks.push(c));
+        up.once('end', () => {
+          const html = injectAgentTag(decoded(Buffer.concat(chunks), up.headers['content-encoding']), tag);
+          // The page is sent whole now, decoded.
+          const {
+            'content-length': _length,
+            'content-encoding': _encoding,
+            'transfer-encoding': _chunked,
+            ...rest
+          } = up.headers;
+          res.writeHead(up.statusCode ?? 502, up.statusMessage, {
+            ...rest,
+            'content-length': String(Buffer.byteLength(html)),
+          });
+          res.end(html);
+          resolve();
+        });
       },
     );
     upstream.once('error', (err) => {
@@ -372,18 +447,92 @@ function tunnel(
   socket.once('error', close);
 }
 
+function decoded(body: Buffer, encoding: string | string[] | undefined): string {
+  const e = String(encoding ?? '').toLowerCase();
+  const raw =
+    e === 'gzip'
+      ? gunzipSync(body)
+      : e === 'br'
+        ? brotliDecompressSync(body)
+        : e === 'deflate'
+          ? inflateSync(body)
+          : body;
+  return raw.toString('utf8');
+}
+
 const isFile = (path: string) => existsSync(path) && statSync(path).isFile();
 
-function serveFile(res: ServerResponse, path: string, notFound?: string): void {
-  if (isFile(path)) {
-    res.writeHead(200, { 'content-type': contentTypeFor(path), 'cache-control': 'no-cache' });
-    createReadStream(path).pipe(res);
-  } else if (notFound && isFile(notFound)) {
-    res.writeHead(404, { 'content-type': contentTypeFor(notFound), 'cache-control': 'no-cache' });
-    createReadStream(notFound).pipe(res);
-  } else {
-    text(res, 404, 'Not found\n');
+function serveFile(res: ServerResponse, path: string, notFound?: string, tag?: string): void {
+  const send = (status: number, file: string) => {
+    res.writeHead(status, { 'content-type': contentTypeFor(file), 'cache-control': 'no-cache' });
+    if (tag && /\.html?$/i.test(file)) res.end(injectAgentTag(readFileSync(file, 'utf8'), tag));
+    else createReadStream(file).pipe(res);
+  };
+  if (isFile(path)) send(200, path);
+  else if (notFound && isFile(notFound)) send(404, notFound);
+  else text(res, 404, 'Not found\n');
+}
+
+/**
+ * A beacon or replay chunk to the local ingest, with the headers the edge
+ * would send it: the client's address, the stage from the route, and the
+ * ingest's secret, none of which a client can set.
+ */
+async function relayBeacon(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  analytics: LocalAnalytics,
+  record: RouteRecord,
+): Promise<void> {
+  const body = await readBody(req, BEACON_LIMITS.replayChunkBytes);
+  if (!body) return text(res, 413, 'Too large\n');
+  const headers: Record<string, string | undefined> = {};
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (name.startsWith('cloudfront-')) continue;
+    headers[name] = Array.isArray(value) ? value.join(', ') : value;
   }
+  for (const name of [
+    ANALYTICS_ORIGIN_HEADER,
+    ANALYTICS_APP_HEADER,
+    ANALYTICS_STAGE_HEADER,
+    ANALYTICS_REPLAY_HEADER,
+  ])
+    delete headers[name];
+  const address = viewerAddress(req.socket.remoteAddress, req.socket.remotePort);
+  if (address) headers[VIEWER_ADDRESS_HEADER] = address;
+  headers[ANALYTICS_ORIGIN_HEADER] = analytics.secret;
+  headers[ANALYTICS_APP_HEADER] = record.app;
+  headers[ANALYTICS_STAGE_HEADER] = record.stage;
+  if (record.an?.r) headers[ANALYTICS_REPLAY_HEADER] = String(record.an.r);
+  const out = await analytics.ingest({
+    method: req.method ?? 'GET',
+    path: url.pathname,
+    query: url.search.slice(1),
+    headers,
+    body,
+  });
+  res.writeHead(out.status, out.headers);
+  res.end(out.body);
+}
+
+/** The request's body, or undefined past `max` bytes. */
+function readBody(req: IncomingMessage, max: number): Promise<Uint8Array | undefined> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (size > max) {
+        resolve(undefined);
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.once('end', () => resolve(new Uint8Array(Buffer.concat(chunks))));
+    req.once('error', reject);
+  });
 }
 
 /** A public store's file with the headers the edge sends (see core `storage.ts`). */

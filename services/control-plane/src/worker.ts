@@ -13,6 +13,7 @@ import { Settings } from './config.ts';
 import { Deployer, StageEngine } from './deploy.ts';
 import { EdgeFloor } from './edge-floor.ts';
 import { AppEmail } from './email.ts';
+import { Flags } from './flags.ts';
 import { GitHub } from './github.ts';
 import { StageJob, WorkerJobs } from './jobs/call.ts';
 import { ComputeChooser } from './jobs/compute.ts';
@@ -20,18 +21,22 @@ import { CostCollector } from './jobs/cost.ts';
 import { Pinger } from './jobs/pinger.ts';
 import { RealtimeKey } from './jobs/realtime.ts';
 import { Reaper } from './jobs/reaper.ts';
+import { AnalyticsSalt } from './jobs/salt.ts';
 import { StorageExpiry } from './jobs/storage.ts';
 import { Watchdog } from './jobs/watchdog.ts';
 import { BaseLive } from './layers.ts';
 import { Store } from './store.ts';
-import { aggregate, aggregateEdge, parseLogMessage } from './telemetry/aggregate.ts';
+import { type Aggregation, aggregate, aggregateEdge, parseLogMessage } from './telemetry/aggregate.ts';
+import { DeclaredAnalytics } from './telemetry/declared.ts';
 import { TelemetryQuery } from './telemetry/query.ts';
 import { TelemetryWriter } from './telemetry/write.ts';
 
 const WorkerLive = Layer.mergeAll(
   AlertEvaluator.layer,
+  AnalyticsSalt.layer,
   ComputeChooser.layer,
   CostCollector.layer,
+  DeclaredAnalytics.layer,
   Deployer.layer,
   EdgeFloor.layer,
   Pinger.layer,
@@ -46,6 +51,7 @@ const WorkerLive = Layer.mergeAll(
       AlertRules.layer,
       AppEmail.layer,
       Artifacts.layer,
+      Flags.layer,
       GitHub.layer,
       StageEngine.layer,
       TelemetryQuery.layer,
@@ -110,6 +116,16 @@ export default defineWorker({
     reaper: () => Reaper.use((r) => r.run),
     'realtime-key': () => RealtimeKey.use((k) => k.run),
     'storage-expiry': () => StorageExpiry.use((s) => s.run),
+    'analytics-salt': () =>
+      AnalyticsSalt.use((s) => s.run).pipe(
+        Effect.flatMap((r) =>
+          r.deleted.length
+            ? Effect.logInfo('deleted visitor salts').pipe(
+                Effect.annotateLogs({ days: r.deleted.join(', ') }),
+              )
+            : Effect.void,
+        ),
+      ),
     alerts: () =>
       AlertEvaluator.use((e) => e.run).pipe(
         Effect.flatMap((r) =>
@@ -121,10 +137,14 @@ export default defineWorker({
     Effect.gen(function* () {
       const messages = batch.logEvents.map((e) => e.message);
       // The router's access log has a subscription of its own (foundation/src/deploy.ts).
-      const aggregation =
-        batch.logGroup === platformNames.edgeLogGroup
-          ? aggregateEdge(messages, (yield* Settings).platform, yield* servedStages)
-          : aggregate(messages.flatMap((m) => parseLogMessage(m) ?? []));
+      let aggregation: Aggregation;
+      if (batch.logGroup === platformNames.edgeLogGroup) {
+        aggregation = aggregateEdge(messages, (yield* Settings).platform, yield* servedStages);
+      } else {
+        // Browser, web and worker groups alike: server `track` and `exposure` lines are checked too.
+        const events = messages.flatMap((m) => parseLogMessage(m) ?? []);
+        aggregation = aggregate(events, yield* DeclaredAnalytics.use((d) => d.lookup(events)));
+      }
       if (aggregation.events === 0) return;
       const newGroups = yield* TelemetryWriter.use((w) => w.apply(aggregation));
       if (newGroups.length) {

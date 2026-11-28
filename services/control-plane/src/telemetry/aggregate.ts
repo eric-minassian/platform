@@ -5,17 +5,24 @@
  * not to requests.
  */
 import {
+  BROWSER_DIMENSIONS,
+  type BrowserDimension,
   bucketStart,
   EdgeLogRecord,
   HEALTH_PATH,
   isPageView,
   latencyBucket,
+  normalizePath,
   type PlatformConfig,
   resolveHost,
   RESOLUTION_TTL_DAYS,
   type Resolution,
+  SYSTEM_EVENTS,
   TelemetryEvent,
   telemetryKeys,
+  type Vital,
+  vitalAttr,
+  vitalBucket,
 } from '@ericminassian/platform-core';
 import { Option, Predicate, Schema } from 'effect';
 
@@ -26,6 +33,56 @@ import { Option, Predicate, Schema } from 'effect';
  * stage writes nothing.
  */
 const RESOLUTIONS: readonly Resolution[] = ['1m', '1h', '1d'];
+
+/**
+ * Browser pages, dimensions and flag exposures are read over hours and days
+ * (tables, not alert rules), and minute rows of them would multiply writes.
+ */
+const COARSE: readonly Resolution[] = ['1h', '1d'];
+
+/** Characters of a dimension value, page or event name kept in a rollup key. */
+export const MAX_LABEL = 100;
+const label = (v: string) => v.slice(0, MAX_LABEL);
+
+/** What the stage's live deployment declares, which browser and product lines are checked against. */
+export interface StageAnalytics {
+  /** `analytics.events`; the platform's own `SYSTEM_EVENTS` count too. */
+  readonly events: ReadonlySet<string>;
+  /** `flags` and each one's variants (`false`, `true` for an on/off flag). */
+  readonly flags: ReadonlyMap<string, ReadonlyArray<string>>;
+}
+
+/** The stage's declarations; undefined when its live deployment has no analytics (or it has none). */
+export type AnalyticsLookup = (app: string, stage: string) => StageAnalytics | undefined;
+
+const SYSTEM_EVENT_NAMES: ReadonlySet<string> = new Set(SYSTEM_EVENTS);
+
+/** Dimensions a view line carries on every view of a session (the rest only on its first). */
+const VIEW_DIMENSIONS: ReadonlySet<BrowserDimension> = new Set(['country', 'device', 'browser', 'os']);
+
+/**
+ * Dimensions whose bounces can be taken back: the take-back line names the
+ * session's channel (`unb.ch`) and carries its own country, device, browser
+ * and OS, but not the referrer or UTM tags of the session's first view, so
+ * those rows count no bounces.
+ */
+const BOUNCE_DIMENSIONS: ReadonlySet<BrowserDimension> = new Set([
+  'channel',
+  'country',
+  'device',
+  'browser',
+  'os',
+]);
+
+/** A vital's histogram bucket as counters to add: `{ lcp3: 1 }`. */
+function vitalAdds(values: Partial<Record<Vital, number | undefined>>): Record<string, number> {
+  const add: Record<string, number> = {};
+  for (const [vital, value] of Object.entries(values) as Array<[Vital, number | undefined]>) {
+    if (value === undefined || !Number.isFinite(value) || value < 0) continue;
+    add[vitalAttr(vital, vitalBucket(vital, value))] = 1;
+  }
+  return add;
+}
 
 export interface RollupUpdate {
   pk: string;
@@ -52,7 +109,19 @@ export interface ErrorGroupUpdate {
   name: string;
   message: string;
   source: string;
-  sample: { stack?: string; route?: string; job?: string; trace?: string; rev?: string };
+  sample: {
+    stack?: string;
+    route?: string;
+    job?: string;
+    trace?: string;
+    rev?: string;
+    path?: string;
+    sid?: string;
+    view?: string;
+    br?: string;
+    os?: string;
+    dev?: string;
+  };
 }
 
 export interface Aggregation {
@@ -125,9 +194,74 @@ function rollupBatch() {
   return { rollups, bump };
 }
 
-export function aggregate(events: readonly TelemetryEvent[]): Aggregation {
+type Line<T extends TelemetryEvent['t']> = Extract<TelemetryEvent, { t: T }>;
+
+/**
+ * A batch of lines as rollups and error groups. `analyticsOf` answers what
+ * each stage's live deployment declares: `track` lines of events it didn't
+ * declare (other than the platform's `$` ones) and exposures of flags or
+ * variants it didn't declare are dropped, so a page can't add rows at will.
+ */
+export function aggregate(events: readonly TelemetryEvent[], analyticsOf: AnalyticsLookup): Aggregation {
   const { rollups, bump } = rollupBatch();
   const errors = new Map<string, ErrorGroupUpdate>();
+
+  const browser = (app: string, stage: string, ts: number, add: Record<string, number>) => {
+    for (const res of RESOLUTIONS) {
+      const b = bucketStart(ts, res);
+      bump(telemetryKeys.browser(app, stage, res), telemetryKeys.time(b), res, b, add);
+    }
+  };
+  const page = (app: string, stage: string, ts: number, route: string, add: Record<string, number>) => {
+    for (const res of COARSE) {
+      const b = bucketStart(ts, res);
+      bump(telemetryKeys.browserPage(app, stage, res), `${telemetryKeys.time(b)}#${route}`, res, b, add, {
+        route,
+      });
+    }
+  };
+  const dimension = (
+    app: string,
+    stage: string,
+    ts: number,
+    dim: BrowserDimension,
+    value: string,
+    add: Record<string, number>,
+  ) => {
+    for (const res of COARSE) {
+      const b = bucketStart(ts, res);
+      bump(
+        telemetryKeys.browserDim(app, stage, res),
+        `${telemetryKeys.time(b)}#${dim}#${value}`,
+        res,
+        b,
+        add,
+        { dim, value },
+      );
+    }
+  };
+  /** The value a line carries for a dimension, as a rollup keys it. */
+  const valueOf = (e: TelemetryEvent, dim: BrowserDimension): string | undefined => {
+    const v = (e as Readonly<Record<string, unknown>>)[BROWSER_DIMENSIONS[dim]];
+    return typeof v === 'string' && v !== '' ? label(v) : undefined;
+  };
+  /**
+   * Takes back a session's bounce where it was counted: in the bucket it
+   * started in (`unb.at`; the line's own time for an ingest that doesn't say),
+   * its entry page and its dimensions' rows.
+   */
+  const unbounce = (e: Line<'view' | 'leave' | 'track'>) => {
+    if (!e.unb) return;
+    const { app, stage } = e;
+    const at = e.unb.at ?? e.ts;
+    browser(app, stage, at, { bounces: -1 });
+    page(app, stage, at, label(e.unb.entry), { bounces: -1 });
+    dimension(app, stage, at, 'channel', label(e.unb.ch), { bounces: -1 });
+    for (const dim of BOUNCE_DIMENSIONS) {
+      const value = dim === 'channel' ? undefined : valueOf(e, dim);
+      if (value) dimension(app, stage, at, dim, value, { bounces: -1 });
+    }
+  };
 
   for (const e of events) {
     const { app, stage, ts } = e;
@@ -226,9 +360,16 @@ export function aggregate(events: readonly TelemetryEvent[]): Aggregation {
         break;
       }
       case 'err': {
-        for (const res of RESOLUTIONS) {
-          const b = bucketStart(ts, res);
-          bump(telemetryKeys.stage(app, stage, res), telemetryKeys.time(b), res, b, { errors: 1 });
+        // A page's error counts with the browser's numbers and its page's; the stage's are the server's.
+        if (e.source === 'browser') {
+          browser(app, stage, ts, { errors: 1 });
+          const route = e.route ?? (e.path ? normalizePath(e.path) : undefined);
+          if (route) page(app, stage, ts, label(route), { errors: 1 });
+        } else {
+          for (const res of RESOLUTIONS) {
+            const b = bucketStart(ts, res);
+            bump(telemetryKeys.stage(app, stage, res), telemetryKeys.time(b), res, b, { errors: 1 });
+          }
         }
         const pk = telemetryKeys.errors(app, stage);
         const key = `${pk}\u0000${e.fingerprint}`;
@@ -239,6 +380,13 @@ export function aggregate(events: readonly TelemetryEvent[]): Aggregation {
           ...(e.job ? { job: e.job } : {}),
           ...(e.trace ? { trace: e.trace } : {}),
           rev: e.rev,
+          // A browser error's group links the session it happened in (timeline, replay).
+          ...(e.path ? { path: e.path } : {}),
+          ...(e.sid ? { sid: e.sid } : {}),
+          ...(e.view ? { view: e.view } : {}),
+          ...(e.br ? { br: e.br } : {}),
+          ...(e.os ? { os: e.os } : {}),
+          ...(e.dev ? { dev: e.dev } : {}),
         };
         const prev = errors.get(key);
         if (!prev) {
@@ -266,9 +414,99 @@ export function aggregate(events: readonly TelemetryEvent[]): Aggregation {
         }
         break;
       }
-      // Logs and spans are read back from CloudWatch Logs (search, traces), not rolled up.
+      case 'view': {
+        const start = e.n === 1;
+        const vitals = vitalAdds({ ttfb: e.ttfb, fcp: e.fcp });
+        browser(app, stage, ts, {
+          views: 1,
+          ...(start ? { sessions: 1, bounces: 1 } : {}),
+          ...(e.nv ? { visitors: 1 } : {}),
+          ...(e.nu ? { users: 1 } : {}),
+          ...vitals,
+        });
+        page(app, stage, ts, label(e.route), {
+          views: 1,
+          ...(start ? { entries: 1, bounces: 1 } : {}),
+          ...vitals,
+        });
+        for (const dim of Object.keys(BROWSER_DIMENSIONS) as BrowserDimension[]) {
+          const value = valueOf(e, dim);
+          if (!value) continue;
+          const add: Record<string, number> = {};
+          if (VIEW_DIMENSIONS.has(dim)) add.views = 1;
+          if (start) {
+            add.sessions = 1;
+            if (BOUNCE_DIMENSIONS.has(dim)) add.bounces = 1;
+            if (e.nv) add.visitors = 1;
+          }
+          // Vitals by device (the Vitals page's split); other dimensions would multiply rows.
+          if (dim === 'device') Object.assign(add, vitals);
+          if (Object.keys(add).length) dimension(app, stage, ts, dim, value, add);
+        }
+        unbounce(e);
+        break;
+      }
+      case 'leave': {
+        // A view can end in several `leave` lines (each time the page is hidden): their time and
+        // clicks add up, and each vital is on one of them.
+        const vitals = vitalAdds({ lcp: e.lcp, inp: e.inp, cls: e.cls });
+        const visMs = Number.isFinite(e.ms) ? Math.max(0, e.ms) : 0;
+        browser(app, stage, ts, {
+          visMs,
+          ...(e.rage ? { rage: e.rage } : {}),
+          ...(e.dead ? { dead: e.dead } : {}),
+          ...vitals,
+        });
+        page(app, stage, ts, label(e.route), { visMs, ...vitals });
+        const device = valueOf(e, 'device');
+        if (device && Object.keys(vitals).length) dimension(app, stage, ts, 'device', device, vitals);
+        unbounce(e);
+        break;
+      }
+      case 'track': {
+        // The ingest took the bounce back whatever the event; only declared names get a row.
+        unbounce(e);
+        if (!SYSTEM_EVENT_NAMES.has(e.name) && !analyticsOf(app, stage)?.events.has(e.name)) break;
+        // The agent reports frustration as the platform's own events (props `{ el }`): the stage's
+        // counters count them too, beside any `leave` line's own `rage` and `dead`.
+        if (e.name === '$rage_click') browser(app, stage, ts, { rage: 1 });
+        if (e.name === '$dead_click') browser(app, stage, ts, { dead: 1 });
+        for (const res of RESOLUTIONS) {
+          const b = bucketStart(ts, res);
+          bump(
+            telemetryKeys.browserEvent(app, stage, res),
+            `${telemetryKeys.time(b)}#${e.name}`,
+            res,
+            b,
+            { count: 1 },
+            { name: e.name },
+          );
+        }
+        break;
+      }
+      case 'call':
+        browser(app, stage, ts, { calls: 1 });
+        break;
+      case 'exposure': {
+        if (!analyticsOf(app, stage)?.flags.get(e.flag)?.includes(e.variant)) break;
+        for (const res of COARSE) {
+          const b = bucketStart(ts, res);
+          bump(
+            telemetryKeys.browserExposure(app, stage, res),
+            `${telemetryKeys.time(b)}#${e.flag}#${e.variant}`,
+            res,
+            b,
+            { count: 1 },
+            { flag: e.flag, variant: e.variant },
+          );
+        }
+        break;
+      }
+      // Logs and spans are read back from CloudWatch Logs (search, traces), not rolled up; replay
+      // chunks are listed from their bucket (the subscription doesn't forward their lines).
       case 'log':
       case 'span':
+      case 'replay':
         break;
     }
   }

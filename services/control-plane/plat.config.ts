@@ -38,6 +38,8 @@ const app = defineApp({
     'realtime-key': '0 9 * * *',
     // Deletes files of stores with `expireAfterDays`.
     'storage-expiry': '30 9 * * *',
+    // Deletes the analytics ingest's visitor salts from before yesterday, once each UTC day starts.
+    'analytics-salt': '5 0 * * *',
     // Evaluates alert rules; one read and done when there are none.
     alerts: '* * * * *',
   },

@@ -6,6 +6,7 @@
 import { Queues, toFetchHandler } from '@ericminassian/platform';
 import { Layer } from 'effect';
 import { AlertRules } from './alerts/rules.ts';
+import { Analytics } from './analytics/service.ts';
 import { HttpLive } from './api/http.ts';
 import { Artifacts } from './artifacts.ts';
 import { Tokens } from './auth.ts';
@@ -13,6 +14,7 @@ import { DataBrowser } from './data.ts';
 import { Dns } from './dns.ts';
 import { EdgeFloor } from './edge-floor.ts';
 import { AppEmail } from './email.ts';
+import { Flags } from './flags.ts';
 import { GitHub } from './github.ts';
 import { WorkerJobs } from './jobs/call.ts';
 import { AppQueues } from './jobs/queues.ts';
@@ -35,13 +37,15 @@ export const ServerLive = HttpLive.pipe(
       DataBrowser.layer,
       Dns.layer,
       EdgeFloor.layer,
+      Flags.layer,
       GitHub.layer,
-      Logs.layer,
       TelemetryQuery.layer,
       Tokens.layer,
       WorkerJobs.layer.pipe(Layer.provide(Queues.layer)),
     ),
   ),
+  // Analytics reads Logs Insights through Logs, which the handlers use too.
+  Layer.provide(Analytics.layer.pipe(Layer.provideMerge(Logs.layer))),
   Layer.provide(BaseLive),
 );
 

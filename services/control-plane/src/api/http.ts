@@ -11,9 +11,11 @@ import { AuthenticatedLive } from '../auth.ts';
 import { Access } from './access.ts';
 import { AdminLive } from './admin.ts';
 import { AlertsLive } from './alerts.ts';
+import { AnalyticsLive } from './analytics.ts';
 import { AppsLive } from './apps.ts';
 import { DeploymentsLive, StagesLive } from './deployments.ts';
 import { RequestValidationLive, RouterErrorsLive } from './errors.ts';
+import { FlagsLive } from './flags.ts';
 import { ManageLive } from './manage.ts';
 import { ObserveLive } from './observe.ts';
 import { PublicLive } from './public.ts';
@@ -33,6 +35,8 @@ export const HttpLive = Layer.mergeAll(
     ObserveLive,
     AlertsLive,
     ManageLive,
+    AnalyticsLive,
+    FlagsLive,
     AdminLive,
   ]),
   Layer.provide([AuthenticatedLive, RequestValidationLive, Access.layer]),

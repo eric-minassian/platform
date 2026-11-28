@@ -564,6 +564,8 @@ export function logLines(
     f?: LogFilters | undefined;
     limit: number;
     before?: number | undefined;
+    /** More lines of a minute (the browser's). */
+    extra?: ((minute: number) => LogLine[]) | undefined;
   },
 ): { lines: LogLine[]; next?: number } {
   const lines: LogLine[] = [];
@@ -574,6 +576,7 @@ export function logLines(
     const minute = [
       ...requestsAt(app, stage, m, 3).flatMap((r) => lineFor(app, stage, r)),
       ...workerLines(app, stage, m),
+      ...(opts.extra?.(m) ?? []),
     ]
       .filter((l) => Date.parse(l.ts) < end && matchesLine(l, opts.q, opts.stream, opts.f))
       .toSorted((a, b) => b.ts.localeCompare(a.ts));

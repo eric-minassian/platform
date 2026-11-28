@@ -148,7 +148,7 @@ function withRuleFlags(cmd: Command): Command {
     .option('--stat <stat>', "how the window is summarized (default: the metric's own, e.g. count or p95)")
     .option(
       '--filter <key=value>',
-      'route, status, job, name (repeatable) or outcome',
+      'route, status, job, name (repeatable), outcome or vital',
       (value: string, previous: string[] | undefined) => [...(previous ?? []), value],
     )
     .option('--op <op>', 'above or below')

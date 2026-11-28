@@ -1,18 +1,21 @@
 /**
- * A trace's events as a tree for a waterfall: the requests and jobs that
- * started it, and every span under the request, job or span that made it
- * (`parent` → `span`), in start order, in milliseconds from the trace's start.
- * Log lines, errors and metrics are moments rather than spans: each is listed
- * with the span it happened in.
+ * A trace's events as a tree for a waterfall: the page view, request or job
+ * that started it, and every span under the view, request, job or span that
+ * made it (`parent` → `span`), in start order, in milliseconds from the
+ * trace's start. Log lines, errors, metrics and the page's own lines (its
+ * leave, events, failed calls, flag reads) are moments rather than spans: each
+ * is listed with the span it happened in.
  *
  * Events log at their end, so an event starts at `ts - dur` unless a span says
- * where it started (`start`, relative to its request or job).
+ * where it started (`start`, relative to its request or job). A page view logs
+ * as it starts, and lasts until the last call its page made while loading ends.
  */
 import type { TelemetryEvent } from '@ericminassian/platform-core';
+import { fmtMs } from '../format.ts';
 
 type Of<T extends TelemetryEvent['t']> = Extract<TelemetryEvent, { t: T }>;
 
-export type SpanEventOf = Of<'req'> | Of<'job'> | Of<'span'>;
+export type SpanEventOf = Of<'req'> | Of<'job'> | Of<'span'> | Of<'view'>;
 export type LineEventOf = Exclude<TelemetryEvent, SpanEventOf>;
 
 /** One bar of the waterfall. Its first four fields are what the waterfall reads. */
@@ -44,7 +47,7 @@ export interface TraceLine {
   readonly at: number;
   /** The span it was written in, when the trace has one for it. */
   readonly span: string | undefined;
-  /** `error`, `warn`, `info`, `debug`, `metric`, `limit` or `env`. */
+  /** `error`, `warn`, `info`, `debug`, `metric`, `limit`, `env`, or a page's `page`, `event`, `flag`, `replay`. */
   readonly level: string;
   readonly text: string;
   readonly failed: boolean;
@@ -54,7 +57,7 @@ export interface TraceLayout {
   /** The top-level spans, each with its children. */
   readonly spans: TraceSpan[];
   readonly byValue: ReadonlyMap<string, TraceSpan>;
-  /** The request or job that started the trace (else its first span). */
+  /** The page view, request or job that started the trace (else its first span). */
   readonly root: TraceSpan | undefined;
   /** Every line, oldest first. */
   readonly lines: readonly TraceLine[];
@@ -64,9 +67,15 @@ export interface TraceLayout {
   readonly total: number;
 }
 
-const isSpan = (e: TelemetryEvent): e is SpanEventOf => e.t === 'req' || e.t === 'job' || e.t === 'span';
+const isSpan = (e: TelemetryEvent): e is SpanEventOf =>
+  e.t === 'req' || e.t === 'job' || e.t === 'span' || e.t === 'view';
+
+/** Requests, jobs and page views start a trace's work; spans are the calls they made. */
+const isEntry = (e: SpanEventOf) => e.t !== 'span';
 
 function describe(e: SpanEventOf): { op: string; name: string; status: string; failed: boolean } {
+  // A page view's outcome is its calls': the bar turns red when one of them failed.
+  if (e.t === 'view') return { op: 'view', name: e.route, status: 'ok', failed: false };
   if (e.t === 'req')
     return { op: e.method, name: e.route, status: String(e.status), failed: e.status >= 500 };
   if (e.t === 'job') {
@@ -87,6 +96,32 @@ function line(e: LineEventOf): { level: string; text: string; failed: boolean } 
     return { level: 'metric', text: `${e.name} = ${e.value}${e.unit ? ` ${e.unit}` : ''}`, failed: false };
   if (e.t === 'limit')
     return { level: 'limit', text: `${e.name} ${e.ok ? 'allowed' : 'denied'}`, failed: false };
+  if (e.t === 'leave') {
+    const vitals = [
+      e.lcp !== undefined && `LCP ${fmtMs(e.lcp)}`,
+      e.inp !== undefined && `INP ${fmtMs(e.inp)}`,
+      e.cls !== undefined && `CLS ${e.cls.toFixed(2)}`,
+    ].filter(Boolean);
+    return {
+      level: 'page',
+      text: `left ${e.route} after ${fmtMs(e.ms)} visible${vitals.length ? ` · ${vitals.join(' · ')}` : ''}`,
+      failed: false,
+    };
+  }
+  if (e.t === 'track')
+    return {
+      level: 'event',
+      text: `${e.name}${e.props && Object.keys(e.props).length ? ` ${JSON.stringify(e.props)}` : ''}`,
+      failed: false,
+    };
+  if (e.t === 'call')
+    return {
+      level: 'error',
+      text: `${e.method} ${e.route} failed in the browser: ${e.reason === 'http' ? e.status : e.reason}, ${fmtMs(e.ms)}`,
+      failed: true,
+    };
+  if (e.t === 'exposure') return { level: 'flag', text: `${e.flag} = ${e.variant}`, failed: false };
+  if (e.t === 'replay') return { level: 'replay', text: `recording chunk ${e.seq}`, failed: false };
   const detail = e.initMs !== undefined ? ` (init ${e.initMs}ms)` : '';
   return { level: 'env', text: `${e.runtime} ${e.event}${detail}`, failed: false };
 }
@@ -125,14 +160,18 @@ export function layoutTrace(events: readonly TelemetryEvent[]): TraceLayout {
       .map((c) => build(c, depth + 1, own))
       .toSorted((a, b) => a.start - b.start);
     const d = describe(e);
+    const view = e.t === 'view';
     const span: TraceSpan = {
       value: keyOf(e),
       label: `${d.op} ${d.name}`.trim(),
       start,
-      duration: durOf(e),
+      duration: view ? Math.max(0, ...kids.map((k) => k.start + k.duration - start)) : durOf(e),
       ...(kids.length ? { children: kids } : {}),
       event: e,
       ...d,
+      ...(view
+        ? { failed: kids.some((k) => k.failed), status: kids.some((k) => k.failed) ? 'error' : 'ok' }
+        : {}),
       depth,
       ...((e.t === 'req' || e.t === 'job') && e.calls
         ? { unrecorded: { calls: e.calls, ms: e.callMs ?? 0 } }
@@ -141,17 +180,19 @@ export function layoutTrace(events: readonly TelemetryEvent[]): TraceLayout {
     byValue.set(span.value, span);
     return span;
   };
-  // Requests and jobs first among roots at the same moment, so the trace reads from its entry point.
-  const rank = (s: TraceSpan) => (s.event.t === 'span' ? 1 : 0);
+  // Views, requests and jobs first among roots at the same moment, so the trace reads from its entry point.
+  const rank = (s: TraceSpan) => (s.event.t === 'view' ? 0 : s.event.t === 'span' ? 2 : 1);
   const spans = roots
     .map((e) => build(e, 0, undefined))
     .toSorted((a, b) => a.start - b.start || rank(a) - rank(b));
-  const entries = spans.filter((s) => s.event.t !== 'span');
+  const entries = spans.filter((s) => isEntry(s.event));
   const root = entries[0] ?? spans[0];
 
   // A line without a known span happened in the request or job running at the time.
   const ownerAt = (at: number) =>
     entries.findLast((s) => s.start <= at && at <= s.start + s.duration)?.value ?? root?.value;
+  const viewOf = (e: LineEventOf): string | undefined =>
+    'view' in e && typeof e.view === 'string' && ids.has(e.view) ? e.view : undefined;
   const lines = events
     .filter((e): e is LineEventOf => !isSpan(e))
     .map((e, i): TraceLine => {
@@ -160,7 +201,8 @@ export function layoutTrace(events: readonly TelemetryEvent[]): TraceLayout {
         key: `${e.ts}:${i}`,
         event: e,
         at,
-        span: e.parent && ids.has(e.parent) ? e.parent : ownerAt(at),
+        // A page's own lines name their view, which is its span.
+        span: e.parent && ids.has(e.parent) ? e.parent : (viewOf(e) ?? ownerAt(at)),
         ...line(e),
       };
     })

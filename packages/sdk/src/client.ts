@@ -1,26 +1,47 @@
 /**
  * `@ericminassian/platform/client`: realtime for the browser, as streams over
- * the page's one WebSocket, and the paths of public stores' files.
+ * the page's one WebSocket, the paths of public stores' files, and product
+ * analytics and feature flags through the platform's analytics agent.
  *
- *   import { RealtimeClient, storageUrl } from '@ericminassian/platform/client';
+ *   import { RealtimeClient, storageUrl, track, flag } from '@ericminassian/platform/client';
  *
  *   RealtimeClient.subscribe('board').pipe(Stream.runForEach(draw));
  *   RealtimeClient.status.pipe(Stream.filter((s) => s === 'connected'), Stream.runForEach(refetch));
  *   fetch(storageUrl('snapshots', 'fires/latest.json'));
+ *   track('list.shared', { size: 3 });
+ *   if (await flag('new-board')) …
  *
- * Channel names, event types and store names come from `plat.config.ts` when
- * the web project's TypeScript program includes it.
+ * Channel names, event types, store names, tracked events and flags come from
+ * `plat.config.ts` when the web project's TypeScript program includes it.
  * Browser-safe: nothing here reaches Node or AWS code.
  *
  * CONTRACT: documented in templates/app/AGENTS.md. Keep stable.
  */
+import { AGENT_PATH_PREFIX } from '@ericminassian/platform-core/analytics';
 import { storagePath } from '@ericminassian/platform-core/storage';
 import { Effect, Queue, Stream } from 'effect';
+import { type AgentCall, FLAG_TIMEOUT_MS, MAX_QUEUED_CALLS, type PlatformGlobal } from './agent/protocol.ts';
 import { createRealtimeClient, type RealtimeEnv, type RealtimeStatus } from './realtime-client.ts';
-import type { ChannelEvent, ChannelSubscription, PublicStoreName } from './register.ts';
+import type {
+  ChannelEvent,
+  ChannelSubscription,
+  FlagName,
+  FlagValue,
+  PublicStoreName,
+  TrackArgs,
+  TrackedEventName,
+} from './register.ts';
 
 export type { RealtimeStatus } from './realtime-client.ts';
-export type { ChannelEvent, ChannelSubscription, PublicStoreName } from './register.ts';
+export type {
+  ChannelEvent,
+  ChannelSubscription,
+  FlagName,
+  FlagValue,
+  PublicStoreName,
+  TrackedEventName,
+  TrackedProps,
+} from './register.ts';
 
 /**
  * The same-origin path the edge serves a public store's file at:
@@ -89,3 +110,107 @@ export const RealtimeClient = {
     ),
   ),
 };
+
+// ---------------------------------------------------------------- analytics and flags
+
+/** The page's globals this module reads; absent on the server and in tests without a DOM. */
+interface AnalyticsPage {
+  __platform?: PlatformGlobal;
+  readonly document?: {
+    querySelector(selector: string): { getAttribute(name: string): string | null } | null;
+  };
+}
+
+const analyticsPage = () => globalThis as unknown as AnalyticsPage;
+
+/** The agent's tag, which the deploy (and `plat dev`) put in every page of a stage with `analytics`. */
+const agentTag = () =>
+  analyticsPage().document?.querySelector?.(`script[src^="${AGENT_PATH_PREFIX}"]`) ?? null;
+
+/**
+ * Hands a call to the agent, or queues it until the agent loads (`agent/protocol.ts`).
+ * False when there's nothing to take it: no DOM, no agent tag, or an agent that never loaded.
+ */
+function toAgent(call: AgentCall): boolean {
+  const g = analyticsPage();
+  const current = g.__platform;
+  if (current && !Array.isArray(current)) {
+    current.push(call);
+    return true;
+  }
+  if (!agentTag()) return false;
+  const queue = current ?? (g.__platform = []);
+  if (queue.length >= MAX_QUEUED_CALLS) return false;
+  queue.push(call);
+  return true;
+}
+
+/**
+ * Records product event `name`, declared under `analytics.events` in
+ * `plat.config.ts`, with its declared props (flat strings, numbers and
+ * booleans). It does nothing where the analytics agent isn't on the page:
+ * the server, unit tests, stages without `analytics`.
+ */
+export function track<E extends TrackedEventName>(name: E, ...[props]: TrackArgs<E>): void {
+  toAgent(['track', name, props, Date.now()]);
+}
+
+/**
+ * Reports an error the page caught (a React error boundary's), grouped with
+ * the app's other errors. It does nothing where the agent isn't on the page.
+ */
+export function captureError(error: unknown): void {
+  toAgent(['error', error, Date.now()]);
+}
+
+// Values are checked against the flags' types where they're set (`overrideFlags`).
+const overrides = new Map<string, unknown>();
+
+/** The tag's `data-flags`: declared flags' defaults. */
+function tagDefault(name: string): boolean | string | undefined {
+  try {
+    const defaults = JSON.parse(agentTag()?.getAttribute('data-flags') ?? '{}') as Record<
+      string,
+      boolean | string
+    >;
+    return Object.hasOwn(defaults, name) ? defaults[name] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The value of flag `name` (declared under `flags`) for this session or
+ * signed-in user: `true`/`false`, or one of its variants. It comes with the
+ * analytics agent's first page view, about one round trip after the page
+ * loads; when that takes 3 s, it's the declared default (off, or the first
+ * variant). `undefined` where the agent isn't on the page (the server, unit
+ * tests), unless `overrideFlags` set it. The first read in each page view
+ * records an exposure, which experiments count.
+ */
+export function flag<F extends FlagName>(name: F): Promise<FlagValue<F> | undefined> {
+  type Value = FlagValue<F> | undefined;
+  if (overrides.has(name)) return Promise.resolve(overrides.get(name) as Value);
+  return new Promise<Value>((resolve) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const answer = (value: unknown) => {
+      if (done) return;
+      done = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve(value as Value);
+    };
+    timer = setTimeout(() => answer(tagDefault(name)), FLAG_TIMEOUT_MS);
+    if (!toAgent(['flag', name, answer])) answer(agentTag() ? tagDefault(name) : undefined);
+  });
+}
+
+/**
+ * Fixes flags' values in this page, for tests and stories: `flag()` answers
+ * them at once, without the agent and without an exposure. Each call
+ * replaces the previous overrides; `overrideFlags({})` clears them.
+ */
+export function overrideFlags(values: { readonly [F in FlagName]?: FlagValue<F> }): void {
+  overrides.clear();
+  for (const [name, value] of Object.entries(values)) if (value !== undefined) overrides.set(name, value);
+}

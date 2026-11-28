@@ -5,7 +5,12 @@
  * a failed read is retried on the next use.
  */
 import { GetParameterCommand, GetParametersByPathCommand } from '@aws-sdk/client-ssm';
-import { type PlatformConfig, type PlatformRuntimeConfig, platformNames } from '@ericminassian/platform-core';
+import {
+  ANALYTICS_RETENTION_DAYS,
+  type PlatformConfig,
+  type PlatformRuntimeConfig,
+  platformNames,
+} from '@ericminassian/platform-core';
 import { Config, Context, Effect, Exit, Layer, Option, Redacted } from 'effect';
 import platformConfig from '../../../platform.config.ts';
 import { Aws, tryAws } from './aws.ts';
@@ -121,4 +126,10 @@ export function logRetentionDays(platform: PlatformConfig, stage: string): numbe
   return stage === 'prod'
     ? platform.telemetry.logRetentionDays.prod
     : platform.telemetry.logRetentionDays.other;
+}
+
+/** CloudWatch log retention for a stage's browser log group (analytics' raw lines). */
+export function analyticsRetentionDays(platform: PlatformConfig, stage: string): number {
+  const days = platform.telemetry.analyticsRetentionDays ?? ANALYTICS_RETENTION_DAYS;
+  return stage === 'prod' ? days.prod : days.other;
 }

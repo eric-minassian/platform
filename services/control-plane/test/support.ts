@@ -1,3 +1,4 @@
+import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 /**
  * Test doubles for the control plane: settings for a test platform, an
  * in-memory `Store` that behaves like the DynamoDB one, and the API served
@@ -15,6 +16,7 @@ import { DateTime, Effect, Layer, Option, Ref } from 'effect';
 import { decodeJwt, SignJWT } from 'jose';
 import { vi } from 'vitest';
 import { AlertRules } from '../src/alerts/rules.ts';
+import { Analytics } from '../src/analytics/service.ts';
 import { HttpLive } from '../src/api/http.ts';
 import { Artifacts } from '../src/artifacts.ts';
 import { Tokens } from '../src/auth.ts';
@@ -25,6 +27,7 @@ import { DataBrowser } from '../src/data.ts';
 import { Dns } from '../src/dns.ts';
 import { EdgeFloor } from '../src/edge-floor.ts';
 import { AppEmail } from '../src/email.ts';
+import { Flags } from '../src/flags.ts';
 import { GitHub } from '../src/github.ts';
 import { WorkerJobs } from '../src/jobs/call.ts';
 import { AppQueues } from '../src/jobs/queues.ts';
@@ -35,6 +38,8 @@ import {
   AlreadyExists,
   type DeploymentItem,
   type EdgeFloorItem,
+  type ExperimentItem,
+  type FlagItem,
   type Patch,
   type StageItem,
   Store,
@@ -105,12 +110,17 @@ export const memoryStore = (
     readonly stages?: ReadonlyArray<StageItem>;
     readonly deployments?: ReadonlyArray<DeploymentItem>;
     readonly edgeFloor?: EdgeFloorItem;
+    readonly flags?: ReadonlyArray<FlagItem>;
+    readonly experiments?: ReadonlyArray<ExperimentItem>;
   } = {},
 ): Layer.Layer<Store> =>
   Layer.sync(Store, () => {
     const apps = new Map((seed.apps ?? []).map((a) => [a.name, a]));
     const stages = new Map((seed.stages ?? []).map((s) => [`${s.app}#${s.stage}`, s]));
     const deployments = new Map((seed.deployments ?? []).map((d) => [d.id, d]));
+    const flagKey = (app: string, stage: string, name: string) => `${app}#${stage}#${name}`;
+    const flags = new Map((seed.flags ?? []).map((f) => [flagKey(f.app, f.stage, f.name), f]));
+    const experiments = new Map((seed.experiments ?? []).map((x) => [`${x.app}#${x.stage}#${x.id}`, x]));
     let edgeFloor = seed.edgeFloor;
     const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
     const required = <A>(value: A | undefined, what: string) =>
@@ -183,6 +193,41 @@ export const memoryStore = (
           if (edgeFloor?.on === item.on) return false;
           edgeFloor = item;
           return true;
+        }),
+      listFlags: (app, stage) =>
+        Effect.sync(() =>
+          [...flags.values()]
+            .filter((f) => f.app === app && f.stage === stage)
+            .toSorted((a, b) => a.name.localeCompare(b.name)),
+        ),
+      getFlag: (app, stage, name) =>
+        Effect.sync(() => Option.fromNullishOr(flags.get(flagKey(app, stage, name)))),
+      putFlag: (flag, ifUpdatedAt) =>
+        Effect.sync(() => {
+          const key = flagKey(flag.app, flag.stage, flag.name);
+          if (flags.get(key)?.updatedAt !== ifUpdatedAt) return false;
+          flags.set(key, flag);
+          return true;
+        }),
+      deleteFlag: (app, stage, name) =>
+        Effect.sync(() => {
+          flags.delete(flagKey(app, stage, name));
+        }),
+      listExperiments: (app, stage) =>
+        Effect.sync(() =>
+          [...experiments.values()]
+            .filter((x) => x.app === app && x.stage === stage)
+            .toSorted((a, b) => b.id.localeCompare(a.id)),
+        ),
+      getExperiment: (app, stage, id) =>
+        Effect.sync(() => Option.fromNullishOr(experiments.get(`${app}#${stage}#${id}`))),
+      putExperiment: (x) =>
+        Effect.sync(() => {
+          experiments.set(`${x.app}#${x.stage}#${x.id}`, x);
+        }),
+      deleteExperiment: (app, stage, id) =>
+        Effect.sync(() => {
+          experiments.delete(`${app}#${stage}#${id}`);
         }),
     });
   });
@@ -288,6 +333,9 @@ export interface TestServices {
   readonly email?: Partial<AppEmail['Service']>;
   readonly edge?: Partial<EdgeFloor['Service']>;
   readonly artifacts?: Partial<Artifacts['Service']>;
+  readonly analytics?: Partial<Analytics['Service']>;
+  /** Receives the items written to the telemetry table: the stages' flags documents. */
+  readonly telemetryWrites?: Array<Record<string, unknown>>;
   /** What a synchronous worker job (`call`) answers. */
   readonly call?: WorkerJobs['Service']['call'];
   /** Records the jobs the API runs on the worker. */
@@ -299,9 +347,10 @@ export interface TestServices {
  * every hostname is free, and services a test doesn't describe fail loudly
  * when called.
  */
-export const testServices = (options: TestServices = {}) =>
-  Layer.mergeAll(
-    options.store ?? memoryStore(),
+export const testServices = (options: TestServices = {}) => {
+  const store = options.store ?? memoryStore();
+  return Layer.mergeAll(
+    store,
     options.alerts ?? AlertRules.memory(),
     tokensLayer,
     Layer.mock(GitHub, {
@@ -323,9 +372,30 @@ export const testServices = (options: TestServices = {}) =>
     Layer.mock(AppEmail, options.email ?? {}),
     Layer.mock(EdgeFloor, options.edge ?? {}),
     Layer.mock(Artifacts, options.artifacts ?? {}),
+    Layer.mock(Analytics, {
+      exposures: () => Effect.succeed(new Map()),
+      ...options.analytics,
+    }),
+    Flags.layer.pipe(Layer.provide([store, telemetryTable(options.telemetryWrites)])),
     Layer.mock(WorkerJobs, {
       start: ({ kind, ...payload }) =>
         options.jobs ? Ref.update(options.jobs, (jobs) => [...jobs, { name: kind, payload }]) : Effect.void,
       ...(options.call ? { call: options.call } : {}),
     }),
   ).pipe(Layer.provideMerge(settingsLayer(options.settings)));
+};
+
+/** A DynamoDB client whose writes land in `writes` (their `Item`s, or keys of deletes as `{ deleted }`). */
+export const telemetryTable = (writes: Array<Record<string, unknown>> = []) =>
+  awsLayer({
+    ddb: () =>
+      ({
+        send: async (command: {
+          input: { Item?: Record<string, unknown>; Key?: Record<string, unknown> };
+        }) => {
+          if (command.input.Item) writes.push(command.input.Item);
+          else if (command.input.Key) writes.push({ deleted: command.input.Key });
+          return {};
+        },
+      }) as unknown as DynamoDBDocumentClient,
+  });

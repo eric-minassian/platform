@@ -12,7 +12,22 @@
 import { Schema } from 'effect';
 import { fingerprint, fnv1a } from './fingerprint.ts';
 
-export const TelemetryKind = Schema.Literals(['req', 'err', 'job', 'span', 'log', 'metric', 'limit', 'env']);
+export const TelemetryKind = Schema.Literals([
+  'req',
+  'err',
+  'job',
+  'span',
+  'log',
+  'metric',
+  'limit',
+  'env',
+  'view',
+  'leave',
+  'track',
+  'call',
+  'exposure',
+  'replay',
+]);
 export type TelemetryKind = typeof TelemetryKind.Type;
 
 const base = {
@@ -28,6 +43,37 @@ const base = {
   span: Schema.optional(Schema.String),
   parent: Schema.optional(Schema.String),
 };
+
+/**
+ * Browser analytics (`analytics.ts`): who and where, on every line the ingest
+ * writes. `sid` is the session, `view` the page view (its span id), `user`
+ * the signed-in user's hash (`fingerprint([sub])`, as on `req` lines). The
+ * ingest derives `country`, `dev`, `br` and `os` from the request; the
+ * client's address and full user agent are never written.
+ */
+const browserFields = {
+  sid: Schema.optional(Schema.String),
+  view: Schema.optional(Schema.String),
+  user: Schema.optional(Schema.String),
+  country: Schema.optional(Schema.String),
+  dev: Schema.optional(Schema.Literals(['desktop', 'mobile', 'tablet'])),
+  /** Browser family (`Chrome`, `Safari`, `Firefox`, `Edge`, …). */
+  br: Schema.optional(Schema.String),
+  /** OS family (`macOS`, `iOS`, `Windows`, `Android`, `Linux`, …). */
+  os: Schema.optional(Schema.String),
+};
+
+/**
+ * This line ended its session's bounce (its second page view, its first
+ * `track()`, or its first page visible `BOUNCE_ENGAGED_MS`): the processor
+ * takes the bounce back from the session's entry page and channel. The ingest
+ * sets it at most once per session. `at` is the session's start (its first
+ * view's `ts`, the session row's `start`): the take-back lands in the bucket
+ * the bounce was counted in, so a minute or hour never goes below zero.
+ */
+const Unbounce = Schema.optional(
+  Schema.Struct({ entry: Schema.String, ch: Schema.String, at: Schema.optional(Schema.Finite) }),
+);
 
 /**
  * On a `req` or `job` line: the spans it made (SDK calls, `fetch`es, `traced`
@@ -55,19 +101,25 @@ export const RequestEvent = Schema.Struct({
   /** Hashed user id when signed in. */
   user: Schema.optional(Schema.String),
   cold: Schema.optional(Schema.Boolean),
+  /** The browser session that made the call (`SESSION_HEADER`, sent by the analytics agent). */
+  sid: Schema.optional(Schema.String),
   ...unwrittenSpans,
 });
 export type RequestEvent = typeof RequestEvent.Type;
 
 export const ErrorEvent = Schema.Struct({
   ...base,
+  ...browserFields,
   t: Schema.Literal('err'),
-  source: Schema.Literals(['http', 'job', 'unhandled', 'log']),
+  /** `browser`: a page's error, written by the analytics ingest with its stack source-mapped. */
+  source: Schema.Literals(['http', 'job', 'unhandled', 'log', 'browser']),
   name: Schema.String,
   message: Schema.String,
   stack: Schema.optional(Schema.String),
   route: Schema.optional(Schema.String),
   job: Schema.optional(Schema.String),
+  /** A browser error's page path. */
+  path: Schema.optional(Schema.String),
   fingerprint: Schema.String,
 });
 export type ErrorEvent = typeof ErrorEvent.Type;
@@ -151,6 +203,117 @@ export const EnvEvent = Schema.Struct({
 });
 export type EnvEvent = typeof EnvEvent.Type;
 
+// ---------------------------------------------------------------------------
+// Browser lines (the analytics ingest writes them to the stage's `browser` log group)
+// ---------------------------------------------------------------------------
+
+/** A page view: a page load, or an SPA route change. `span` is the view's id, `trace` its trace. */
+export const ViewEvent = Schema.Struct({
+  ...base,
+  ...browserFields,
+  t: Schema.Literal('view'),
+  path: Schema.String,
+  /** `path` with ids as `:id` (`normalizePath`): what rollups key pages by. */
+  route: Schema.String,
+  /** The referrer's host, when another site. */
+  ref: Schema.optional(Schema.String),
+  /** The session's channel (`channelOf`), on every view of it. */
+  ch: Schema.String,
+  /** UTM source, medium and campaign. */
+  us: Schema.optional(Schema.String),
+  um: Schema.optional(Schema.String),
+  uc: Schema.optional(Schema.String),
+  /** The day's visitor hash (daily salt, app, client network, user agent). */
+  vis: Schema.String,
+  /** The view's place in its session: 1 started it. */
+  n: Schema.Finite,
+  /** The session's entry page (its first view's `route`). */
+  entry: Schema.String,
+  /** First time today the ingest saw this visitor, and this user. */
+  nv: Schema.optional(Schema.Literal(true)),
+  nu: Schema.optional(Schema.Literal(true)),
+  /** The session's sample bucket, 0–99 (`SAMPLE_BUCKETS`). */
+  sb: Schema.Finite,
+  /** Screen width, CSS px. */
+  sw: Schema.optional(Schema.Finite),
+  ttfb: Schema.optional(Schema.Finite),
+  fcp: Schema.optional(Schema.Finite),
+  unb: Unbounce,
+});
+export type ViewEvent = typeof ViewEvent.Type;
+
+/** A page view ended (route change or pagehide): time visible, scroll, and the page load's vitals. */
+export const LeaveEvent = Schema.Struct({
+  ...base,
+  ...browserFields,
+  t: Schema.Literal('leave'),
+  path: Schema.String,
+  route: Schema.String,
+  /** Ms visible. */
+  ms: Schema.Finite,
+  scroll: Schema.optional(Schema.Finite),
+  lcp: Schema.optional(Schema.Finite),
+  inp: Schema.optional(Schema.Finite),
+  cls: Schema.optional(Schema.Finite),
+  lcpEl: Schema.optional(Schema.String),
+  inpEl: Schema.optional(Schema.String),
+  clsEl: Schema.optional(Schema.String),
+  rage: Schema.optional(Schema.Finite),
+  dead: Schema.optional(Schema.Finite),
+  unb: Unbounce,
+});
+export type LeaveEvent = typeof LeaveEvent.Type;
+
+/** A product event: `track()` in the browser, or `Analytics.track` on the server or worker. */
+export const TrackEvent = Schema.Struct({
+  ...base,
+  ...browserFields,
+  t: Schema.Literal('track'),
+  name: Schema.String,
+  props: Schema.optional(
+    Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Finite, Schema.Boolean])),
+  ),
+  src: Schema.Literals(['browser', 'server']),
+  unb: Unbounce,
+});
+export type TrackEvent = typeof TrackEvent.Type;
+
+/** A same-origin call that failed in the browser: no response (`status` 0), or a 5xx. */
+export const CallEvent = Schema.Struct({
+  ...base,
+  ...browserFields,
+  t: Schema.Literal('call'),
+  method: Schema.String,
+  route: Schema.String,
+  status: Schema.Finite,
+  ms: Schema.Finite,
+  reason: Schema.Literals(['network', 'abort', 'timeout', 'http']),
+});
+export type CallEvent = typeof CallEvent.Type;
+
+/** A flag read for the first time in a view (browser) or a request or job (server). */
+export const ExposureEvent = Schema.Struct({
+  ...base,
+  ...browserFields,
+  t: Schema.Literal('exposure'),
+  flag: Schema.String,
+  variant: Schema.String,
+  /** What it was bucketed by (`FlagEvaluation.unit`); absent when it got the default for having none. */
+  unit: Schema.optional(Schema.Literals(['user', 'session', 'key'])),
+  src: Schema.Literals(['browser', 'server']),
+});
+export type ExposureEvent = typeof ExposureEvent.Type;
+
+/** A replay chunk was stored (`names.replayKey`). */
+export const ReplayEvent = Schema.Struct({
+  ...base,
+  ...browserFields,
+  t: Schema.Literal('replay'),
+  seq: Schema.Finite,
+  bytes: Schema.Finite,
+});
+export type ReplayEvent = typeof ReplayEvent.Type;
+
 /** One telemetry line, as the SDK writes it and the telemetry processor reads it. */
 export const TelemetryEvent = Schema.Union([
   RequestEvent,
@@ -161,12 +324,18 @@ export const TelemetryEvent = Schema.Union([
   MetricEvent,
   LimitEvent,
   EnvEvent,
+  ViewEvent,
+  LeaveEvent,
+  TrackEvent,
+  CallEvent,
+  ExposureEvent,
+  ReplayEvent,
 ]);
 export type TelemetryEvent = typeof TelemetryEvent.Type;
 
 /** Account-level subscription filter: only aggregate-worthy kinds reach the processor. */
 export const TELEMETRY_FILTER_PATTERN =
-  '{ ($._p = 1) && (($.t = "req") || ($.t = "err") || ($.t = "job") || ($.t = "metric") || ($.t = "limit") || ($.t = "env")) }';
+  '{ ($._p = 1) && (($.t = "req") || ($.t = "err") || ($.t = "job") || ($.t = "metric") || ($.t = "limit") || ($.t = "env") || ($.t = "view") || ($.t = "leave") || ($.t = "track") || ($.t = "call") || ($.t = "exposure")) }';
 
 // ---------------------------------------------------------------------------
 // Span sampling
@@ -275,6 +444,34 @@ export function bucketStart(ts: number, res: Resolution): number {
  *                                                  rows before traffic counted: status, ms)
  * - `a#<app>#<stage>`        sk `<iso>#<ruleId>`  alert rule state changes (`AlertEvent` fields but `ts`),
  *                                                  kept `ALERT_HISTORY_DAYS`
+ *
+ * Browser analytics (`analytics.ts`), from the ingest's lines:
+ * - `b#<app>#<stage>#<res>`  sk `<iso>`           views, sessions, bounces, visMs (ms visible, summed),
+ *                                                  visitors and users (first seen that day), errors,
+ *                                                  calls (failed), rage, dead, and a histogram per vital
+ *                                                  (`vitalAttr`: lcp0…, inp0…, cls0…, fcp0…, ttfb0…)
+ * - `bp#<app>#<stage>#<res>` sk `<iso>#<route>`   per page, 1h and 1d: views, entries, bounces, visMs,
+ *                                                  errors, the vitals' histograms; route
+ * - `bd#<app>#<stage>#<res>` sk `<iso>#<dim>#<v>` per dimension value, 1h and 1d (`BROWSER_DIMENSIONS`):
+ *                                                  sessions, visitors (at session start), views (country,
+ *                                                  device, browser, os: every view), bounces (channel,
+ *                                                  country, device, browser, os: the take-back line
+ *                                                  names those; a referrer or UTM tag it doesn't), and
+ *                                                  device rows the vitals' histograms; dim, value
+ * - `be#<app>#<stage>#<res>` sk `<iso>#<name>`    `track` events (declared and `$` system ones): count; name
+ * - `bx#<app>#<stage>#<res>` sk `<iso>#<flag>#<variant>`  flag exposures, 1h and 1d: count; flag, variant
+ *
+ * The ingest's own state, in the same table:
+ * - `bs#<app>#<stage>#<visitor>` sk `-`           a visitor's session: sid, start, last, n, entry, ch, eng
+ *                                                  (bounce taken back), sb, and when it's recorded for
+ *                                                  replay, rb and rc (bytes and chunks stored so far,
+ *                                                  capped per session); TTL a day
+ * - `bu#<app>#<stage>#<day>` sk `<user>`          users seen that day (`nu`); TTL two days
+ * - `br#<app>#<stage>` sk `<day>`                 sessions recorded for replay that day (`n`)
+ * - `salt#analytics` sk `<day>`                   that day's visitor salt; the `analytics-salt` job deletes
+ *                                                  it the day after
+ * - `flags#<app>#<stage>` sk `rules`              the stage's `FlagsDocument` (`doc`, JSON), written by the
+ *                                                  control plane; stage roles may read their own
  */
 export const telemetryKeys = {
   stage: (app: string, stage: string, res: Resolution) => `m#${app}#${stage}#${res}`,
@@ -291,8 +488,35 @@ export const telemetryKeys = {
    * with the stage role, whose IAM grant covers only this partition.
    */
   email: (app: string, stage: string) => `mail#${app}#${stage}`,
+  browser: (app: string, stage: string, res: Resolution) => `b#${app}#${stage}#${res}`,
+  browserPage: (app: string, stage: string, res: Resolution) => `bp#${app}#${stage}#${res}`,
+  browserDim: (app: string, stage: string, res: Resolution) => `bd#${app}#${stage}#${res}`,
+  browserEvent: (app: string, stage: string, res: Resolution) => `be#${app}#${stage}#${res}`,
+  browserExposure: (app: string, stage: string, res: Resolution) => `bx#${app}#${stage}#${res}`,
+  session: (app: string, stage: string, visitor: string) => `bs#${app}#${stage}#${visitor}`,
+  dayUsers: (app: string, stage: string, day: string) => `bu#${app}#${stage}#${day}`,
+  replays: (app: string, stage: string) => `br#${app}#${stage}`,
+  salt: 'salt#analytics',
+  flags: (app: string, stage: string) => `flags#${app}#${stage}`,
   time: (ts: number) => new Date(ts).toISOString(),
 } as const;
+
+/** The `flags#` row's sort key. */
+export const FLAGS_SK = 'rules';
+
+/** Dimensions `bd#` rows break sessions down by, and the view line field each comes from. */
+export const BROWSER_DIMENSIONS = {
+  channel: 'ch',
+  referrer: 'ref',
+  utm_source: 'us',
+  utm_medium: 'um',
+  utm_campaign: 'uc',
+  country: 'country',
+  device: 'dev',
+  browser: 'br',
+  os: 'os',
+} as const;
+export type BrowserDimension = keyof typeof BROWSER_DIMENSIONS;
 
 // ---------------------------------------------------------------------------
 // Edge traffic (the router's access log)

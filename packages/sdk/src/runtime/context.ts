@@ -6,6 +6,12 @@ export interface RequestContext {
   trace: string;
   /** Span id of the root (request or job). */
   span: string;
+  /** The caller's span, from a W3C `traceparent` (the analytics agent's page view). */
+  parent?: string;
+  /** The browser session that made the request (`SESSION_HEADER`, from the analytics agent). */
+  sid?: string;
+  /** Flags this request or job has read: each writes one `exposure` line. */
+  exposed?: Set<string>;
   /** performance.now() when the root started, for span offsets. */
   startedAt: number;
   /** Set-Cookie values produced while handling the request (e.g. token refresh). */
@@ -61,9 +67,10 @@ export function newContext(trace?: string | null): RequestContext {
  * The context of a request or job: its spans are held until `endRoot`, called
  * for its `req` or `job` line, writes or drops them.
  */
-export function startRoot(trace?: string | null): RequestContext {
+export function startRoot(trace?: string | null, parent?: string): RequestContext {
   return {
     ...newContext(trace),
+    ...(parent ? { parent } : {}),
     spans: { lines: [], unwritten: 0, unwrittenMs: 0, keep: false, ended: false },
   };
 }
@@ -73,11 +80,18 @@ export function currentTrace(): string {
   return storage.getStore()?.trace ?? newTraceId();
 }
 
-/** Parse a W3C `traceparent` header (`00-<32 hex trace>-<16 hex span>-<flags>`). */
-export function parseTraceparent(header: string | null | undefined): string | undefined {
+/**
+ * Parse a W3C `traceparent` header (`00-<32 hex trace>-<16 hex parent span>-<flags>`).
+ * An all-zero parent is no parent.
+ */
+export function parseTraceparent(
+  header: string | null | undefined,
+): { trace: string; parent?: string } | undefined {
   if (!header) return undefined;
-  const m = /^[\da-f]{2}-([\da-f]{32})-[\da-f]{16}-[\da-f]{2}$/i.exec(header.trim());
-  return m?.[1]?.toLowerCase();
+  const m = /^[\da-f]{2}-([\da-f]{32})-([\da-f]{16})-[\da-f]{2}$/i.exec(header.trim());
+  if (!m) return undefined;
+  const parent = m[2]!.toLowerCase();
+  return { trace: m[1]!.toLowerCase(), ...(/^0+$/.test(parent) ? {} : { parent }) };
 }
 
 /**

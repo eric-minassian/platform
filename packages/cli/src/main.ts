@@ -1,8 +1,10 @@
 import { Command } from 'commander';
 import { registerAccount } from './commands/account.ts';
 import { registerAlerts } from './commands/alerts.ts';
+import { registerAnalytics } from './commands/analytics.ts';
 import { registerApps } from './commands/apps.ts';
 import { registerEmail } from './commands/email.ts';
+import { registerFlags } from './commands/flags.ts';
 import { registerLifecycle } from './commands/lifecycle.ts';
 import { registerManage } from './commands/manage.ts';
 import { registerObserve } from './commands/observe.ts';
@@ -21,6 +23,8 @@ export function createProgram(): Command {
   registerApps(program);
   registerAccount(program);
   registerObserve(program);
+  registerAnalytics(program);
+  registerFlags(program);
   registerAlerts(program);
   registerManage(program);
   registerEmail(program);

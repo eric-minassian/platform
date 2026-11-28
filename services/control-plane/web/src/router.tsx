@@ -4,7 +4,18 @@
  * and the stage on every link, so moving between pages keeps what you're
  * looking at. Pages load on demand.
  */
-import { LogFilters, MetricsView, SeriesQuery, TraceFilters } from '@ericminassian/platform-core';
+import {
+  AnalyticsFilters,
+  AnalyticsStep,
+  FunnelWithin,
+  LogFilters,
+  MetricsView,
+  RetentionPeriod,
+  SeriesQuery,
+  SessionFilters,
+  TraceFilters,
+  VITALS,
+} from '@ericminassian/platform-core';
 import {
   createBrowserHistory,
   createRootRoute,
@@ -148,6 +159,8 @@ export const errorsRoute = createRoute({
   staticData: { title: 'Errors', time: true },
   validateSearch: searchSchema({
     status: Schema.Literals(['open', 'resolved', 'ignored', 'all']),
+    // Where the errors happened: the app's server and workers, or its pages.
+    source: Schema.Literals(['server', 'browser']),
     fp: Schema.String,
   }),
   component: page(() => import('./pages/app/errors.tsx'), 'ErrorsPage'),
@@ -160,6 +173,88 @@ export const alertsRoute = createRoute({
   // `draft`: a query to start a new rule from ("Create alert" on a chart).
   validateSearch: searchSchema({ rule: Schema.String, draft: SeriesQuery }),
   component: page(() => import('./pages/app/alerts.tsx'), 'AlertsPage'),
+});
+
+export const analyticsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: 'analytics',
+  staticData: { title: 'Analytics', time: true },
+  // `f`: filters narrowing the whole page; the rest pick each card's tab and the chart's figure.
+  validateSearch: searchSchema({
+    f: AnalyticsFilters,
+    chart: Schema.Literals(['visitors', 'views', 'sessions']),
+    pages: Schema.Literals(['page', 'entry']),
+    sources: Schema.Literals(['channel', 'referrer', 'utm_source', 'utm_medium', 'utm_campaign']),
+    tech: Schema.Literals(['device', 'browser', 'os']),
+  }),
+  component: page(() => import('./pages/app/analytics.tsx'), 'AnalyticsPage'),
+});
+
+export const vitalsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: 'vitals',
+  staticData: { title: 'Vitals', time: true },
+  // `vital`: the one charted and listed by page; `elements`: whose poor values are explained.
+  validateSearch: searchSchema({
+    f: AnalyticsFilters,
+    vital: Schema.Literals(VITALS),
+    elements: Schema.Literals(['lcp', 'inp', 'cls']),
+  }),
+  component: page(() => import('./pages/app/vitals.tsx'), 'VitalsPage'),
+});
+
+export const eventsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: 'events',
+  staticData: { title: 'Events', time: true },
+  validateSearch: searchSchema({
+    tab: Schema.Literals(['trends', 'funnels', 'retention']),
+    // Trends: the event whose props are broken down, and by which prop.
+    event: Schema.String,
+    prop: Schema.String,
+    // Funnels.
+    steps: Schema.Array(AnalyticsStep),
+    within: FunnelWithin,
+    // Retention.
+    period: RetentionPeriod,
+    start: AnalyticsStep,
+    return: AnalyticsStep,
+  }),
+  component: page(() => import('./pages/app/events.tsx'), 'EventsPage'),
+});
+
+export const sessionsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: 'sessions',
+  staticData: { title: 'Sessions', time: true },
+  validateSearch: searchSchema({ f: SessionFilters }),
+  component: page(() => import('./pages/app/sessions.tsx'), 'SessionsPage'),
+});
+
+export const sessionRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: 'sessions/$sid',
+  staticData: { title: 'Session' },
+  // `at`: a moment of the session (epoch ms; its start, from the list), so its lines are read from
+  // the day either side rather than the whole window.
+  validateSearch: searchSchema({ at: Schema.Finite }),
+  component: page(() => import('./pages/app/session.tsx'), 'SessionPage'),
+});
+
+export const flagsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: 'flags',
+  staticData: { title: 'Flags' },
+  component: page(() => import('./pages/app/flags.tsx'), 'FlagsPage'),
+});
+
+export const flagRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: 'flags/$flag',
+  staticData: { title: 'Flag' },
+  // `experiment`: whose results are shown (the running one by default).
+  validateSearch: searchSchema({ experiment: Schema.String }),
+  component: page(() => import('./pages/app/flag.tsx'), 'FlagPage'),
 });
 
 export const databaseRoute = createRoute({
@@ -206,6 +301,13 @@ const routeTree = rootRoute.addChildren([
       metricsRoute,
       errorsRoute,
       alertsRoute,
+      vitalsRoute,
+      analyticsRoute,
+      eventsRoute,
+      sessionsRoute,
+      sessionRoute,
+      flagsRoute,
+      flagRoute,
       child(
         'jobs',
         'Jobs',

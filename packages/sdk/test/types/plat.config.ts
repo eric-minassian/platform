@@ -1,4 +1,4 @@
-import { channel, defineApp, event, queue } from '@ericminassian/platform/config';
+import { channel, defineApp, event, flag, queue, tracked } from '@ericminassian/platform/config';
 
 export interface EmailJob {
   to: string;
@@ -27,6 +27,15 @@ const app = defineApp({
   web: { server: 'src/server.ts' },
   auth: true,
   email: { name: 'Todo', dailyLimit: 500 },
+  analytics: {
+    events: {
+      'list.shared': tracked<{ size: number }>(),
+      signup: tracked(),
+      'list.renamed': tracked<{ to?: string }>(),
+    },
+    replay: 0.5,
+  },
+  flags: { 'new-board': flag(), pricing: flag({ variants: ['control', 'cheap'] }) },
   realtime: {
     subscribe: 'signed-in',
     channels: {
