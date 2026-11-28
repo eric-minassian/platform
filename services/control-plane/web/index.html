@@ -4,6 +4,26 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
+    <style>
+      /*
+       * Before the stylesheet arrives: the canvas in the chosen scheme, and the
+       * copy of the signed-out page (for clients that don't run scripts) hidden.
+       */
+      :root[data-color-scheme='light'] {
+        color-scheme: light;
+      }
+      :root[data-color-scheme='dark'] {
+        color-scheme: dark;
+      }
+      html {
+        background: light-dark(#fafafa, #000000);
+      }
+      @media (scripting: enabled) {
+        #root > [data-static] {
+          display: none;
+        }
+      }
+    </style>
     <title>Platform</title>
     <meta
       name="description"

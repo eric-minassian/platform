@@ -15,6 +15,16 @@ export interface TimeSearch {
   readonly to?: number | undefined;
 }
 
+/**
+ * The least span a view reads (Retention's cohorts), as a relative range; the
+ * time picker then offers `presets` (each at least as long) and says why.
+ */
+export interface AtLeast {
+  readonly range: string;
+  readonly presets: readonly string[];
+  readonly reason: string;
+}
+
 export const RANGE_PATTERN = /^(\d{1,3})(m|h|d)$/;
 
 const UNIT_MS = { m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
@@ -93,11 +103,19 @@ export interface TimeZoneSetting {
   readonly utc: boolean;
 }
 
+/**
+ * Times read on a 24-hour clock everywhere, whatever the locale: logs, traces
+ * and axes line up, and a column of times keeps one width without AM/PM.
+ */
 export function timeFormat(
   utc: boolean,
   options: Intl.DateTimeFormatOptions,
 ): (ms: number | string | Date) => string {
-  const format = new Intl.DateTimeFormat(undefined, { ...options, ...(utc ? { timeZone: 'UTC' } : {}) });
+  const format = new Intl.DateTimeFormat(undefined, {
+    hourCycle: 'h23',
+    ...options,
+    ...(utc ? { timeZone: 'UTC' } : {}),
+  });
   return (value) => format.format(typeof value === 'object' ? value : new Date(value));
 }
 
@@ -109,8 +127,32 @@ export function describeTime(search: TimeSearch, utc: boolean): string {
     const time = timeFormat(utc, { hour: '2-digit', minute: '2-digit' });
     return `${day(search.from)} – ${sameDay ? time(search.to) : day(search.to)}${utc ? ' UTC' : ''}`;
   }
-  const range = search.range ?? DEFAULT_RANGE;
-  return RANGE_PRESETS.find((p) => p.value === range)?.label ?? `Last ${range}`;
+  return rangeLabel(search.range ?? DEFAULT_RANGE);
+}
+
+const UNIT_WORDS = { m: 'minute', h: 'hour', d: 'day' } as const;
+
+/** Whole weeks past four read as weeks: `56d` is eight weeks, `28d` stays days. */
+const weeksOf = (days: number): number | undefined => (days > 28 && days % 7 === 0 ? days / 7 : undefined);
+
+/** A relative range in words: a preset's label, or "Last 8 weeks" for `56d`. */
+export function rangeLabel(range: string): string {
+  const preset = RANGE_PRESETS.find((p) => p.value === range);
+  if (preset) return preset.label;
+  const m = RANGE_PATTERN.exec(range);
+  if (!m) return `Last ${range}`;
+  const n = Number(m[1]);
+  const unit = m[2] as keyof typeof UNIT_WORDS;
+  const weeks = unit === 'd' ? weeksOf(n) : undefined;
+  if (weeks !== undefined) return `Last ${weeks} weeks`;
+  return n === 1 ? `Last ${UNIT_WORDS[unit]}` : `Last ${n} ${UNIT_WORDS[unit]}s`;
+}
+
+/** A relative range in a few characters: `24h`, or `8w` for `56d`. */
+export function rangeShort(range: string): string {
+  const m = RANGE_PATTERN.exec(range);
+  const weeks = m?.[2] === 'd' ? weeksOf(Number(m[1])) : undefined;
+  return weeks === undefined ? range : `${weeks}w`;
 }
 
 /** Axis ticks: time of day within two days, dates beyond. */

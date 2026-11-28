@@ -101,6 +101,15 @@ export const FlagsLive = HttpApiBuilder.group(
       return x.value;
     });
 
+    /** Exposures and conversions per variant from its start to its stop, or to now while it runs. */
+    const resultsOf = Effect.fnUntraced(function* (app: string, stage: string, x: ExperimentItem) {
+      const now = yield* Clock.currentTimeMillis;
+      const from = Date.parse(x.startedAt);
+      const to = x.stoppedAt ? Date.parse(x.stoppedAt) : now;
+      const counts = yield* analytics.experimentCounts(app, stage, x, from, Math.max(from + 1, to));
+      return experimentResults(publicExperiment(x), counts);
+    });
+
     return handlers.handleAll({
       list: ({ params, query }) =>
         Effect.gen(function* () {
@@ -173,7 +182,20 @@ export const FlagsLive = HttpApiBuilder.group(
       experiments: ({ params, query }) =>
         Effect.gen(function* () {
           const { app, stage } = yield* scope(params.app, query.stage);
-          return { experiments: (yield* store.listExperiments(app, stage)).map(publicExperiment) };
+          // A running one's results come with the list, so its flag's page shows them without a second
+          // read. One whose results fail is listed without them: its page reads them alone, with Retry.
+          const experiments = yield* Effect.forEach(
+            yield* store.listExperiments(app, stage),
+            (x) =>
+              x.status === 'running'
+                ? resultsOf(app, stage, x).pipe(
+                    Effect.map(({ experiment, ...results }) => ({ ...experiment, results })),
+                    Effect.orElseSucceed(() => publicExperiment(x)),
+                  )
+                : Effect.succeed(publicExperiment(x)),
+            { concurrency: 'unbounded' },
+          );
+          return { experiments };
         }),
 
       startExperiment: ({ params, query, payload }) =>
@@ -246,12 +268,7 @@ export const FlagsLive = HttpApiBuilder.group(
       experiment: ({ params, query }) =>
         Effect.gen(function* () {
           const { app, stage } = yield* scope(params.app, query.stage);
-          const x = yield* experimentOf(app, stage, params.id);
-          const now = yield* Clock.currentTimeMillis;
-          const from = Date.parse(x.startedAt);
-          const to = x.stoppedAt ? Date.parse(x.stoppedAt) : now;
-          const counts = yield* analytics.experimentCounts(app, stage, x, from, Math.max(from + 1, to));
-          return experimentResults(publicExperiment(x), counts);
+          return yield* resultsOf(app, stage, yield* experimentOf(app, stage, params.id));
         }),
     });
   }),

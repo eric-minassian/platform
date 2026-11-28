@@ -66,7 +66,7 @@ function Results({ result }: { result: InsightsResponse }) {
           <ul aria-label="Series" className="flex flex-wrap gap-3 text-xs text-muted-foreground">
             {chart.series.map((s) => (
               <li key={s.key} className="flex items-center gap-1.5">
-                <span aria-hidden className="size-2 rounded-full" style={{ background: s.color }} />
+                <span aria-hidden className="size-2 rounded-[2px]" style={{ background: s.color }} />
                 {s.label}
               </li>
             ))}
@@ -159,7 +159,7 @@ export function Insights({
         }
       >
         <Textarea
-          aria-label="Logs Insights query"
+          aria-label="Log query"
           value={draft}
           onValueChange={setDraft}
           onFocus={() => shortcuts.setScope('insights-query', true)}
@@ -176,8 +176,8 @@ export function Insights({
         !error && (
           <Panel>
             <EmptyState icon={<SquareTerminal />} title="Run a query to see its results">
-              Logs Insights reads the raw lines, so it can filter, parse and aggregate anything. It costs
-              $0.005 per GB it scans.
+              A query reads the raw lines, so it can filter, parse and aggregate anything. It costs $0.005 per
+              GB it scans.
             </EmptyState>
           </Panel>
         )

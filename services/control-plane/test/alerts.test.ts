@@ -81,11 +81,11 @@ describe('alert decisions', () => {
       threshold: 2,
     });
     expect(d.notification).toEqual({
-      subject: '[ALARM] atlas/prod: 5xx % of requests above 2 over 5 min',
+      subject: '[ALARM] atlas/prod: 5xx rate above 2% over 5 min',
       message: [
         'Errors is firing.',
         '',
-        '5xx % of requests, 5 min to 14:03 UTC: 3.42%',
+        '5xx rate, 5 min to 14:03 UTC: 3.42%',
         'Fires when above 2%.',
         '',
         'https://platform.example.com/apps/atlas/alerts?stage=prod',
@@ -97,11 +97,11 @@ describe('alert decisions', () => {
     const recovered = decideAlert(rule({ state: 'alarm' }), 1, NOW, CONSOLE);
     expect([recovered.state, recovered.notification?.subject]).toEqual([
       'ok',
-      '[OK] atlas/prod: 5xx % of requests above 2 over 5 min',
+      '[OK] atlas/prod: 5xx rate above 2% over 5 min',
     ]);
     const silent = rule({ state: 'alarm', missing: 'ok' });
     expect(decideAlert(silent, null, NOW, CONSOLE).notification?.message).toMatch(
-      /^Errors is back to normal\.\n\n5xx % of requests, 5 min to 14:03 UTC: no data/,
+      /^Errors is back to normal\.\n\n5xx rate, 5 min to 14:03 UTC: no data/,
     );
     // A new rule's first value: a change worth a history row, not an email.
     const first = decideAlert(
@@ -308,7 +308,7 @@ describe('alert evaluator', () => {
       );
       assert.deepStrictEqual(
         published.map((p) => [p.TopicArn, p.Subject]),
-        [['arn:alerts', '[ALARM] atlas/prod: 5xx % of requests above 2 over 5 min']],
+        [['arn:alerts', '[ALARM] atlas/prod: 5xx rate above 2% over 5 min']],
       );
       const after = yield* AlertRules.use((r) => r.listAll).pipe(Effect.provide(alerts));
       assert.deepStrictEqual(

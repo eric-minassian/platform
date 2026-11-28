@@ -255,7 +255,10 @@ function DirectoryPanel({ summary }: { summary: AppSummary }) {
         ) : summary.listed ? (
           <>
             Listed: anyone can read prod's description, address and daily page views at{' '}
-            <a className="text-foreground underline-offset-4 hover:underline" href="/v1/public/apps">
+            <a
+              className="font-mono text-[13px] text-foreground underline-offset-4 hover:underline"
+              href="/v1/public/apps"
+            >
               /v1/public/apps
             </a>
             . {optOut} takes it out.

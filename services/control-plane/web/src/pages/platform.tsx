@@ -4,12 +4,31 @@
  * floor, and who the members are under which limits.
  */
 import { useAtomValue } from '@effect/atom-react';
-import type { AdminOverview, EdgeFloorResponse, EdgeFloorSample } from '@ericminassian/platform-core';
-import type { ReactElement } from 'react';
+import {
+  type AdminOverview,
+  type EdgeFloorResponse,
+  type EdgeFloorSample,
+  QUERY_RESOLUTION_MS,
+} from '@ericminassian/platform-core';
+import type { ReactElement, ReactNode } from 'react';
 import { ApiClient, fresh, timeToLive } from '../client.ts';
+import { ChartSkeleton, LEGEND_SLOT_PX } from '../components/charts/frame.tsx';
 import { type CostSeries, DailyCostChart } from '../components/cost/daily-cost-chart.tsx';
 import { columns, DataTable } from '../components/data-table.tsx';
-import { Loaded, Mono, PageHeader, Panel, Stat, Stats, StatusPill } from '../components/page.tsx';
+import {
+  Loaded,
+  Loading,
+  LoadError,
+  Mono,
+  PageHeader,
+  Panel,
+  Section,
+  Stat,
+  Stats,
+  StatsError,
+  StatsLoading,
+  StatusPill,
+} from '../components/page.tsx';
 import { type PointSeries, PointsChart } from '../components/points/points-chart.tsx';
 import { fmtDateTime, fmtNum, fmtPct, fmtUsd, relTime } from '../format.ts';
 
@@ -24,8 +43,37 @@ export function PlatformPage(): ReactElement {
   return (
     <>
       <PageHeader title="Platform" description="Every app, the account's cost, the edge and the members." />
-      <Loaded result={result}>{(o) => <Overview overview={o} />}</Loaded>
+      <Loaded
+        result={result}
+        loading={<Sections />}
+        // One read has the figures, the cost, the limits and the members: each marks its own gap,
+        // under its own title, and the edge floor (a read of its own) still shows.
+        renderFailure={(error) => <Sections failure={{ error }} />}
+      >
+        {(o) => <Overview overview={o} />}
+      </Loaded>
     </>
+  );
+}
+
+const ACCOUNT_COST_TITLE = 'Account cost per day';
+
+/** The page's sections in their frames, while the overview loads or once it failed. */
+function Sections({ failure }: { failure?: { error: unknown } }) {
+  const gap = failure && <LoadError error={failure.error} className="py-6" />;
+  return (
+    <div className="flex flex-col gap-5">
+      {failure ? <StatsError error={failure.error} /> : <StatsLoading count={5} />}
+      <Panel title={ACCOUNT_COST_TITLE}>
+        {/* `DailyCostChart`'s default height, and its legend. */}
+        {gap ?? <ChartSkeleton height={200 + LEGEND_SLOT_PX} />}
+      </Panel>
+      <EdgeFloor />
+      <LimitsFrame>{failure ? <StatsError error={failure.error} /> : <StatsLoading count={3} />}</LimitsFrame>
+      <Panel flush title="Members">
+        {gap ?? <Loading rows={3} />}
+      </Panel>
+    </div>
   );
 }
 
@@ -33,7 +81,11 @@ function Overview({ overview: o }: { overview: AdminOverview }) {
   return (
     <div className="flex flex-col gap-5">
       <Stats>
-        <Stat label="Apps" value={fmtNum(o.apps)} />
+        <Stat
+          label="Apps"
+          value={fmtNum(o.apps)}
+          note={`${fmtNum(o.members.length)} ${o.members.length === 1 ? 'member' : 'members'}`}
+        />
         <Stat
           label="Live stages"
           value={fmtNum(o.stages)}
@@ -51,17 +103,15 @@ function Overview({ overview: o }: { overview: AdminOverview }) {
           note={o.cost.total ? 'Cost Explorer, refreshed daily' : 'not available'}
         />
         <Stat
-          label="Shared platform, month to date"
+          label="Platform, month to date"
           value={fmtUsd(o.cost.shared?.monthToDateUsd)}
-          note="resources not tagged to an app"
+          note="untagged shared resources"
         />
       </Stats>
       <AccountCost overview={o} />
       <EdgeFloor />
-      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
-        <Members overview={o} />
-        <Limits limits={o.limits} />
-      </div>
+      <Limits limits={o.limits} />
+      <Members overview={o} />
     </div>
   );
 }
@@ -80,7 +130,8 @@ function AccountCost({ overview: o }: { overview: AdminOverview }) {
         {
           key: 'shared',
           label: 'Shared platform',
-          color: 'var(--chart-2)',
+          // The backdrop the apps' cost sits on: a neutral, so the apps' own share is what stands out.
+          color: 'var(--chart-neutral)',
           days: total.days.map((d) => ({ date: d.date, usd: Math.min(shared.get(d.date) ?? 0, d.usd) })),
         },
         {
@@ -95,7 +146,7 @@ function AccountCost({ overview: o }: { overview: AdminOverview }) {
       ]
     : [{ key: 'total', label: 'Account', color: 'var(--chart-1)', days: total.days }];
   return (
-    <Panel title="Account cost per day" description={`Last ${total.days.length} days, UTC`}>
+    <Panel title={ACCOUNT_COST_TITLE} description={`Last ${total.days.length} days, UTC`}>
       <DailyCostChart series={series} ariaLabel="Account cost per day" />
     </Panel>
   );
@@ -106,6 +157,14 @@ const EDGE_SERIES: readonly PointSeries<'allowed' | 'blocked'>[] = [
   { key: 'blocked', label: 'Blocked', color: 'var(--s4xx)' },
 ];
 
+/** Requests a minute, the unit the floor's threshold is in: an hour's or a day's points are averaged. */
+function perMinute(e: EdgeFloorResponse) {
+  const minutes = QUERY_RESOLUTION_MS[e.res] / 60_000;
+  return e.points.map((p) => ({ ts: p.ts, allowed: p.allowed / minutes, blocked: p.blocked / minutes }));
+}
+
+const fmtRate = (v: number) => fmtNum(Math.round(v));
+
 /**
  * The edge's per-client request floor, for every app: whether it's on (it is
  * only while the whole edge is busy), and over the last 24 hours how many
@@ -115,7 +174,19 @@ const EDGE_SERIES: readonly PointSeries<'allowed' | 'blocked'>[] = [
 function EdgeFloor() {
   const result = useAtomValue(edgeAtom);
   return (
-    <Loaded result={result} loading={<Panel title="Edge floor">{null}</Panel>}>
+    <Loaded
+      result={result}
+      loading={
+        <Panel title="Edge floor">
+          <Loading className="h-48" />
+        </Panel>
+      }
+      renderFailure={(error) => (
+        <Panel title="Edge floor">
+          <LoadError error={error} className="py-6" />
+        </Panel>
+      )}
+    >
       {(e) => <EdgeFloorBody edge={e} />}
     </Loaded>
   );
@@ -141,16 +212,12 @@ function EdgeFloorBody({ edge: e }: { edge: EdgeFloorResponse }) {
       actions={<StatusPill tone={on ? 'warn' : 'muted'}>{on ? 'On' : 'Off'}</StatusPill>}
       bodyClassName="flex flex-col gap-4"
     >
-      <Stats>
+      {/* Edge to edge between hairlines: a box inside the card would be a card in a card. */}
+      <Stats className="-mx-5 rounded-none border-x-0">
         <Stat
-          label="State"
-          value={on ? 'On' : 'Off'}
-          tone={on ? 'warn' : undefined}
-          note={
-            on && since
-              ? `since ${fmtDateTime(since)}`
-              : `turns on at ${e.threshold === undefined ? '—' : fmtNum(e.threshold)} requests a minute`
-          }
+          label="Turns on at"
+          value={e.threshold === undefined ? '—' : fmtNum(e.threshold)}
+          note={on && since ? `on since ${fmtDateTime(since)}` : 'requests a minute, whole edge'}
         />
         <Stat
           label="Limit"
@@ -161,7 +228,7 @@ function EdgeFloorBody({ edge: e }: { edge: EdgeFloorResponse }) {
           label="Blocked, 24h"
           value={fmtNum(e.totals.blocked)}
           tone={e.totals.blocked ? 'warn' : undefined}
-          note={seen ? `${fmtPct(e.totals.blocked / seen, 2)} of requests seen` : 'nothing seen'}
+          note={seen ? `${fmtPct(e.totals.blocked / seen)} of requests seen` : 'nothing seen'}
         />
         <Stat label="Allowed, 24h" value={fmtNum(e.totals.allowed)} note="requests the web ACL let through" />
       </Stats>
@@ -171,15 +238,25 @@ function EdgeFloorBody({ edge: e }: { edge: EdgeFloorResponse }) {
         </p>
       )}
       {seen > 0 ? (
-        <PointsChart
-          points={e.points}
-          res={e.res}
-          series={EDGE_SERIES}
-          kind="bar"
-          format={fmtNum}
-          height={180}
-          ariaLabel="Requests the edge floor allowed and blocked"
-        />
+        <div className="flex flex-col gap-2">
+          <p className="text-[13px] text-muted-foreground">
+            Requests a minute across the edge,{' '}
+            {e.res === '1m'
+              ? 'the busiest minute of each bar'
+              : `averaged over each ${e.res === '1h' ? 'hour' : 'day'}`}
+          </p>
+          <PointsChart
+            points={perMinute(e)}
+            res={e.res}
+            series={EDGE_SERIES}
+            kind="bar"
+            format={fmtRate}
+            height={180}
+            merge="peak"
+            threshold={e.threshold === undefined ? undefined : { value: e.threshold, label: 'Turns on at' }}
+            ariaLabel="Requests a minute the edge floor allowed and blocked"
+          />
+        </div>
       ) : (
         <p className="text-sm text-muted-foreground">No requests reached the floor in the last 24 hours.</p>
       )}
@@ -275,41 +352,35 @@ function Members({ overview: o }: { overview: AdminOverview }) {
 }
 
 function Limits({ limits: l }: { limits: AdminOverview['limits'] }) {
+  // The edge's own limits are in the Edge floor card above.
   const rows: Array<[string, string, string]> = [
     ['Apps per member', fmtNum(l.appsPerMember), 'apps a member can create'],
     ['Stages per app', fmtNum(l.stagesPerApp), 'prod and previews together'],
     ['Email recipients a day', l.emailsPerDay.toLocaleString('en'), 'per stage, UTC day'],
-    ...(l.edgeRequestsPerMinute === undefined
-      ? []
-      : ([
-          [
-            'Edge requests per minute',
-            l.edgeRequestsPerMinute.toLocaleString('en'),
-            'per client per app, while the floor is on',
-          ],
-        ] as Array<[string, string, string]>)),
-    ...(l.edgeFloorAt === undefined
-      ? []
-      : ([
-          ['Edge floor turns on at', l.edgeFloorAt.toLocaleString('en'), 'requests a minute across the edge'],
-        ] as Array<[string, string, string]>)),
   ];
+  // Figures like the ones above, in a strip: a list beside Members left one of the two half empty.
   return (
-    <Panel flush title="Limits" description="Set in platform.config.ts">
-      <dl>
+    <LimitsFrame>
+      <Stats>
         {rows.map(([label, value, note]) => (
-          <div
-            key={label}
-            className="grid grid-cols-[1fr_auto] items-baseline gap-x-4 border-t px-5 py-3 first:border-t-0"
-          >
-            <dt className="text-sm">
-              {label}
-              <span className="block text-xs text-muted-foreground">{note}</span>
-            </dt>
-            <dd className="text-sm font-medium tabular">{value}</dd>
-          </div>
+          <Stat key={label} label={label} value={value} note={note} />
         ))}
-      </dl>
-    </Panel>
+      </Stats>
+    </LimitsFrame>
+  );
+}
+
+function LimitsFrame({ children }: { children: ReactNode }) {
+  return (
+    <Section
+      title="Limits"
+      description={
+        <>
+          Set in <Mono>platform.config.ts</Mono>
+        </>
+      }
+    >
+      {children}
+    </Section>
   );
 }

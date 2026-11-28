@@ -1,6 +1,7 @@
 /**
  * The log page's facets: each field's commonest values in the range with
- * their counts, as checkboxes that add filters.
+ * their counts, as checkboxes that add filters. A field's counts leave out its
+ * own filter (`LogStatsResponse`), so ticking "error" keeps "warn" listed.
  */
 import type { FacetCount, LogFilters, LogStatsResponse } from '@ericminassian/platform-core';
 import type { ReactNode } from 'react';
@@ -8,6 +9,7 @@ import { fmtNum, shortId } from '../../format.ts';
 import { cn } from '../../lib/utils.ts';
 import { Button } from '../ui/button.tsx';
 import { Checkbox } from '../ui/checkbox.tsx';
+import { Skeleton } from '../ui/skeleton.tsx';
 import { LEVEL_COLORS } from './log-table.tsx';
 
 type FacetKey = 'levels' | 'streams' | 'routes' | 'status' | 'revs';
@@ -42,6 +44,7 @@ function Option({
   title,
   children,
   count,
+  stale,
 }: {
   id: string;
   checked: boolean;
@@ -49,6 +52,7 @@ function Option({
   title: string;
   children: ReactNode;
   count?: number;
+  stale: boolean;
 }) {
   return (
     <label
@@ -65,7 +69,13 @@ function Option({
         {children}
       </span>
       {count !== undefined && (
-        <span aria-hidden className="text-xs text-muted-foreground tabular">
+        <span
+          aria-hidden
+          className={cn(
+            'text-xs text-muted-foreground tabular transition-opacity duration-200',
+            stale && 'opacity-60',
+          )}
+        >
           {fmtNum(count)}
         </span>
       )}
@@ -81,32 +91,44 @@ export function Facets({
   onChange,
   note,
   streams = NO_STREAMS,
+  heading = true,
+  stale = false,
+  loading = false,
 }: {
   stats: LogStatsResponse | undefined;
+  /** The counts are the last filters' while the new ones load: shown dimmed. */
+  stale?: boolean;
+  /** The first counts are on their way: the facets' shape stands in for them. */
+  loading?: boolean;
   filters: LogFilters;
   onChange: (filters: LogFilters) => void;
   /** Said above the facets, e.g. why there are no counts. */
   note?: string;
   /** The stage's streams (`web`, `worker`, `browser`), listed even when the range has none of their lines. */
   streams?: readonly string[];
+  /** Off where a drawer around the facets titles them and holds Clear. */
+  heading?: boolean;
 }) {
   const filtered = Object.values(filters).some((v) => (Array.isArray(v) ? v.length > 0 : !!v));
   return (
     <div className="flex flex-col gap-5">
-      <header className="flex h-7 items-center justify-between">
-        <h2 className="text-sm font-semibold">Filters</h2>
-        {filtered && (
-          <Button variant="ghost" size="xs" onClick={() => onChange({})}>
-            Clear
-          </Button>
-        )}
-      </header>
-      {note && <p className="-mt-3 text-xs text-muted-foreground">{note}</p>}
+      {heading && (
+        <header className="flex h-7 items-center justify-between">
+          <h2 className="text-sm font-semibold">Filters</h2>
+          {filtered && (
+            <Button variant="ghost" size="xs" onClick={() => onChange({})}>
+              Clear
+            </Button>
+          )}
+        </header>
+      )}
+      {note && <p className={cn('text-xs text-muted-foreground', heading && '-mt-3')}>{note}</p>}
       {filters.trace && (
         <fieldset className="min-w-0">
           <legend className="mb-1 text-xs font-medium text-muted-foreground">Trace</legend>
           <Option
             id="facet-trace"
+            stale={stale}
             checked
             title={filters.trace}
             onChange={() => {
@@ -118,6 +140,7 @@ export function Facets({
           </Option>
         </fieldset>
       )}
+      {loading && !stats && <FacetsLoading />}
       {FACETS.map((facet) => {
         const counts: readonly FacetCount[] = stats?.facets[facet.stat] ?? [];
         const selected: readonly string[] = filters[facet.key] ?? [];
@@ -143,6 +166,7 @@ export function Facets({
               <Option
                 key={c.value}
                 id={`facet-${facet.key}-${c.value}`}
+                stale={stale}
                 checked={selected.includes(c.value)}
                 onChange={() => onChange(toggleFilter(filters, facet.key, c.value))}
                 title={c.value}
@@ -165,4 +189,20 @@ export function Facets({
       })}
     </div>
   );
+}
+
+/** Rows of skeleton options under the first facets' titles. */
+function FacetsLoading() {
+  return FACETS.slice(0, 3).map((facet, i) => (
+    <div key={facet.key} aria-busy className="flex flex-col">
+      <span className="mb-1 text-xs font-medium text-muted-foreground">{facet.title}</span>
+      {Array.from({ length: [4, 2, 5][i]! }, (_, row) => (
+        <div key={row} className="flex h-7 items-center gap-2">
+          <Skeleton className="size-4 rounded-[4px]" />
+          <Skeleton className="h-3 flex-1" style={{ maxWidth: `${55 + ((row * 23) % 35)}%` }} />
+          <Skeleton className="ml-auto h-3 w-7" />
+        </div>
+      ))}
+    </div>
+  ));
 }

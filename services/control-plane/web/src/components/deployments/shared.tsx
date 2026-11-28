@@ -7,14 +7,15 @@ import { useAtom, useAtomRefresh } from '@effect/atom-react';
 import type { DeploymentRecord, DeploymentStatus, StageRecord } from '@ericminassian/platform-core';
 import type { Atom } from 'effect/reactivity';
 import { GitBranch, GitCommitHorizontal, GitPullRequest, Undo2 } from 'lucide-react';
-import { type ReactElement, useEffect } from 'react';
+import { type ReactElement, type ReactNode, useEffect } from 'react';
 import { ApiClient } from '../../client.ts';
 import { appChanged, deploymentsChanged } from '../../data/atoms.ts';
-import { duration, shortId } from '../../format.ts';
+import { fmtSpan, shortId } from '../../format.ts';
 import { cn } from '../../lib/utils.ts';
 import { ConfirmAction } from '../actions/confirm-action.tsx';
 import { report } from '../actions/report.ts';
 import { StatusText, statusTone, type Tone } from '../page.tsx';
+import { confirm } from '../ui/overlays.tsx';
 
 export const inProgress: ReadonlySet<DeploymentStatus> = new Set(['queued', 'running', 'awaiting_upload']);
 
@@ -41,20 +42,41 @@ export const actorLabel = (actor: string) =>
   actor === 'platform' ? 'Platform' : actor.startsWith('ci:') ? `CI ${actor.slice(3)}` : actor;
 
 /** A deployment's name in lists: its commit, or its id when it has none. */
-export const deploymentName = (d: DeploymentRecord) => (d.commit ? d.commit.slice(0, 7) : shortId(d.id));
+/** A deployment by the id every list shows (not its commit, which several deployments can share). */
+export const deploymentName = (d: DeploymentRecord) => shortId(d.id);
 
-/** How long it took, or that it's still going. */
-export const tookOf = (d: DeploymentRecord) =>
-  inProgress.has(d.status) ? undefined : duration(d.startedAt, d.finishedAt);
+/** How long its build took ("1m 20s"), or nothing while it's still going or untimed. */
+export const tookOf = (d: DeploymentRecord): string | undefined => {
+  if (inProgress.has(d.status) || !d.startedAt || !d.finishedAt) return undefined;
+  const ms = Date.parse(d.finishedAt) - Date.parse(d.startedAt);
+  return Number.isFinite(ms) && ms >= 0 ? fmtSpan(ms) : undefined;
+};
 
 /** The deployment's state as a dot and a word, with its build time beside it. */
-export function DeploymentState({ d, className }: { d: DeploymentRecord; className?: string }) {
-  const took = tookOf(d);
+export function DeploymentState({
+  d,
+  className,
+  buildTime = true,
+  stack = false,
+}: {
+  d: DeploymentRecord;
+  className?: string;
+  /** Off where the build time has a place of its own beside the state. */
+  buildTime?: boolean;
+  /** In a narrow cell on a phone (under 26rem of page), the build time takes a line of its own. */
+  stack?: boolean;
+}) {
+  const took = buildTime ? tookOf(d) : undefined;
   const tone: Tone = d.status === 'succeeded' ? 'ok' : statusTone(d.status);
+  const stacked = '@max-[26rem]:flex-col @max-[26rem]:items-start @max-[26rem]:gap-0';
   return (
-    <span className={cn('inline-flex items-center gap-2 whitespace-nowrap', className)}>
+    <span className={cn('inline-flex items-center gap-2 whitespace-nowrap', stack && stacked, className)}>
       <StatusText tone={tone}>{STATUS_LABEL[d.status]}</StatusText>
-      {took && took !== '—' && <span className="text-muted-foreground tabular">{took}</span>}
+      {took && (
+        <span className="font-normal text-muted-foreground tabular">
+          <span className={cn(stack && '@max-[26rem]:hidden')}>· </span>built in {took}
+        </span>
+      )}
     </span>
   );
 }
@@ -65,11 +87,14 @@ export function DeploymentSource({
   repo,
   className,
   message = true,
+  messageClassName,
 }: {
   d: DeploymentRecord;
   repo?: string | undefined;
   className?: string;
   message?: boolean;
+  /** E.g. hides the message where the caller gives it a line of its own. */
+  messageClassName?: string;
 }) {
   const pr = d.ref?.match(/^refs\/pull\/(\d+)\//)?.[1];
   const branch = d.ref?.replace(/^refs\/heads\//, '');
@@ -101,7 +126,10 @@ export function DeploymentSource({
             <span className="shrink-0 font-mono text-[13px]">{d.commit.slice(0, 7)}</span>
           )}
           {message && d.message && (
-            <span className="min-w-0 truncate text-muted-foreground" title={d.message}>
+            <span
+              className={cn('min-w-0 truncate text-muted-foreground', messageClassName)}
+              title={d.message}
+            >
               {d.message.split('\n')[0]}
             </span>
           )}
@@ -140,6 +168,15 @@ export function useRollback(app: string) {
   return { busy: state.waiting, rollBack };
 }
 
+/** Asks before a rollback started from a menu, in the words of `RollbackButton`'s dialog. */
+export function askRollback(stage: string, d: DeploymentRecord): Promise<boolean> {
+  return confirm({
+    title: `Roll ${stage} back to ${deploymentName(d)}?`,
+    description: `${stage} goes back to serving this deployment's build${d.message ? ` (${d.message.split('\n')[0]})` : ''}, without a new build.`,
+    confirmLabel: `Roll back to ${deploymentName(d)}`,
+  });
+}
+
 export function RollbackButton({
   stage,
   deployment: d,
@@ -153,7 +190,7 @@ export function RollbackButton({
   busy: boolean;
   onRollback: () => Promise<boolean>;
   trigger: ReactElement;
-  label?: string;
+  label?: ReactNode;
 }) {
   return (
     <ConfirmAction

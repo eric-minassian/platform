@@ -7,6 +7,7 @@ import { useAtomSet } from '@effect/atom-react';
 import { BOOLEAN_VARIANTS, type FlagState, type FlagSummary } from '@ericminassian/platform-core';
 import { useNavigate } from '@tanstack/react-router';
 import { Trash2 } from 'lucide-react';
+import { useId } from 'react';
 import { flagsChanged, removeFlagAtom, updateFlagAtom } from '../../data/analytics.ts';
 import { fmtNum } from '../../format.ts';
 import { countOf } from '../../lib/analytics.ts';
@@ -42,17 +43,22 @@ export function rulesText(s: FlagState): string {
   return `${fmtNum(s.rollout)}% get ${servedOf(s)}`;
 }
 
-/** Turns a flag on or off after asking; switching on a flag nobody is rolled out to rolls it out to everyone. */
+/**
+ * Turns a flag on or off after asking; switching on a flag nobody is rolled out to rolls it out to
+ * everyone. When it can't be switched, it says why beside it (under it, `stacked`, in a table).
+ */
 export function FlagSwitch({
   app,
   stage,
   flag,
   size = 'default',
+  stacked = false,
 }: {
   app: string;
   stage: string;
   flag: FlagSummary;
   size?: 'sm' | 'default';
+  stacked?: boolean;
 }) {
   const update = useAtomSet(updateFlagAtom, { mode: 'promiseExit' });
   const s = flag.state;
@@ -80,30 +86,39 @@ export function FlagSwitch({
       `${flag.name} is ${on ? 'on' : 'off'} on ${stage}`,
     );
   };
-  const disabled = !flag.declared || running;
+  // Why it can't be switched: an undeclared flag's rules aren't served; an experiment holds it on.
+  const held = !flag.declared ? 'Not served' : running ? 'Held on by its experiment' : undefined;
+  const id = useId();
   return (
     <span
-      className="inline-flex items-center gap-2"
-      title={
-        !flag.declared
-          ? 'Not declared by the live deployment'
-          : running
-            ? 'Its running experiment keeps it on'
-            : undefined
-      }
+      className={cn('inline-grid items-center gap-x-2', stacked ? 'grid-cols-[auto_auto]' : 'grid-flow-col')}
     >
       <Switch
         size={size}
         aria-label={`${flag.name} on`}
+        aria-describedby={held ? id : undefined}
         checked={s.enabled}
-        disabled={disabled}
+        disabled={held !== undefined}
         onCheckedChange={(on) => void onChange(on)}
         // In a clickable row, a press on the switch is only the switch's.
         onClick={(e) => e.stopPropagation()}
       />
-      <span className={cn('text-[13px]', s.enabled ? 'text-foreground' : 'text-muted-foreground')}>
+      {/* A switch that can't be used reads as quietly as it looks. */}
+      <span
+        className={cn(
+          'text-[13px] whitespace-nowrap',
+          s.enabled && !held ? 'text-foreground' : 'text-muted-foreground',
+        )}
+      >
         {s.enabled ? 'On' : 'Off'}
+        {held && !stacked && <span id={id}> · {held}</span>}
       </span>
+      {held && stacked && (
+        // A phone's row says it by the name ("Experiment running", "Not declared").
+        <span id={id} className="col-start-2 text-xs whitespace-nowrap text-subtle max-sm:hidden">
+          {held}
+        </span>
+      )}
     </span>
   );
 }

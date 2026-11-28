@@ -235,6 +235,19 @@ describe('log stats', () => {
     }),
   );
 
+  it.effect('buckets by the page’s res when it’s wider than the range’s own, never finer', () =>
+    Effect.gen(function* () {
+      const logs = logsWith(insights(() => []));
+      const day = { app: 'shop', stage: 'prod', from: T0, to: T0 + 24 * 3_600_000 } as const;
+      const wide = yield* settle(logs.use((l) => l.stats({ ...day, res: '30m' })));
+      assert.strictEqual(wide.res, '30m');
+      assert.strictEqual(wide.timestamps.length, 49);
+      assert.match(String(logs.started()[0]?.queryString), /bin\(30m\)/);
+      const fine = yield* settle(logs.use((l) => l.stats({ ...day, res: '1m' })));
+      assert.strictEqual(fine.res, '10m');
+    }),
+  );
+
   it.effect('answers empty for a stage that never logged', () =>
     Effect.gen(function* () {
       const logs = logsWith(
@@ -482,6 +495,39 @@ describe('trace list', () => {
       );
       assert.strictEqual(error.message, 'invalid fingerprint');
       assert.deepStrictEqual(logs.sent, []);
+    }),
+  );
+
+  it.effect('counts an error group’s events in wider buckets on request, never finer', () =>
+    Effect.gen(function* () {
+      const DAY = 86_400_000;
+      const occurrences = (res: '1m' | '30m') =>
+        Effect.gen(function* () {
+          const logs = logsWith(insights(() => []));
+          const answer = yield* settle(
+            logs.use((l) =>
+              l.errorOccurrences({
+                app: 'shop',
+                stage: 'prod',
+                fingerprint: '0a1b2c3d',
+                from: 0,
+                to: DAY,
+                res,
+              }),
+            ),
+          );
+          return {
+            res: answer.res,
+            buckets: answer.timestamps.length,
+            query: logs.started()[0]?.queryString,
+          };
+        });
+      const wide = yield* occurrences('30m');
+      assert.strictEqual(wide.res, '30m');
+      assert.strictEqual(wide.buckets, 49);
+      assert.match(String(wide.query), /bin\(30m\)/);
+      // A day is 10-minute buckets at its finest.
+      assert.strictEqual((yield* occurrences('1m')).res, '10m');
     }),
   );
 });

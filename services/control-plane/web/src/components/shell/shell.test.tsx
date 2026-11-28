@@ -28,9 +28,15 @@ test("an app's sidebar names every page it has, and only those", async () => {
     'Cost',
     'Settings',
   ];
-  for (const name of pages) expect(within(nav).getByRole('link', { name })).toBeTruthy();
+  // Pages that depend on the live deployment join the list with its manifest; the alert badge with the rules.
+  await waitFor(
+    () => {
+      expect(within(nav).getAllByRole('link')).toHaveLength(pages.length);
+      for (const name of pages) expect(within(nav).getByRole('link', { name })).toBeTruthy();
+    },
+    { timeout: 10_000 },
+  );
   // atlas declares no email or realtime; it has analytics and flags.
-  expect(within(nav).getAllByRole('link')).toHaveLength(pages.length);
   expect(screen.getByRole('link', { name: 'Settings', current: 'page' })).toBeTruthy();
   expect(screen.getByRole('link', { name: 'Overview' }).getAttribute('aria-current')).toBeNull();
 });
@@ -46,6 +52,19 @@ test('Find… opens the search, which jumps to a page', async () => {
   });
   expect(ran.ok, ran.error?.message).toBe(true);
   await waitFor(() => expect(router.state.location.pathname).toBe('/apps/atlas/logs'));
+});
+
+test('Find… opens a page’s view, such as Events’ Retention, found by what it’s about', async () => {
+  const { router } = await renderConsole('/apps/atlas/settings', 'Settings');
+  await agent.act({ steps: [{ ref: 'Find…', action: 'press' }] });
+  await screen.findByRole('combobox', { name: 'Search pages, apps, traces and sessions' });
+  await screen.findByRole('option', { name: /Retention/ });
+  const ran = await agent.act({
+    steps: [{ ref: 'Search pages, apps, traces and sessions', action: 'run', args: ['Retention'] }],
+  });
+  expect(ran.ok, ran.error?.message).toBe(true);
+  await waitFor(() => expect(router.state.location.pathname).toBe('/apps/atlas/events'));
+  expect(router.state.location.search).toMatchObject({ tab: 'retention' });
 });
 
 test('the account menu switches the color scheme', async () => {

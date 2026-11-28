@@ -1,15 +1,19 @@
 /**
- * How a Core Web Vital reads everywhere: its p75 in its unit with Google's
- * rating as color and word, and the split of page loads into good,
+ * How a Core Web Vital reads everywhere: its p75 in its unit, flagged by a dot
+ * when Google rates it below good, and the split of page loads into good,
  * needs-improvement and poor as one bar.
  */
 import type { Vital } from '@ericminassian/platform-core';
 import { fmtPct } from '../../format.ts';
 import { fmtVital, RATING_LABEL, RATING_TONE, ratingOf } from '../../lib/analytics.ts';
 import { cn } from '../../lib/utils.ts';
-import { StatusDot, TONE_TEXT } from '../page.tsx';
+import { StatusDot } from '../page.tsx';
 
-/** A vital's value with its rating's dot; the rating is its title, so color isn't the only cue. */
+/**
+ * A vital's value, in the text color: a rating below good adds a dot of its
+ * tone (as `Flagged` does for any number past its threshold), and the rating
+ * is its title.
+ */
 export function VitalValue({
   vital,
   value,
@@ -24,13 +28,13 @@ export function VitalValue({
   return (
     <span
       title={RATING_LABEL[rating]}
-      className={cn(
-        'inline-flex items-center gap-1.5 tabular',
-        rating !== 'good' && TONE_TEXT[RATING_TONE[rating]],
-        className,
-      )}
+      // One line box tall and top-aligned: a dot first in an inline flex box would set its baseline,
+      // and a flagged row would stand 2px taller than its neighbours.
+      className={cn('inline-flex h-5 items-center gap-1.5 align-top whitespace-nowrap tabular', className)}
     >
-      <StatusDot tone={RATING_TONE[rating]} className="size-1.5" />
+      {rating !== 'good' && (
+        <StatusDot tone={RATING_TONE[rating]} label={RATING_LABEL[rating]} className="size-1.5" />
+      )}
       {fmtVital(vital, value)}
     </span>
   );
@@ -55,7 +59,7 @@ export function ShareBar({
   ];
   return (
     <div className={cn('flex flex-col gap-1.5', className)}>
-      <span className="sr-only">{parts.map((p) => `${fmtPct(p.share, 0)} ${p.label}`).join(', ')}</span>
+      <span className="sr-only">{parts.map((p) => `${fmtPct(p.share)} ${p.label}`).join(', ')}</span>
       <div aria-hidden className="flex h-1.5 w-full gap-px overflow-hidden rounded-full bg-accent">
         {parts.map(
           (p) =>
@@ -71,9 +75,13 @@ export function ShareBar({
             ),
         )}
       </div>
-      <div aria-hidden className="flex justify-between text-[11px] text-muted-foreground tabular">
+      {/* Each share beside its color, so the three read without the bar's widths to go on. */}
+      <div aria-hidden className="flex justify-between gap-2 text-xs text-muted-foreground tabular">
         {parts.map((p) => (
-          <span key={p.key}>{fmtPct(p.share, 0)}</span>
+          <span key={p.key} className="inline-flex items-center gap-1 whitespace-nowrap">
+            <span className={cn('size-1.5 rounded-full', p.color)} />
+            {fmtPct(p.share)}
+          </span>
         ))}
       </div>
     </div>

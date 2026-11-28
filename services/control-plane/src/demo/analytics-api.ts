@@ -5,7 +5,7 @@
  * AWS. Replay chunks are served from `/v1/demo/replay/…`, where the real
  * API's presigned links point at the replay bucket.
  */
-import { type Experiment, type FlagSummary, newId } from '@ericminassian/platform-core';
+import { defaultFunnelSteps, type Experiment, type FlagSummary, newId } from '@ericminassian/platform-core';
 import { BadRequest, Conflict, NotFound, PlatformApi } from '@ericminassian/platform-core/platform-api';
 import { Effect } from 'effect';
 import { HttpRouter, HttpServerResponse } from 'effect/http';
@@ -20,6 +20,7 @@ import {
   type DemoFlag,
   demoExperiments,
   demoFlags,
+  eventPropNames,
   eventProps,
   events,
   experimentCounts,
@@ -88,6 +89,10 @@ export const AnalyticsDemo = HttpApiBuilder.group(PlatformApi, 'analytics', (h) 
           const w = windowOf(query);
           return events(a, query.stage ?? 'prod', w, resOf(w, query.res));
         }),
+      eventPropNames: ({ params, query }) =>
+        Effect.map(demoApp(params.app), (a) =>
+          eventPropNames(a, query.stage ?? 'prod', windowOf(query, '7d'), params.name),
+        ),
       eventProps: ({ params, query }) =>
         Effect.map(demoApp(params.app), (a) =>
           eventProps(
@@ -100,11 +105,15 @@ export const AnalyticsDemo = HttpApiBuilder.group(PlatformApi, 'analytics', (h) 
           ),
         ),
       funnel: ({ params, payload }) =>
-        Effect.flatMap(demoApp(params.app), (a) =>
-          filtersOk(payload.steps.map(checkStep).find(Boolean), () =>
-            funnel(a, payload.stage ?? 'prod', windowOf(payload, '7d'), payload.steps, payload.within),
-          ),
-        ),
+        Effect.flatMap(demoApp(params.app), (a) => {
+          const steps =
+            payload.steps ??
+            defaultFunnelSteps(manifestAnalytics(a.record.name).analytics?.events ?? []) ??
+            [];
+          return filtersOk(steps.map(checkStep).find(Boolean), () =>
+            funnel(a, payload.stage ?? 'prod', windowOf(payload, '7d'), steps, payload.within),
+          );
+        }),
       retention: ({ params, query }) =>
         Effect.map(demoApp(params.app), (a) => {
           const period = query.period ?? 'week';
@@ -190,6 +199,10 @@ const save = (app: string, stage: string, name: string, state: DemoFlag['state']
 
 const publicExperiment = ({ app: _, ...x }: Experiment & { readonly app: string }): Experiment => x;
 
+/** Its results from the sample traffic; one started in the demo has no traffic yet. */
+const resultsOf = (app: string, x: Experiment & { readonly app: string }) =>
+  experimentResults(publicExperiment(x), Date.parse(x.startedAt) >= T0 ? {} : experimentCounts(app, x));
+
 export const FlagsDemo = HttpApiBuilder.group(PlatformApi, 'flags', (h) =>
   Effect.succeed(
     h.handleAll({
@@ -238,7 +251,12 @@ export const FlagsDemo = HttpApiBuilder.group(PlatformApi, 'flags', (h) =>
           experiments: [...demoExperiments.values()]
             .filter((x) => x.app === a.record.name && x.stage === (query.stage ?? 'prod'))
             .toSorted((x, y) => y.startedAt.localeCompare(x.startedAt))
-            .map(publicExperiment),
+            // A running one's results come with the list, as the real API's do.
+            .map((x) => {
+              if (x.status !== 'running') return publicExperiment(x);
+              const { experiment, ...results } = resultsOf(a.record.name, x);
+              return { ...experiment, results };
+            }),
         })),
       startExperiment: ({ params, query, payload }) =>
         Effect.gen(function* () {
@@ -293,11 +311,7 @@ export const FlagsDemo = HttpApiBuilder.group(PlatformApi, 'flags', (h) =>
           const app = (yield* demoApp(params.app)).record.name;
           const x = demoExperiments.get(keyOf(app, query.stage ?? 'prod', params.id));
           if (!x) return yield* NotFound.of(`experiment ${params.id}`);
-          // One started in the demo has no traffic yet.
-          return experimentResults(
-            publicExperiment(x),
-            Date.parse(x.startedAt) >= T0 ? {} : experimentCounts(app, x),
-          );
+          return resultsOf(app, x);
         }),
     }),
   ),

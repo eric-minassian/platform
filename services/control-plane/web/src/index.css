@@ -115,7 +115,10 @@
   /*
    * Chart colors, validated per surface with the dataviz palette validator:
    * the categorical order for adjacent series, status classes, latency
-   * percentiles as one blue ramp (the further out, the more prominent).
+   * percentiles as one blue ramp (the further out, the more prominent; a
+   * wide lightness spread, as an ordinal ramp, so neighbors on a log scale
+   * stay apart), and a neutral for a series that is the backdrop to the
+   * others (the shared platform under the apps' cost).
    */
   --chart-1: light-dark(#2a78d6, #3987e5);
   --chart-2: light-dark(#eb6834, #d95926);
@@ -125,16 +128,45 @@
   --chart-6: light-dark(#008300, #0ca30c);
   --chart-7: light-dark(#6250d6, #9085e9);
   --chart-8: light-dark(#e34948, #e66767);
+  /*
+   * Series that are categories (events, jobs, variants, groups), in this
+   * order: blue, teal, violet, magenta, slate, brown. No red, amber or green,
+   * which stay for outcomes (ok/error, good/poor). Validated per surface on
+   * every pair, not only neighbours, since Events draws all six at once:
+   * ΔE ≥ 15 to normal vision and ≥ 8 under protan/deutan, in both themes.
+   * Slate sits off the blue's and the magenta's lightness (under deutan,
+   * magenta greys to a mid slate), so it's a light one, lighter on dark.
+   * Teal sits under 3:1 on white, so every such chart keeps its legend and a
+   * table or tooltip.
+   */
+  --series-1: var(--chart-1);
+  --series-2: light-dark(#30c6bf, #00a994);
+  --series-3: light-dark(#5a40a4, #7b40d2);
+  --series-4: light-dark(#b94872, #c52f6f);
+  --series-5: light-dark(#85909f, #a4b2c8);
+  --series-6: light-dark(#784c26, #b2804d);
   --s2xx: var(--chart-1);
-  --s3xx: var(--chart-3);
+  /* A redirect is neither good nor bad: not the green that reads as "ok" beside 5xx's red. */
+  --s3xx: var(--series-2);
   --s4xx: var(--chart-4);
   --s5xx: #d03b3b;
-  --p50: light-dark(#86b6ef, #256abf);
-  --p75: light-dark(#6ea7eb, #3175ca);
-  --p90: light-dark(#5598e7, #3f80d6);
-  --p95: light-dark(#2a78d6, #5598e7);
-  --p99: light-dark(#184f95, #9ec5f4);
-  --chart-grid: light-dark(#ededed, #1c1c1c);
+  /* One blue, light to dark (dark to light on black); p95 and p99, drawn side by side, are the furthest apart. */
+  --p50: light-dark(#80b4ef, #1d5cad);
+  --p75: light-dark(#67a5ea, #2c6fc3);
+  --p90: light-dark(#4f97e6, #3b82d8);
+  --p95: light-dark(#2370cd, #5aa2f0);
+  --p99: light-dark(#082552, #d6e8fc);
+  /*
+   * A share as one blue, mixed in oklab from 0% to 100% (retention). On
+   * dark, the full end is lighter than the series blue, so the shares in
+   * between spread over more lightness (12% about the panel plus 0.1 L, 52%
+   * about 0.46 L) rather than bunching in navy; its text turns black past
+   * 72%, where white falls under 4.5:1. On light, the text stays dark.
+   */
+  --share-0: light-dark(#f2f7fd, #0a121c);
+  --share-100: light-dark(#3780d8, #61a6ff);
+  --chart-neutral: light-dark(#8f8f8f, #666666);
+  --chart-grid: light-dark(#ebebeb, #242424);
   --chart-axis: light-dark(#d4d4d4, #333333);
   --ts-chart-1: var(--chart-1);
   --ts-chart-2: var(--chart-2);
@@ -142,6 +174,19 @@
   --ts-chart-4: var(--chart-4);
   --ts-chart-5: var(--chart-5);
   --ts-chart-6: var(--chart-6);
+  /*
+   * How much of its series' colour a still-counting bucket's bar keeps. Near
+   * black, a light-mode 40% turns a blue navy, which reads as a second series.
+   */
+  --chart-partial: 40%;
+}
+:root[data-color-scheme='dark'] {
+  --chart-partial: 55%;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-color-scheme='light']) {
+    --chart-partial: 55%;
+  }
 }
 
 @layer base {
@@ -173,6 +218,31 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* A new page settles in: a short fade and lift, so a route change doesn't hard-cut. */
+@keyframes page-in {
+  from {
+    opacity: 0;
+    translate: 0 4px;
+  }
+}
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@utility animate-page {
+  animation: page-in 180ms cubic-bezier(0.2, 0, 0, 1);
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}
+@utility animate-fade-in {
+  animation: fade-in 150ms ease-out;
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}
+
 /* Popups enter from slightly smaller and fade, from where they open. */
 @keyframes ui-in {
   from {
@@ -184,21 +254,29 @@
   transform-origin: var(--transform-origin);
   transition-property: opacity, scale, translate;
   transition-duration: 150ms;
-  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
-  &[data-starting-style],
+  /* Steep at the start: the popup shows on its first frame (a curve that starts flat reads as lag). */
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  /*
+   * Enters by an animation, which starts on the frame the popup is first drawn; the library's
+   * `data-starting-style` comes off a frame or two later, and fading from that left the popup
+   * invisible for ~35ms after the click. (`@starting-style` doesn't fire: the library reads the
+   * popup's style before showing it.) It leaves by the transition below.
+   */
+  animation: popup-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
   &[data-ending-style] {
     opacity: 0;
     scale: 0.97;
   }
   @media (prefers-reduced-motion: reduce) {
     transition: none;
+    animation: none;
   }
 }
 
-/* index.html's copy of the signed-out page is for clients that don't run scripts; React replaces it. */
-@media (scripting: enabled) {
-  #root > [data-static] {
-    display: none;
+@keyframes popup-in {
+  from {
+    opacity: 0;
+    scale: 0.97;
   }
 }
 
@@ -206,7 +284,8 @@
 .ts-chart-host {
   color: var(--muted-foreground);
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
   --ts-chart-tooltip-background: var(--popover);
   --ts-chart-tooltip-color: var(--foreground);
   --ts-chart-tooltip-border: 1px solid var(--border-strong);

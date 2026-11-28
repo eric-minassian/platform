@@ -26,6 +26,8 @@ import {
   type LogStream,
   type LogsResponse,
   names,
+  QUERY_RESOLUTION_MS,
+  type QueryResolution,
   type TelemetryEvent,
   type TraceFilters,
   type TracesResponse,
@@ -43,6 +45,7 @@ import {
   encodeInsightsCursor,
   FINGERPRINT_PATTERN,
   fetchCount,
+  filtersBut,
   hasStructuredFilters,
   insightsTime,
   logStatsOf,
@@ -287,6 +290,8 @@ interface SearchOptions {
   readonly stream?: LogStream | undefined;
   /** Any but `streams` runs the search on Logs Insights. */
   readonly filters?: LogFilters | undefined;
+  /** The stats' bucket size: the page's, so its volume chart reads like its other charts. */
+  readonly res?: QueryResolution | undefined;
 }
 
 /** Logs Insights query states that won't change any more. */
@@ -358,13 +363,17 @@ export class Logs extends Context.Service<
       readonly from: number;
       readonly to: number;
     }): Effect.Effect<InsightsResponse, BadRequest>;
-    /** An error group's `err` lines per bucket and per deployment (Logs Insights). */
+    /**
+     * An error group's `err` lines per bucket and per deployment (Logs
+     * Insights), in buckets of `res` when that is coarser than the range's own.
+     */
     errorOccurrences(options: {
       readonly app: string;
       readonly stage: string;
       readonly fingerprint: string;
       readonly from: number;
       readonly to: number;
+      readonly res?: QueryResolution | undefined;
     }): Effect.Effect<ErrorOccurrencesResponse, BadRequest>;
     /**
      * The rows of a Logs Insights query the control plane built from
@@ -610,13 +619,21 @@ export class Logs extends Context.Service<
       const stats = Effect.fn('Logs.stats')(
         function* (options: SearchOptions) {
           const { terms, selected } = yield* checkSearch(options);
-          const res = autoQueryResolution(
+          const auto = autoQueryResolution(
             options.from,
             options.to,
             yield* Clock.currentTimeMillis,
             Number.POSITIVE_INFINITY,
           );
+          // Finer buckets than the range's would only multiply the rows (Logs Insights returns 10,000).
+          const res =
+            options.res && QUERY_RESOLUTION_MS[options.res] > QUERY_RESOLUTION_MS[auto] ? options.res : auto;
           const groups = yield* existingGroups(options.app, options.stage, selected);
+          // The stream facet counts every stream the other filters allow, as the other facets do (`statsQueries`).
+          const unpicked = selectedStreams(options.stream, filtersBut(options.filters, 'streams'));
+          const streamGroups = options.filters?.streams?.length
+            ? yield* existingGroups(options.app, options.stage, unpicked)
+            : groups;
           const queries = statsQueries({
             filters: options.filters,
             terms,
@@ -624,12 +641,12 @@ export class Logs extends Context.Service<
             to: options.to,
             res,
           });
-          const run = (query: string) =>
-            Effect.map(runQuery({ groups, from: options.from, to: options.to, query }), rowsOf);
+          const run = (query: string, on = groups) =>
+            Effect.map(runQuery({ groups: on, from: options.from, to: options.to, query }), rowsOf);
           const [levels, streams, routes, status, revs] = yield* Effect.all(
             [
               run(queries.levels),
-              run(queries.streams),
+              run(queries.streams, streamGroups),
               run(queries.routes),
               run(queries.status),
               run(queries.revs),
@@ -640,6 +657,7 @@ export class Logs extends Context.Service<
             res,
             from: options.from,
             to: options.to,
+            picked: options.filters?.levels,
             levels,
             streams,
             routes,
@@ -876,11 +894,20 @@ export class Logs extends Context.Service<
           readonly fingerprint: string;
           readonly from: number;
           readonly to: number;
+          readonly res?: QueryResolution | undefined;
         }) {
           if (!FINGERPRINT_PATTERN.test(options.fingerprint))
             return yield* BadRequest.of('invalid fingerprint');
           const { from, to } = options;
-          const res = autoQueryResolution(from, to, yield* Clock.currentTimeMillis, Number.POSITIVE_INFINITY);
+          const auto = autoQueryResolution(
+            from,
+            to,
+            yield* Clock.currentTimeMillis,
+            Number.POSITIVE_INFINITY,
+          );
+          // A narrow chart asks for wider buckets; finer ones than the range's would only multiply them.
+          const res =
+            options.res && QUERY_RESOLUTION_MS[options.res] > QUERY_RESOLUTION_MS[auto] ? options.res : auto;
           const groups = yield* existingGroups(options.app, options.stage, undefined);
           const queries = occurrencesQueries({ fingerprint: options.fingerprint, from, to, res });
           const run = (query: string) => Effect.map(runQuery({ groups, from, to, query }), rowsOf);

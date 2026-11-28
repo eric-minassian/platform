@@ -17,6 +17,7 @@ import {
   describeQuery,
   type MetricsView,
   type NamedSeriesQuery,
+  QUERY_RESOLUTION_MS,
   type QueryResolution,
   type SeriesQuery,
   seriesUnit,
@@ -29,10 +30,24 @@ import { useMemo, useState } from 'react';
 import { ApiClient, fresh, timeToLive } from '../../client.ts';
 import { ConfirmAction } from '../../components/actions/confirm-action.tsx';
 import { report } from '../../components/actions/report.ts';
+import { ChartSkeleton } from '../../components/charts/frame.tsx';
+import { TimeChart } from '../../components/charts/time-chart.tsx';
 import { columns, DataTable } from '../../components/data-table.tsx';
 import { MetricView } from '../../components/metrics/metric-view.tsx';
 import { QueryRow } from '../../components/metrics/query-editor.tsx';
-import { EmptyState, Loaded, PageHeader, Panel, StatusText, type Tone } from '../../components/page.tsx';
+import {
+  EmptyState,
+  Loaded,
+  Loading,
+  LoadError,
+  PageHeader,
+  Panel,
+  PanelLoading,
+  ScrollFade,
+  StatusDot,
+  StatusText,
+  type Tone,
+} from '../../components/page.tsx';
 import { Button } from '../../components/ui/button.tsx';
 import {
   Drawer,
@@ -60,7 +75,8 @@ import { useStage, useTime } from '../../lib/hooks.ts';
 import { usePrefs } from '../../lib/prefs.tsx';
 import { formatterFor } from '../../lib/series.ts';
 import { apiTime, timeFormat, type TimeSearch } from '../../lib/time.ts';
-import { plainQuery } from '../../lib/view.ts';
+import { cn } from '../../lib/utils.ts';
+import { plainQuery, viewResolution } from '../../lib/view.ts';
 import { alertsRoute } from '../../router.tsx';
 
 const createRule = ApiClient.mutation('alerts', 'create');
@@ -101,6 +117,15 @@ const windowLabel = (m: number) => (m === 60 ? '1 hour' : `${m} ${m === 1 ? 'min
 
 const changedKeys = (app: string) => [...alertsChanged(app), ...appChanged(app)];
 
+/** Where the app's rules are when none are on `stage`: "prod has 3", "prod has 3 and pr-12 has 1". */
+function rulesElsewhere(rules: readonly AlertRule[], stage: string): string {
+  const counts = new Map<string, number>();
+  for (const r of rules) if (r.stage !== stage) counts.set(r.stage, (counts.get(r.stage) ?? 0) + 1);
+  const stages = [...counts].toSorted(([a, x], [b, y]) => (a === 'prod' ? -1 : b === 'prod' ? 1 : y - x));
+  if (stages.length > 2) return `${stages.length} other stages have ${rules.length}`;
+  return stages.map(([s, n]) => `${s} has ${n}`).join(' and ');
+}
+
 /** `above 2% over 5 minutes`. */
 export function describeCondition(rule: { query: SeriesQuery; condition: AlertCondition }): string {
   const f = formatterFor(seriesUnit(rule.query));
@@ -109,7 +134,7 @@ export function describeCondition(rule: { query: SeriesQuery; condition: AlertCo
 }
 
 const valueOf = (r: AlertRule) =>
-  r.value === null || r.value === undefined ? '–' : formatterFor(seriesUnit(r.query))(r.value);
+  r.value === null || r.value === undefined ? '—' : formatterFor(seriesUnit(r.query))(r.value);
 
 const col = columns<AlertRule>();
 /** The rules table's columns; a rule's name opens it beside the list. */
@@ -131,6 +156,8 @@ const ruleColumns = (app: string) =>
     }),
     col.accessor('name', {
       header: 'Rule',
+      // Takes the room the other columns leave, and truncates there rather than widening the table.
+      meta: { className: 'w-full max-w-0' },
       cell: ({ row }) => (
         <div className="max-w-[40rem] min-w-0">
           <Link
@@ -143,7 +170,8 @@ const ruleColumns = (app: string) =>
           >
             {row.original.name}
           </Link>
-          <div className="truncate text-[13px] text-muted-foreground">
+          {/* Wraps rather than cutting off: on a phone the threshold is the part one would lose. */}
+          <div className="text-[13px] text-pretty text-muted-foreground">
             {describeQuery(row.original.query)} {describeCondition(row.original)}
           </div>
         </div>
@@ -158,20 +186,23 @@ const ruleColumns = (app: string) =>
     col.accessor((r) => r.stateSince ?? '', {
       id: 'since',
       header: 'Since',
+      meta: { className: 'max-sm:hidden', headerClassName: 'max-sm:hidden' },
       cell: ({ row }) => (
         <span className="whitespace-nowrap text-muted-foreground">{relTime(row.original.stateSince)}</span>
       ),
     }),
     col.accessor('notify', {
       header: 'Email',
+      meta: { className: 'max-sm:hidden', headerClassName: 'max-sm:hidden' },
+      // `relative` holds each label's sr-only text inside the table's scroller.
       cell: ({ getValue }) =>
         getValue() ? (
-          <span className="inline-flex text-muted-foreground">
+          <span className="relative inline-flex text-muted-foreground">
             <Bell aria-hidden className="size-4" />
             <span className="sr-only">Emails when it fires and recovers</span>
           </span>
         ) : (
-          <span className="inline-flex text-subtle">
+          <span className="relative inline-flex text-subtle">
             <BellOff aria-hidden className="size-4" />
             <span className="sr-only">No email</span>
           </span>
@@ -189,10 +220,13 @@ export function AlertsPage() {
   const all = Option.getOrElse(AsyncResult.value(result), (): readonly AlertRule[] => []);
   const rules = all.filter((r) => r.stage === stage);
   const elsewhere = all.length - rules.length;
+  const loaded = AsyncResult.isSuccess(result);
   const selected =
     rules.find((r) => r.id === search.rule) ??
     rules.toSorted((a, b) => (a.state === 'alarm' ? -1 : b.state === 'alarm' ? 1 : 0))[0];
   const [editing, setEditing] = useState<AlertRule | 'new' | null>(search.draft ? 'new' : null);
+  // History sits beside the rule (or its place, while the rules load).
+  const beside = selected !== undefined || AsyncResult.isInitial(result);
   const close = () => {
     setEditing(null);
     if (search.draft) void navigate({ search: (prev) => ({ ...prev, draft: undefined }), replace: true });
@@ -202,7 +236,11 @@ export function AlertsPage() {
     <>
       <PageHeader
         title="Alerts"
-        description={`Rules are checked every minute on ${stage}${elsewhere ? `; ${elsewhere} more on other stages` : ''}.`}
+        description={
+          loaded && rules.length === 0 && elsewhere
+            ? `Each stage has its own rules, checked every minute. ${rulesElsewhere(all, stage)}.`
+            : `Rules are checked every minute on ${stage}${elsewhere ? `; ${elsewhere} more on other stages` : ''}.`
+        }
         actions={
           <Button size="sm" onClick={() => setEditing('new')}>
             <Plus />
@@ -210,7 +248,7 @@ export function AlertsPage() {
           </Button>
         }
       />
-      <Loaded result={result} loading={<div className="h-48" />}>
+      <Loaded result={result} loading={<Loading rows={4} />}>
         {() =>
           rules.length === 0 ? (
             <Panel>
@@ -244,7 +282,15 @@ export function AlertsPage() {
           )
         }
       </Loaded>
-      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+      {/* History takes the whole width when there's no rule to sit beside; beside one, its height. */}
+      <div
+        className={cn(
+          'grid grid-cols-1 gap-4',
+          beside ? '@min-[56rem]:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]' : 'items-start',
+        )}
+      >
+        {/* The rule's place is held while the rules load, so History doesn't start left and jump right. */}
+        {AsyncResult.isInitial(result) && <PanelLoading rows={4} className="min-h-80" />}
         {selected && (
           <RuleDetail
             key={selected.id}
@@ -255,7 +301,15 @@ export function AlertsPage() {
             onEdit={() => setEditing(selected)}
           />
         )}
-        <History app={app} stage={stage} time={time.search} rules={all} />
+        <History
+          app={app}
+          stage={stage}
+          time={time.search}
+          rules={all}
+          beside={beside}
+          // With no rules here, the empty card above says enough: History shows only if it has events.
+          onlyEvents={loaded && rules.length === 0}
+        />
       </div>
       <RuleDrawer
         app={app}
@@ -307,16 +361,36 @@ function RuleDetail({
       description={`${describeQuery(rule.query)} ${describeCondition(rule)}`}
       actions={
         <>
-          <Button variant="ghost" size="sm" onClick={() => setEnabled(!rule.enabled)}>
+          {/* Icons alone on a phone, so the rule's name keeps the room beside them. */}
+          <Button
+            variant="outline"
+            size="sm"
+            className="max-sm:w-7 max-sm:px-0"
+            aria-label={rule.enabled ? 'Pause' : 'Resume'}
+            onClick={() => setEnabled(!rule.enabled)}
+          >
             {rule.enabled ? <Pause /> : <Play />}
-            {rule.enabled ? 'Pause' : 'Resume'}
+            <span className="max-sm:hidden">{rule.enabled ? 'Pause' : 'Resume'}</span>
           </Button>
-          <Button variant="outline" size="sm" onClick={onEdit}>
+          <Button
+            variant="outline"
+            size="sm"
+            className="max-sm:w-7 max-sm:px-0"
+            aria-label="Edit"
+            onClick={onEdit}
+          >
             <Pencil />
-            Edit
+            <span className="max-sm:hidden">Edit</span>
           </Button>
           <ConfirmAction
-            trigger={<Button variant="ghost" size="icon-sm" aria-label={`Delete ${rule.name}`} />}
+            trigger={
+              <Button
+                variant="outline"
+                size="icon-sm"
+                aria-label={`Delete ${rule.name}`}
+                className="text-muted-foreground hover:text-bad"
+              />
+            }
             title={`Delete ${rule.name}?`}
             description="The rule stops being checked; its history stays for 90 days."
             confirmLabel="Delete rule"
@@ -333,15 +407,9 @@ function RuleDetail({
       }
       footer={
         <span>
-          {rule.evaluatedAt ? `Checked ${relTime(rule.evaluatedAt)}. ` : ''}Each point is one{' '}
-          {rule.condition.minutes === 60 ? 'hour' : `${rule.condition.minutes}-minute`} window; the dashed
-          line is the threshold. With no data the rule{' '}
-          {rule.missing === 'keep'
-            ? 'keeps its state'
-            : rule.missing === 'ok'
-              ? 'counts as OK'
-              : 'counts as firing'}
-          .
+          {rule.evaluatedAt ? `Checked ${relTime(rule.evaluatedAt)} · ` : ''}
+          {rule.condition.minutes === 60 ? 'Hourly' : `${rule.condition.minutes}-minute`} windows · No data{' '}
+          {rule.missing === 'keep' ? 'keeps the state' : rule.missing === 'ok' ? 'counts as OK' : 'fires'}
         </span>
       }
     >
@@ -358,53 +426,89 @@ function RuleDetail({
   );
 }
 
+/** History beside a rule still shows this much of itself, however short the rule's card. */
+const HISTORY_FLOOR = 200;
+
 function History({
   app,
   stage,
   time,
   rules,
+  beside,
+  onlyEvents = false,
 }: {
   app: string;
   stage: string;
   time: TimeSearch;
   rules: readonly AlertRule[];
+  /** Beside the rule's card: as tall as it, scrolling inside, once the page has room for both. */
+  beside: boolean;
+  onlyEvents?: boolean;
 }) {
   const { utc } = usePrefs();
   const result = useAtomValue(historyAtom({ app, stage, time }));
   const when = timeFormat(utc, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  if (onlyEvents && !Option.getOrUndefined(AsyncResult.value(result))?.events.length) return null;
   return (
-    <Panel flush title="History" description="State changes in the window, newest first">
-      <Loaded result={result} loading={<div className="h-24" />}>
-        {({ events }) =>
-          events.length === 0 ? (
-            <EmptyState title="No state changes in this window" />
-          ) : (
-            <ul>
-              {events.map((e) => {
-                const rule = rules.find((r) => r.id === e.rule);
-                const f = rule ? formatterFor(seriesUnit(rule.query)) : (v: number) => String(v);
-                return (
-                  <li
-                    key={`${e.rule}:${e.ts}`}
-                    className="grid grid-cols-[6.5rem_minmax(0,1fr)_auto] items-baseline gap-x-3 border-b px-5 py-2.5 text-sm last:border-0"
-                  >
-                    <StatusText tone={STATE[e.to].tone}>{CHANGE[e.to]}</StatusText>
-                    <span className="min-w-0">
-                      <span className="block truncate">{e.name}</span>
-                      <span className="block truncate text-[13px] text-muted-foreground tabular">
-                        {e.value === null ? 'No data' : `${f(e.value)} against ${f(e.threshold)}`}
+    <Panel
+      flush
+      title="History"
+      description="State changes in the window, newest first"
+      bodyClassName="flex flex-col"
+    >
+      <ScrollFade
+        floor={beside ? HISTORY_FLOOR : undefined}
+        className={cn('min-h-0 flex-1', beside && '@min-[56rem]:contain-size')}
+      >
+        <Loaded result={result} loading={<Loading rows={3} />}>
+          {({ events }) =>
+            events.length === 0 ? (
+              <EmptyState title="No state changes in this window" />
+            ) : (
+              // Three columns where there's room; narrower (a phone, or beside a rule at 1024) each event
+              // stacks: the dot and the whole rule name, then what it changed to, the value and when.
+              <ul className="@container">
+                {events.map((e) => {
+                  const rule = rules.find((r) => r.id === e.rule);
+                  const f = rule ? formatterFor(seriesUnit(rule.query)) : (v: number) => String(v);
+                  const tone = STATE[e.to].tone;
+                  return (
+                    <li
+                      key={`${e.rule}:${e.ts}`}
+                      className="flex items-baseline gap-x-3 border-b px-5 py-2.5 text-sm last:border-0"
+                    >
+                      <StatusText tone={tone} className="w-[6.5rem] shrink-0 @max-[26rem]:hidden">
+                        {CHANGE[e.to]}
+                      </StatusText>
+                      {/* On the name's first line, as far from it as `StatusText`'s dot from its word. */}
+                      <span className="-mr-1 flex h-5 shrink-0 items-center self-start @min-[26rem]:hidden">
+                        <StatusDot tone={tone} />
                       </span>
-                    </span>
-                    <span className="text-[13px] whitespace-nowrap text-muted-foreground tabular">
-                      {when(e.ts)}
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
-          )
-        }
-      </Loaded>
+                      <span className="min-w-0 flex-1">
+                        <span className="block @min-[26rem]:truncate">{e.name}</span>
+                        <span className="block text-[13px] text-muted-foreground tabular @min-[26rem]:truncate">
+                          {/* Stacked, it breaks between its parts, never inside one. */}
+                          <span className="@min-[26rem]:hidden">{CHANGE[e.to]} · </span>
+                          <span className="@max-[26rem]:whitespace-nowrap">
+                            {e.value === null ? 'No data' : `${f(e.value)} (threshold ${f(e.threshold)})`}
+                          </span>
+                          <span className="@min-[26rem]:hidden">
+                            {' · '}
+                            <span className="whitespace-nowrap">{when(e.ts)}</span>
+                          </span>
+                        </span>
+                      </span>
+                      <span className="text-[13px] whitespace-nowrap text-muted-foreground tabular @max-[26rem]:hidden">
+                        {when(e.ts)}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )
+          }
+        </Loaded>
+      </ScrollFade>
     </Panel>
   );
 }
@@ -669,8 +773,8 @@ function RuleForm({
             </SelectContent>
           </Select>
           <FieldDescription>
-            No requests behind a percentage or percentile, no values of a custom metric. Counts are never
-            missing: none is 0.
+            No requests (or page loads, for a browser metric) behind a percentage or percentile, no values of
+            a custom metric. Counts are never missing: none is 0.
           </FieldDescription>
         </Field>
 
@@ -700,6 +804,34 @@ function RuleForm({
   );
 }
 
+/**
+ * Each `step` bucket's worst window for the rule, `windows` being the rule's
+ * windows end to end: its highest for `above`, its lowest for `below`. A day
+ * of 5-minute windows is 288 points, most of a quiet app's too few requests
+ * to draw as a line; the worst of each half hour is what decides a firing.
+ */
+function worstWindows(
+  timestamps: readonly number[],
+  windows: ReadonlyArray<number | null>,
+  step: number,
+  op: AlertCondition['op'],
+): { timestamps: number[]; values: Array<number | null> } {
+  const starts: number[] = [];
+  const values: Array<number | null> = [];
+  timestamps.forEach((t, i) => {
+    const start = Math.floor(t / step) * step;
+    if (starts.at(-1) !== start) {
+      starts.push(start);
+      values.push(null);
+    }
+    const v = windows[i] ?? null;
+    const worst = values.at(-1) ?? null;
+    if (v !== null && (worst === null || (op === 'above' ? v > worst : v < worst)))
+      values[values.length - 1] = v;
+  });
+  return { timestamps: starts, values };
+}
+
 /** The query over the last day in windows of the rule's size, and how often it would have fired. */
 function Preview({
   app,
@@ -721,8 +853,9 @@ function Preview({
   const time: TimeSearch = { range: '24h' };
   const res = WINDOW_RES[minutes];
   const result = useAtomValue(seriesAtom({ app, stage, time, res, query }));
+  const answer = Option.getOrUndefined(AsyncResult.value(result));
   const fired = useMemo(() => {
-    const values = Option.getOrUndefined(AsyncResult.value(result))?.series[0]?.values ?? [];
+    const values = answer?.series[0]?.values ?? [];
     if (threshold === undefined) return undefined;
     let count = 0;
     let firing = false;
@@ -732,19 +865,53 @@ function Preview({
       firing = now;
     }
     return count;
-  }, [result, threshold, op]);
+  }, [answer, threshold, op]);
+  // Drawn in the buckets of a day's charts elsewhere, each the worst of the rule's windows in it.
+  const step = Math.max(QUERY_RESOLUTION_MS[viewResolution(time)], QUERY_RESOLUTION_MS[answer?.res ?? res]);
+  const drawn = useMemo(() => {
+    if (!answer) return undefined;
+    const merged = worstWindows(
+      answer.timestamps.map((t) => Date.parse(t)),
+      answer.series[0]?.values ?? [],
+      step,
+      op,
+    );
+    return {
+      ...merged,
+      series: [{ key: 'a', label: describeQuery(query), color: 'var(--chart-1)', values: merged.values }],
+      format: formatterFor(answer.unit),
+    };
+  }, [answer, step, op, query]);
   if (problem) return null;
-  const view: MetricsView = {
-    kind: 'metrics',
-    queries: [{ id: 'a', ...query, label: describeQuery(query) }],
-    chart: 'line',
-    ...(threshold !== undefined ? { threshold } : {}),
-  };
+  const windowName = minutes === 60 ? 'hour' : `${minutes}-minute window`;
   return (
     <section aria-label="Preview" className="rounded-lg border">
       <div className="px-4 pt-3 pb-4">
-        <p className="mb-2 text-[13px] font-medium">Last 24 hours</p>
-        <MetricView view={view} app={app} stage={stage} time={time} height={160} legend={false} res={res} />
+        <p className="mb-2 text-[13px] font-medium">
+          Last 24 hours
+          {step > QUERY_RESOLUTION_MS[res] && (
+            <span className="font-normal text-muted-foreground">
+              {' '}
+              · worst {windowName} in each {step === 30 * 60_000 ? 'half hour' : `${step / 60_000} minutes`}
+            </span>
+          )}
+        </p>
+        {drawn ? (
+          <TimeChart
+            timestamps={drawn.timestamps}
+            stepMs={step}
+            series={drawn.series}
+            kind="line"
+            format={drawn.format}
+            height={160}
+            threshold={threshold !== undefined ? { value: threshold, label: 'Threshold' } : undefined}
+            ariaLabel={`${describeQuery(query)}, last 24 hours`}
+          />
+        ) : AsyncResult.isFailure(result) ? (
+          <LoadError error={result.cause} className="h-40 justify-center" />
+        ) : (
+          <ChartSkeleton height={160} />
+        )}
       </div>
       <p className="rounded-b-lg border-t bg-muted px-4 py-2.5 text-[13px] text-muted-foreground">
         {fired === undefined

@@ -44,7 +44,7 @@ test('sessions: filters live in the URL, and a session opens with its moment', a
   const { router } = await renderConsole('/apps/atlas/sessions', 'Sessions');
   await screen.findAllByRole('link', { name: /^[A-Z][a-z]{2} \d+, \d\d:\d\d$/ });
   const labels = expectNamed(agent);
-  for (const label of ['With errors', 'With replay', 'Page', 'Country', 'Device', 'User'])
+  for (const label of ['With errors', 'With replay', 'Page', 'Country', 'Device', 'User hash'])
     expect(labels).toContain(label);
   const filtered = await agent.act({ steps: [{ ref: 'With replay', action: 'setChecked', args: [true] }] });
   expect(filtered.ok, filtered.error?.message).toBe(true);
@@ -88,7 +88,7 @@ test('session: its facts, the replay with its controls, and a timeline whose mom
     ),
   );
   const labels = expectNamed(agent);
-  for (const label of ['Logs', 'Copy id', 'Skip idle']) expect(labels).toContain(label);
+  for (const label of ['View logs', 'Copy id', 'Skip idle']) expect(labels).toContain(label);
   expect(router.state.location.pathname).toMatch(/^\/apps\/atlas\/sessions\//);
 });
 
@@ -100,7 +100,7 @@ test('errors: a source filter, and a browser error shows its page, browser and s
   const detail = await screen.findByRole('region', { name: 'TypeError' });
   expect(within(detail).getByText('Page')).toBeTruthy();
   expect(within(detail).getByText(/Chrome|Safari|Firefox|Edge/)).toBeTruthy();
-  const session = await within(detail).findByRole('link', { name: 'Its session' });
+  const session = await within(detail).findByRole('link', { name: 'View session' });
   expect(session.getAttribute('href')).toMatch(/^\/apps\/atlas\/sessions\/[^/?]+\?/);
   await agent.act({ steps: [{ ref: 'Source', action: 'setValue', args: ['Server'] }] });
   await waitFor(() =>

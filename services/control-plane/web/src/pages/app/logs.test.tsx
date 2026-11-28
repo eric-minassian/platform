@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createAgent } from '@ui-sdk/react/agent';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { expectNamed } from '../../test/agent.ts';
 import { renderConsole } from '../../test/render.tsx';
 
@@ -23,6 +23,46 @@ test('logs: a facet becomes a filter in the URL', async () => {
   const checked = await agent.act({ steps: [{ ref: 'error', action: 'setChecked', args: [true] }] });
   expect(checked.ok, checked.error?.message).toBe(true);
   await waitFor(() => expect(router.state.location.search).toMatchObject({ f: { levels: ['error'] } }));
+});
+
+test('logs: a picked level keeps its siblings listed, counted, so another can be added', async () => {
+  const f = encodeURIComponent(JSON.stringify({ levels: ['error'] }));
+  const { router } = await renderConsole(`/apps/atlas/logs?f=${f}`, 'Logs');
+  const error = await screen.findByRole('checkbox', { name: 'error' });
+  expect(error.getAttribute('aria-checked')).toBe('true');
+  for (const level of ['warn', 'info']) {
+    const sibling = await screen.findByRole('checkbox', { name: level });
+    await waitFor(() =>
+      expect(sibling.getAttribute('aria-description')).toMatch(/^[1-9][\d.,]*[KM]? lines$/),
+    );
+  }
+  await userEvent.click(screen.getByRole('checkbox', { name: 'warn' }));
+  await waitFor(() =>
+    expect(router.state.location.search).toMatchObject({ f: { levels: ['error', 'warn'] } }),
+  );
+});
+
+test('logs: below lg the facets open in a drawer from a Filters button that counts them', async () => {
+  const media = vi.spyOn(window, 'matchMedia').mockImplementation(
+    (query) =>
+      Object.assign(new EventTarget(), {
+        matches: query === '(max-width: 1023px)',
+        media: query,
+        onchange: null,
+      }) as unknown as MediaQueryList,
+  );
+  try {
+    const { router } = await renderConsole('/apps/atlas/logs', 'Logs');
+    expect(screen.queryByRole('complementary', { name: 'Filters' })).toBeNull();
+    await userEvent.click(await screen.findByRole('button', { name: 'Filters' }));
+    const drawer = await screen.findByRole('dialog', { name: 'Filters' });
+    await userEvent.click(await within(drawer).findByRole('checkbox', { name: 'error' }));
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ f: { levels: ['error'] } }));
+    await userEvent.click(within(drawer).getByRole('button', { name: 'Done' }));
+    expect(await screen.findByRole('button', { name: 'Filters, 1 applied' })).toBeTruthy();
+  } finally {
+    media.mockRestore();
+  }
 });
 
 test('logs: a line opens beside the list, and ↓ moves to the next one', async () => {
@@ -49,7 +89,7 @@ test('errors: the status filter, and an error’s actions', async () => {
   await renderConsole('/apps/atlas/errors', 'Errors');
   await screen.findByRole('button', { name: 'Resolve' });
   const labels = expectNamed(agent);
-  for (const label of ['Status', 'Resolve', 'Ignore', 'Its log lines']) expect(labels).toContain(label);
+  for (const label of ['Status', 'Resolve', 'Ignore', 'View logs']) expect(labels).toContain(label);
   expect(screen.getByRole('link', { name: /FetchError/ })).toBeTruthy();
   const resolved = await agent.act({ steps: [{ ref: 'Resolve', action: 'press' }] });
   expect(resolved.ok, resolved.error?.message).toBe(true);

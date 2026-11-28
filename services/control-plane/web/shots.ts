@@ -44,7 +44,7 @@ const PAGES: Record<string, string> = {
   database: '/apps/atlas/database',
   storage: '/apps/atlas/storage',
   deployments: '/apps/atlas/deployments',
-  deployment: '/apps/atlas/deployments/dep_atlas_prod_4f2c1a90',
+  deployment: '/apps/atlas/deployments/d01m7tsqw40dpjx3tdhtasgq7dp',
   secrets: '/apps/atlas/secrets',
   cost: '/apps/atlas/cost',
   settings: '/apps/atlas/settings',

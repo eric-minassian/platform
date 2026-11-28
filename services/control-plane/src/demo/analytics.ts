@@ -21,6 +21,10 @@ import {
   type QueryResolution,
   REPLAY_SEQ_PER_PAGE,
   type RetentionPeriod,
+  type SeriesLine,
+  type SeriesQuery,
+  type SeriesResponse,
+  seriesUnit,
   type SessionFilters,
   type SessionSummary,
   type TelemetryEvent,
@@ -34,7 +38,7 @@ import type { VariantCounts } from '../experiments.ts';
 import { traceSummary } from '../insights.ts';
 import { toLogLine } from '../logs.ts';
 import { vitalPct } from '../telemetry/query.ts';
-import { type DemoApp, diurnal, inIncident, noise, T0 } from './data.ts';
+import { type DemoApp, diurnal, inIncident, noise, nowMinute, T0 } from './data.ts';
 import { requestsAt, revAt, type Window } from './observe.ts';
 
 const MIN = 60_000;
@@ -282,7 +286,8 @@ const scaleFor = (stage: string) => (stage === 'prod' ? 1 : 0.04);
 
 /** Page views in the minute starting at `ts`. */
 export function viewsAt(a: DemoAnalytics, stage: string, ts: number): number {
-  if (ts > T0) return 0;
+  // The demo's clock runs, as the rest of its telemetry's does: there are views up to now.
+  if (ts > nowMinute()) return 0;
   const rate = a.peak * diurnal(ts) * (0.75 + 0.5 * noise(ts, 401)) * scaleFor(stage);
   return Math.max(0, Math.round(rate + noise(ts, 402) - 0.5));
 }
@@ -352,7 +357,11 @@ function totalsIn(a: DemoAnalytics, stage: string, from: number, step: number, s
 function buckets(w: Window, res: QueryResolution): number[] {
   const step = QUERY_RESOLUTION_MS[res];
   const out: number[] = [];
-  for (let t = Math.floor(w.from / step) * step; t <= Math.min(w.to, T0) && out.length < 2000; t += step)
+  for (
+    let t = Math.floor(w.from / step) * step;
+    t <= Math.min(w.to, nowMinute()) && out.length < 2000;
+    t += step
+  )
     out.push(t);
   return out;
 }
@@ -384,7 +393,7 @@ export function summary(
     return out;
   };
   const length = w.to - w.from;
-  const live = a ? Math.round(viewsIn(a, stage, T0 - 5 * MIN, 5 * MIN) / a.pagesPerSession) : 0;
+  const live = a ? Math.round(viewsIn(a, stage, nowMinute() - 5 * MIN, 5 * MIN) / a.pagesPerSession) : 0;
   return {
     stage,
     from: iso(w.from),
@@ -678,8 +687,10 @@ export function events(app: DemoApp, stage: string, w: Window, res: QueryResolut
   const a = ANALYTICS[app.record.name];
   const step = QUERY_RESOLUTION_MS[res];
   const list = a?.events ?? [];
-  const count = (e: DemoEvent, from: number, s: number) =>
-    Math.round(viewsIn(a!, stage, from, s) * e.rate * (0.85 + 0.3 * noise(from, e.name.length)));
+  const count = (e: DemoEvent, from: number) => eventCount(a!, stage, e, from, step);
+  // A window's count is its buckets', as the rollups add them: the table agrees with the chart.
+  const total = (e: DemoEvent, from: number, to: number) =>
+    buckets({ from, to }, res).reduce((n, t) => n + count(e, t), 0);
   const length = w.to - w.from;
   return {
     stage,
@@ -689,15 +700,34 @@ export function events(app: DemoApp, stage: string, w: Window, res: QueryResolut
     events: list
       .map((e) => ({
         name: e.name,
-        count: count(e, w.from, length),
-        previous: count(e, w.from - length, length),
+        count: total(e, w.from, w.to),
+        previous: total(e, w.from - length, w.from - 1),
         declared: true,
       }))
       .toSorted((x, y) => y.count - x.count),
     series: buckets(w, res).map((t) => ({
       t: iso(t),
-      counts: Object.fromEntries(list.map((e) => [e.name, count(e, t, step)])),
+      counts: Object.fromEntries(list.map((e) => [e.name, count(e, t)])),
     })),
+  };
+}
+
+/** An event's count in a bucket, dithered rather than rounded, so a quiet stage's rare events still add up. */
+const eventCount = (a: DemoAnalytics, stage: string, e: DemoEvent, from: number, step: number) =>
+  Math.floor(
+    viewsIn(a, stage, from, step) * e.rate * (0.85 + 0.3 * noise(from, e.name.length)) +
+      noise(from, 600 + e.name.length),
+  );
+
+/** The props an event's latest lines carry: the demo's events carry every one of theirs on each line. */
+export function eventPropNames(app: DemoApp, stage: string, w: Window, name: string) {
+  const a = ANALYTICS[app.record.name];
+  const e = a?.events.find((x) => x.name === name);
+  const seen = a && e ? Math.min(500, Math.round(viewsIn(a, stage, w.from, w.to - w.from) * e.rate)) : 0;
+  return {
+    name,
+    props: seen ? Object.keys(e?.props ?? {}).map((prop) => ({ prop, count: seen })) : [],
+    seen,
   };
 }
 
@@ -781,7 +811,7 @@ export function retention(app: DemoApp, stage: string, w: Window, period: Retent
   const size = period === 'week' ? 7 * DAY : DAY;
   const origin = period === 'week' ? 4 * DAY : 0;
   const first = Math.floor((w.from - origin) / size);
-  const last = Math.floor((Math.min(w.to, T0) - origin) / size);
+  const last = Math.floor((Math.min(w.to, nowMinute()) - origin) / size);
   const cohorts = [];
   for (let p = first; p <= last; p++) {
     const start = p * size + origin;
@@ -950,9 +980,13 @@ export function sessionOf(a: DemoAnalytics, sid: string): DemoSession | undefine
   };
 }
 
-/** Sessions starting in the minute at `minute`. */
+/**
+ * Sessions starting in the minute at `minute`, rounded up or down by chance:
+ * a quiet stage (under one session a minute) still lists the sessions its
+ * totals count.
+ */
 const sessionsAt = (a: DemoAnalytics, stage: string, minute: number) =>
-  Math.round(viewsAt(a, stage, minute) / a.pagesPerSession);
+  Math.floor(viewsAt(a, stage, minute) / a.pagesPerSession + noise(minute, 404));
 
 const toSummary = (s: DemoSession): SessionSummary => ({
   sid: s.sid,
@@ -983,10 +1017,12 @@ export function sessions(
   const a = ANALYTICS[app.record.name];
   if (!a) return { sessions: [] };
   const out: SessionSummary[] = [];
-  for (let m = Math.floor(Math.min(w.to, T0) / MIN) * MIN; m >= w.from && out.length < limit; m -= MIN) {
+  // Up to now: the demo's clock runs, as its page views' does (`viewsAt`).
+  const now = Date.now();
+  for (let m = Math.floor(Math.min(w.to, now) / MIN) * MIN; m >= w.from && out.length < limit; m -= MIN) {
     for (let i = sessionsAt(a, stage, m) - 1; i >= 0 && out.length < limit; i--) {
       const s = sessionOf(a, sidOf(m, i))!;
-      if (s.start > Math.min(w.to, T0)) continue;
+      if (s.start > Math.min(w.to, now)) continue;
       if (f?.errors && !s.errors) continue;
       if (f?.replay && !s.replay) continue;
       if (f?.user && s.user !== f.user) continue;
@@ -1154,9 +1190,10 @@ function buildItems(app: DemoApp, stage: string, s: DemoSession): SessionItem[] 
     });
   }
   if (s.replay) {
+    // Each chunk is flushed 10 s in, and the last as the page goes, with the session's last line.
     for (let i = 0; i < replayChunks(s); i++)
       push('browser', {
-        ...base(s.start + (i + 1) * 10_000),
+        ...base(Math.min(s.start + (i + 1) * 10_000, s.end)),
         ...who,
         t: 'replay',
         seq: REPLAY_SEQ_PER_PAGE + i,
@@ -1174,7 +1211,7 @@ export const BROWSER_STACK = `TypeError: Cannot read properties of null (reading
 export function session(app: DemoApp, stage: string, sid: string) {
   const a = ANALYTICS[app.record.name];
   const s = a ? sessionOf(a, sid) : undefined;
-  if (!s || s.start > T0) return undefined;
+  if (!s || s.start > Date.now()) return undefined;
   return { session: toSummary(s), items: sessionItems(app, stage, s) };
 }
 
@@ -1204,7 +1241,7 @@ const chunkBytes = (s: DemoSession, seq: number) =>
 export function replay(app: DemoApp, stage: string, sid: string) {
   const a = ANALYTICS[app.record.name];
   const s = a ? sessionOf(a, sid) : undefined;
-  if (!s || !s.replay || s.start > T0) return undefined;
+  if (!s || !s.replay || s.start > Date.now()) return undefined;
   return {
     sid,
     // The apps are single-page: one recording, started by the session's first view (`n` 1).
@@ -1225,7 +1262,8 @@ const SOURCE = { mouseMove: 1, mouseInteraction: 2, scroll: 3, input: 5 } as con
  * One chunk of a demo recording: rrweb events as JSON, as a browser reads a
  * real chunk (the ingest stores them gzip-encoded, so a fetch decodes them).
  * The first holds the page's snapshot; the rest move the pointer, scroll and
- * click.
+ * click. Like a real recording, it ends when the session does: the last
+ * chunk is flushed as the page goes.
  */
 export function replayChunk(app: DemoApp, sid: string, chunk: number): Uint8Array | undefined {
   const a = ANALYTICS[app.record.name];
@@ -1242,7 +1280,7 @@ export function replayChunk(app: DemoApp, sid: string, chunk: number): Uint8Arra
   });
   const text = (textContent: string) => ({ type: NODE.text, textContent, id: id++ });
   const t0 = s.start + seq * 10_000;
-  const recorded: unknown[] = [];
+  const recorded: Array<{ type: number; data: unknown; timestamp: number }> = [];
   if (seq === 0) {
     const style = el('style', {}, [
       text(
@@ -1318,7 +1356,14 @@ export function replayChunk(app: DemoApp, sid: string, chunk: number): Uint8Arra
       data: { source: SOURCE.input, id: 9, text: '*****', isChecked: false },
       timestamp: t0 + 3_000,
     });
-  return new TextEncoder().encode(JSON.stringify(recorded));
+  const kept = recorded.filter((e) => e.type !== EVENT.incremental || e.timestamp <= s.end);
+  if (seq === replayChunks(s) - 1)
+    kept.push({
+      type: EVENT.incremental,
+      data: { source: SOURCE.mouseMove, positions: [{ x: 640, y: 400, id: 1, timeOffset: 0 }] },
+      timestamp: s.end,
+    });
+  return new TextEncoder().encode(JSON.stringify(kept));
 }
 
 // ---------------------------------------------------------------------------
@@ -1474,12 +1519,12 @@ export function viewTraceSummaries(app: DemoApp, stage: string, w: Window, limit
   const a = ANALYTICS[app.record.name];
   const out: TraceSummary[] = [];
   if (!a) return out;
-  const end = Math.min(w.to, T0);
+  const end = Math.min(w.to, Date.now());
   const stride = Math.max(1, Math.floor((end - w.from) / MIN / 400));
   for (let m = Math.floor(end / MIN) * MIN; m >= w.from && out.length < limit; m -= stride * MIN) {
     for (let i = Math.min(sessionsAt(a, stage, m), 2) - 1; i >= 0; i--) {
       const s = sessionOf(a, sidOf(m, i))!;
-      if (s.start > T0) continue;
+      if (s.start > Date.now()) continue;
       const items = sessionItems(app, stage, s);
       const view = items.find((it) => it.event.t === 'view' && it.event.trace === viewTrace(s.sid, 0))?.event;
       const row = view && traceSummary(view);
@@ -1501,7 +1546,7 @@ function buildLines(app: DemoApp, stage: string, minute: number): LogLine[] {
   for (let m = minute - 5 * MIN; m <= minute; m += MIN) {
     for (let i = Math.min(sessionsAt(a, stage, m), 2) - 1; i >= 0; i--) {
       const s = sessionOf(a, sidOf(m, i))!;
-      if (s.end < minute || s.start > T0) continue;
+      if (s.end < minute || s.start > Date.now()) continue;
       for (const item of sessionItems(app, stage, s)) {
         if (item.stream !== 'browser' || item.event.ts < minute || item.event.ts >= minute + MIN) continue;
         lines.push(toLogLine('browser', item.event.ts, JSON.stringify(item.event)));
@@ -1546,4 +1591,92 @@ export function browserErrorGroups(app: DemoApp, stage: string): ErrorGroup[] {
       },
     },
   ];
+}
+
+// ---------------------------------------------------------------------------
+// Browser metrics, as the Metrics page and alert previews read them
+// ---------------------------------------------------------------------------
+
+/** Failed calls per page view: the incident's `/sources` calls failed in the browser too. */
+const failedCallRate = (ts: number) => (inIncident(ts) ? 0.02 : 0.0012);
+
+/** The metrics apps with `analytics` measure in browsers: the analytics demo answers their series. */
+export const BROWSER_METRICS: ReadonlySet<SeriesQuery['metric']> = new Set([
+  'visitors',
+  'sessions',
+  'browser_views',
+  'browser_errors',
+  'failed_calls',
+  'vitals',
+  'events',
+]);
+
+/**
+ * A browser metric's series, from the same buckets the analytics pages read
+ * (`totalsIn`, `vitalHistograms`, `eventCount`): Metrics agrees with
+ * Analytics, Vitals and Events.
+ */
+export function browserSeries(
+  app: DemoApp,
+  stage: string,
+  q: SeriesQuery,
+  w: Window,
+  res: QueryResolution,
+): SeriesResponse {
+  const a = ANALYTICS[app.record.name];
+  const step = QUERY_RESOLUTION_MS[res];
+  const starts = buckets(w, res);
+  const per = q.stat === 'rate' ? 1000 / step : 1;
+  const line = (key: string, value: (t: number) => number | null): SeriesLine => ({
+    key,
+    values: starts.map((t) => {
+      const v = value(t);
+      return v === null ? null : v * per;
+    }),
+  });
+  const lines = (): SeriesLine[] => {
+    if (!a) return [];
+    switch (q.metric) {
+      case 'visitors':
+        return [line('all', (t) => totalsIn(a, stage, t, step).visitors)];
+      case 'sessions':
+        return [line('all', (t) => totalsIn(a, stage, t, step).sessions)];
+      case 'browser_views':
+        return [line('all', (t) => totalsIn(a, stage, t, step).views)];
+      case 'browser_errors':
+        return [line('all', (t) => totalsIn(a, stage, t, step).errors)];
+      case 'failed_calls':
+        return [
+          line('all', (t) =>
+            Math.floor(viewsIn(a, stage, t, step) * failedCallRate(t + step / 2) + noise(t, 414)),
+          ),
+        ];
+      case 'vitals': {
+        const vital = q.filter?.vital ?? 'lcp';
+        const p = Number(q.stat.slice(1)) || 75;
+        return [line('all', (t) => vitalPct(vital, vitalHistograms(a, stage, t, step)[vital], p))];
+      }
+      case 'events': {
+        const names = q.filter?.names;
+        const list = a.events.filter((e) => !names?.length || names.includes(e.name));
+        if (q.groupBy === 'name')
+          return list.map((e) => line(e.name, (t) => eventCount(a, stage, e, t, step)));
+        return [line('all', (t) => list.reduce((n, e) => n + eventCount(a, stage, e, t, step), 0))];
+      }
+      // The server's metrics: `series` in observe.ts answers them.
+      case 'requests':
+      case 'page_views':
+      case 'edge_requests':
+      case 'latency':
+      case 'cold_starts':
+      case 'jobs':
+      case 'job_duration':
+      case 'custom':
+      case 'rate_limit':
+      case 'realtime':
+        break;
+    }
+    return [];
+  };
+  return { res, timestamps: starts.map(iso), unit: seriesUnit(q), series: lines() };
 }

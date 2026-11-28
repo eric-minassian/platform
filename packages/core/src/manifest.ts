@@ -612,6 +612,24 @@ export const ResolvedManifest = Schema.Struct({
 });
 export type ResolvedManifest = typeof ResolvedManifest.Type;
 
+/** The parts of a stage the console has pages for, when its live deployment declares them. */
+export const STAGE_FEATURES = ['jobs', 'email', 'realtime', 'db', 'storage', 'analytics', 'flags'] as const;
+export type StageFeature = (typeof STAGE_FEATURES)[number];
+
+/** Which `STAGE_FEATURES` a deployment declares: the console's sidebar lists their pages. */
+export function stageFeatures(m: ResolvedManifest): StageFeature[] {
+  const has: Record<StageFeature, boolean> = {
+    jobs: Object.keys(m.queues).length + m.events.length + Object.keys(m.crons).length > 0,
+    email: m.email !== undefined,
+    realtime: m.realtime !== undefined,
+    db: m.db,
+    storage: m.storage.length > 0,
+    analytics: m.analytics !== undefined,
+    flags: Object.keys(m.flags).length > 0,
+  };
+  return STAGE_FEATURES.filter((f) => has[f]);
+}
+
 export class ManifestError extends Error {
   readonly issues: string[];
   constructor(issues: string[]) {

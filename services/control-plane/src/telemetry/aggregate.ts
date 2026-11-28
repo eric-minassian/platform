@@ -297,9 +297,11 @@ export function aggregate(events: readonly TelemetryEvent[], analyticsOf: Analyt
         break;
       }
       case 'job': {
+        // `dur` sums the runs' durations, so a bucket of one run can say exactly how long it took.
         const add: Record<string, number> = {
           [e.status === 'ok' ? 'ok' : 'error']: 1,
           [`l${latencyBucket(e.dur)}`]: 1,
+          dur: e.dur,
         };
         for (const res of RESOLUTIONS) {
           const b = bucketStart(ts, res);

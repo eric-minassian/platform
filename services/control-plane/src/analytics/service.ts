@@ -13,6 +13,7 @@ import {
   type AnalyticsResponse,
   type AnalyticsStep,
   type BreakdownResponse,
+  type EventPropNamesResponse,
   type EventPropsResponse,
   type EventsResponse,
   type Experiment,
@@ -45,6 +46,8 @@ import { type SeriesRange, seriesBuckets, seriesPlan } from '../telemetry/query.
 import {
   breakdownOf,
   breakdownQuery,
+  eventLinesQuery,
+  eventPropNamesOf,
   eventPropsOf,
   eventPropsQuery,
   experimentCountsOf,
@@ -143,6 +146,11 @@ export class Analytics extends Context.Service<
       range: SeriesRange,
       declared: ReadonlyArray<string>,
     ): Effect.Effect<EventsResponse>;
+    eventPropNames(
+      app: string,
+      stage: string,
+      o: { readonly name: string; readonly from: number; readonly to: number },
+    ): Effect.Effect<EventPropNamesResponse, BadRequest>;
     eventProps(
       app: string,
       stage: string,
@@ -493,6 +501,31 @@ export class Analytics extends Context.Service<
         } satisfies EventsResponse;
       });
 
+      const eventPropNames = Effect.fn('Analytics.eventPropNames')(function* (
+        app: string,
+        stage: string,
+        o: { readonly name: string; readonly from: number; readonly to: number },
+      ) {
+        const rows = yield* insights({
+          app,
+          stage,
+          streams: EVERY_STREAM,
+          from: o.from,
+          to: o.to,
+          what: 'the event’s lines',
+          query: eventLinesQuery(o),
+        });
+        const lines = rows.flatMap((r) => {
+          const event = r['@message'] ? parseLogMessage(r['@message']) : null;
+          return event?.t === 'track' && event.name === o.name ? [event] : [];
+        });
+        return {
+          name: o.name,
+          props: eventPropNamesOf(lines),
+          seen: lines.length,
+        } satisfies EventPropNamesResponse;
+      });
+
       const eventProps = Effect.fn('Analytics.eventProps')(function* (
         app: string,
         stage: string,
@@ -750,6 +783,7 @@ export class Analytics extends Context.Service<
         vitals,
         vitalElements,
         events,
+        eventPropNames,
         eventProps,
         funnel,
         retention,

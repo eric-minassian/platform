@@ -1531,3 +1531,34 @@ describe('manage', () => {
     }),
   );
 });
+
+describe('app summary', () => {
+  it.effect('carries the parts each live stage declares, and the list carries prod’s alone', () =>
+    Effect.gen(function* () {
+      const { request, signIn } = yield* setup({
+        store: memoryStore({
+          apps: [shop],
+          stages: [
+            prodStage(),
+            prodStage({ stage: 'pr-1', preview: true, currentDeployment: 'd2' }),
+            prodStage({ stage: 'pr-2', preview: true, status: 'destroyed', currentDeployment: 'd3' }),
+          ],
+          deployments: [
+            liveDeployment({ db: true }),
+            configuredDeployment(
+              'd2',
+              { web: { server: 'src/server.ts' }, crons: { digest: '0 7 * * *' } },
+              'pr-1',
+            ),
+            configuredDeployment('d3', { web: { server: 'src/server.ts' }, db: true }, 'pr-2'),
+          ],
+        }),
+      });
+      const bob = yield* signIn('bob');
+      const one = (yield* json(yield* request('/v1/apps/shop', { headers: bob }))) as AppSummary;
+      assert.deepStrictEqual(one.features, { prod: ['db'], 'pr-1': ['jobs'] });
+      const all = (yield* json(yield* request('/v1/apps', { headers: bob }))) as AppSummary[];
+      assert.deepStrictEqual(all[0]?.features, { prod: ['db'] });
+    }),
+  );
+});

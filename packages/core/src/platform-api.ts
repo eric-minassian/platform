@@ -23,6 +23,7 @@ import {
   AnalyticsResponse,
   AnalyticsStep,
   BreakdownResponse,
+  EventPropNamesResponse,
   EventPropsResponse,
   EventsResponse,
   Experiment,
@@ -548,7 +549,10 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       success: TracesResponse,
       error: errors,
     }),
-    /** Lines per bucket by level and the commonest field values, for the same search as `logs` (Logs Insights). */
+    /**
+     * Lines per bucket by level and the commonest field values, for the same search as `logs` (Logs
+     * Insights). `res` asks for wider buckets than the range's own (a page's charts' size).
+     */
     HttpApiEndpoint.get('logStats', '/apps/:app/logs/stats', {
       params: app,
       query: {
@@ -772,6 +776,13 @@ export class AnalyticsApi extends HttpApiGroup.make('analytics')
       params: app,
       query: rangeQuery,
       success: EventsResponse,
+      error: errors,
+    }),
+    /** The props one event's latest lines carry, with how many carried each (Logs Insights). */
+    HttpApiEndpoint.get('eventPropNames', '/apps/:app/events/:name/prop-names', {
+      params: { ...app, name: Schema.String },
+      query: rangeQuery,
+      success: EventPropNamesResponse,
       error: errors,
     }),
     /** One event's counts by the values of one of its props (Logs Insights). */

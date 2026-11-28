@@ -74,7 +74,7 @@ export function Overlays() {
               </div>
               <ToastClose
                 aria-label="Dismiss"
-                className="absolute top-2.5 right-2.5 grid size-6 place-items-center rounded-md text-subtle outline-hidden hover:bg-accent hover:text-foreground"
+                className="absolute top-2.5 right-2.5 grid size-6 place-items-center rounded-md text-subtle outline-hidden hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid active:bg-active"
               >
                 <X aria-hidden className="size-3.5" />
               </ToastClose>

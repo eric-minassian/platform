@@ -6,12 +6,16 @@
 import { defineChart, dot } from '@tanstack/charts';
 import { Chart } from '@tanstack/charts/react';
 import { tooltip } from '@tanstack/charts/tooltip';
+import { portal } from '@tanstack/charts/tooltip/portal';
 import { scaleLog, scaleTime, scaleUtc } from 'd3-scale';
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { fmtMs } from '../../format.ts';
-import { axisTimeFormat, timeFormat } from '../../lib/time.ts';
+import { timeFormat } from '../../lib/time.ts';
+import { logAxis, TICK_LABELS, tickLabel, timeAxis } from './axis.ts';
 import { useChartGroup } from './chart-group.tsx';
-import { ChartOverlay, usePlotGeometry, useZoomDrag } from './overlay.tsx';
+import { ChartEmpty, ChartSkeleton } from './frame.tsx';
+import { ChartOverlay, MARKER_STRIP_PX, markersWithin, usePlotGeometry, useZoomDrag } from './overlay.tsx';
+import { useElementWidth } from './use-width.ts';
 
 export interface ScatterPoint {
   readonly id: string;
@@ -27,6 +31,7 @@ export function DurationScatter({
   to,
   height = 200,
   onOpen,
+  loading = false,
   ariaLabel,
 }: {
   points: readonly ScatterPoint[];
@@ -34,16 +39,22 @@ export function DurationScatter({
   to: number;
   height?: number;
   onOpen: (id: string) => void;
+  /** The points haven't arrived yet: a skeleton, not an empty plot. */
+  loading?: boolean;
   ariaLabel: string;
 }) {
   const group = useChartGroup();
+  const wrapper = useRef<HTMLDivElement>(null);
+  const width = useElementWidth(wrapper);
   const [geometry, onRender] = usePlotGeometry();
   const zoom = useZoomDrag(geometry, group.onZoom);
 
   const definition = useMemo(() => {
-    const span = to - from;
     const max = Math.max(10, ...points.map((p) => p.ms));
     const min = Math.max(1, Math.min(...points.map((p) => p.ms), max));
+    // A dot's radius past the data each way, so none sits on the plot's edge.
+    const axis = logAxis(min * 0.8, max * 1.25);
+    const x = (group.utc ? scaleUtc() : scaleTime()).domain([new Date(from), new Date(to)]);
     const when = timeFormat(group.utc, {
       month: 'short',
       day: 'numeric',
@@ -66,22 +77,29 @@ export function DurationScatter({
       ],
       scales: {
         x: {
-          scale: (group.utc ? scaleUtc() : scaleTime()).domain([new Date(from), new Date(to)]),
-          axis: { ticks: { format: axisTimeFormat(span, group.utc) } },
+          scale: x,
+          axis: timeAxis({
+            domain: [from, to],
+            stepMs: 60_000,
+            window: group.window,
+            width,
+            utc: group.utc,
+            ticks: (count) => x.ticks(count),
+          }),
         },
         y: {
-          scale: scaleLog()
-            .domain([10 ** Math.floor(Math.log10(min * 0.8)), 10 ** Math.ceil(Math.log10(max * 1.1))])
-            .clamp(true),
+          scale: scaleLog().domain(axis.domain).clamp(true),
           grid: true,
-          axis: { ticks: { format: (v: number) => fmtMs(v) } },
+          axis: { ticks: { values: axis.ticks, format: tickLabel(fmtMs) }, tickLabels: TICK_LABELS },
         },
       },
+      ...(markersWithin(group.markers, from, to).length > 0 ? { margin: { top: MARKER_STRIP_PX } } : {}),
       color: { domain: ['ok', 'failed'], range: ['var(--chart-1)', 'var(--s5xx)'] },
       theme: { grid: 'var(--chart-grid)', muted: 'var(--subtle)', foreground: 'var(--muted-foreground)' },
       focus: 'nearest',
       tooltip: {
         use: tooltip,
+        portal,
         content: (focused) => {
           const p = focused[0]?.datum;
           return p
@@ -96,26 +114,35 @@ export function DurationScatter({
         },
       },
     });
-  }, [points, from, to, group.utc]);
+  }, [points, from, to, width, group.utc, group.window, group.markers]);
 
+  // One element measured whether or not there's a plot, so the width survives data arriving.
   return (
-    <div className="relative select-none" style={{ height }} {...zoom.handlers}>
-      <Chart
-        definition={definition}
-        height={height}
-        ariaLabel={ariaLabel}
-        onRender={onRender}
-        onSelect={(point) => {
-          if (point) onOpen(point.datum.id);
-        }}
-      />
-      {geometry && (
-        <ChartOverlay
-          geometry={geometry}
-          markers={group.markers}
-          selection={zoom.selection}
-          utc={group.utc}
-        />
+    <div ref={wrapper} className="min-w-0">
+      {loading ? (
+        <ChartSkeleton height={height} />
+      ) : points.length === 0 ? (
+        <ChartEmpty height={height}>No traces with spans in this range</ChartEmpty>
+      ) : (
+        <div className="relative select-none" style={{ height }} {...zoom.handlers}>
+          <Chart
+            definition={definition}
+            height={height}
+            ariaLabel={ariaLabel}
+            onRender={onRender}
+            onSelect={(point) => {
+              if (point) onOpen(point.datum.id);
+            }}
+          />
+          {geometry && (
+            <ChartOverlay
+              geometry={geometry}
+              markers={group.markers}
+              selection={zoom.selection}
+              utc={group.utc}
+            />
+          )}
+        </div>
       )}
     </div>
   );

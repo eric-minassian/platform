@@ -7,9 +7,8 @@
 import { useMemo } from 'react';
 import { fmtUsd } from '../../format.ts';
 import { ChartGroup } from '../charts/chart-group.tsx';
+import { ChartEmpty, ChartLegend, LEGEND_SLOT_PX } from '../charts/frame.tsx';
 import { TimeChart } from '../charts/time-chart.tsx';
-import { Legend } from '../metrics/metric-view.tsx';
-import { EmptyState } from '../page.tsx';
 
 const DAY = 86_400_000;
 
@@ -49,11 +48,12 @@ export function DailyCostChart({
       }),
     };
   }, [series]);
-  if (timestamps.length === 0) return <EmptyState title="No cost recorded yet" />;
+  if (timestamps.length === 0)
+    return <ChartEmpty height={height + LEGEND_SLOT_PX}>No cost recorded yet</ChartEmpty>;
   return (
     <ChartGroup utc>
-      <div className="flex min-w-0 flex-col gap-3">
-        {lines.length > 1 && <Legend lines={lines} kind="bar" />}
+      <div className="flex min-w-0 flex-col">
+        <ChartLegend items={lines} line={false} />
         <TimeChart
           timestamps={timestamps}
           stepMs={DAY}
@@ -61,6 +61,7 @@ export function DailyCostChart({
           kind="bar"
           format={format}
           height={height}
+          empty="No cost recorded yet"
           ariaLabel={ariaLabel}
         />
       </div>

@@ -12,27 +12,59 @@ import { createListboxController } from '@ui-sdk/react/listbox';
 import { useShortcut } from '@ui-sdk/react/shortcuts';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Pause, Play, Radio, Search, SearchX, X } from 'lucide-react';
-import { type ReactNode, type RefObject, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ListFilter, Pause, Play, Radio, Search, SearchX, X } from 'lucide-react';
+import {
+  createContext,
+  type ReactNode,
+  type RefObject,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { ApiClient, apiUrl, fresh, loadedPages, pages, timeToLive } from '../../client.ts';
+import { HeldWindow, heldFade } from '../../components/charts/chart-group.tsx';
+import { ChartSkeleton } from '../../components/charts/frame.tsx';
 import { TimeChart } from '../../components/charts/time-chart.tsx';
 import { Facets } from '../../components/logs/facets.tsx';
 import { Insights, SAMPLE_QUERY } from '../../components/logs/insights.tsx';
 import { useLiveTail } from '../../components/logs/live-tail.ts';
 import { LogDetail } from '../../components/logs/log-detail.tsx';
 import { LEVEL_COLORS, LogTable, lineKeys } from '../../components/logs/log-table.tsx';
-import { EmptyState, ErrorNotice, PageHeader } from '../../components/page.tsx';
+import { EmptyState, ErrorNotice, Loading, LoadError, PageHeader } from '../../components/page.tsx';
 import { Button } from '../../components/ui/button.tsx';
+import {
+  Drawer,
+  DrawerBody,
+  DrawerClose,
+  DrawerContent,
+  DrawerFooter,
+  DrawerHeader,
+  DrawerTitle,
+  DrawerTrigger,
+} from '../../components/ui/drawer.tsx';
 import { InputGroup, InputGroupAddon, InputGroupInput } from '../../components/ui/input.tsx';
 import { Kbd } from '../../components/ui/kbd.tsx';
 import { Segmented } from '../../components/ui/segmented.tsx';
+import { Skeleton } from '../../components/ui/skeleton.tsx';
 import { family } from '../../data/atoms.ts';
 import { useLiveManifest } from '../../data/hooks.ts';
 import { fmtNum } from '../../format.ts';
-import { useAutoRefresh, useStage, useSticky, useTime } from '../../lib/hooks.ts';
+import {
+  isStandIn,
+  useAutoRefresh,
+  useHeld,
+  useMediaQuery,
+  useStage,
+  useSticky,
+  useTime,
+} from '../../lib/hooks.ts';
 import { usePrefs } from '../../lib/prefs.tsx';
 import { apiTime, type TimeSearch } from '../../lib/time.ts';
 import { cn } from '../../lib/utils.ts';
+import { viewResolution } from '../../lib/view.ts';
 import { logsRoute } from '../../router.tsx';
 
 interface LogsKey {
@@ -46,6 +78,10 @@ interface LogsKey {
 const hasFilters = (f: LogFilters | undefined) =>
   !!f && Object.values(f).some((v) => (Array.isArray(v) ? v.length > 0 : !!v));
 
+/** How many values the filters pick, across every facet. */
+const filterCount = (f: LogFilters) =>
+  Object.values(f).reduce<number>((n, v) => n + (Array.isArray(v) ? v.length : v ? 1 : 0), 0);
+
 /**
  * A CloudWatch filter pattern (`{ $.status >= 500 }`, `?a ?b`) rather than
  * text. Only the line search reads one: facets, volume and structured
@@ -55,6 +91,8 @@ const isPattern = (q: string | undefined) => /^\s*[{?]/.test(q ?? '');
 
 const PATTERN_NOTE = 'Counts need plain text: a filter pattern only lists the lines it matches.';
 
+// In the buckets every chart of the range takes (`viewResolution`), so the volume's bars don't change
+// size, and its peak its height, with the room the list leaves it.
 const statsAtom = family((k: LogsKey) =>
   fresh(
     ApiClient.query('observe', 'logStats', {
@@ -62,6 +100,7 @@ const statsAtom = family((k: LogsKey) =>
       query: {
         stage: k.stage,
         ...apiTime(k.time),
+        res: viewResolution(k.time),
         ...(k.q ? { q: k.q } : {}),
         ...(hasFilters(k.f) ? { f: k.f } : {}),
       },
@@ -95,6 +134,16 @@ const LEVELS = ['error', 'warn', 'info', 'debug', 'system'] as const;
 
 type Mode = 'search' | 'live' | 'insights';
 
+/**
+ * Whether the list still shows the previous search's lines (dimmed) while the
+ * new ones load: the volume and the facet counts hold theirs too, so the
+ * page never shows one filter's counts over another's rows.
+ */
+const LinesHeld = createContext<{ readonly held: boolean; readonly setHeld: (held: boolean) => void }>({
+  held: false,
+  setHeld: () => undefined,
+});
+
 export function LogsPage() {
   const { app } = logsRoute.useParams();
   const search = logsRoute.useSearch();
@@ -122,8 +171,31 @@ export function LogsPage() {
         : [],
     [manifest],
   );
+  const [held, setHeld] = useState(false);
+  const linesHeld = useMemo(() => ({ held: mode === 'search' && held, setHeld }), [mode, held]);
+  // Below `lg` the facets don't fit beside the lines; a button opens them in a drawer instead.
+  const narrow = useMediaQuery('(max-width: 1023px)');
+  const facets = (heading: boolean) =>
+    isPattern(search.q) ? (
+      <Facets
+        stats={undefined}
+        filters={filters}
+        onChange={setFilters}
+        note="No counts for a filter pattern."
+        heading={heading}
+        streams={streams}
+      />
+    ) : (
+      <CountedFacets
+        {...scope}
+        time={time.search}
+        streams={streams}
+        onChange={setFilters}
+        heading={heading}
+      />
+    );
   return (
-    <>
+    <LinesHeld.Provider value={linesHeld}>
       <PageHeader
         title="Logs"
         actions={
@@ -154,26 +226,31 @@ export function LogsPage() {
         />
       ) : (
         <>
-          <SearchBox key={search.q ?? ''} q={search.q} onSearch={(q) => setSearch({ q })} />
+          <div className="flex gap-2">
+            <SearchBox
+              key={search.q ?? ''}
+              q={search.q}
+              onSearch={(q) => setSearch({ q })}
+              placeholder={
+                narrow
+                  ? 'Search text or a pattern'
+                  : 'Search text, or a filter pattern like { $.status >= 500 }'
+              }
+            />
+            {narrow && (
+              <FiltersDrawer filters={filters} onClear={() => setFilters({})}>
+                {facets(false)}
+              </FiltersDrawer>
+            )}
+          </div>
           {/* Fills the panel to its bottom edge (the shell's padding is for pages that scroll). A 0px
               basis keeps the lines from sizing the page: they scroll inside instead. */}
           <div className="flex min-h-[30rem] grow basis-0 gap-6">
-            <aside
-              aria-label="Filters"
-              className="relative hidden w-52 shrink-0 overflow-y-auto pb-4 lg:block"
-            >
-              {isPattern(search.q) ? (
-                <Facets
-                  stats={undefined}
-                  filters={filters}
-                  onChange={setFilters}
-                  note="No counts for a filter pattern."
-                  streams={streams}
-                />
-              ) : (
-                <CountedFacets {...scope} time={time.search} streams={streams} onChange={setFilters} />
-              )}
-            </aside>
+            {!narrow && (
+              <aside aria-label="Filters" className="relative w-52 shrink-0 overflow-y-auto pb-4">
+                {facets(true)}
+              </aside>
+            )}
             {mode === 'live' ? (
               <LiveView {...scope} onFilter={(patch) => setFilters({ ...filters, ...patch })} />
             ) : (
@@ -187,17 +264,25 @@ export function LogsPage() {
           </div>
         </>
       )}
-    </>
+    </LinesHeld.Provider>
   );
 }
 
-function SearchBox({ q, onSearch }: { q: string | undefined; onSearch: (q: string | undefined) => void }) {
+function SearchBox({
+  q,
+  onSearch,
+  placeholder,
+}: {
+  q: string | undefined;
+  onSearch: (q: string | undefined) => void;
+  placeholder: string;
+}) {
   const [draft, setDraft] = useState(q ?? '');
   const input = useRef<HTMLInputElement>(null);
   // `/` focuses the search box, as in most log viewers.
   useShortcut('/', () => input.current?.focus(), { description: 'Search log lines' });
   return (
-    <search>
+    <search className="min-w-0 flex-1">
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -212,10 +297,10 @@ function SearchBox({ q, onSearch }: { q: string | undefined; onSearch: (q: strin
             ref={input}
             aria-label="Search log lines"
             aria-keyshortcuts="/"
-            placeholder="Search text or a filter pattern, e.g. { $.status >= 500 }"
+            placeholder={placeholder}
             value={draft}
             onValueChange={setDraft}
-            className="font-mono text-[13px]"
+            className="font-mono text-[13px] placeholder:font-sans placeholder:text-sm"
           />
           {q ? (
             <Button
@@ -256,11 +341,63 @@ function CountedFacets({
   filters,
   streams,
   onChange,
-}: StatsProps & { streams: readonly string[]; onChange: (f: LogFilters) => void }) {
-  const stats = Option.getOrUndefined(
-    AsyncResult.value(useSticky(useAtomValue(statsAtom({ app, stage, time, q, f: filters })))),
+  heading,
+}: StatsProps & { streams: readonly string[]; onChange: (f: LogFilters) => void; heading: boolean }) {
+  const result = useSticky(useAtomValue(statsAtom({ app, stage, time, q, f: filters })));
+  const held = useContext(LinesHeld).held;
+  const stats = useHeld(Option.getOrUndefined(AsyncResult.value(result)), held);
+  return (
+    <Facets
+      stats={stats}
+      stale={isStandIn(result) || held}
+      loading={AsyncResult.isInitial(result)}
+      filters={filters}
+      onChange={onChange}
+      heading={heading}
+      streams={streams}
+    />
   );
-  return <Facets stats={stats} filters={filters} onChange={onChange} streams={streams} />;
+}
+
+/** The facets in a drawer, behind a button that counts the values they pick. */
+function FiltersDrawer({
+  filters,
+  onClear,
+  children,
+}: {
+  filters: LogFilters;
+  onClear: () => void;
+  children: ReactNode;
+}) {
+  const count = filterCount(filters);
+  return (
+    <Drawer>
+      <DrawerTrigger
+        render={<Button variant="outline" />}
+        aria-label={count ? `Filters, ${count} applied` : 'Filters'}
+      >
+        <ListFilter />
+        Filters
+        {count > 0 && (
+          <span className="-mr-1 grid h-4.5 min-w-4.5 place-items-center rounded-full bg-foreground px-1 text-[11px] text-background tabular">
+            {count}
+          </span>
+        )}
+      </DrawerTrigger>
+      <DrawerContent width="20rem">
+        <DrawerHeader>
+          <DrawerTitle>Filters</DrawerTitle>
+        </DrawerHeader>
+        <DrawerBody>{children}</DrawerBody>
+        <DrawerFooter>
+          <Button variant="outline" disabled={count === 0} onClick={onClear}>
+            Clear
+          </Button>
+          <DrawerClose render={<Button />}>Done</DrawerClose>
+        </DrawerFooter>
+      </DrawerContent>
+    </Drawer>
+  );
 }
 
 /** Whether the list has room for the line panel beside it; otherwise the panel is a drawer. */
@@ -284,6 +421,7 @@ function Workspace({
   stage,
   utc,
   q,
+  filters,
   lines,
   top,
   onFilter,
@@ -292,9 +430,11 @@ function Workspace({
   onLoadMore,
   withDate,
   empty,
+  stale = false,
 }: Scope & {
   lines: readonly LogLine[];
   top: ReactNode;
+  stale?: boolean;
   onFilter: (patch: Partial<LogFilters>) => void;
   hasMore?: boolean;
   loadingMore?: boolean;
@@ -331,6 +471,9 @@ function Workspace({
           withDate={withDate}
           className="min-h-0 flex-1"
           empty={empty}
+          stale={stale}
+          // Filtered to one level, every row would carry the same tint.
+          tinted={filters.levels?.length !== 1}
         />
       </div>
       {selected && (
@@ -362,29 +505,39 @@ function SearchView(
 ) {
   const { app, stage, time, q, filters } = props;
   const atom = linesAtom({ app, stage, time, q, f: filters });
-  const result = useAtomValue(atom);
+  // Other filters or another window keep the last lines on screen, dimmed, until theirs arrive.
+  const result = useSticky(useAtomValue(atom));
+  const stale = isStandIn(result);
+  const { setHeld } = useContext(LinesHeld);
+  useEffect(() => {
+    setHeld(stale);
+    return () => setHeld(false);
+  }, [stale, setHeld]);
   const loadMore = useAtomSet(atom);
   const loaded = loadedPages(result);
   const lines = useMemo(() => loaded.flatMap((p) => p.lines), [loaded]);
+  // With no lines to show, the list's one quiet error stands for the volume's too.
+  const failed = result._tag === 'Failure' && lines.length === 0;
   return (
     <Workspace
       {...props}
       lines={lines}
+      stale={stale}
       top={
-        isPattern(q) ? (
+        failed ? null : isPattern(q) ? (
           <p className="border-b px-5 py-3 text-xs text-muted-foreground">{PATTERN_NOTE}</p>
         ) : (
-          <Volume {...props} />
+          <Volume {...props} hold={stale} />
         )
       }
-      hasMore={loaded.at(-1)?.nextToken !== undefined}
+      hasMore={!stale && loaded.at(-1)?.nextToken !== undefined}
       loadingMore={result.waiting}
       onLoadMore={() => loadMore()}
       empty={
         result._tag === 'Failure' ? (
-          <ErrorNotice error={result.cause} className="m-5" />
-        ) : AsyncResult.isInitial(result) || result.waiting ? (
-          <EmptyState title="Reading logs…" />
+          <LoadError error={result.cause} />
+        ) : AsyncResult.isInitial(result) || (result.waiting && !stale) ? (
+          <Loading rows={10} />
         ) : (
           <EmptyState icon={<SearchX />} title="No lines match">
             Widen the time range or remove a filter.
@@ -395,11 +548,16 @@ function SearchView(
   );
 }
 
-function Volume({ app, stage, time, q, filters }: StatsProps) {
+const VOLUME_HEIGHT = 104;
+
+/** Lines over the window by level, above the list: its counts come with the facets' (one Logs Insights answer). */
+function Volume({ app, stage, time, q, filters, hold }: StatsProps & { hold: boolean }) {
   const atom = statsAtom({ app, stage, time, q, f: filters });
   useAutoRefresh(atom, time.from === undefined);
   const result = useSticky(useAtomValue(atom));
-  const stats = Option.getOrUndefined(AsyncResult.value(result));
+  // The counts wait for their lines: while the old lines stand in, so do the old counts.
+  const stale = isStandIn(result) || hold;
+  const stats = useHeld(Option.getOrUndefined(AsyncResult.value(result)), hold);
   const series = useMemo(
     () =>
       stats
@@ -413,32 +571,48 @@ function Volume({ app, stage, time, q, filters }: StatsProps) {
     [stats],
   );
   const timestamps = useMemo(() => stats?.timestamps.map((t) => Date.parse(t)) ?? [], [stats]);
+  if (!stats && result._tag === 'Failure') {
+    // Quiet, and the height of the chart it stands for.
+    return (
+      <LoadError error={result.cause} className="min-h-[8.5rem] shrink-0 justify-center border-b py-4" />
+    );
+  }
   return (
-    <div className="shrink-0 border-b px-5 pt-3.5 pb-1">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <p className="text-[13px] text-muted-foreground">
-          <span className="font-semibold text-foreground tabular">{stats ? fmtNum(stats.total) : '–'}</span>{' '}
-          lines
-        </p>
+    <div aria-busy={stale || undefined} className={cn('shrink-0 border-b px-5 pt-3.5 pb-1', heldFade(stale))}>
+      <div className="flex h-5 flex-wrap items-center gap-x-4 gap-y-1">
+        {stats ? (
+          <p className="text-[13px] text-muted-foreground">
+            <span className="font-semibold text-foreground tabular">{fmtNum(stats.total)}</span> lines
+          </p>
+        ) : (
+          <Skeleton aria-busy className="h-3.5 w-20 bg-muted" />
+        )}
         <ul className="ml-auto flex gap-3 text-xs text-muted-foreground" aria-label="Levels">
           {series.map((s) => (
             <li key={s.key} className="flex items-center gap-1.5">
-              <span aria-hidden className="size-2 rounded-full" style={{ background: s.color }} />
+              <span aria-hidden className="size-2 rounded-[2px]" style={{ background: s.color }} />
               {s.label}
             </li>
           ))}
         </ul>
       </div>
-      {result._tag === 'Failure' && <ErrorNotice error={result.cause} className="mt-2" />}
-      <TimeChart
-        timestamps={timestamps}
-        stepMs={stats ? QUERY_RESOLUTION_MS[stats.res] : 60_000}
-        series={series}
-        kind="bar"
-        format={fmtNum}
-        height={104}
-        ariaLabel="Log lines over time by level"
-      />
+      {stats ? (
+        // Held counts keep the window they were read for.
+        <HeldWindow held={stale}>
+          <TimeChart
+            timestamps={timestamps}
+            stepMs={QUERY_RESOLUTION_MS[stats.res]}
+            series={series}
+            kind="bar"
+            format={fmtNum}
+            height={VOLUME_HEIGHT}
+            empty="No lines in this range"
+            ariaLabel="Log lines over time by level"
+          />
+        </HeldWindow>
+      ) : (
+        <ChartSkeleton height={VOLUME_HEIGHT} className="my-0.5" />
+      )}
     </div>
   );
 }

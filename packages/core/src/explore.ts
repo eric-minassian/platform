@@ -20,10 +20,11 @@ const optional = Schema.optional;
 
 /**
  * Bucket sizes a query can ask for. `1m`, `1h` and `1d` are stored; the
- * others are sums of 1-minute rollups (latency histograms add), so they
- * reach back only as far as minute rollups are kept.
+ * others are sums of stored rows (latency histograms add): 5m–30m of minute
+ * rollups, so they reach back only as far as minute rollups are kept, and
+ * 3h and 6h of hourly ones, so a week or two still charts as ~60 buckets.
  */
-export const QueryResolution = Schema.Literals(['1m', '5m', '10m', '15m', '30m', '1h', '1d']);
+export const QueryResolution = Schema.Literals(['1m', '5m', '10m', '15m', '30m', '1h', '3h', '6h', '1d']);
 export type QueryResolution = typeof QueryResolution.Type;
 
 export const QUERY_RESOLUTION_MS: Record<QueryResolution, number> = {
@@ -33,6 +34,8 @@ export const QUERY_RESOLUTION_MS: Record<QueryResolution, number> = {
   '15m': 900_000,
   '30m': 1_800_000,
   '1h': 3_600_000,
+  '3h': 10_800_000,
+  '6h': 21_600_000,
   '1d': 86_400_000,
 };
 
@@ -40,25 +43,70 @@ export const QUERY_RESOLUTION_MS: Record<QueryResolution, number> = {
 export const TARGET_POINTS = 150;
 
 /**
- * The smallest resolution that keeps `from`..`to` near `TARGET_POINTS`
- * buckets, given how far back minute rollups reach (`minuteHorizonMs` before
- * `now`): a range starting before that horizon can't be built from 1-minute
- * rows, so it uses hours (or days past 14 days).
+ * The smallest resolution that keeps `from`..`to` within `maxPoints`
+ * buckets (by default near `TARGET_POINTS`), given how far back minute
+ * rollups reach (`minuteHorizonMs` before `now`): a range starting before
+ * that horizon can't be built from 1-minute rows, so it uses hours or wider.
  */
 export function autoQueryResolution(
   from: number,
   to: number,
   now: number,
   minuteHorizonMs: number,
+  maxPoints = TARGET_POINTS * 1.5,
 ): QueryResolution {
   const span = Math.max(to - from, 60_000);
   const minuteOk = from >= now - minuteHorizonMs;
   const ladder: readonly QueryResolution[] = minuteOk
-    ? ['1m', '5m', '10m', '15m', '30m', '1h', '1d']
-    : ['1h', '1d'];
-  for (const res of ladder) if (span / QUERY_RESOLUTION_MS[res] <= TARGET_POINTS * 1.5) return res;
+    ? ['1m', '5m', '10m', '15m', '30m', '1h', '3h', '6h', '1d']
+    : ['1h', '3h', '6h', '1d'];
+  for (const res of ladder) if (span / QUERY_RESOLUTION_MS[res] <= maxPoints) return res;
   return '1d';
 }
+
+/**
+ * Whether a query's buckets are estimates from the requests in them: a
+ * latency percentile, or a share of requests (a 5xx rate, a cold start
+ * rate). From a handful of requests either is noise: the p95 of five is the
+ * slowest one, and one error in eight is a 12% error rate. So they're
+ * charted in buckets with the requests behind them (`sampledResolution`),
+ * left out of a bucket without (`MIN_BUCKET_REQUESTS`, `percentileMinRequests`),
+ * and answered with each bucket's requests (`SeriesLine.samples`).
+ */
+export function isSampled(q: { readonly metric: string; readonly stat: string }): boolean {
+  return (
+    (q.metric === 'latency' && /^p\d+$/.test(q.stat)) ||
+    ((q.metric === 'requests' || q.metric === 'cold_starts') && q.stat === 'percent')
+  );
+}
+
+/**
+ * The bucket size a sampled query (`isSampled`) is charted at: the asked one
+ * or, on a quiet app, the finest wider one (up to an hour) at which three in
+ * four of the buckets that saw requests saw `minRequests` of them. Wider
+ * buckets give each point the requests to mean something. `counts(res)` is
+ * each bucket's requests at `res`.
+ */
+export function sampledResolution(
+  asked: QueryResolution,
+  counts: (res: QueryResolution) => readonly number[],
+  minRequests: number,
+): QueryResolution {
+  const ladder: readonly QueryResolution[] = ['1m', '5m', '10m', '15m', '30m', '1h'];
+  const start = ladder.indexOf(asked);
+  if (start === -1) return asked;
+  for (const res of ladder.slice(start)) {
+    const busy = counts(res).filter((n) => n > 0);
+    if (busy.filter((n) => n >= minRequests).length * 4 >= busy.length * 3) return res;
+  }
+  return '1h';
+}
+
+/** The `note` of a sampled query answered in wider buckets than asked (`sampledResolution`): `1-hour buckets (low traffic)`. */
+export const widerSampledNote = (res: QueryResolution): string => {
+  const unit = { m: 'minute', h: 'hour', d: 'day' }[res.slice(-1)] ?? res.slice(-1);
+  return `${Number.parseInt(res, 10)}-${unit} buckets (low traffic)`;
+};
 
 // ---------------------------------------------------------------------------
 // Queries
@@ -336,9 +384,23 @@ const METRIC_NOUN: Record<SeriesMetric, string> = {
   events: 'events',
 };
 
+/** A share's subset as its rate is named: `job failure rate`, `rate limit denial rate`. */
+const OUTCOME_RATE: Record<SeriesOutcome, string> = {
+  ok: 'success',
+  error: 'failure',
+  allowed: 'pass',
+  denied: 'denial',
+};
+
+const RATE_PREFIX: Partial<Record<SeriesMetric, string>> = {
+  edge_requests: 'edge ',
+  jobs: 'job ',
+  rate_limit: 'rate limit ',
+};
+
 /**
  * A short label for a query, as charts, alert emails and the CLI show it:
- * `5xx % of requests`, `p95 latency of GET /api/x`, `failed % of job runs`.
+ * `5xx rate`, `p95 latency of GET /api/x`, `job failure rate`.
  */
 export function describeQuery(q: SeriesQuery): string {
   const f = q.filter ?? {};
@@ -357,8 +419,14 @@ export function describeQuery(q: SeriesQuery): string {
       : f.outcome
         ? f.outcome
         : undefined;
+  // A share reads as the rate of its subset, as the console's charts title it; unfiltered, it
+  // only makes sense split by a group: `share of requests by route`.
+  const share = (fallback?: string): string => {
+    const what = f.status?.length ? f.status.join('+') : f.outcome ? OUTCOME_RATE[f.outcome] : fallback;
+    return what ? `${RATE_PREFIX[q.metric] ?? ''}${what} rate` : `share of ${noun}`;
+  };
   const generic = (): string => {
-    if (q.stat === 'percent') return `${subset ?? 'all'} % of ${noun}`;
+    if (q.stat === 'percent') return share();
     if (q.stat === 'rate') return `${subset ? `${subset} ` : ''}${noun} per second`;
     if (q.stat === 'count') return `${subset ? `${subset} ` : ''}${noun}`;
     if (q.stat === 'histogram') return `${noun} distribution`;
@@ -373,10 +441,9 @@ export function describeQuery(q: SeriesQuery): string {
       head = `realtime ${f.measure ?? 'events'}`;
       break;
     case 'rate_limit':
+      // Without an outcome the server answers the denied share.
       head =
-        q.stat === 'percent'
-          ? `${subset ?? 'denied'} % of rate limit checks`
-          : `${subset ? `${subset} ` : ''}rate limit checks`;
+        q.stat === 'percent' ? share(OUTCOME_RATE.denied) : `${subset ? `${subset} ` : ''}rate limit checks`;
       if (f.names?.length) head += ` (${f.names.join(', ')})`;
       break;
     case 'vitals':

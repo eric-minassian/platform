@@ -89,9 +89,13 @@ async function copy(text: string, what: string) {
 
 function bucketLabel(ms: number): string {
   if (ms < 3_600_000) return `${ms / 60_000}-minute buckets`;
-  if (ms < 86_400_000) return 'Hourly buckets';
+  if (ms === 3_600_000) return 'Hourly buckets';
+  if (ms < 86_400_000) return `${ms / 3_600_000}-hour buckets`;
   return 'Daily buckets';
 }
+
+/** Sentence case for a query's description, leaving a statistic's own case ("p75 LCP", not "P75 LCP"). */
+const sentence = (text: string) => (/^p\d/.test(text) ? text : text.charAt(0).toUpperCase() + text.slice(1));
 
 export function MetricsPage() {
   const { app } = metricsRoute.useParams();
@@ -106,8 +110,10 @@ export function MetricsPage() {
 
   const first = view.queries.find((q) => !q.hidden) ?? view.queries[0]!;
   const alertable = !first.stage && !checkSeriesQuery(plainQuery(first), { alert: true });
+  // The buckets MetricView asks for, as every chart of the range does.
   const res = viewResolution(time.search, time.window.to);
-  const title = view.queries.length === 1 && !view.expressions?.length ? describeQuery(first) : 'Metrics';
+  // The page keeps its name; what one query charts reads under it.
+  const charted = view.queries.length === 1 && !view.expressions?.length ? describeQuery(first) : undefined;
   const cli = view.queries
     .filter((q) => !q.hidden)
     .map((q) =>
@@ -118,8 +124,8 @@ export function MetricsPage() {
   return (
     <>
       <PageHeader
-        title={<span className="first-letter:uppercase">{title}</span>}
-        description="Explore any metric this app records."
+        title="Metrics"
+        description={charted && sentence(charted)}
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => void copy(cli.join('\n'), 'the CLI command')}>

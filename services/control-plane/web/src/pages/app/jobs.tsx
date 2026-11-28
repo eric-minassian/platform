@@ -4,24 +4,25 @@
  * waiting to retry, crons to run by hand, and the dead letters (jobs that
  * failed every attempt) to run again or discard.
  */
-import { useAtom, useAtomValue } from '@effect/atom-react';
-import type {
-  DeadLetterItem,
-  DeadLettersResponse,
-  JobStats,
-  JobsResponse,
-  MetricsView,
-  QueueStats,
-  SeriesQuery,
+import { useAtom, useAtomRefresh, useAtomValue } from '@effect/atom-react';
+import {
+  type DeadLetterItem,
+  type DeadLettersResponse,
+  type JobStats,
+  type JobsResponse,
+  type MetricsView,
+  QUERY_RESOLUTION_MS,
+  type QueueStats,
+  type SeriesQuery,
 } from '@ericminassian/platform-core';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Play, RotateCcw, Trash2 } from 'lucide-react';
-import { type MouseEvent, type ReactElement, useCallback, useMemo, useState } from 'react';
+import { LoaderCircle, Play, RotateCcw, Trash2 } from 'lucide-react';
+import { type MouseEvent, type ReactElement, useCallback, useEffect, useMemo, useState } from 'react';
 import { ApiClient, fresh, timeToLive } from '../../client.ts';
 import { ConfirmAction } from '../../components/actions/confirm-action.tsx';
 import { report } from '../../components/actions/report.ts';
-import { Sparkline } from '../../components/charts/sparkline.tsx';
+import { SPARKLINE_POINTS, Sparkline, settled } from '../../components/charts/sparkline.tsx';
 import { columns, DataTable } from '../../components/data-table.tsx';
 import { ChartPanel } from '../../components/metrics/chart-panel.tsx';
 import {
@@ -31,9 +32,14 @@ import {
   Loaded,
   Mono,
   PageHeader,
+  Flagged,
+  Loading,
   Panel,
   Stat,
+  PendingFigure,
   Stats,
+  StatsError,
+  StatsLoading,
 } from '../../components/page.tsx';
 import { Badge } from '../../components/ui/badge.tsx';
 import { Button } from '../../components/ui/button.tsx';
@@ -49,8 +55,9 @@ import {
 import { confirm } from '../../components/ui/overlays.tsx';
 import { family, seriesAtom } from '../../data/atoms.ts';
 import { fmtDateTime, fmtMs, fmtNum, fmtPct, relTime } from '../../format.ts';
-import { useAutoRefresh, useStage, useSticky, useTime } from '../../lib/hooks.ts';
+import { isStandIn, useAutoRefresh, useStage, useSticky, useTime } from '../../lib/hooks.ts';
 import { apiTime, type TimeSearch } from '../../lib/time.ts';
+import { cn } from '../../lib/utils.ts';
 import { viewResolution } from '../../lib/view.ts';
 import { appRoute } from '../../router.tsx';
 
@@ -118,54 +125,60 @@ export function JobsPage(): ReactElement {
   const time = useTime();
   const atom = jobsAtom({ app, stage, time: time.search });
   useAutoRefresh(atom, time.search.from === undefined);
+  const refreshJobs = useAtomRefresh(atom);
   const jobs = useSticky(useAtomValue(atom));
   const queues = useAtomValue(queuesAtom({ app, stage }));
   const letters = useAtomValue(deadLettersAtom({ app, stage }));
   return (
     <>
       <PageHeader title="Jobs" description={`Queue, event, cron and invoke runs on ${stage}.`} />
-      <Figures
-        jobs={Option.getOrUndefined(AsyncResult.value(jobs))}
-        queues={Option.getOrUndefined(AsyncResult.value(queues))}
-        letters={Option.getOrUndefined(AsyncResult.value(letters))}
-      />
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+      <div className={cn('transition-opacity duration-200', isStandIn(jobs) && 'opacity-60')}>
+        <Figures
+          jobs={jobs}
+          queues={Option.getOrUndefined(AsyncResult.value(queues))}
+          letters={Option.getOrUndefined(AsyncResult.value(letters))}
+        />
+      </div>
+      <div className="grid grid-cols-1 gap-4 @min-[54rem]:grid-cols-3">
         <ChartPanel
           title="Runs"
-          description="by outcome"
+          description="By outcome"
           app={app}
           stage={stage}
           time={time.search}
           view={RUNS}
           height={180}
+          empty="No runs in this range"
         />
         <ChartPanel
           title="Failed runs"
-          description="by job"
+          description="By job"
           app={app}
           stage={stage}
           time={time.search}
           view={FAILURES}
           height={180}
+          empty="No failed runs in this range"
         />
         <ChartPanel
           title="Duration"
-          description="p95 by job, log scale"
+          description="p95 by job, on a log scale"
           app={app}
           stage={stage}
           time={time.search}
           view={DURATION}
           height={180}
+          empty="No runs in this range"
         />
       </div>
       <Panel flush title="Jobs" description="Runs in this range">
-        <Loaded result={jobs} loading={<div className="h-40" />}>
+        <Loaded result={jobs} loading={<Loading rows={4} />}>
           {(d) => <JobsTable app={app} stage={stage} time={time.search} jobs={d.jobs} />}
         </Loaded>
       </Panel>
-      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
+      <div className="grid grid-cols-1 items-start gap-4 @min-[52rem]:grid-cols-2">
         <Queues queues={queues} />
-        <Crons app={app} stage={stage} jobs={jobs} />
+        <Crons key={`${app}/${stage}`} app={app} stage={stage} jobs={jobs} refresh={refreshJobs} />
       </div>
       <DeadLetters app={app} stage={stage} />
     </>
@@ -173,31 +186,39 @@ export function JobsPage(): ReactElement {
 }
 
 function Figures({
-  jobs,
+  jobs: result,
   queues,
   letters,
 }: {
-  jobs: JobsResponse | undefined;
+  jobs: AsyncResult.AsyncResult<JobsResponse, unknown>;
   queues: readonly QueueStats[] | undefined;
   letters: DeadLettersResponse | undefined;
 }) {
+  const jobs = Option.getOrUndefined(AsyncResult.value(result));
   const ok = jobs?.jobs.reduce((n, j) => n + j.ok, 0);
   const failed = jobs?.jobs.reduce((n, j) => n + j.error, 0);
   const runs = ok === undefined || failed === undefined ? undefined : ok + failed;
   const scheduled = queues?.reduce((n, q) => n + q.scheduled, 0);
+  // Until the runs arrive there's no telling a quiet range from a loading one.
+  if (!jobs)
+    return result._tag === 'Failure' ? <StatsError error={result.cause} /> : <StatsLoading count={4} />;
   return (
     <Stats>
-      <Stat label="Runs" value={fmtNum(runs)} note={jobs ? plural(jobs.jobs.length, 'job') : undefined} />
+      <Stat label="Runs" value={fmtNum(runs)} note={plural(jobs.jobs.length, 'job')} />
       <Stat
         label="Failed"
         value={fmtNum(failed)}
         tone={failed ? 'bad' : undefined}
-        note={runs ? `${fmtPct((failed ?? 0) / runs, 2)} of runs` : 'no runs in this range'}
+        note={runs ? `${fmtPct((failed ?? 0) / runs)} of runs` : 'no runs in this range'}
       />
-      <Stat label="Waiting to retry" value={fmtNum(scheduled)} note="retries and delayed sends, all queues" />
+      <Stat
+        label="Waiting to retry"
+        value={scheduled === undefined ? <PendingFigure /> : fmtNum(scheduled)}
+        note="retries and delayed sends"
+      />
       <Stat
         label="Dead letters"
-        value={fmtNum(letters?.total)}
+        value={letters ? fmtNum(letters.total) : <PendingFigure />}
         tone={letters?.total ? 'bad' : undefined}
         note="jobs that failed every attempt"
       />
@@ -225,10 +246,12 @@ const jobColumns = job.columns([
       </div>
     ),
   }),
+  // On a phone the table keeps what a job is and how often it ran and failed.
   job.display({
     id: 'trend',
     header: 'Runs over time',
-    cell: ({ row }) => <Sparkline values={row.original.trend} width={96} height={20} />,
+    meta: { className: 'max-sm:hidden', headerClassName: 'max-sm:hidden' },
+    cell: ({ row }) => <Sparkline values={row.original.trend} width={96} />,
   }),
   job.accessor((j) => j.ok + j.error, {
     id: 'runs',
@@ -239,30 +262,28 @@ const jobColumns = job.columns([
   job.accessor('error', {
     header: 'Failed',
     meta: { numeric: true },
-    cell: ({ getValue }) => (
-      <span className={getValue() ? 'text-bad' : 'text-muted-foreground'}>{fmtNum(getValue())}</span>
-    ),
+    cell: ({ getValue }) => <Flagged tone={getValue() ? 'bad' : undefined}>{fmtNum(getValue())}</Flagged>,
   }),
   job.accessor((j) => (j.ok + j.error ? j.error / (j.ok + j.error) : -1), {
     id: 'rate',
     header: 'Failure rate',
-    meta: { numeric: true },
+    meta: { numeric: true, className: 'max-sm:hidden', headerClassName: 'max-sm:hidden' },
     cell: ({ getValue }) => {
       const rate = getValue();
-      if (rate < 0) return '–';
-      return <span className={rate > 0.01 ? 'text-bad' : undefined}>{rate ? fmtPct(rate, 2) : '0%'}</span>;
+      if (rate < 0) return '—';
+      return <Flagged tone={rate > 0.01 ? 'bad' : undefined}>{rate ? fmtPct(rate) : '0%'}</Flagged>;
     },
   }),
   job.accessor((j) => j.p95 ?? -1, {
     id: 'p95',
     header: 'p95',
-    meta: { numeric: true },
+    meta: { numeric: true, className: 'max-sm:hidden', headerClassName: 'max-sm:hidden' },
     cell: ({ row }) => fmtMs(row.original.p95),
   }),
   job.accessor((j) => j.lastRun ?? '', {
     id: 'lastRun',
     header: 'Last run',
-    meta: { numeric: true },
+    meta: { numeric: true, className: 'max-sm:hidden', headerClassName: 'max-sm:hidden' },
     cell: ({ row }) => (
       <span title={row.original.lastRun ? fmtDateTime(row.original.lastRun) : undefined}>
         {row.original.lastRun ? relTime(row.original.lastRun) : 'never'}
@@ -282,14 +303,29 @@ function JobsTable({
   time: TimeSearch;
   jobs: readonly JobStats[];
 }) {
+  const now = useTime().window.to;
   const trend = Option.getOrUndefined(
     AsyncResult.value(
-      useAtomValue(seriesAtom({ app, stage, time, res: viewResolution(time), query: RUNS_BY_JOB })),
+      useAtomValue(
+        seriesAtom({
+          app,
+          stage,
+          time,
+          res: viewResolution(time, now, SPARKLINE_POINTS),
+          query: RUNS_BY_JOB,
+        }),
+      ),
     ),
   );
+  const starts = trend?.timestamps.map((t) => Date.parse(t)) ?? [];
   const rows = jobs.map((j) => ({
     ...j,
-    trend: trend?.series.find((s) => s.key === `${j.kind}:${j.name}`)?.values ?? [],
+    trend: settled(
+      trend?.series.find((s) => s.key === `${j.kind}:${j.name}`)?.values ?? [],
+      starts,
+      trend ? QUERY_RESOLUTION_MS[trend.res] : 0,
+      now,
+    ),
   }));
   return (
     <DataTable
@@ -319,18 +355,14 @@ const queueColumns = queue.columns([
   queue.accessor('deadLetter', {
     header: 'Dead letters',
     meta: { numeric: true },
-    cell: ({ getValue }) => (
-      <span className={getValue() ? 'font-medium text-bad' : 'text-muted-foreground'}>
-        {fmtNum(getValue())}
-      </span>
-    ),
+    cell: ({ getValue }) => <Flagged tone={getValue() ? 'bad' : undefined}>{fmtNum(getValue())}</Flagged>,
   }),
 ]);
 
 function Queues({ queues }: { queues: AsyncResult.AsyncResult<readonly QueueStats[], unknown> }) {
   return (
     <Panel flush title="Queues">
-      <Loaded result={queues} loading={<div className="h-24" />}>
+      <Loaded result={queues} loading={<Loading rows={2} />}>
         {(qs) => (
           <DataTable
             columns={queueColumns}
@@ -344,57 +376,143 @@ function Queues({ queues }: { queues: AsyncResult.AsyncResult<readonly QueueStat
   );
 }
 
+type CronRow = JobsResponse['crons'][number] & {
+  readonly lastRun: string | undefined;
+  /** Started from this page, and no read has shown the run yet. */
+  readonly running: boolean;
+};
+
+/** A run started here: the last run the read showed when it started, and when that was. */
+type Started = { readonly before: string | undefined; readonly at: number };
+
+/** How often the runs are read again while a run started here hasn't shown up, and for how long at most. */
+const STARTED_POLL_MS = 5_000;
+const STARTED_WAIT_MS = 2 * 60_000;
+
+/**
+ * The crons with their last run. One started here shows as running until a
+ * read has a later run than the one it had then: the server's clock, not
+ * this browser's, says when that was.
+ */
+function cronRows(d: JobsResponse, started: ReadonlyMap<string, Started>): CronRow[] {
+  return d.crons.map((c) => {
+    const lastRun = d.jobs.find((j) => j.kind === 'cron' && j.name === c.name)?.lastRun;
+    const s = started.get(c.name);
+    return { ...c, lastRun, running: s !== undefined && lastRun === s.before };
+  });
+}
+
+const cron = columns<CronRow>();
+
+function cronColumns(onRun: (row: CronRow) => void, busy: boolean) {
+  return cron.columns([
+    cron.accessor('name', { header: 'Cron', cell: ({ getValue }) => <Mono>{getValue()}</Mono> }),
+    cron.accessor('schedule', {
+      header: 'Schedule, UTC',
+      cell: ({ getValue }) => <Mono className="whitespace-nowrap text-muted-foreground">{getValue()}</Mono>,
+    }),
+    cron.accessor((c) => c.lastRun ?? '', {
+      id: 'lastRun',
+      header: 'Last run',
+      meta: { numeric: true },
+      cell: ({ row }) =>
+        row.original.running ? (
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-muted-foreground">
+            <LoaderCircle aria-hidden className="size-3.5 animate-spin motion-reduce:animate-none" />
+            Running…
+          </span>
+        ) : (
+          <span
+            className="whitespace-nowrap"
+            title={row.original.lastRun ? fmtDateTime(row.original.lastRun) : undefined}
+          >
+            {row.original.lastRun ? relTime(row.original.lastRun) : 'never'}
+          </span>
+        ),
+    }),
+    cron.display({
+      id: 'actions',
+      header: () => <span className="sr-only">Actions</span>,
+      meta: { className: 'w-0 whitespace-nowrap text-right' },
+      cell: ({ row }) => (
+        // Only the icon on a phone, where the words would push the table past its card.
+        <Button
+          variant="outline"
+          size="xs"
+          className="max-sm:size-6 max-sm:px-0"
+          aria-label={`Run ${row.original.name} now`}
+          disabled={busy || row.original.running}
+          onClick={() => onRun(row.original)}
+        >
+          <Play />
+          <span className="max-sm:sr-only">Run now</span>
+        </Button>
+      ),
+    }),
+  ]);
+}
+
 function Crons({
   app,
   stage,
   jobs,
+  refresh,
 }: {
   app: string;
   stage: string;
   jobs: AsyncResult.AsyncResult<JobsResponse, unknown>;
+  /** Reads the runs again. */
+  refresh: () => void;
 }) {
   const [run, runCron] = useAtom(runCronAtom, { mode: 'promiseExit' });
+  const [started, setStarted] = useState<ReadonlyMap<string, Started>>(() => new Map());
+  const forget = useCallback(
+    (name: string, at: number) =>
+      setStarted((m) => {
+        if (m.get(name)?.at !== at) return m;
+        const next = new Map(m);
+        next.delete(name);
+        return next;
+      }),
+    [],
+  );
+  const onRun = useCallback(
+    (c: CronRow) => {
+      const at = Date.now();
+      setStarted((m) => new Map(m).set(c.name, { before: c.lastRun, at }));
+      void report(
+        runCron({ params: { app, name: c.name }, query: { stage } }),
+        `Started ${c.name} on ${stage}`,
+      ).then((ok) => (ok ? refresh() : forget(c.name, at)));
+    },
+    [app, stage, runCron, refresh, forget],
+  );
+  const data = Option.getOrUndefined(AsyncResult.value(jobs));
+  const waiting = data !== undefined && cronRows(data, started).some((c) => c.running);
+  useEffect(() => {
+    if (!waiting) return undefined;
+    const id = setInterval(refresh, STARTED_POLL_MS);
+    return () => clearInterval(id);
+  }, [waiting, refresh]);
+  // A run's telemetry can lag, or never come (it failed to start): each start stops showing after a while.
+  useEffect(() => {
+    const timers = [...started].map(([name, s]) =>
+      setTimeout(() => forget(name, s.at), Math.max(0, s.at + STARTED_WAIT_MS - Date.now())),
+    );
+    return () => timers.forEach(clearTimeout);
+  }, [started, forget]);
+  const tableColumns = useMemo(() => cronColumns(onRun, run.waiting), [onRun, run.waiting]);
   return (
-    <Panel flush title="Crons" description="Schedules in UTC">
-      <Loaded result={jobs} loading={<div className="h-24" />}>
-        {(d) =>
-          d.crons.length === 0 ? (
-            <EmptyState title="No crons on this stage" />
-          ) : (
-            <ul>
-              {d.crons.map((c) => {
-                const last = d.jobs.find((j) => j.kind === 'cron' && j.name === c.name)?.lastRun;
-                return (
-                  <li key={c.name} className="flex items-center gap-3 border-b px-5 py-3 last:border-0">
-                    <div className="min-w-0 flex-1">
-                      <Mono>{c.name}</Mono>
-                      <div className="mt-0.5 text-xs text-muted-foreground">
-                        <Mono className="text-xs">{c.schedule}</Mono>
-                        {' · '}
-                        {last ? `last ran ${relTime(last)}` : 'no runs yet'}
-                      </div>
-                    </div>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      aria-label={`Run ${c.name} now`}
-                      disabled={run.waiting}
-                      onClick={() =>
-                        void report(
-                          runCron({ params: { app, name: c.name }, query: { stage } }),
-                          `Started ${c.name} on ${stage}`,
-                        )
-                      }
-                    >
-                      <Play />
-                      Run now
-                    </Button>
-                  </li>
-                );
-              })}
-            </ul>
-          )
-        }
+    <Panel flush title="Crons">
+      <Loaded result={jobs} loading={<Loading rows={2} />}>
+        {(d) => (
+          <DataTable
+            columns={tableColumns}
+            data={cronRows(d, started)}
+            getRowId={(c) => c.name}
+            empty={<EmptyState title="No crons on this stage" />}
+          />
+        )}
       </Loaded>
     </Panel>
   );
@@ -441,8 +559,16 @@ function DeadLetters({ app, stage }: { app: string; stage: string }) {
       actions={
         total > 0 && (
           <>
+            {/* Icons alone on a phone, so the title keeps the room beside them. */}
             <ConfirmAction
-              trigger={<Button variant="outline" size="sm" />}
+              trigger={
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="max-sm:w-7 max-sm:px-0"
+                  aria-label="Redrive all"
+                />
+              }
               destructive={false}
               disabled={busy}
               title={`Redrive ${plural(total, 'dead letter')}?`}
@@ -451,10 +577,17 @@ function DeadLetters({ app, stage }: { app: string; stage: string }) {
               onConfirm={() => act('redrive')}
             >
               <RotateCcw />
-              Redrive all
+              <span className="max-sm:hidden">Redrive all</span>
             </ConfirmAction>
             <ConfirmAction
-              trigger={<Button variant="ghost" size="sm" />}
+              trigger={
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="max-sm:w-7 max-sm:px-0"
+                  aria-label="Discard all"
+                />
+              }
               disabled={busy}
               title={`Discard ${plural(total, 'dead letter')}?`}
               description="They're deleted from the dead-letter queue and won't run again."
@@ -462,7 +595,7 @@ function DeadLetters({ app, stage }: { app: string; stage: string }) {
               onConfirm={() => act('discard')}
             >
               <Trash2 />
-              Discard all
+              <span className="max-sm:hidden">Discard all</span>
             </ConfirmAction>
           </>
         )
@@ -473,7 +606,7 @@ function DeadLetters({ app, stage }: { app: string; stage: string }) {
           : undefined
       }
     >
-      <Loaded result={letters} loading={<div className="h-24" />}>
+      <Loaded result={letters} loading={<Loading rows={2} />}>
         {(d) => (
           <DataTable
             columns={columnsOf}
@@ -530,7 +663,8 @@ function letterColumns(
     letterColumn.accessor((l) => l.error.name, {
       id: 'error',
       header: 'Error',
-      meta: { className: 'max-w-[32rem]' },
+      // Takes the room the other columns leave, and truncates there rather than widening the table.
+      meta: { className: 'w-full max-w-0' },
       cell: ({ row }) => {
         const l = row.original;
         return (
@@ -546,8 +680,8 @@ function letterColumns(
     letterColumn.accessor((l) => l.attempts ?? -1, {
       id: 'attempts',
       header: 'Attempts',
-      meta: { numeric: true },
-      cell: ({ row }) => row.original.attempts ?? '–',
+      meta: { numeric: true, className: 'max-sm:hidden', headerClassName: 'max-sm:hidden' },
+      cell: ({ row }) => row.original.attempts ?? '—',
     }),
     letterColumn.accessor((l) => l.failedAt ?? '', {
       id: 'failedAt',
@@ -558,14 +692,15 @@ function letterColumns(
           className="whitespace-nowrap"
           title={row.original.failedAt ? fmtDateTime(row.original.failedAt) : undefined}
         >
-          {row.original.failedAt ? relTime(row.original.failedAt) : '–'}
+          {row.original.failedAt ? relTime(row.original.failedAt) : '—'}
         </span>
       ),
     }),
     letterColumn.display({
       id: 'actions',
       header: () => <span className="sr-only">Actions</span>,
-      meta: { className: 'w-0 whitespace-nowrap text-right' },
+      // On a phone a row opens the letter, whose panel has the same two actions.
+      meta: { className: 'w-0 whitespace-nowrap text-right max-sm:hidden', headerClassName: 'max-sm:hidden' },
       cell: ({ row }) => {
         const l = row.original;
         const label = l.kind === 'unknown' ? 'message' : l.name;
@@ -593,7 +728,7 @@ function letterColumns(
               </Button>
             )}
             <Button
-              variant="ghost"
+              variant="outline"
               size="xs"
               aria-label={`Discard ${label}`}
               disabled={busy}
@@ -666,7 +801,7 @@ function DeadLetterDrawer({
                   Payload, cut to a few hundred characters
                 </h3>
                 <pre className="overflow-x-auto rounded-lg bg-muted p-3.5 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap">
-                  {prettyJson(l.preview) || '–'}
+                  {prettyJson(l.preview) || '—'}
                 </pre>
               </section>
             </DrawerBody>

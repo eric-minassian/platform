@@ -20,6 +20,8 @@ import {
   checkFilters,
   experimentCountsOf,
   experimentQuery,
+  eventLinesQuery,
+  eventPropNamesOf,
   eventPropsQuery,
   filterConditions,
   funnelOf,
@@ -680,6 +682,7 @@ describe('analytics queries', () => {
       ...Object.values(vitalsQueries({ filters: [], from: 0, to: 1, res: '1h', limit: 5 })),
       vitalElementsQuery({ vital: 'inp', from: 0, to: 1, limit: 5 }),
       eventPropsQuery({ name: 'signup', prop: 'plan', from: 0, to: 1, limit: 5 }),
+      eventLinesQuery({ name: 'signup', from: 0, to: 1 }),
       funnelQuery({ steps, unit: 'session', from: 0, to: 1, keep: 10 }),
       funnelQuery({ steps, unit: 'user', from: 0, to: 1, count: true }),
       retentionQuery({ period: 'day', start: steps[0], return: steps[1], from: 0, to: 1, keep: 8 }),
@@ -807,6 +810,25 @@ describe('analytics queries', () => {
       'fields props.size as value\n| stats count(*) as hits by value',
     );
     assert.throws(() => eventPropsQuery({ name: 'x', prop: 'a b', from: 0, to: 1, limit: 5 }));
+  });
+
+  it("lists an event's props from its latest lines, most carried first, leaving out names a query can't address", () => {
+    const query = eventLinesQuery({ name: 'list.shared', from: 0, to: 1 });
+    assert.include(query, 't = "track" and name = "list.shared"');
+    assert.include(query, 'fields @message\n| sort @timestamp desc\n| limit 500');
+    assert.deepStrictEqual(
+      eventPropNamesOf([
+        { props: { size: 3, via: 'link' } },
+        { props: { size: 1 } },
+        {},
+        { props: { 'not a prop': 1, plan: 'pro' } },
+      ]),
+      [
+        { prop: 'size', count: 2 },
+        { prop: 'plan', count: 1 },
+        { prop: 'via', count: 1 },
+      ],
+    );
   });
 
   const funnelSteps = [
@@ -1361,6 +1383,45 @@ describe('analytics API', () => {
       });
       assert.match(((yield* json(vitals)).error as { message: string }).message, /filters by page, country/);
     }),
+  );
+
+  effect.effect(
+    'makes the stage’s first funnel when asked for none: its home page, then its first declared event',
+    () =>
+      Effect.gen(function* () {
+        const asked: unknown[] = [];
+        const { request, bob } = yield* setup({
+          analytics: {
+            funnel: (_app, _stage, o) =>
+              Effect.sync(() => {
+                asked.push(o.steps);
+                return {
+                  unit: 'session' as const,
+                  steps: o.steps.map((step) => ({ step, count: 1, conversion: 1, medianMs: null })),
+                };
+              }),
+          },
+        });
+        const res = yield* request('/v1/apps/shop/funnel', {
+          method: 'POST',
+          headers: bob,
+          json: { within: 'session' },
+        });
+        assert.strictEqual(res.status, 200);
+        const steps = [
+          { kind: 'page', route: '/' },
+          { kind: 'event', name: 'signup' },
+        ];
+        assert.deepStrictEqual(asked, [steps]);
+        assert.deepStrictEqual(
+          ((yield* json(res)) as { steps: Array<{ step: unknown }> }).steps.map((s) => s.step),
+          steps,
+        );
+        assert.strictEqual(
+          (yield* request('/v1/apps/shop/events/sign%20up/prop-names', { headers: bob })).status,
+          400,
+        );
+      }),
   );
 
   effect.effect('hides other members’ apps, and refuses ids and steps it can’t query', () =>

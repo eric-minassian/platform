@@ -164,14 +164,12 @@ export function LogDetail({
   const stack = typeof event.stack === 'string' ? event.stack : undefined;
   const json = JSON.stringify(line.event ?? line, null, 2);
   const when = timeFormat(utc, {
-    year: 'numeric',
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
     fractionalSecondDigits: 3,
-    hourCycle: 'h23',
   });
   const level = line.level ?? 'info';
 

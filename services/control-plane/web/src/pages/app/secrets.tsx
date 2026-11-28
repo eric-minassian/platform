@@ -222,9 +222,7 @@ function ScopeChoice({
         </Label>
         <Label className="text-sm font-normal">
           <Radio value="stage" />
-          <span>
-            Only <Mono>{stage}</Mono>
-          </span>
+          <span>Only {stage}</span>
         </Label>
       </RadioGroup>
       <FieldDescription>
@@ -370,6 +368,8 @@ function SecretsTable({
 
 const col = columns<Row>();
 
+const scopeLabel = (scope: Scope, stage: string) => (scope === 'shared' ? 'All stages' : `Only ${stage}`);
+
 /** The secrets table's columns, for the stage in view. */
 function secretColumns(
   stage: string,
@@ -381,7 +381,17 @@ function secretColumns(
     col.accessor('name', {
       header: 'Name',
       sortFn: 'alphanumeric',
-      cell: ({ getValue }) => <Mono className="font-medium">{getValue()}</Mono>,
+      cell: ({ row }) => (
+        <>
+          <Mono className="font-medium">{row.original.name}</Mono>
+          {/* On a phone, where its column is hidden, the scope reads under the name. */}
+          {row.original.scope !== undefined && (
+            <div className="text-xs text-muted-foreground sm:hidden">
+              {scopeLabel(row.original.scope, stage)}
+            </div>
+          )}
+        </>
+      ),
     }),
     col.accessor((r) => stateOf(r), {
       id: 'state',
@@ -394,28 +404,25 @@ function secretColumns(
     col.accessor((r) => r.scope ?? '', {
       id: 'scope',
       header: 'Applies to',
+      meta: { className: 'max-sm:hidden', headerClassName: 'max-sm:hidden' },
       cell: ({ row }) =>
         row.original.scope === undefined ? (
-          <span className="text-subtle">–</span>
-        ) : row.original.scope === 'shared' ? (
-          'All stages'
+          <span className="text-subtle">—</span>
         ) : (
-          <>
-            Only <Mono>{stage}</Mono>
-          </>
+          scopeLabel(row.original.scope, stage)
         ),
     }),
     col.accessor((r) => r.updatedAt ?? '', {
       id: 'updated',
       header: 'Updated',
-      meta: { numeric: true },
+      meta: { numeric: true, className: 'max-sm:hidden', headerClassName: 'max-sm:hidden' },
       cell: ({ row }) =>
         row.original.updatedAt ? (
           <span className="text-muted-foreground" title={fmtDateTime(row.original.updatedAt)}>
             {relTime(row.original.updatedAt)}
           </span>
         ) : (
-          <span className="text-subtle">–</span>
+          <span className="text-subtle">—</span>
         ),
     }),
     col.display({

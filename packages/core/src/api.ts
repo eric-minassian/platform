@@ -10,7 +10,7 @@
 import { Schema, SchemaGetter } from 'effect';
 import { MemberRole } from './config.ts';
 import { QueryResolution } from './explore.ts';
-import { ResolvedManifest } from './manifest.ts';
+import { ResolvedManifest, STAGE_FEATURES } from './manifest.ts';
 import { Resolution, TelemetryEvent } from './telemetry.ts';
 import { WEB_COMPUTE, WEB_COMPUTE_SETTINGS } from './web-compute.ts';
 
@@ -211,6 +211,12 @@ export const AppSummary = Schema.Struct({
   alerts: optional(Schema.Struct({ total: Schema.Finite, alarm: Schema.Finite })),
   /** Whether the public directory lists prod: its live deployment's `listed` (absent without one). */
   listed: optional(Schema.Boolean),
+  /**
+   * The parts each stage's live deployment declares (`stageFeatures`), by stage, so the console's
+   * sidebar knows a stage's pages with the summary rather than after reading its deployment. The
+   * app list carries prod's alone; a stage with nothing live is absent.
+   */
+  features: optional(Schema.Record(Schema.String, Schema.Array(Schema.Literals(STAGE_FEATURES)))),
   /** Hosts in platform.config.ts `hosts` that serve prod; the first is the app's public URL's. */
   hosts: optional(Schema.Array(Schema.String)),
 });
@@ -650,7 +656,11 @@ export type LogContextResponse = typeof LogContextResponse.Type;
 export const FacetCount = Schema.Struct({ value: Schema.String, count: Schema.Finite });
 export type FacetCount = typeof FacetCount.Type;
 
-/** Lines per bucket by level, and counts of each field's commonest values, for the range and filters. */
+/**
+ * Lines per bucket by level, and counts of each field's commonest values, for
+ * the range and filters. A field's counts leave out that field's own filter,
+ * so the values beside a picked one stay listed with what they'd add.
+ */
 export const LogStatsResponse = Schema.Struct({
   res: QueryResolution,
   timestamps: Schema.Array(Schema.String),
@@ -738,6 +748,11 @@ export type ErrorOccurrencesResponse = typeof ErrorOccurrencesResponse.Type;
 export const SeriesLine = Schema.Struct({
   key: Schema.String,
   values: Schema.Array(Schema.NullOr(Schema.Finite)),
+  /**
+   * A sampled query's (`isSampled`): the requests behind each value, so a
+   * chart can tell an estimate from a few requests from a steady one.
+   */
+  samples: optional(Schema.Array(Schema.Finite)),
 });
 export type SeriesLine = typeof SeriesLine.Type;
 

@@ -384,18 +384,70 @@ export function latencyBucket(ms: number): number {
   return LATENCY_BUCKETS_MS.length;
 }
 
-/** Approximate percentile (upper bound of the bucket containing it). `hist[i]` = count in bucket i. */
+/**
+ * Approximate percentile, ms, of a histogram (`hist[i]` = count in bucket i),
+ * the way Prometheus's `histogram_quantile` estimates it: linear inside the
+ * bucket that holds it, from 0 for the first bucket. Returning the bucket's
+ * upper bound instead would make every p95 read 500ms or 1s and a chart of
+ * it a square wave. The open-ended last bucket has no upper bound, so a
+ * percentile there is its lower bound. Whole milliseconds: the buckets
+ * can't place it any finer.
+ */
 export function percentile(hist: readonly number[], p: number): number | null {
   const total = hist.reduce((a, b) => a + b, 0);
   if (total === 0) return null;
-  const target = Math.ceil((p / 100) * total);
-  let seen = 0;
+  const rank = (Math.min(Math.max(p, 0), 100) / 100) * total;
+  let below = 0;
   for (let i = 0; i < hist.length; i++) {
-    seen += hist[i] ?? 0;
-    if (seen >= target)
-      return LATENCY_BUCKETS_MS[i] ?? LATENCY_BUCKETS_MS[LATENCY_BUCKETS_MS.length - 1]! * 2;
+    const count = hist[i] ?? 0;
+    if (count > 0 && below + count >= rank) {
+      const upper = LATENCY_BUCKETS_MS[i];
+      const lower = i === 0 ? 0 : (LATENCY_BUCKETS_MS[i - 1] ?? LATENCY_BUCKETS_MS.at(-1)!);
+      if (upper === undefined) return lower;
+      return Math.round(lower + ((upper - lower) * (rank - below)) / count);
+    }
+    below += count;
   }
   return null;
+}
+
+/**
+ * A percentile of runs whose durations were also summed (`sum`, ms; undefined
+ * when any wasn't): a lone run's every percentile is its own duration, which
+ * its histogram bucket can only bracket (a 520ms run would read 975ms, 95% of
+ * the way up 500ms–1s). A job's p95 in a table and in its chart's bucket then
+ * agree when both hold that one run.
+ */
+export function durationPercentile(
+  hist: readonly number[],
+  p: number,
+  sum: number | undefined,
+): number | null {
+  return sum !== undefined && hist.reduce((a, b) => a + b, 0) === 1 ? Math.round(sum) : percentile(hist, p);
+}
+
+/**
+ * Fewest requests a chart's time bucket needs before it plots an estimate
+ * from them (`isSampled`): a latency percentile or a share of requests. A
+ * p95 is the slowest request in twenty; with fewer, it is simply the slowest
+ * one, and on a quiet app the line jumps from histogram bucket to histogram
+ * bucket (10ms, 70ms, 10ms): a comb, not a trend. One error in eight
+ * requests is a 12% spike. Whole-window figures (a route's p95, an alert's
+ * window) keep theirs.
+ */
+export const MIN_BUCKET_REQUESTS = 20;
+
+/**
+ * Fewest requests a bucket needs for percentile `p`: `MIN_BUCKET_REQUESTS`,
+ * or enough that a request lies above it (a p99 needs 100: of fewer, it is
+ * the slowest request, and reads the same as the p95).
+ */
+export const percentileMinRequests = (p: number): number =>
+  Math.max(MIN_BUCKET_REQUESTS, Math.ceil(100 / Math.max(100 - p, 1e-6) - 1e-9));
+
+/** A chart bucket's latency percentile, or null when it holds too few requests to mean anything. */
+export function bucketPercentile(hist: readonly number[], p: number): number | null {
+  return hist.reduce((a, b) => a + b, 0) < percentileMinRequests(p) ? null : percentile(hist, p);
 }
 
 // ---------------------------------------------------------------------------
@@ -430,7 +482,8 @@ export function bucketStart(ts: number, res: Resolution): number {
  * - `r#<app>#<stage>#<res>`  sk `<iso>#<METHOD> <route>`  per-route HTTP: req, s2xx, s3xx, s4xx, s5xx, lat[],
  *                                                  cold, method, route. Rows from before November 2026 have no
  *                                                  s2xx, s3xx or cold: their req − s4xx − s5xx were 2xx
- * - `j#<app>#<stage>#<res>`  sk `<iso>#<kind>:<name>`  jobs: ok, error, lat[]
+ * - `j#<app>#<stage>#<res>`  sk `<iso>#<kind>:<name>`  jobs: ok, error, lat[], and dur (ms the runs took,
+ *                                                  summed; rows from before it was kept have none)
  * - `c#<app>#<stage>#<res>`  sk `<iso>#<metric>`  custom metrics: count, sum, max (and the unit); rows from
  *                                                  before November 2026 have no max
  * - `l#<app>#<stage>#<res>`  sk `<iso>#<limit>`   rate limit checks: allowed, denied

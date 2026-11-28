@@ -3,7 +3,8 @@
  * was recorded, and its timeline, which is every page view and how it went
  * (time visible, vitals), every event, error, failed call and flag read, and
  * the server requests its pages made, each linking its trace. Picking a moment
- * on the timeline plays the replay from there.
+ * on the timeline plays the replay from there; as the replay plays, the
+ * timeline follows it.
  */
 import { useAtomValue } from '@effect/atom-react';
 import {
@@ -12,7 +13,7 @@ import {
   type SessionSummary,
   type Vital,
 } from '@ericminassian/platform-core';
-import { Link } from '@tanstack/react-router';
+import { Link, useLocation } from '@tanstack/react-router';
 import { AsyncResult } from 'effect/reactivity';
 import {
   ArrowLeftRight,
@@ -21,14 +22,15 @@ import {
   Eye,
   Flag,
   LogOut,
+  MonitorPlay,
   MousePointerClick,
   ScrollText,
   TriangleAlert,
   Unplug,
 } from 'lucide-react';
-import { type ReactNode, useMemo, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { isNotFound } from '../../client.ts';
 import { ValueText, valueLabel } from '../../components/analytics/filters.tsx';
-import { RequiresAnalytics } from '../../components/analytics/gate.tsx';
 import {
   type ReplayMarker,
   ReplayPlayer,
@@ -36,11 +38,15 @@ import {
 } from '../../components/analytics/replay-player.tsx';
 import { VitalValue } from '../../components/analytics/vitals.tsx';
 import {
+  BackLink,
   EmptyState,
-  ErrorNotice,
+  Flagged,
+  Loading,
+  LoadError,
   Mono,
   PageHeader,
   Panel,
+  ScrollFade,
   type Tone,
   TONE_TEXT,
 } from '../../components/page.tsx';
@@ -61,9 +67,22 @@ type Item = SessionResponse['items'][number];
 /** How far either side of `at` the session's lines are read: a session lasts a day at most. */
 const AROUND = SESSION_MAX_MS + 3_600_000;
 
+/**
+ * The replay beside the timeline once the page has room for both at a size
+ * the recording can be read at (a container query on the page): the timeline
+ * then takes the replay's height and scrolls. Narrower, the timeline goes
+ * under the replay, which takes the page's width.
+ */
+const SPLIT = '@min-[80rem]:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]';
+
+/** The timeline beside a replay asks for this much at least, so a short replay doesn't squeeze it. */
+const TIMELINE_FLOOR = 320;
+
 export function SessionPage() {
   const { app, sid } = sessionRoute.useParams();
   const { at } = sessionRoute.useSearch();
+  // Whether it was recorded, when the link that opened it knew (the sessions list does).
+  const replay = useLocation({ select: (l) => l.state.replay });
   const stage = useStage();
   const time = useTime();
   // Without a moment from a link, the window the page was opened with: a relative one moves every
@@ -74,9 +93,16 @@ export function SessionPage() {
     [at, opened],
   );
   return (
-    <RequiresAnalytics app={app} stage={stage} title="Session">
-      <Session app={app} stage={stage} sid={sid} range={range} />
-    </RequiresAnalytics>
+    <>
+      <BackLink
+        to="/apps/$app/sessions"
+        params={{ app }}
+        search={(prev: Record<string, unknown>) => ({ ...prev, at: undefined })}
+      >
+        Sessions
+      </BackLink>
+      <Session app={app} stage={stage} sid={sid} range={range} replay={replay} />
+    </>
   );
 }
 
@@ -85,26 +111,75 @@ function Session({
   stage,
   sid,
   range,
+  replay,
 }: {
   app: string;
   stage: string;
   sid: string;
   range: SessionWindow;
+  replay: boolean | undefined;
 }) {
   const result = useAtomValue(sessionAtom({ app, stage, sid, ...range }));
   return AsyncResult.match(result, {
-    onInitial: () => <SessionSkeleton sid={sid} />,
-    onFailure: ({ cause }) => (
-      <>
-        <Header sid={sid} />
-        <ErrorNotice error={cause} />
-      </>
-    ),
+    onInitial: () => <SessionLoading sid={sid} replay={replay} />,
+    onFailure: ({ cause, previousSuccess }) =>
+      // A refresh that fails keeps what the page showed.
+      previousSuccess._tag === 'Some' ? (
+        <SessionView app={app} stage={stage} range={range} data={previousSuccess.value.value} />
+      ) : (
+        <>
+          <Header sid={sid} failed />
+          {isNotFound(cause) ? (
+            <Panel>
+              <EmptyState
+                icon={<MonitorPlay />}
+                title={
+                  <>
+                    No session <Mono>{sid}</Mono> on {stage}
+                  </>
+                }
+                action={
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    render={
+                      <Link
+                        to="/apps/$app/sessions"
+                        params={{ app }}
+                        search={(prev) => ({ ...prev, at: undefined, f: undefined })}
+                      />
+                    }
+                  >
+                    All sessions
+                  </Button>
+                }
+              >
+                It may be older than the stage’s log retention, or from another stage.
+              </EmptyState>
+            </Panel>
+          ) : (
+            <Panel>
+              <LoadError error={cause} />
+            </Panel>
+          )}
+        </>
+      ),
     onSuccess: ({ value }) => <SessionView app={app} stage={stage} range={range} data={value} />,
   });
 }
 
-function Header({ sid, session, actions }: { sid: string; session?: SessionSummary; actions?: ReactNode }) {
+function Header({
+  sid,
+  session,
+  failed = false,
+  actions,
+}: {
+  sid: string;
+  session?: SessionSummary;
+  /** The session couldn't be read: there's nothing to describe, so no line for it. */
+  failed?: boolean;
+  actions?: ReactNode;
+}) {
   const { utc } = usePrefs();
   const when = timeFormat(utc, {
     month: 'short',
@@ -117,29 +192,83 @@ function Header({ sid, session, actions }: { sid: string; session?: SessionSumma
     <PageHeader
       title={
         <>
-          Session <Mono className="text-xl font-medium text-muted-foreground">{sid}</Mono>
+          Session <Mono className="min-w-0 truncate text-xl font-medium text-muted-foreground">{sid}</Mono>
         </>
       }
       description={
-        session
-          ? `${when(session.start)} · ${fmtSpan(session.durationMs)} · ${countOf(session.pages, 'page', 'pages')}`
-          : '\u00a0'
+        session ? (
+          [
+            when(session.start),
+            fmtSpan(session.durationMs),
+            countOf(session.pages, 'page', 'pages'),
+            countOf(session.events, 'event', 'events'),
+          ].join(' · ')
+        ) : failed ? undefined : (
+          // The description's own line box, so the header is as tall loading as loaded.
+          <span aria-busy className="flex items-center">
+            {'\u200b'}
+            <Skeleton className="h-3.5 w-64 max-w-full" />
+          </span>
+        )
       }
       actions={actions}
     />
   );
 }
 
-function SessionSkeleton({ sid }: { sid: string }) {
+/**
+ * Where the facts strip has room: two columns on a phone, three, then all six in a row, sized to
+ * what they hold: the device ("Desktop · Chrome · macOS") gets the most, the error count its own.
+ */
+const FACT_CELLS =
+  'grid min-w-0 grid-cols-2 overflow-hidden rounded-xl border bg-card @min-[40rem]:grid-cols-3 @min-[64rem]:grid-cols-[repeat(3,minmax(0,1fr))_minmax(0,1.6fr)_minmax(0,1fr)_auto] [&>div]:-mt-px [&>div]:-ml-px [&>div]:border-t [&>div]:border-l';
+
+const FACT_LABELS = ['Entry', 'Came from', 'Where', 'Device', 'User', 'Errors'] as const;
+
+/**
+ * The page's shape while the session loads: its header, facts, and the replay beside the timeline
+ * unless the link said it wasn't recorded (not knowing, the replay's place is held).
+ */
+function SessionLoading({ sid, replay }: { sid: string; replay: boolean | undefined }) {
   return (
     <>
       <Header sid={sid} />
-      <Skeleton aria-busy className="h-[74px] rounded-xl" />
-      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(22rem,2fr)]">
-        <Skeleton className="aspect-[16/11] rounded-xl" />
-        <Skeleton className="h-[32rem] rounded-xl" />
+      <div aria-busy className={FACT_CELLS}>
+        {FACT_LABELS.map((label) => (
+          <div key={label} className="flex min-w-0 flex-col gap-1 px-5 py-3.5">
+            <span className="text-[13px] text-muted-foreground">{label}</span>
+            <span className="flex items-center text-sm">
+              {'\u200b'}
+              <Skeleton className="h-3.5 w-20" />
+            </span>
+          </div>
+        ))}
+      </div>
+      <div className={cn('grid grid-cols-1 gap-4', replay === false ? 'items-start' : SPLIT)}>
+        {replay !== false && (
+          <ReplayFrame>
+            <Skeleton aria-busy className="absolute inset-0 rounded-none" />
+          </ReplayFrame>
+        )}
+        <Panel flush title="Timeline" description={<Skeleton className="my-1 h-3 w-40" />}>
+          <Loading rows={6} />
+        </Panel>
       </div>
     </>
+  );
+}
+
+/**
+ * The replay's frame while there's no player in it (loading, failed, gone):
+ * the player's own proportions and its control bar's height, so it opens in
+ * place.
+ */
+function ReplayFrame({ children }: { children: ReactNode }) {
+  return (
+    <section aria-label="Replay" className="flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card">
+      <div className="relative aspect-[16/10] max-h-[62vh] min-h-60 w-full bg-muted">{children}</div>
+      <div className="h-11 border-t" />
+    </section>
   );
 }
 
@@ -189,12 +318,12 @@ function SessionView({
                 <Link
                   to="/apps/$app/logs"
                   params={{ app }}
-                  search={(prev) => ({ ...prev, ...logs, f: undefined })}
+                  search={(prev) => ({ ...prev, ...logs, f: undefined, at: undefined })}
                 />
               }
             >
               <ScrollText />
-              Logs
+              View logs
             </Button>
             <Button variant="outline" size="sm" onClick={() => copySid(s.sid)}>
               <Copy />
@@ -204,23 +333,19 @@ function SessionView({
         }
       />
       <Facts session={s} />
-      {data.items.length === 0 ? (
+      {items.length === 0 ? (
         <Panel>
           <EmptyState title="Nothing recorded for this session in the window" />
         </Panel>
       ) : (
-        <div
-          className={cn(
-            'grid grid-cols-1 items-start gap-4',
-            s.replay && 'xl:grid-cols-[minmax(0,3fr)_minmax(22rem,2fr)]',
-          )}
-        >
+        <div className={cn('grid grid-cols-1 gap-4', s.replay ? SPLIT : 'items-start')}>
           {s.replay && (
             <Replay
               app={app}
               stage={stage}
               sid={s.sid}
               range={range}
+              span={{ start, end }}
               markers={markers}
               seek={seek}
               onTime={setNow}
@@ -230,6 +355,7 @@ function SessionView({
             app={app}
             items={items}
             start={start}
+            contained={s.replay}
             now={s.replay ? now : undefined}
             onSeek={s.replay ? (ts) => setSeek({ ts, nonce: Date.now() }) : undefined}
           />
@@ -240,26 +366,37 @@ function SessionView({
 }
 
 function Facts({ session: s }: { session: SessionSummary }) {
-  const facts: Array<[string, ReactNode]> = [
-    ['Entry', <Mono key="entry">{s.entry}</Mono>],
-    ['Came from', s.ref ? <Mono key="ref">{s.ref}</Mono> : s.ch ? valueLabel('channel', s.ch) : '—'],
-    ['Where', s.country ? <ValueText key="where" dim="country" value={s.country} /> : 'Unknown'],
-    ['Device', s.dev ? valueLabel('device', s.dev) : '—'],
-    ['Browser', [s.br, s.os].filter(Boolean).join(' · ') || '—'],
-    ['User', s.user ? <Mono key="user">{s.user}</Mono> : 'Anonymous'],
-    [
-      'Errors · events',
-      <span key="counts" className="tabular">
-        <span className={cn(s.errors > 0 && 'text-bad')}>{fmtNum(s.errors)}</span> · {fmtNum(s.events)}
-      </span>,
-    ],
-  ];
+  const device = [s.dev && valueLabel('device', s.dev), s.br, s.os].filter(Boolean).join(' · ');
+  const values: Record<(typeof FACT_LABELS)[number], { node: ReactNode; text: string }> = {
+    Entry: { node: <Mono>{s.entry}</Mono>, text: s.entry },
+    'Came from': s.ref
+      ? { node: s.ref, text: s.ref }
+      : s.ch
+        ? { node: valueLabel('channel', s.ch), text: valueLabel('channel', s.ch) }
+        : { node: '—', text: 'Unknown' },
+    Where: s.country
+      ? { node: <ValueText dim="country" value={s.country} />, text: valueLabel('country', s.country) }
+      : { node: 'Unknown', text: 'Unknown' },
+    Device: { node: device || '—', text: device || 'Unknown' },
+    User: s.user ? { node: <Mono>{s.user}</Mono>, text: s.user } : { node: 'Anonymous', text: 'Anonymous' },
+    Errors: {
+      node: (
+        <Flagged tone={s.errors > 0 ? 'bad' : undefined}>
+          <span className="tabular">{fmtNum(s.errors)}</span>
+        </Flagged>
+      ),
+      text: countOf(s.errors, 'error', 'errors'),
+    },
+  };
   return (
-    <dl className="grid min-w-0 grid-cols-2 overflow-hidden rounded-xl border bg-card md:grid-cols-4 xl:grid-cols-7 [&>div]:-mt-px [&>div]:-ml-px [&>div]:border-t [&>div]:border-l">
-      {facts.map(([label, value]) => (
+    <dl className={FACT_CELLS}>
+      {FACT_LABELS.map((label) => (
         <div key={label} className="flex min-w-0 flex-col gap-1 px-5 py-3.5">
           <dt className="text-[13px] text-muted-foreground">{label}</dt>
-          <dd className="min-w-0 truncate text-sm font-medium">{value}</dd>
+          {/* Cut to its cell where there's no room: the whole value is its title. */}
+          <dd title={values[label].text} className="min-w-0 truncate text-sm font-medium">
+            {values[label].node}
+          </dd>
         </div>
       ))}
     </dl>
@@ -271,6 +408,7 @@ function Replay({
   stage,
   sid,
   range,
+  span,
   markers,
   seek,
   onTime,
@@ -279,30 +417,51 @@ function Replay({
   stage: string;
   sid: string;
   range: SessionWindow;
+  span: { start: number; end: number };
   markers: readonly ReplayMarker[];
   seek: ReplaySeek | undefined;
   onTime: (ts: number) => void;
 }) {
   const result = useAtomValue(replayAtom({ app, stage, sid, ...range }));
   return AsyncResult.match(result, {
-    onInitial: () => <Skeleton aria-busy className="aspect-[16/11] rounded-xl" />,
-    onFailure: ({ cause }) => <ErrorNotice error={cause} />,
+    onInitial: () => (
+      <ReplayFrame>
+        <Skeleton aria-busy className="absolute inset-0 rounded-none" />
+      </ReplayFrame>
+    ),
+    onFailure: ({ cause }) => (
+      <ReplayFrame>
+        <div className="absolute inset-0 grid place-items-center">
+          {isNotFound(cause) ? <Expired /> : <LoadError error={cause} />}
+        </div>
+      </ReplayFrame>
+    ),
     onSuccess: ({ value }) =>
       value.chunks.length === 0 ? (
-        <Panel>
-          <EmptyState title="The recording has expired">Recordings are kept for 30 days.</EmptyState>
-        </Panel>
+        <ReplayFrame>
+          <div className="absolute inset-0 grid place-items-center">
+            <Expired />
+          </div>
+        </ReplayFrame>
       ) : (
         <ReplayPlayer
           key={sid}
           chunks={value.chunks}
           markers={markers}
+          span={span}
           seek={seek}
           onTime={onTime}
-          className="xl:sticky xl:top-4"
         />
       ),
   });
+}
+
+function Expired() {
+  return (
+    <EmptyState icon={<MonitorPlay />} title="The recording has expired" className="py-6">
+      Recordings are kept for 30 days.
+    </EmptyState>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -360,67 +519,103 @@ function Timeline({
   app,
   items,
   start,
+  contained,
   now,
   onSeek,
 }: {
   app: string;
   items: readonly Item[];
   start: number;
+  /** Beside the replay: it takes the replay's height and scrolls inside it. */
+  contained: boolean;
   /** The replay's moment: items up to it are what the replay has shown. */
   now: number | undefined;
   onSeek: ((ts: number) => void) | undefined;
 }) {
+  const list = useRef<HTMLOListElement>(null);
   const current = now === undefined ? -1 : items.findLastIndex((i) => Date.parse(i.ts) <= now);
+  // As the replay plays, the moment it's at stays in view: the list scrolls, never the page.
+  useEffect(() => {
+    const ol = list.current;
+    const scroller = ol?.parentElement;
+    const li = current >= 0 ? ol?.children[current] : undefined;
+    if (!scroller || !(li instanceof HTMLElement) || scroller.scrollHeight <= scroller.clientHeight) return;
+    const top = li.offsetTop - ol.offsetTop;
+    const bottom = top + li.offsetHeight;
+    // A margin for the fade at the list's foot.
+    if (top < scroller.scrollTop || bottom > scroller.scrollTop + scroller.clientHeight - 48)
+      scroller.scrollTo({
+        top: Math.max(0, top - scroller.clientHeight / 3),
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+      });
+  }, [current]);
+  const count = countOf(items.length, 'entry', 'entries');
   return (
-    <Panel flush title="Timeline" description={`${countOf(items.length, 'moment', 'moments')}, in order`}>
-      <ol aria-label="Session timeline" className="flex flex-col pb-1">
-        {keyed(items, (it) => `${it.ts}:${it.stream}:${it.event.t}`).map(({ key, item }, i) => {
-          const look = lookOf(item);
-          const ts = Date.parse(item.ts);
-          return (
-            <li
-              key={key}
-              aria-current={i === current ? 'step' : undefined}
-              className={cn(
-                'grid grid-cols-[3.25rem_1.25rem_minmax(0,1fr)] items-start gap-x-2.5 border-t px-4 py-2 text-[13px] transition-colors first:border-t-0',
-                look.tone === 'bad' && 'bg-bad-mark/[0.05]',
-                i === current && 'bg-accent',
-                now !== undefined && ts > now && 'opacity-60',
-              )}
-            >
-              {onSeek ? (
-                <button
-                  type="button"
-                  aria-label={`Play from ${fmtOffset(ts - start)}`}
-                  onClick={() => onSeek(ts)}
-                  className="h-5 rounded-sm text-left font-mono text-[12px] text-muted-foreground tabular outline-hidden hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
-                >
-                  {fmtOffset(ts - start)}
-                </button>
-              ) : (
-                <span className="h-5 font-mono text-[12px] leading-5 text-muted-foreground tabular">
-                  {fmtOffset(ts - start)}
-                </span>
-              )}
-              <span
-                aria-hidden
-                className={cn('grid h-5 place-items-center [&>svg]:size-3.5', TONE_TEXT[look.tone])}
+    <Panel
+      flush
+      title="Timeline"
+      description={onSeek ? `${count} · pick a time to play from there` : `${count}, oldest first`}
+      bodyClassName="flex flex-col"
+    >
+      <ScrollFade
+        floor={contained ? TIMELINE_FLOOR : undefined}
+        className={cn('min-h-0 flex-1', contained && '@min-[80rem]:contain-size')}
+      >
+        <ol ref={list} aria-label="Session timeline" className="flex flex-col pb-1">
+          {keyed(items, (it) => `${it.ts}:${it.stream}:${it.event.t}`).map(({ key, item }, i) => {
+            const look = lookOf(item);
+            const ts = Date.parse(item.ts);
+            return (
+              <li
+                key={key}
+                aria-current={i === current ? 'step' : undefined}
+                className={cn(
+                  'grid grid-cols-[3.25rem_1.25rem_minmax(0,1fr)] items-start gap-x-2.5 border-t px-4 py-2 text-[13px] transition-[background-color,opacity] duration-200 first:border-t-0 motion-reduce:transition-none',
+                  look.tone === 'bad' && 'bg-bad-mark/[0.05]',
+                  i === current && 'bg-accent shadow-[inset_2px_0_0_var(--foreground)]',
+                  now !== undefined && ts > now && 'opacity-60',
+                )}
               >
-                {look.icon}
-              </span>
-              <div className="min-w-0">
-                <ItemText app={app} item={item} />
-              </div>
-            </li>
-          );
-        })}
-      </ol>
+                {onSeek ? (
+                  <button
+                    type="button"
+                    aria-label={`Play from ${fmtOffset(ts - start)}`}
+                    onClick={() => onSeek(ts)}
+                    className="h-5 rounded-sm text-left font-mono text-[12px] text-muted-foreground tabular outline-hidden hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid active:text-foreground"
+                  >
+                    {fmtOffset(ts - start)}
+                  </button>
+                ) : (
+                  <span className="h-5 font-mono text-[12px] leading-5 text-muted-foreground tabular">
+                    {fmtOffset(ts - start)}
+                  </span>
+                )}
+                <span
+                  aria-hidden
+                  className={cn('grid h-5 place-items-center [&>svg]:size-3.5', TONE_TEXT[look.tone])}
+                >
+                  {look.icon}
+                </span>
+                <div className="min-w-0">
+                  <ItemText app={app} item={item} />
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      </ScrollFade>
     </Panel>
   );
 }
 
 const linkLook =
   'rounded-sm outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid';
+
+const CALL_FAILURE: Record<'network' | 'abort' | 'timeout', string> = {
+  network: 'never reached the server',
+  abort: 'aborted',
+  timeout: 'timed out',
+};
 
 function ItemText({ app, item }: { app: string; item: Item }) {
   const e = item.event;
@@ -477,11 +672,20 @@ function ItemText({ app, item }: { app: string; item: Item }) {
     case 'err':
       return (
         <span className="flex min-w-0 flex-col">
+          {/* The message is what tells one error from another: two lines before it's cut. */}
           <Link
             to="/apps/$app/errors"
             params={{ app }}
-            search={(prev) => ({ ...prev, fp: e.fingerprint, source: 'browser', status: 'all' })}
-            className={cn('truncate font-medium text-bad', linkLook)}
+            search={(prev) => ({
+              ...prev,
+              fp: e.fingerprint,
+              source: 'browser',
+              status: 'all',
+              at: undefined,
+              f: undefined,
+            })}
+            title={`${e.name}: ${e.message}`}
+            className={cn('line-clamp-2 font-medium break-words text-bad', linkLook)}
           >
             {e.name}: {e.message}
           </Link>
@@ -495,24 +699,19 @@ function ItemText({ app, item }: { app: string; item: Item }) {
             <span className="font-mono text-[11.5px] text-subtle">{e.method}</span> <Mono>{e.route}</Mono>
           </span>
           <span className="text-bad">
-            {e.reason === 'http'
-              ? `answered ${e.status}`
-              : e.reason === 'network'
-                ? 'never reached the server'
-                : e.reason === 'abort'
-                  ? 'aborted'
-                  : 'timed out'}
+            {e.reason === 'http' ? `answered ${e.status}` : CALL_FAILURE[e.reason]}
           </span>
-          <span className="text-xs text-muted-foreground tabular">{fmtMs(e.ms)}</span>
+          <span className="text-xs whitespace-nowrap text-muted-foreground tabular">{fmtMs(e.ms)}</span>
         </span>
       );
     case 'exposure':
       return (
-        <span className="truncate text-muted-foreground">
+        <span className="block truncate text-muted-foreground">
           Flag{' '}
           <Link
             to="/apps/$app/flags/$flag"
             params={{ app, flag: e.flag }}
+            search={(prev) => ({ ...prev, at: undefined, f: undefined })}
             className={cn('font-mono text-[12.5px] text-foreground', linkLook)}
           >
             {e.flag}
@@ -526,19 +725,17 @@ function ItemText({ app, item }: { app: string; item: Item }) {
           <span className="min-w-0 truncate">
             <span className="font-mono text-[11.5px] text-subtle">{e.method}</span> <Mono>{e.route}</Mono>
           </span>
-          <span
-            className={cn(
-              'tabular',
-              e.status >= 500 ? 'text-bad' : e.status >= 400 ? 'text-warn' : 'text-muted-foreground',
-            )}
-          >
-            {e.status}
+          <span className="tabular">
+            <Flagged tone={e.status >= 500 ? 'bad' : e.status >= 400 ? 'warn' : undefined}>
+              {e.status}
+            </Flagged>
           </span>
-          <span className="text-xs text-muted-foreground tabular">{fmtMs(e.dur)}</span>
+          <span className="text-xs whitespace-nowrap text-muted-foreground tabular">{fmtMs(e.dur)}</span>
           {e.trace && (
             <Link
               to="/apps/$app/traces/$trace"
               params={{ app, trace: e.trace }}
+              search={(prev) => ({ ...prev, at: undefined, f: undefined })}
               aria-label={`Trace of ${e.method} ${e.route}`}
               className={cn(
                 'ml-auto inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground hover:text-foreground',
@@ -546,7 +743,8 @@ function ItemText({ app, item }: { app: string; item: Item }) {
               )}
             >
               <ChartGantt aria-hidden className="size-3.5" />
-              Trace
+              {/* The icon alone on a phone, so the route keeps the room. */}
+              <span className="max-sm:sr-only">Trace</span>
             </Link>
           )}
         </span>

@@ -36,7 +36,7 @@ import { InputClear, InputGroup, InputGroupAddon, InputGroupInput } from '../../
 import { toast } from '../../components/ui/overlays.tsx';
 import { Tip } from '../../components/ui/tooltip.tsx';
 import { family } from '../../data/atoms.ts';
-import { fmtNum } from '../../format.ts';
+import { fmtDateTime, fmtNum } from '../../format.ts';
 import { useStage } from '../../lib/hooks.ts';
 import { cn } from '../../lib/utils.ts';
 import { appRoute, databaseRoute } from '../../router.tsx';
@@ -121,9 +121,10 @@ function Browser({
   partition: string;
 }) {
   return (
-    <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[240px_minmax(0,1fr)]">
+    // Beside the items from xl; above them, in a row, where a column would squeeze the table.
+    <div className="grid grid-cols-1 items-start gap-4 @min-[56rem]:grid-cols-[240px_minmax(0,1fr)]">
       <Panel flush title="Collections" description="Item counts from a sample">
-        <ul className="flex flex-col gap-px px-2 pb-1">
+        <ul className="flex flex-wrap gap-1 px-2 pb-1 @min-[56rem]:flex-col @min-[56rem]:flex-nowrap @min-[56rem]:gap-px">
           {collections.map((c) => {
             const current = c.name === collection;
             return (
@@ -185,6 +186,33 @@ function Items({
   const tableColumns = useMemo(() => itemColumns(rows, setOpen), [rows]);
   const apply = (value: string) =>
     void navigate({ search: (prev) => ({ ...prev, partition: value.trim() || undefined }) });
+  const partitionSearch = (
+    <form
+      className="w-72"
+      onSubmit={(e) => {
+        e.preventDefault();
+        apply(draft);
+      }}
+    >
+      <InputGroup>
+        <InputGroupAddon>
+          <Search />
+        </InputGroupAddon>
+        <InputGroupInput
+          aria-label="Partition key value"
+          className="font-mono text-[13px] placeholder:font-sans placeholder:text-sm"
+          placeholder="Partition key value"
+          spellCheck={false}
+          value={draft}
+          onValueChange={(value, details) => {
+            setDraft(value);
+            if (details.reason === 'clear-press') apply('');
+          }}
+        />
+        <InputClear label="Clear partition" />
+      </InputGroup>
+    </form>
+  );
   return (
     <Panel
       flush
@@ -192,35 +220,10 @@ function Items({
       description={
         AsyncResult.isInitial(result)
           ? undefined
-          : `${fmtNum(rows.length)} ${rows.length === 1 ? 'item' : 'items'} loaded${more ? ', more to load' : ''}`
+          : `${more ? 'First ' : ''}${fmtNum(rows.length)} ${rows.length === 1 ? 'item' : 'items'}`
       }
-      actions={
-        <form
-          className="w-72"
-          onSubmit={(e) => {
-            e.preventDefault();
-            apply(draft);
-          }}
-        >
-          <InputGroup>
-            <InputGroupAddon>
-              <Search />
-            </InputGroupAddon>
-            <InputGroupInput
-              aria-label="Partition key value"
-              className="font-mono text-[13px] placeholder:font-sans placeholder:text-sm"
-              placeholder="Partition key value"
-              spellCheck={false}
-              value={draft}
-              onValueChange={(value, details) => {
-                setDraft(value);
-                if (details.reason === 'clear-press') apply('');
-              }}
-            />
-            <InputClear label="Clear partition" />
-          </InputGroup>
-        </form>
-      }
+      actions={partitionSearch}
+      actionsFill
     >
       {result._tag === 'Failure' && <ErrorNotice error={result.cause} className="mx-5 mb-3" />}
       {AsyncResult.isInitial(result) ? (
@@ -251,7 +254,12 @@ function Items({
           </Button>
         </div>
       )}
-      <ItemDrawer collection={collection} item={open} onOpenChange={(o) => !o && setOpen(undefined)} />
+      <ItemDrawer
+        collection={collection}
+        item={open}
+        nameField={fieldsOf(rows)[0]}
+        onOpenChange={(o) => !o && setOpen(undefined)}
+      />
     </Panel>
   );
 }
@@ -276,40 +284,64 @@ function fieldsOf(rows: readonly Item[]): string[] {
 
 const itemColumn = columns<Item>();
 
+/** A moment with its time, as JSON and DynamoDB items hold one: `2026-11-28T16:17:00.000Z`. */
+const ISO_MOMENT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/;
+/** An identifier rather than words: `src_12`, `user-7f3a`, a UUID or a ULID. */
+const IDENTIFIER = /^[A-Za-z0-9]+([_:.-][A-Za-z0-9]+)+$|^[0-9A-HJKMNP-TV-Z]{26}$/;
+const KEY_FIELD = /^(id|pk|sk|key)$|(_id|Id|_key|Key)$/;
+
+/** Text that shows more on hover or focus, read as plain text. */
+const HINTED =
+  'cursor-default rounded-sm whitespace-nowrap tabular outline-hidden focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring';
+
+/** How a column's values read: keys in mono, moments as dates, the rest as they are. */
+type FieldKind = 'key' | 'moment' | 'value';
+
+function kindOf(field: string, present: readonly unknown[]): FieldKind {
+  if (present.length > 0 && present.every((v) => typeof v === 'string' && ISO_MOMENT.test(v)))
+    return 'moment';
+  if (KEY_FIELD.test(field)) return 'key';
+  if (present.length > 0 && present.every((v) => typeof v === 'string' && IDENTIFIER.test(v))) return 'key';
+  return 'value';
+}
+
+/** What names an item: its value of the table's first field, the way the table shows it. */
+function nameOf(item: Item, field: string | undefined): string {
+  const first = field === undefined ? undefined : item[field];
+  if (typeof first === 'string' || typeof first === 'number' || typeof first === 'boolean')
+    return String(first);
+  return first === undefined || first === null ? 'item' : JSON.stringify(first);
+}
+
 /**
  * One column per common field. A page of items isn't the whole collection,
  * so the columns don't sort: an order would only hold for what's loaded.
  */
 function itemColumns(rows: readonly Item[], onOpen: (item: Item) => void) {
   const fields = fieldsOf(rows);
-  // The row's first field names it, the way the table shows it.
-  const nameOf = (item: Item) => {
-    const first = fields[0] === undefined ? undefined : item[fields[0]];
-    if (typeof first === 'string' || typeof first === 'number' || typeof first === 'boolean')
-      return String(first);
-    return first === undefined || first === null ? 'item' : JSON.stringify(first);
-  };
   return itemColumn.columns([
     ...fields.map((field) => {
       const present = rows.map((row) => row[field]).filter((v) => v !== undefined && v !== null);
       const numeric = present.length > 0 && present.every((v) => typeof v === 'number');
+      const kind = kindOf(field, present);
       return itemColumn.accessor((row) => row[field], {
         id: field,
-        header: () => <span className="font-mono">{field}</span>,
+        header: field,
         enableSorting: false,
         meta: { numeric, className: 'max-w-72' },
-        cell: ({ getValue }) => <Value value={getValue()} />,
+        cell: ({ getValue }) => <Value value={getValue()} kind={kind} />,
       });
     }),
     itemColumn.display({
       id: 'open',
       header: () => <span className="sr-only">Open</span>,
-      meta: { className: 'w-0' },
+      // On a phone the row itself opens the item; the button would only widen the table.
+      meta: { className: 'w-0 max-sm:hidden', headerClassName: 'max-sm:hidden' },
       cell: ({ row }) => (
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label={`Open ${nameOf(row.original)}`}
+          aria-label={`Open ${nameOf(row.original, fields[0])}`}
           onClick={(e) => {
             e.stopPropagation();
             onOpen(row.original);
@@ -322,12 +354,29 @@ function itemColumns(rows: readonly Item[], onOpen: (item: Item) => void) {
   ]);
 }
 
-function Value({ value }: { value: unknown }) {
-  if (value === undefined) return <span className="text-subtle">–</span>;
+function Value({ value, kind }: { value: unknown; kind: FieldKind }) {
+  if (value === undefined) return <span className="text-subtle">—</span>;
   if (value === null) return <Mono className="text-muted-foreground">null</Mono>;
-  if (typeof value === 'string') return <span className="block truncate">{value}</span>;
-  if (typeof value === 'number' || typeof value === 'boolean')
-    return <Mono className="tabular">{String(value)}</Mono>;
+  if (typeof value === 'string') {
+    if (kind === 'moment' && ISO_MOMENT.test(value))
+      return (
+        // A button, so the raw value is a focus away for keyboard users too.
+        <Tip label={<span className="font-mono">{value}</span>}>
+          <button type="button" className={HINTED}>
+            {fmtDateTime(value)}
+          </button>
+        </Tip>
+      );
+    if (kind === 'key') return <Mono className="block truncate">{value}</Mono>;
+    return <span className="block truncate">{value}</span>;
+  }
+  if (typeof value === 'number')
+    return kind === 'key' ? (
+      <Mono className="tabular">{String(value)}</Mono>
+    ) : (
+      <span className="tabular">{String(value)}</span>
+    );
+  if (typeof value === 'boolean') return <Mono>{String(value)}</Mono>;
   return <Mono className="block truncate text-muted-foreground">{JSON.stringify(value)}</Mono>;
 }
 
@@ -342,10 +391,13 @@ function copy(text: string, what: string) {
 function ItemDrawer({
   collection,
   item,
+  nameField,
   onOpenChange,
 }: {
   collection: string;
   item: Item | undefined;
+  /** The field whose value names the item: the table's first column. */
+  nameField: string | undefined;
   onOpenChange: (open: boolean) => void;
 }) {
   // The item stays on screen while the panel slides out.
@@ -354,20 +406,24 @@ function ItemDrawer({
   const it = item ?? kept;
   const key = it?._key as { pk?: unknown; sk?: unknown } | undefined;
   // `_key` is the browser's addition; the record is everything else.
-  const json = useMemo(() => {
-    if (!it) return '';
-    const { _key, ...record } = it;
-    return JSON.stringify(record, null, 2);
+  const record = useMemo(() => {
+    if (!it) return {};
+    const { _key, ...rest } = it;
+    return rest;
   }, [it]);
+  const json = useMemo(() => JSON.stringify(record, null, 2), [record]);
+  const fieldCount = Object.keys(record).length;
   return (
     <Drawer open={item !== undefined} onOpenChange={onOpenChange}>
       <DrawerContent width="36rem" initialFocus="content">
         {it && (
           <>
             <DrawerHeader>
-              <DrawerTitle className="font-mono">{collection}</DrawerTitle>
-              <DrawerDescription className="font-mono text-[13px]">
-                {key ? `${String(key.pk)} · ${String(key.sk)}` : `${Object.keys(it).length} fields`}
+              <DrawerTitle className="min-w-0 font-mono">
+                <span className="truncate">{nameOf(it, nameField)}</span>
+              </DrawerTitle>
+              <DrawerDescription>
+                <Mono>{collection}</Mono> · {fmtNum(fieldCount)} {fieldCount === 1 ? 'field' : 'fields'}
               </DrawerDescription>
             </DrawerHeader>
             <DrawerBody className="flex flex-col gap-6">
