@@ -1,8 +1,14 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type AppConfig, parseManifest } from '@ericminassian/platform-core';
+import {
+  type AppConfig,
+  agentPath,
+  agentScriptTag,
+  injectAgentTag,
+  parseManifest,
+} from '@ericminassian/platform-core';
 import { describe, expect, it } from 'vitest';
-import { confirmServedHere, edgeChecksFor, hasEdgeChecks, waitForEdge } from '../src/edge.ts';
+import { confirmServedHere, edgeChecksFor, hasEdgeChecks, servesBuild, waitForEdge } from '../src/edge.ts';
 import { CliError, EXIT } from '../src/util/output.ts';
 import { tempDir } from './helpers.ts';
 
@@ -121,6 +127,35 @@ describe('waitForEdge', () => {
       { fetch, timeoutMs: 10, intervalMs: 5 },
     );
     expect(r.pending).toEqual(['/index.html → not this build']);
+  });
+});
+
+describe('servesBuild', () => {
+  const html = '<!doctype html><html><head><title>Café</title></head><body>é</body></html>';
+  const built = Buffer.from(html);
+  const tagged = (rev: string) =>
+    Buffer.from(
+      injectAgentTag(html, agentScriptTag({ path: agentPath('6f8009b337'), rev, flags: { beta: false } })),
+    );
+
+  it('takes the built page as it was built', () => {
+    expect(servesBuild(built, built, 'd-new')).toBeUndefined();
+  });
+
+  it('takes the built page with the agent tag the deploy added for this deployment (analytics)', () => {
+    expect(servesBuild(built, tagged('d-new'), 'd-new')).toBeUndefined();
+  });
+
+  it('refuses the tag of another deployment, and a different page under the tag', () => {
+    expect(servesBuild(built, tagged('d-old'), 'd-new')).toBe('agent tag of d-old');
+    const other = Buffer.from(
+      injectAgentTag(
+        html.replace('é<', 'e<'),
+        agentScriptTag({ path: agentPath('6f8009b337'), rev: 'd-new' }),
+      ),
+    );
+    expect(servesBuild(built, other, 'd-new')).toBe('not this build');
+    expect(servesBuild(built, Buffer.from(`${html}\n`), 'd-new')).toBe('not this build');
   });
 });
 

@@ -7,7 +7,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { decide, HEALTH_PATH, type ResolvedManifest } from '@ericminassian/platform-core';
+import { AGENT_PATH_PREFIX, decide, HEALTH_PATH, type ResolvedManifest } from '@ericminassian/platform-core';
 import pc from 'picocolors';
 import { localRouteRecord } from './dev/router.ts';
 import { CliError, EXIT, info, step } from './util/output.ts';
@@ -21,7 +21,11 @@ export const EDGE_TIMEOUT_MS = 180_000;
 export interface EdgeChecks {
   /** The server reports the deployment id as `revision` at `/__platform/health`. */
   health: boolean;
-  /** The built `index.html`; the edge must serve exactly these bytes at `/index.html`. */
+  /**
+   * The built `index.html`; the edge must serve exactly these bytes at `/index.html`, or (with
+   * `analytics`, whose deploy adds the agent's tag to every page) these plus a tag naming this
+   * deployment.
+   */
   indexHtml?: Buffer;
 }
 
@@ -122,7 +126,7 @@ export async function waitForEdge(
     probes.set(INDEX_PATH, async () => {
       const res = await get(INDEX_PATH);
       if (!res.ok) return `HTTP ${await discard(res)}`;
-      return expected.equals(new Uint8Array(await res.arrayBuffer())) ? undefined : 'not this build';
+      return servesBuild(expected, new Uint8Array(await res.arrayBuffer()), deploymentId);
     });
   }
 
@@ -154,4 +158,36 @@ function describeFetchError(err: unknown): string {
   const cause = err instanceof Error ? err.cause : undefined;
   if (cause instanceof Error) return cause.message;
   return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Whether `served` is the built page: the same bytes, or the same page with
+ * the analytics agent's tag the deploy added, naming `deploymentId`.
+ */
+export function servesBuild(built: Buffer, served: Uint8Array, deploymentId: string): string | undefined {
+  if (built.equals(served)) return undefined;
+  const tagged = findAgentTag(new TextDecoder().decode(served));
+  if (!tagged) return 'not this build';
+  if (tagged.rev !== deploymentId) return `agent tag of ${tagged.rev}`;
+  return tagged.page === new TextDecoder().decode(built) ? undefined : 'not this build';
+}
+
+/**
+ * The agent tag a deploy put in a page (core's `agentScriptTag`), with the
+ * deployment it names and the page as it was built: what's left when the tag
+ * is taken out. Here rather than in core, whose analytics module the agent
+ * itself bundles.
+ */
+export function findAgentTag(html: string): { rev: string; page: string } | undefined {
+  const prefix = AGENT_PATH_PREFIX.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+  const tag = new RegExp(
+    `<script async src="${prefix}[A-Za-z0-9_-]+\\.js" data-rev="([^"]*)"[^>]*></script>`,
+  ).exec(html);
+  if (!tag) return undefined;
+  const rev = tag[1]!
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+  return { rev, page: html.slice(0, tag.index) + html.slice(tag.index + tag[0].length) };
 }
