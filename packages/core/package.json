@@ -1,6 +1,6 @@
 {
   "name": "@ericminassian/platform-core",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Shared contracts for the platform: naming, manifest schema, bindings, telemetry, routing.",
   "license": "MIT",
   "repository": {
@@ -15,6 +15,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./analytics": "./src/analytics.ts",
     "./auth": "./src/auth.ts",
     "./cloudfront-function": "./src/cloudfront-function.ts",
     "./constants": "./src/constants.ts",
@@ -29,6 +30,10 @@
       ".": {
         "types": "./dist/index.d.ts",
         "default": "./dist/index.js"
+      },
+      "./analytics": {
+        "types": "./dist/analytics.d.ts",
+        "default": "./dist/analytics.js"
       },
       "./auth": {
         "types": "./dist/auth.d.ts",

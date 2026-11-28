@@ -1,3 +1,4 @@
+export * from './analytics.ts';
 export * from './api.ts';
 export * from './auth.ts';
 export * from './bindings.ts';
@@ -6,6 +7,7 @@ export * from './constants.ts';
 export * from './cron.ts';
 export * from './email.ts';
 export * from './explore.ts';
+export * from './flags.ts';
 export * from './hosts.ts';
 export * from './ids.ts';
 export * from './jobs.ts';

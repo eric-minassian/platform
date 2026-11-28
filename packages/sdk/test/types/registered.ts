@@ -1,6 +1,7 @@
 // The SDK against the registered config in ./plat.config.ts. Every
 // expected error below is a mistake the registered config must catch.
 import {
+  Analytics,
   type ChannelEvent,
   type ConditionFailed,
   Db,
@@ -9,6 +10,7 @@ import {
   Email,
   type EmailNotSent,
   Events,
+  Flags,
   Platform,
   type QueueMessage,
   Queues,
@@ -20,7 +22,15 @@ import {
   Storage,
   traced,
 } from '@ericminassian/platform';
-import { RealtimeClient, type RealtimeStatus, storageUrl } from '@ericminassian/platform/client';
+import {
+  captureError,
+  flag,
+  overrideFlags,
+  RealtimeClient,
+  type RealtimeStatus,
+  storageUrl,
+  track,
+} from '@ericminassian/platform/client';
 import { Context, Effect, Layer, Schema, Stream } from 'effect';
 import type { HttpServerRequest } from 'effect/http';
 import { HttpApiMiddleware } from 'effect/http-api';
@@ -320,3 +330,55 @@ export const rateLimits = Effect.gen(function* () {
   RateLimits.middleware(OtherMiddleware, { max: 120, per: '1 minute' });
   return [keyed, unkeyed, fromRequest, enforced, unenforced, layer];
 });
+
+export const analytics = Effect.gen(function* () {
+  const events = yield* Analytics;
+  yield* events.track('list.shared', { size: 3 });
+  yield* events.track('signup');
+  yield* events.track('list.renamed');
+  yield* events.track('list.renamed', { to: 'Groceries' });
+  // @ts-expect-error props don't match tracked<{ size: number }>()
+  yield* events.track('list.shared', { size: '3' });
+  // @ts-expect-error the event declares props
+  yield* events.track('list.shared');
+  // @ts-expect-error `signup` declares none
+  yield* events.track('signup', { plan: 'pro' });
+  // @ts-expect-error undeclared event
+  yield* events.track('signup.done');
+
+  const flags = yield* Flags;
+  const board: Effect.Effect<boolean, never, HttpServerRequest.HttpServerRequest> = flags.get('new-board');
+  const price: Effect.Effect<'control' | 'cheap'> = flags.get('pricing', { key: 'account-1' });
+  // @ts-expect-error without a key, a flag is read for the request's user or session
+  const keyless: Effect.Effect<boolean> = flags.get('new-board');
+  // @ts-expect-error a variant flag isn't a boolean
+  const notBoolean: Effect.Effect<boolean> = flags.get('pricing', { key: 'k' });
+  // @ts-expect-error undeclared flag
+  yield* flags.get('old-board', { key: 'k' });
+  return [board, price, keyless, notBoolean];
+});
+
+export const browserAnalytics = async () => {
+  track('list.shared', { size: 3 });
+  track('signup');
+  track('list.renamed');
+  // @ts-expect-error props don't match tracked<{ size: number }>()
+  track('list.shared', { size: 'big' });
+  // @ts-expect-error the event declares props
+  track('list.shared');
+  // @ts-expect-error `signup` declares none
+  track('signup', { plan: 'pro' });
+  // @ts-expect-error undeclared event
+  track('nope');
+  captureError(new Error('caught'));
+  const board: boolean | undefined = await flag('new-board');
+  const price: 'control' | 'cheap' | undefined = await flag('pricing');
+  // @ts-expect-error a variant flag isn't a boolean
+  const wrong: boolean | undefined = await flag('pricing');
+  // @ts-expect-error undeclared flag
+  await flag('old-board');
+  overrideFlags({ pricing: 'cheap', 'new-board': true });
+  // @ts-expect-error not one of its variants
+  overrideFlags({ pricing: 'free' });
+  return [board, price, wrong];
+};

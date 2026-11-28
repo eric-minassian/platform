@@ -4,6 +4,7 @@ import {
   DeleteObjectsCommand,
   GetObjectCommand,
   HeadBucketCommand,
+  HeadObjectCommand,
   type LifecycleRule,
   ListObjectsV2Command,
   ListObjectVersionsCommand,
@@ -15,7 +16,7 @@ import {
   PutObjectCommand,
   PutPublicAccessBlockCommand,
 } from '@aws-sdk/client-s3';
-import { unzipSync } from 'fflate';
+import { strFromU8, unzipSync } from 'fflate';
 import type { S3Location } from '../index.ts';
 import { cacheControlFor, contentTypeFor } from '../static.ts';
 import {
@@ -122,25 +123,64 @@ export async function getObjectBytes(ctx: EngineContext, loc: S3Location): Promi
   return res.Body!.transformToByteArray();
 }
 
-/** Unzip a static bundle into `bucket/prefix/` with content types and cache headers. Returns file count. */
-export async function publishStaticZip(
-  ctx: EngineContext,
-  spec: { source: S3Location; bucket: string; prefix: string },
-): Promise<number> {
+/** Whether `key` exists in `bucket`. */
+export async function objectExists(ctx: EngineContext, bucket: string, key: string): Promise<boolean> {
+  try {
+    await ctx.clients.s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    return true;
+  } catch (e) {
+    if (isNotFound(e)) return false;
+    throw e;
+  }
+}
+
+export interface PublishStaticOptions {
+  source: S3Location;
+  bucket: string;
+  prefix: string;
+  /** Rewrites every `.html` file on the way (the analytics agent's tag). */
+  html?: (html: string) => string;
+  /** Where `*.map` files go instead of the sites bucket (`names.sourceMapKey`): they're never served. */
+  maps?: { bucket: string; key: (path: string) => string };
+}
+
+/**
+ * Unzip a static bundle into `bucket/prefix/` with content types and cache
+ * headers. Returns how many files it published there (maps moved elsewhere
+ * not counted).
+ */
+export async function publishStaticZip(ctx: EngineContext, spec: PublishStaticOptions): Promise<number> {
   const zip = await getObjectBytes(ctx, spec.source);
   const files = Object.entries(unzipSync(zip)).filter(([path]) => !path.endsWith('/'));
+  const { maps, html } = spec;
+  let moved = 0;
   await mapLimit(files, 16, async ([path, body]) => {
     const rel = path.replace(/^\/+/, '');
+    if (maps && rel.endsWith('.map')) {
+      moved++;
+      await putObject(ctx, {
+        bucket: maps.bucket,
+        key: maps.key(rel),
+        body,
+        contentType: 'application/json',
+      });
+      return;
+    }
     await putObject(ctx, {
       bucket: spec.bucket,
       key: `${spec.prefix}/${rel}`,
-      body,
+      body: html && /\.html?$/i.test(rel) ? html(strFromU8(body)) : body,
       contentType: contentTypeFor(rel),
       cacheControl: cacheControlFor(rel),
     });
   });
-  ctx.log('info', `published ${files.length} static files`, `static ${spec.prefix}`);
-  return files.length;
+  const published = files.length - moved;
+  ctx.log(
+    'info',
+    `published ${published} static files${moved ? ` (${moved} source maps kept private)` : ''}`,
+    `static ${spec.prefix}`,
+  );
+  return published;
 }
 
 /** Whether any object exists under `prefix`. */

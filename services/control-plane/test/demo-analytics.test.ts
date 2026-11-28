@@ -1,0 +1,143 @@
+import {
+  AnalyticsResponse,
+  BreakdownResponse,
+  EventPropsResponse,
+  EventsResponse,
+  ExperimentResults,
+  ExperimentsResponse,
+  FlagsResponse,
+  FlagSummary,
+  FunnelResponse,
+  ReplayResponse,
+  RetentionResponse,
+  SessionResponse,
+  SessionsResponse,
+  TracesResponse,
+  VitalElementsResponse,
+  VitalsResponse,
+} from '@ericminassian/platform-core';
+import { Schema } from 'effect';
+import { describe, expect, it } from 'vitest';
+import { demoFetch } from '../src/demo/fetch.ts';
+
+const call = async (path: string, init?: RequestInit) => {
+  const res = await demoFetch(new Request(`http://console.test${path}`, init));
+  return {
+    status: res.status,
+    body: res.headers.get('content-type')?.includes('json') ? await res.json() : await res.arrayBuffer(),
+  };
+};
+const decode = <S extends Schema.Top>(schema: S, body: unknown) =>
+  Schema.decodeUnknownSync(schema as never)(body) as S['Type'];
+const f = (v: unknown) => encodeURIComponent(JSON.stringify(v));
+
+describe('the demo’s analytics', () => {
+  it('answers every Analytics endpoint in the contract’s shapes', async () => {
+    const summary = decode(AnalyticsResponse, (await call('/v1/apps/atlas/analytics?range=24h')).body);
+    expect(summary.totals.views).toBeGreaterThan(summary.totals.sessions);
+    expect(summary.totals.bounces).toBeLessThan(summary.totals.sessions);
+    expect(summary.source).toBe('rollups');
+    const filtered = decode(
+      AnalyticsResponse,
+      (await call(`/v1/apps/atlas/analytics?range=24h&f=${f([{ dim: 'channel', value: 'search' }])}`)).body,
+    );
+    expect(filtered.source).toBe('insights');
+    expect(filtered.totals.views).toBeLessThan(summary.totals.views);
+    for (const by of ['page', 'entry', 'channel', 'referrer', 'country', 'device', 'browser', 'os'])
+      expect(
+        decode(BreakdownResponse, (await call(`/v1/apps/atlas/analytics/breakdown?range=7d&by=${by}`)).body)
+          .rows.length,
+      ).toBeGreaterThan(0);
+    const vitals = decode(VitalsResponse, (await call('/v1/apps/atlas/vitals?range=24h')).body);
+    expect(vitals.vitals.map((v) => v.vital)).toEqual(['lcp', 'inp', 'cls', 'fcp', 'ttfb']);
+    expect(vitals.devices.map((d) => d.device)).toEqual(['desktop', 'mobile', 'tablet']);
+    decode(VitalElementsResponse, (await call('/v1/apps/atlas/vitals/elements?range=24h&vital=inp')).body);
+    const events = decode(EventsResponse, (await call('/v1/apps/atlas/events?range=7d')).body);
+    expect(events.events.map((e) => e.name)).toContain('$rage_click');
+    expect(
+      decode(EventPropsResponse, (await call('/v1/apps/atlas/events/search.run/props?prop=results')).body)
+        .rows,
+    ).toHaveLength(4);
+    const funnel = decode(
+      FunnelResponse,
+      (
+        await call('/v1/apps/atlas/funnel', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            steps: [
+              { kind: 'page', route: '/' },
+              { kind: 'event', name: 'item.saved' },
+            ],
+            within: '7d',
+          }),
+        })
+      ).body,
+    );
+    expect(funnel.unit).toBe('user');
+    expect(funnel.steps[1]!.count).toBeLessThan(funnel.steps[0]!.count);
+    expect(
+      decode(RetentionResponse, (await call('/v1/apps/atlas/retention')).body).cohorts.length,
+    ).toBeGreaterThan(7);
+  });
+
+  it('lists sessions whose timelines and replays it can rebuild from their ids', async () => {
+    const list = decode(
+      SessionsResponse,
+      (await call(`/v1/apps/atlas/sessions?range=24h&limit=5&f=${f({ replay: true })}`)).body,
+    );
+    expect(list.sessions).toHaveLength(5);
+    const sid = list.sessions[0]!.sid;
+    const one = decode(SessionResponse, (await call(`/v1/apps/atlas/sessions/${sid}`)).body);
+    expect(one.session).toEqual(list.sessions[0]);
+    expect(new Set(one.items.map((i) => i.stream))).toEqual(new Set(['browser', 'web']));
+    // The page's calls are in its view's trace, below the view.
+    const viewLine = one.items.find((i) => i.event.t === 'view')!.event;
+    const trace = decode(TracesResponse, (await call('/v1/apps/atlas/traces?range=6h&limit=1000')).body);
+    expect(trace.traces.some((t) => t.kind === 'view')).toBe(true);
+    const waterfall = (await call(`/v1/apps/atlas/traces/${viewLine.trace}`)).body as {
+      events: Array<{ t: string; parent?: string }>;
+    };
+    expect(waterfall.events[0]?.t).toBe('view');
+    expect(waterfall.events.slice(1).every((e) => e.t === 'req' && e.parent === viewLine.span)).toBe(true);
+
+    const replay = decode(ReplayResponse, (await call(`/v1/apps/atlas/sessions/${sid}/replay`)).body);
+    expect(replay.chunks[0]!.seq).toBe(1000);
+    const chunk = await call(replay.chunks[0]!.url);
+    const events = chunk.body as Array<{ type: number }>;
+    expect(events.slice(0, 2).map((e) => e.type)).toEqual([4, 2]);
+    expect((await call(`/v1/apps/notes/sessions/${sid}/replay`)).status).toBe(404);
+  });
+
+  it('keeps flags and experiments in memory, with the real API’s rules', async () => {
+    const flags = decode(FlagsResponse, (await call('/v1/apps/atlas/flags')).body);
+    expect(flags.flags.map((x) => [x.name, x.declared])).toEqual([
+      ['digest-preview', false],
+      ['new-ranking', true],
+      ['search-layout', true],
+      ['source-health', true],
+    ]);
+    const owned = await call('/v1/apps/atlas/flags/search-layout', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ rollout: 10 }),
+    });
+    expect(owned.status).toBe(409);
+    const changed = decode(
+      FlagSummary,
+      (
+        await call('/v1/apps/notes/flags/cursor-trails', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled: true, rollout: 50 }),
+        })
+      ).body,
+    );
+    expect(changed.state.rollout).toBe(50);
+    const experiments = decode(ExperimentsResponse, (await call('/v1/apps/atlas/experiments')).body);
+    expect(experiments.experiments.map((x) => x.status)).toEqual(['running', 'stopped']);
+    const results = decode(ExperimentResults, (await call('/v1/apps/atlas/experiments/x_layout')).body);
+    expect(results.control).toBe('list');
+    expect(results.variants[1]!.lift).toBeGreaterThan(0);
+  });
+});

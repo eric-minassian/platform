@@ -60,6 +60,7 @@ export function cliCommand(
     ...(f.names ?? []).map((v) => `name=${v}`),
     ...(f.outcome ? [`outcome=${f.outcome}`] : []),
     ...(f.measure ? [`measure=${f.measure}`] : []),
+    ...(f.vital ? [`vital=${f.vital}`] : []),
   ];
   return [
     'plat metrics',

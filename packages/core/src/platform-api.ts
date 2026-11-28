@@ -18,6 +18,33 @@
 import { Context, Schema, SchemaGetter } from 'effect';
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiMiddleware, HttpApiSchema } from 'effect/http-api';
 import {
+  AnalyticsDimension,
+  AnalyticsFilters,
+  AnalyticsResponse,
+  AnalyticsStep,
+  BreakdownResponse,
+  EventPropsResponse,
+  EventsResponse,
+  Experiment,
+  ExperimentResults,
+  ExperimentsResponse,
+  FlagSummary,
+  FlagsResponse,
+  FunnelRequest,
+  FunnelResponse,
+  ReplayResponse,
+  RetentionPeriod,
+  RetentionResponse,
+  SessionFilters,
+  SessionResponse,
+  SessionsResponse,
+  StartExperimentRequest,
+  StopExperimentRequest,
+  UpdateFlagRequest,
+  VitalElementsResponse,
+  VitalsResponse,
+} from './analytics-api.ts';
+import {
   AdminOverview,
   ApiErrorBody,
   AppRecord,
@@ -705,6 +732,149 @@ export class ManageApi extends HttpApiGroup.make('manage')
   )
   .middleware(Authenticated) {}
 
+/**
+ * Browser analytics of a stage with `analytics`. Filters (`f`, JSON
+ * `AnalyticsFilters`) move a query from rollups to Logs Insights.
+ */
+export class AnalyticsApi extends HttpApiGroup.make('analytics')
+  .add(
+    HttpApiEndpoint.get('summary', '/apps/:app/analytics', {
+      params: app,
+      query: { ...rangeQuery, f: Schema.optional(Schema.fromJsonString(AnalyticsFilters)) },
+      success: AnalyticsResponse,
+      error: errors,
+    }),
+    HttpApiEndpoint.get('breakdown', '/apps/:app/analytics/breakdown', {
+      params: app,
+      query: {
+        ...rangeQuery,
+        by: AnalyticsDimension,
+        f: Schema.optional(Schema.fromJsonString(AnalyticsFilters)),
+        limit,
+      },
+      success: BreakdownResponse,
+      error: errors,
+    }),
+    HttpApiEndpoint.get('vitals', '/apps/:app/vitals', {
+      params: app,
+      query: { ...rangeQuery, f: Schema.optional(Schema.fromJsonString(AnalyticsFilters)) },
+      success: VitalsResponse,
+      error: errors,
+    }),
+    /** The elements and interactions behind poor values of `vital` (`lcp`, `inp` or `cls`). */
+    HttpApiEndpoint.get('vitalElements', '/apps/:app/vitals/elements', {
+      params: app,
+      query: { ...rangeQuery, vital: Schema.Literals(['lcp', 'inp', 'cls']), limit },
+      success: VitalElementsResponse,
+      error: errors,
+    }),
+    HttpApiEndpoint.get('events', '/apps/:app/events', {
+      params: app,
+      query: rangeQuery,
+      success: EventsResponse,
+      error: errors,
+    }),
+    /** One event's counts by the values of one of its props (Logs Insights). */
+    HttpApiEndpoint.get('eventProps', '/apps/:app/events/:name/props', {
+      params: { ...app, name: Schema.String },
+      query: { ...rangeQuery, prop: Schema.String, limit },
+      success: EventPropsResponse,
+      error: errors,
+    }),
+    HttpApiEndpoint.post('funnel', '/apps/:app/funnel', {
+      params: app,
+      payload: FunnelRequest,
+      success: FunnelResponse,
+      error: errors,
+    }),
+    /** Signed-in users' cohorts by when they first did `start` (default: any page view), returning to do `return`. */
+    HttpApiEndpoint.get('retention', '/apps/:app/retention', {
+      params: app,
+      query: {
+        ...rangeQuery,
+        period: Schema.optional(RetentionPeriod),
+        start: Schema.optional(Schema.fromJsonString(AnalyticsStep)),
+        return: Schema.optional(Schema.fromJsonString(AnalyticsStep)),
+      },
+      success: RetentionResponse,
+      error: errors,
+    }),
+    HttpApiEndpoint.get('sessions', '/apps/:app/sessions', {
+      params: app,
+      query: { ...rangeQuery, f: Schema.optional(Schema.fromJsonString(SessionFilters)), limit },
+      success: SessionsResponse,
+      error: errors,
+    }),
+    /** A session's timeline; the range must cover it. */
+    HttpApiEndpoint.get('session', '/apps/:app/sessions/:sid', {
+      params: { ...app, sid: Schema.String },
+      query: rangeQuery,
+      success: SessionResponse,
+      error: errors,
+    }),
+    /** A recorded session's replay chunks; the range must cover its start. */
+    HttpApiEndpoint.get('replay', '/apps/:app/sessions/:sid/replay', {
+      params: { ...app, sid: Schema.String },
+      query: rangeQuery,
+      success: ReplayResponse,
+      error: errors,
+    }),
+  )
+  .middleware(Authenticated) {}
+
+/** Feature flags' rules per stage, and experiments on them. Changes apply within `FLAGS_CACHE_MS`, no deploy. */
+export class FlagsApi extends HttpApiGroup.make('flags')
+  .add(
+    HttpApiEndpoint.get('list', '/apps/:app/flags', {
+      params: app,
+      query: stageQuery,
+      success: FlagsResponse,
+      error: errors,
+    }),
+    HttpApiEndpoint.patch('update', '/apps/:app/flags/:flag', {
+      params: { ...app, flag: Schema.String },
+      query: stageQuery,
+      payload: UpdateFlagRequest,
+      success: FlagSummary,
+      error: errors,
+    }),
+    /** Deletes the rules of a flag the live deployment no longer declares. */
+    HttpApiEndpoint.delete('remove', '/apps/:app/flags/:flag', {
+      params: { ...app, flag: Schema.String },
+      query: stageQuery,
+      success: Schema.Void,
+      error: errors,
+    }),
+    HttpApiEndpoint.get('experiments', '/apps/:app/experiments', {
+      params: app,
+      query: stageQuery,
+      success: ExperimentsResponse,
+      error: errors,
+    }),
+    HttpApiEndpoint.post('startExperiment', '/apps/:app/flags/:flag/experiment', {
+      params: { ...app, flag: Schema.String },
+      query: stageQuery,
+      payload: StartExperimentRequest,
+      success: Experiment,
+      error: errors,
+    }),
+    HttpApiEndpoint.post('stopExperiment', '/apps/:app/experiments/:id/stop', {
+      params: { ...app, id: Schema.String },
+      query: stageQuery,
+      payload: StopExperimentRequest,
+      success: Experiment,
+      error: errors,
+    }),
+    /** Exposures and conversions per variant since it started (Logs Insights). */
+    HttpApiEndpoint.get('experiment', '/apps/:app/experiments/:id', {
+      params: { ...app, id: Schema.String },
+      query: stageQuery,
+      success: ExperimentResults,
+      error: errors,
+    }),
+  )
+  .middleware(Authenticated) {}
+
 export class AdminApi extends HttpApiGroup.make('admin')
   .add(HttpApiEndpoint.get('overview', '/admin/overview', { success: AdminOverview, error: errors }))
   /** The edge's per-client request floor: on or off, blocked and allowed requests, recently blocked ones. */
@@ -726,6 +896,8 @@ export class PlatformApi extends HttpApi.make('platform')
   .add(ObserveApi)
   .add(AlertsApi)
   .add(ManageApi)
+  .add(AnalyticsApi)
+  .add(FlagsApi)
   .add(AdminApi)
   .prefix('/v1')
   // After every group: `middleware` only reaches the endpoints added so far.

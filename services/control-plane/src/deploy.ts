@@ -43,8 +43,9 @@ import {
 import { HttpClient } from 'effect/http';
 import { type ArtifactRef, Artifacts } from './artifacts.ts';
 import { Aws, accountConcurrency } from './aws.ts';
-import { logRetentionDays, Settings } from './config.ts';
+import { analyticsRetentionDays, logRetentionDays, Settings } from './config.ts';
 import { EDGE_TIMEOUT_SECONDS, waitForEdge } from './edge.ts';
+import { type DeclaredFlags, Flags, flagsDuring } from './flags.ts';
 import { stageCompute } from './records.ts';
 import { type DeploymentItem, type StageItem, Store } from './store.ts';
 
@@ -152,12 +153,13 @@ export class Deployer extends Context.Service<
   static readonly layer: Layer.Layer<
     Deployer,
     never,
-    Artifacts | Aws | HttpClient.HttpClient | Settings | StageEngine | Store
+    Artifacts | Aws | Flags | HttpClient.HttpClient | Settings | StageEngine | Store
   > = Layer.effect(
     Deployer,
     Effect.gen(function* () {
       const aws = yield* Aws;
       const artifacts = yield* Artifacts;
+      const flags = yield* Flags;
       const http = yield* HttpClient.HttpClient;
       const settings = yield* Settings;
       const engine = yield* StageEngine;
@@ -200,6 +202,61 @@ export class Deployer extends Context.Service<
           Queue.offerUnsafe(queue, { ts: clock.currentTimeMillisUnsafe(), ...entry });
         };
         return push;
+      });
+
+      /**
+       * The stage's flags as the deployment now live declares them: rules for
+       * new ones, and the document the SDK and the ingest read. The deploy is
+       * already live, so a failure here is a warning, and the next change or
+       * deploy writes the document again.
+       */
+      const syncFlags = (app: string, stage: string, manifest: ResolvedManifest, by: string, push: Push) =>
+        flags.sync(app, stage, manifest.flags, by).pipe(
+          Effect.tap((created) =>
+            created.length
+              ? Effect.sync(() =>
+                  push({
+                    level: 'info',
+                    msg: `new flags, off until they're turned on: ${created.join(', ')}`,
+                  }),
+                )
+              : Effect.void,
+          ),
+          Effect.catchCause((cause) =>
+            Effect.sync(() =>
+              push({ level: 'warn', msg: `could not update the stage's flags: ${failureMessage(cause)}` }),
+            ),
+          ),
+        );
+
+      /** What the deployment now live on a stage declares (nothing without one). */
+      const liveFlags = Effect.fnUntraced(function* (deploymentId: string | undefined) {
+        if (!deploymentId) return {};
+        return Option.getOrUndefined(yield* store.getDeployment(deploymentId))?.manifest?.flags ?? {};
+      });
+
+      /**
+       * Before the route moves: the document covers the flags of the
+       * deployment serving now and of the one about to (`flagsDuring`), with
+       * rules for new ones. An app that declares none writes nothing. Answers
+       * the flags that got new rules; fails, so nothing moves, when it can't.
+       */
+      const flagsBefore = Effect.fnUntraced(function* (
+        app: string,
+        stage: string,
+        live: DeclaredFlags,
+        next: DeclaredFlags,
+        by: string,
+      ) {
+        const during = flagsDuring(live, next);
+        if (Object.keys(during).length === 0) return [];
+        return yield* flags
+          .sync(app, stage, during, by)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.fail(`could not write the stage's flags, so nothing changed: ${failureMessage(cause)}`),
+            ),
+          );
       });
 
       const findArtifacts = Effect.fnUntraced(function* (ref: ArtifactRef) {
@@ -275,6 +332,17 @@ export class Deployer extends Context.Service<
           if ('note' in choice && choice.note) push({ level: 'warn', msg: choice.note });
         }
 
+        // The new code reads its flags from the document as soon as it serves.
+        const created = yield* flagsBefore(
+          app,
+          stage,
+          yield* liveFlags(previous?.currentDeployment),
+          manifest.flags,
+          dep.actor,
+        ).pipe(Effect.mapError((message) => new DeployFailed({ message })));
+        if (created.length)
+          push({ level: 'info', msg: `new flags, off until they're turned on: ${created.join(', ')}` });
+
         const result = yield* engine.deploy(
           {
             manifest,
@@ -285,6 +353,7 @@ export class Deployer extends Context.Service<
             webMode: 'function',
             webCompute: choice.compute,
             logRetentionDays: logRetentionDays(settings.platform, stage),
+            analyticsRetentionDays: analyticsRetentionDays(settings.platform, stage),
           },
           push,
         );
@@ -303,6 +372,7 @@ export class Deployer extends Context.Service<
           route: result.route,
           previousRoute: previous?.route,
         });
+        yield* syncFlags(app, stage, manifest, dep.actor, push);
         // A stage without a server gets its health answered by the edge router, from the route.
         if (result.route) {
           push({ level: 'info', msg: 'waiting for the edge to serve this deployment' });
@@ -406,6 +476,17 @@ export class Deployer extends Context.Service<
             yield* store.updateStage(app, stage, { status: 'failed' });
             return yield* Effect.failCause(destroyed.cause);
           }
+          // Prod keeps its data through a destroy, its flags' rules and experiments too. The
+          // stage is gone by now, so rules left behind are only a warning: they'd come back if
+          // the stage were deployed again.
+          if (stage !== 'prod')
+            yield* flags
+              .removeStage(app, stage)
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("could not delete a destroyed stage's flags", cause),
+                ),
+              );
           return yield* store
             .updateStage(app, stage, { status: 'destroyed', route: undefined, previousRoute: undefined })
             .pipe(Effect.asVoid);
@@ -430,6 +511,21 @@ export class Deployer extends Context.Service<
           return yield* refuse(`deployment ${targetId} is not part of ${app}/${stage}`);
         if (!target.route)
           return yield* refuse(`deployment ${targetId} has no recorded route (it never went live)`);
+
+        // The code rolled back to reads its flags from the document as soon as it serves. A rollback
+        // is how a bad deploy is undone, so a failed write only warns: the target's flags may read
+        // their defaults until the next change.
+        yield* flagsBefore(
+          app,
+          stage,
+          yield* liveFlags(current.currentDeployment),
+          target.manifest?.flags ?? {},
+          'rollback',
+        ).pipe(
+          Effect.catch((message) =>
+            Effect.logWarning(`rolling back anyway: ${message}`).pipe(Effect.annotateLogs({ app, stage })),
+          ),
+        );
 
         const platform = yield* settings.runtime;
         const route = yield* engine
@@ -457,6 +553,15 @@ export class Deployer extends Context.Service<
           ...(target.url ? { url: target.url } : {}),
         });
         yield* store.updateDeployment(app, current.currentDeployment, { status: 'rolled_back' });
+        // The flags document follows the deployment now live: the flags it declares.
+        if (target.manifest)
+          yield* flags
+            .sync(app, stage, target.manifest.flags, 'rollback')
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("could not update the stage's flags after a rollback", cause),
+              ),
+            );
         return { currentDeployment: targetId, url: target.url ?? current.url };
       });
 

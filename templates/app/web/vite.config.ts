@@ -13,7 +13,8 @@ const port = Number(process.env.PLATFORM_DEV_WEB_PORT ?? 5173);
 export default defineConfig({
   root: fileURLToPath(new URL('.', import.meta.url)),
   plugins: [react()],
-  build: { outDir: 'dist', emptyOutDir: true },
+  // Hidden source maps: the deploy keeps them private and maps browser errors' stacks with them.
+  build: { outDir: 'dist', emptyOutDir: true, sourcemap: 'hidden' },
   server: {
     port,
     strictPort: true,

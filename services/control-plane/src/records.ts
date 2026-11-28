@@ -8,6 +8,8 @@
  *   APP#<name>      STAGE#<stage>     STAGES        <name>#<stage>   StageItem
  *   APP#<name>      DEP#<id>          DEP#<id>      DEP              DeploymentItem
  *   APP#<name>      ALERT#<id>        ALERTS        <name>#<id>      AlertRule (alerts/rules.ts)
+ *   APP#<name>      FLAG#<stage>#<f>  -             -                FlagItem (a flag's rules on a stage)
+ *   APP#<name>      EXP#<stage>#<id>  -             -                ExperimentItem
  *   PLATFORM        EDGE_FLOOR        -             -                EdgeFloorItem
  *
  * Required table schema (created by the foundation): string keys `pk`/`sk`,
@@ -17,6 +19,8 @@ import {
   type AlertRule,
   type AppRecord,
   DeploymentRecord,
+  Experiment,
+  FlagState,
   RouteRecordSchema,
   StageRecord,
   type WebCompute,
@@ -72,6 +76,24 @@ export type EdgeFloorItem = typeof EdgeFloorItem.Type;
 export const edgeFloorKey = { pk: 'PLATFORM', sk: 'EDGE_FLOOR' } as const;
 
 /**
+ * A flag's rules on one stage, and who changed them last. The stage's
+ * `FlagsDocument` (what the SDK and the ingest read) is built from these.
+ */
+export const FlagItem = Schema.Struct({
+  app: Schema.String,
+  stage: Schema.String,
+  name: Schema.String,
+  state: FlagState,
+  updatedAt: Schema.String,
+  updatedBy: Schema.String,
+});
+export type FlagItem = typeof FlagItem.Type;
+
+/** An experiment, running or past, of one of an app's flags on a stage. */
+export const ExperimentItem = Schema.Struct({ app: Schema.String, ...Experiment.fields });
+export type ExperimentItem = typeof ExperimentItem.Type;
+
+/**
  * How a stage's server runs. Stages deployed before servers had modes
  * recorded none: their route tells (only request-mode routes carry `c`).
  */
@@ -85,6 +107,17 @@ export const appKey = (name: string) => ({ pk: `APP#${name}`, sk: 'META' });
 export const stageKey = (app: string, stage: string) => ({ pk: `APP#${app}`, sk: `STAGE#${stage}` });
 export const deploymentKey = (app: string, id: string) => ({ pk: `APP#${app}`, sk: `DEP#${id}` });
 export const alertRuleKey = (app: string, id: string) => ({ pk: `APP#${app}`, sk: `ALERT#${id}` });
+export const flagKey = (app: string, stage: string, name: string) => ({
+  pk: `APP#${app}`,
+  sk: `FLAG#${stage}#${name}`,
+});
+/** Sort key prefix of a stage's flags (`#` ends the stage name, so `pr-1` doesn't match `pr-12`). */
+export const flagPrefix = (stage: string) => `FLAG#${stage}#`;
+export const experimentKey = (app: string, stage: string, id: string) => ({
+  pk: `APP#${app}`,
+  sk: `EXP#${stage}#${id}`,
+});
+export const experimentPrefix = (stage: string) => `EXP#${stage}#`;
 
 export function appItem(app: AppRecord) {
   return { ...appKey(app.name), gsi1pk: 'APPS', gsi1sk: app.name, ...app };
@@ -105,4 +138,12 @@ export function deploymentItem(dep: DeploymentItem) {
 
 export function alertRuleItem(rule: AlertRule) {
   return { ...alertRuleKey(rule.app, rule.id), gsi1pk: 'ALERTS', gsi1sk: `${rule.app}#${rule.id}`, ...rule };
+}
+
+export function flagItem(flag: FlagItem) {
+  return { ...flagKey(flag.app, flag.stage, flag.name), ...flag };
+}
+
+export function experimentItem(experiment: ExperimentItem) {
+  return { ...experimentKey(experiment.app, experiment.stage, experiment.id), ...experiment };
 }

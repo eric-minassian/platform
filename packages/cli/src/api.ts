@@ -7,6 +7,31 @@
  */
 import {
   type AlertHistoryResponse,
+  type AnalyticsDimension,
+  type AnalyticsFilters,
+  type AnalyticsResponse,
+  type AnalyticsStep,
+  type BreakdownResponse,
+  type EventPropsResponse,
+  type EventsResponse,
+  type Experiment,
+  type ExperimentResults,
+  type ExperimentsResponse,
+  type FlagSummary,
+  type FlagsResponse,
+  type FunnelRequest,
+  type FunnelResponse,
+  type ReplayResponse,
+  type RetentionPeriod,
+  type RetentionResponse,
+  type SessionFilters,
+  type SessionResponse,
+  type SessionsResponse,
+  type StartExperimentRequest,
+  type StopExperimentRequest,
+  type UpdateFlagRequest,
+  type VitalElementsResponse,
+  type VitalsResponse,
   type AlertRule,
   type AlertRuleInput,
   type AppRecord,
@@ -446,6 +471,117 @@ export class ApiClient {
     });
   }
 
+  // ------------------------------------------------------------- browser analytics
+  /** Totals against the previous period, a series and the live count; filters move it to Logs Insights. */
+  analytics(app: string, q: StageWindow & { filters?: AnalyticsFilters }) {
+    const { filters, ...rest } = q;
+    return this.request<AnalyticsResponse>('GET', `/v1/apps/${enc(app)}/analytics`, {
+      query: { ...rest, ...jsonList('f', filters) },
+    });
+  }
+  breakdown(
+    app: string,
+    q: StageWindow & { by: AnalyticsDimension; filters?: AnalyticsFilters; limit?: number },
+  ) {
+    const { filters, ...rest } = q;
+    return this.request<BreakdownResponse>('GET', `/v1/apps/${enc(app)}/analytics/breakdown`, {
+      query: { ...rest, ...jsonList('f', filters) },
+    });
+  }
+  vitals(app: string, q: StageWindow & { filters?: AnalyticsFilters }) {
+    const { filters, ...rest } = q;
+    return this.request<VitalsResponse>('GET', `/v1/apps/${enc(app)}/vitals`, {
+      query: { ...rest, ...jsonList('f', filters) },
+    });
+  }
+  /** The elements and interactions behind a vital's poor values. */
+  vitalElements(app: string, q: StageWindow & { vital: 'lcp' | 'inp' | 'cls'; limit?: number }) {
+    return this.request<VitalElementsResponse>('GET', `/v1/apps/${enc(app)}/vitals/elements`, { query: q });
+  }
+  events(app: string, q: StageWindow) {
+    return this.request<EventsResponse>('GET', `/v1/apps/${enc(app)}/events`, { query: q });
+  }
+  /** One event's counts by the values of one of its props. */
+  eventProps(app: string, name: string, q: StageWindow & { prop: string; limit?: number }) {
+    return this.request<EventPropsResponse>('GET', `/v1/apps/${enc(app)}/events/${enc(name)}/props`, {
+      query: q,
+    });
+  }
+  funnel(app: string, req: FunnelRequest) {
+    return this.request<FunnelResponse>('POST', `/v1/apps/${enc(app)}/funnel`, { body: req });
+  }
+  /** Signed-in users' cohorts; without a window, the API's (eight periods). */
+  retention(
+    app: string,
+    q: Partial<StageWindow> & {
+      stage: string;
+      period?: RetentionPeriod;
+      start?: AnalyticsStep;
+      return?: AnalyticsStep;
+    },
+  ) {
+    const { start, return: back, ...rest } = q;
+    return this.request<RetentionResponse>('GET', `/v1/apps/${enc(app)}/retention`, {
+      query: {
+        ...rest,
+        ...(start ? { start: JSON.stringify(start) } : {}),
+        ...(back ? { return: JSON.stringify(back) } : {}),
+      },
+    });
+  }
+  sessions(app: string, q: StageWindow & { filters?: SessionFilters; limit?: number }) {
+    const { filters, ...rest } = q;
+    return this.request<SessionsResponse>('GET', `/v1/apps/${enc(app)}/sessions`, {
+      query: { ...rest, ...json('f', filters) },
+    });
+  }
+  /** A session's timeline; the window must cover it. */
+  session(app: string, sid: string, q: StageWindow) {
+    return this.request<SessionResponse>('GET', `/v1/apps/${enc(app)}/sessions/${enc(sid)}`, { query: q });
+  }
+  /** A recorded session's replay chunks, as presigned links. */
+  replay(app: string, sid: string, q: StageWindow) {
+    return this.request<ReplayResponse>('GET', `/v1/apps/${enc(app)}/sessions/${enc(sid)}/replay`, {
+      query: q,
+    });
+  }
+
+  // ------------------------------------------------------------- flags & experiments
+  flags(app: string, q: { stage: string }) {
+    return this.request<FlagsResponse>('GET', `/v1/apps/${enc(app)}/flags`, { query: q });
+  }
+  /** Changes a flag's rules; fields left out keep their value, `users` replaces the overrides. */
+  updateFlag(app: string, flag: string, q: { stage: string }, change: UpdateFlagRequest) {
+    return this.request<FlagSummary>('PATCH', `/v1/apps/${enc(app)}/flags/${enc(flag)}`, {
+      query: q,
+      body: change,
+    });
+  }
+  /** Deletes the rules of a flag the live deployment no longer declares. */
+  removeFlag(app: string, flag: string, q: { stage: string }) {
+    return this.request<unknown>('DELETE', `/v1/apps/${enc(app)}/flags/${enc(flag)}`, { query: q });
+  }
+  experiments(app: string, q: { stage: string }) {
+    return this.request<ExperimentsResponse>('GET', `/v1/apps/${enc(app)}/experiments`, { query: q });
+  }
+  startExperiment(app: string, flag: string, q: { stage: string }, req: StartExperimentRequest) {
+    return this.request<Experiment>('POST', `/v1/apps/${enc(app)}/flags/${enc(flag)}/experiment`, {
+      query: q,
+      body: req,
+    });
+  }
+  stopExperiment(app: string, id: string, q: { stage: string }, req: StopExperimentRequest) {
+    return this.request<Experiment>('POST', `/v1/apps/${enc(app)}/experiments/${enc(id)}/stop`, {
+      query: q,
+      body: req,
+    });
+  }
+  experiment(app: string, id: string, q: { stage: string }) {
+    return this.request<ExperimentResults>('GET', `/v1/apps/${enc(app)}/experiments/${enc(id)}`, {
+      query: q,
+    });
+  }
+
   // ------------------------------------------------------------- email
   email(app: string, q: { stage: string; from: number; to: number; res: Resolution }) {
     return this.request<EmailStatsResponse>('GET', `/v1/apps/${enc(app)}/email`, { query: q });
@@ -465,9 +601,21 @@ export class ApiClient {
 
 const enc = encodeURIComponent;
 
+/** A stage and the window to read (epoch ms); a type alias, so it passes as `Query`. */
+type StageWindow = {
+  stage: string;
+  from: number;
+  to: number;
+};
+
 /** A query parameter carrying JSON (`f`), left out when there is nothing in it. */
 function json(name: string, value: object | undefined): Record<string, string> {
   return value && Object.keys(value).length ? { [name]: JSON.stringify(value) } : {};
+}
+
+/** A query parameter carrying a JSON list (`f`), left out when it is empty. */
+function jsonList(name: string, value: readonly unknown[] | undefined): Record<string, string> {
+  return value?.length ? { [name]: JSON.stringify(value) } : {};
 }
 
 /** The API scopes secrets with `?scope=shared` (app-wide) or `?stage=`. */

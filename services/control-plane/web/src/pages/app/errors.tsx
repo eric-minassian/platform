@@ -1,15 +1,27 @@
 /**
- * Errors grouped by fingerprint: triage them (resolve, ignore, reopen) and
+ * Errors grouped by fingerprint, from the server and workers and, with
+ * analytics, from the app's pages: triage them (resolve, ignore, reopen) and
  * see one group's occurrences over time, the deployments they happened on,
- * its stack with the app's frames first, and a trace that hit it.
+ * its stack with the app's frames first, and a trace that hit it; a page's
+ * error also its page, browser, and the session (and replay) it happened in.
  */
 import { useAtomSet, useAtomValue } from '@effect/atom-react';
 import type { ErrorGroup, ErrorStatus } from '@ericminassian/platform-core';
-import { QUERY_RESOLUTION_MS } from '@ericminassian/platform-core';
+import { QUERY_RESOLUTION_MS, SESSION_MAX_MS } from '@ericminassian/platform-core';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Bug, ChartGantt, CircleCheck, EyeOff, MousePointerClick, RotateCcw, ScrollText } from 'lucide-react';
+import {
+  Bug,
+  ChartGantt,
+  CircleCheck,
+  EyeOff,
+  History,
+  MonitorPlay,
+  MousePointerClick,
+  RotateCcw,
+  ScrollText,
+} from 'lucide-react';
 import { type ReactNode, useMemo } from 'react';
 import { ApiClient, fresh, timeToLive } from '../../client.ts';
 import { report } from '../../components/actions/report.ts';
@@ -29,9 +41,12 @@ import {
   StatusText,
   statusTone,
 } from '../../components/page.tsx';
+import { Badge } from '../../components/ui/badge.tsx';
 import { Button } from '../../components/ui/button.tsx';
 import { Segmented } from '../../components/ui/segmented.tsx';
+import { sessionAtom } from '../../data/analytics.ts';
 import { family } from '../../data/atoms.ts';
+import { useLiveManifest } from '../../data/hooks.ts';
 import { fmtNum, relTime, shortId } from '../../format.ts';
 import { useAutoRefresh, useStage, useTime } from '../../lib/hooks.ts';
 import { usePrefs } from '../../lib/prefs.tsx';
@@ -40,6 +55,13 @@ import { cn } from '../../lib/utils.ts';
 import { errorsRoute } from '../../router.tsx';
 
 type StatusFilter = ErrorStatus | 'all';
+type SourceFilter = 'all' | 'server' | 'browser';
+
+/** A page's error (the analytics ingest's), or the server's and workers'. */
+const isBrowser = (g: ErrorGroup) => g.source === 'browser';
+
+/** How far either side of a browser error's last sighting its session is looked for. */
+const AROUND = SESSION_MAX_MS + 3_600_000;
 
 /** Reactivity key of an app's error groups, on every stage and status. */
 const errorsChanged = (app: string) => [`errors:${app}`];
@@ -84,7 +106,14 @@ const errorColumn = col.accessor('name', {
       >
         {row.original.name}
       </Link>
-      <div className="mt-0.5 truncate text-[13px] text-muted-foreground">{row.original.message}</div>
+      <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[13px] text-muted-foreground">
+        {isBrowser(row.original) && (
+          <Badge variant="outline" className="h-[18px] px-1.5 text-[11px]">
+            Browser
+          </Badge>
+        )}
+        <span className="truncate">{row.original.message}</span>
+      </div>
     </div>
   ),
 });
@@ -124,10 +153,17 @@ export function ErrorsPage() {
   const navigate = useNavigate({ from: errorsRoute.fullPath });
   const stage = useStage();
   const status: StatusFilter = search.status ?? 'open';
+  const source: SourceFilter = search.source ?? 'all';
   const atom = errorsAtom({ app, stage, status });
   useAutoRefresh(atom, true);
   const result = useAtomValue(atom);
-  const groups = Option.getOrElse(AsyncResult.value(result), (): readonly ErrorGroup[] => []);
+  const all = Option.getOrElse(AsyncResult.value(result), (): readonly ErrorGroup[] => []);
+  const bySource = (list: readonly ErrorGroup[]) =>
+    source === 'all' ? list : list.filter((g) => isBrowser(g) === (source === 'browser'));
+  const groups = bySource(all);
+  // Pages report errors only with analytics; a stage without it has one source.
+  const sources =
+    useLiveManifest(app, stage)?.analytics !== undefined || all.some(isBrowser) || source !== 'all';
   const selected = groups.find((g) => g.fingerprint === search.fp) ?? (search.fp ? undefined : groups[0]);
   const empty = EMPTY[status];
 
@@ -137,21 +173,39 @@ export function ErrorsPage() {
         title="Errors"
         description="Grouped by name, message and the first frame of the app's own code."
         actions={
-          <Segmented<StatusFilter>
-            label="Status"
-            value={status}
-            onChange={(next) =>
-              void navigate({
-                search: (prev) => ({ ...prev, status: next === 'open' ? undefined : next, fp: undefined }),
-              })
-            }
-            options={[
-              { value: 'open', label: 'Open' },
-              { value: 'resolved', label: 'Resolved' },
-              { value: 'ignored', label: 'Ignored' },
-              { value: 'all', label: 'All' },
-            ]}
-          />
+          <>
+            {sources && (
+              <Segmented<SourceFilter>
+                label="Source"
+                value={source}
+                onChange={(next) =>
+                  void navigate({
+                    search: (prev) => ({ ...prev, source: next === 'all' ? undefined : next, fp: undefined }),
+                  })
+                }
+                options={[
+                  { value: 'all', label: 'All sources' },
+                  { value: 'server', label: 'Server' },
+                  { value: 'browser', label: 'Browser' },
+                ]}
+              />
+            )}
+            <Segmented<StatusFilter>
+              label="Status"
+              value={status}
+              onChange={(next) =>
+                void navigate({
+                  search: (prev) => ({ ...prev, status: next === 'open' ? undefined : next, fp: undefined }),
+                })
+              }
+              options={[
+                { value: 'open', label: 'Open' },
+                { value: 'resolved', label: 'Resolved' },
+                { value: 'ignored', label: 'Ignored' },
+                { value: 'all', label: 'All' },
+              ]}
+            />
+          </>
         }
       />
       <div
@@ -165,7 +219,7 @@ export function ErrorsPage() {
             {(list) => (
               <DataTable
                 columns={status === 'all' ? COLUMNS.all : COLUMNS.one}
-                data={list}
+                data={bySource(list)}
                 getRowId={(g) => g.fingerprint}
                 initialSorting={[{ id: 'lastSeen', desc: true }]}
                 onRowClick={(g) =>
@@ -191,6 +245,37 @@ export function ErrorsPage() {
           )
         )}
       </div>
+    </>
+  );
+}
+
+const capitalized = (v: string) => (v ? v[0]!.toUpperCase() + v.slice(1) : v);
+
+/** The session a page's error happened in, and its replay when it was recorded. */
+function ErrorSession({ app, stage, sid, seen }: { app: string; stage: string; sid: string; seen: number }) {
+  const result = useAtomValue(sessionAtom({ app, stage, sid, from: seen - AROUND, to: seen + AROUND }));
+  const session = Option.getOrUndefined(AsyncResult.value(result))?.session;
+  const at = session ? Date.parse(session.start) : seen;
+  const link = (hash?: string) => (
+    <Link
+      to="/apps/$app/sessions/$sid"
+      params={{ app, sid }}
+      search={(prev) => ({ ...prev, at })}
+      {...(hash ? { hash } : {})}
+    />
+  );
+  return (
+    <>
+      <Button variant="outline" size="sm" render={link()}>
+        <History />
+        Its session
+      </Button>
+      {session?.replay && (
+        <Button variant="outline" size="sm" render={link('replay')}>
+          <MonitorPlay />
+          Its replay
+        </Button>
+      )}
     </>
   );
 }
@@ -266,9 +351,22 @@ function Detail({ app, stage, group }: { app: string; stage: string; group: Erro
             {when(group.lastSeen)} <span className="text-muted-foreground">· {relTime(group.lastSeen)}</span>
           </Fact>
           <Fact label="Source">{group.source}</Fact>
-          {group.sample.route && (
-            <Fact label="Route">
-              <RouteLabel route={group.sample.route} />
+          {group.sample.path ? (
+            <Fact label="Page">
+              <Mono>{group.sample.path}</Mono>
+            </Fact>
+          ) : (
+            group.sample.route && (
+              <Fact label="Route">
+                <RouteLabel route={group.sample.route} />
+              </Fact>
+            )
+          )}
+          {(group.sample.br || group.sample.os) && (
+            <Fact label="Browser">
+              {[group.sample.br, group.sample.os, group.sample.dev && capitalized(group.sample.dev)]
+                .filter(Boolean)
+                .join(' · ')}
             </Fact>
           )}
           {group.sample.job && (
@@ -349,7 +447,11 @@ function Detail({ app, stage, group }: { app: string; stage: string; group: Erro
             <Link
               to="/apps/$app/logs"
               params={{ app }}
-              search={(prev) => ({ ...prev, q: group.name, f: { levels: ['error'] } })}
+              search={(prev) => ({
+                ...prev,
+                q: group.name,
+                f: { levels: ['error'], ...(isBrowser(group) ? { streams: ['browser'] } : {}) },
+              })}
             />
           }
         >
@@ -365,6 +467,9 @@ function Detail({ app, stage, group }: { app: string; stage: string; group: Erro
             <ChartGantt />
             A trace that hit it
           </Button>
+        )}
+        {group.sample.sid && (
+          <ErrorSession app={app} stage={stage} sid={group.sample.sid} seen={Date.parse(group.lastSeen)} />
         )}
       </footer>
     </section>

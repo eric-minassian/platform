@@ -17,11 +17,12 @@ import { SDK_SERVER } from '../build.ts';
 import { loadProject, resolveFromApp } from '../project.ts';
 import { freePort, portFree, waitForPort } from '../util/net.ts';
 import { CliError, info, step, success, warn } from '../util/output.ts';
+import { localFlagValues, startLocalAnalytics } from './analytics.ts';
 import { type LocalCron, scheduleCrons } from './crons.ts';
 import { tsxArgs } from './entries.ts';
 import { type LocalStage, localEnv, startLocalStage } from './local-stage.ts';
 import { createInbox, localMailUrl } from './mail.ts';
-import { formatMail, prefixer } from './pretty.ts';
+import { formatEvent, formatMail, prefixer } from './pretty.ts';
 import { killTree } from './proc.ts';
 import { type Interceptor, type LocalRouterState, localRouteRecord, startLocalRouter } from './router.ts';
 import { relayUpload } from './upload-relay.ts';
@@ -33,6 +34,8 @@ export interface DevOptions {
   port: number;
   /** Print SDK trace spans too. */
   spans?: boolean;
+  /** `--flag name=value`, repeatable: flags fixed for the run. */
+  flags?: string[];
 }
 
 export const DEV_CONTROL_PREFIX = '/__plat_dev/';
@@ -52,6 +55,7 @@ const DEV_UPLOADS = { [DEV_UPLOAD_RELAY_ENV]: '1' };
  */
 export async function runDev(opts: DevOptions): Promise<void> {
   const { root, manifest } = await loadProject(opts.cwd);
+  const flags = localFlagValues(manifest, opts.flags ?? []);
   // The router binds last, after the slow emulator start; find out now.
   if (!(await portFree(opts.port))) {
     throw new CliError(`port ${opts.port} is in use`, {
@@ -84,6 +88,7 @@ export async function runDev(opts: DevOptions): Promise<void> {
       manifest,
       stage: LOCAL_STAGE,
       port: opts.port,
+      ...(flags ? { flags } : {}),
       log: (e) => {
         if (e.level !== 'info' || process.env.PLAT_DEV_VERBOSE) info(pc.dim(`  engine ${e.level}: ${e.msg}`));
       },
@@ -115,11 +120,29 @@ export async function runDev(opts: DevOptions): Promise<void> {
           }
         : {}),
       publicStores: publicStores(manifest),
+      ...(manifest.analytics ? { analytics: { replay: manifest.analytics.replay } } : {}),
     }),
     ...(manifest.web?.static ? { staticDir: resolve(root, manifest.web.static) } : {}),
     ...(stage.realtime ? { realtime: stage.realtime } : {}),
     ...(stage.publicFiles ? { publicFiles: stage.publicFiles } : {}),
   };
+
+  // ------------------------------------------------------------ analytics
+  // The router answers beacons with the platform's ingest, run here against the emulator; the
+  // page's errors, failed calls and poor vitals print like the server's lines.
+  if (manifest.analytics) {
+    const label = pc.blueBright('page  │');
+    state.analytics = startLocalAnalytics(stage, manifest, {
+      ...(state.staticDir ? { staticDir: state.staticDir } : {}),
+      ...(flags ? { flags } : {}),
+      ca: readFileSync(stage.conn.caFile),
+      print: (line) => {
+        const pretty = formatEvent(line, { spans: opts.spans });
+        if (pretty !== null) info(`${label} ${pretty.split('\n').join(`\n${label} `)}`);
+      },
+      onError: (e) => warn(`analytics ingest: ${(e as Error).message}`),
+    });
+  }
 
   // ------------------------------------------------------------ mail
   // Nothing is sent locally: the server and worker post each message to the
@@ -275,7 +298,7 @@ export async function runDev(opts: DevOptions): Promise<void> {
     intercept,
   });
 
-  printBanner(manifest, stage, opts.port, crons, inboxUrl);
+  printBanner(manifest, stage, opts.port, crons, inboxUrl, flags);
   await new Promise(() => {}); // run until signalled
 }
 
@@ -322,6 +345,7 @@ function printBanner(
   port: number,
   crons: ReturnType<typeof scheduleCrons> | undefined,
   inboxUrl: string,
+  flags: Readonly<Record<string, boolean | string>> | undefined,
 ): void {
   const b = stage.bindings;
   const lines = [
@@ -351,6 +375,16 @@ function printBanner(
   if (manifest.email) {
     const from = b.email ? `from ${b.email.from}, ` : '';
     lines.push(`  ${pc.dim('➜')} Mail:      ${pc.underline(inboxUrl)} ${pc.dim(`· ${from}nothing is sent`)}`);
+  }
+  if (manifest.analytics) {
+    const replay = manifest.analytics.replay > 0 ? ', replays recorded' : '';
+    lines.push(
+      `  ${pc.dim('➜')} Analytics: ${pc.dim(`beacons answered locally${replay}; page errors and poor vitals print here`)}`,
+    );
+  }
+  if (flags) {
+    const set = Object.entries(flags).map(([name, value]) => `${name}=${String(value)}`);
+    lines.push(`  ${pc.dim('➜')} Flags:     ${set.join(', ')} ${pc.dim('· change with --flag name=value')}`);
   }
   for (const name of Object.keys(manifest.crons)) {
     const next = crons?.next(name);

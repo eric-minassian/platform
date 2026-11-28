@@ -38,6 +38,8 @@ export interface TimeChartProps {
   /** The y axis reaches at least this high, so a flat zero doesn't fill the chart. */
   readonly minTop?: number;
   readonly threshold?: { readonly value: number; readonly label: string } | undefined;
+  /** Dashed reference lines (a vital's good and poor bounds), drawn where the axis reaches them. */
+  readonly guides?: ReadonlyArray<{ readonly value: number; readonly color: string }> | undefined;
   readonly ariaLabel: string;
 }
 
@@ -91,6 +93,7 @@ export function TimeChart({
   height = 180,
   minTop,
   threshold,
+  guides,
   ariaLabel,
 }: TimeChartProps) {
   const group = useChartGroup();
@@ -126,6 +129,7 @@ export function TimeChart({
           ])
           .clamp(true)
       : scaleLinear().domain([0, niceTop(top)]);
+    const axisTop = log ? 10 ** Math.ceil(Math.log10(Math.max(top, 1))) : niceTop(top);
     // A UTC day bucket starts at midnight, so its date alone names it (in local time it may not).
     const bucket =
       stepMs >= 86_400_000 && group.utc
@@ -160,6 +164,9 @@ export function TimeChart({
         ...(thresholdValue !== undefined
           ? [ruleY([thresholdValue], { stroke: 'var(--bad)', strokeOpacity: 0.75, strokeDasharray: '4 3' })]
           : []),
+        ...(guides ?? [])
+          .filter((g) => g.value <= axisTop)
+          .map((g) => ruleY([g.value], { stroke: g.color, strokeOpacity: 0.7, strokeDasharray: '4 3' })),
         crosshair({ x: { stroke: 'var(--foreground)', strokeOpacity: 0.45 }, y: false }),
       ],
       scales: {
@@ -216,6 +223,7 @@ export function TimeChart({
     log,
     minTop,
     thresholdValue,
+    guides,
     group.utc,
     group.cursor,
     group.markers,

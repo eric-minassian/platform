@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import {
+  cognitoIssuer,
   EDGE_FLOOR_JOB,
   EDGE_LOG_FIELDS,
   emailDomain,
@@ -8,12 +9,14 @@ import {
   type PlatformConfig,
   platformNames,
   REALTIME_TOKEN_PATTERN,
+  REPLAY_RETENTION_DAYS,
 } from '@ericminassian/platform-core';
+import { INGEST_ENV } from '@ericminassian/platform-engine/analytics';
 import { App } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { describe, expect, it } from 'vitest';
 import config from '../../platform.config.ts';
-import { FOUNDATION_STACK, FoundationStack, routerFunctionName } from '../src/stack.ts';
+import { ANALYTICS_URL_OUTPUT, FOUNDATION_STACK, FoundationStack, routerFunctionName } from '../src/stack.ts';
 
 const account = '123456789012';
 const delegationRole = 'arn:aws:iam::210987654321:role/route53-delegation-platform-ericminassian-com';
@@ -48,6 +51,7 @@ describe('foundation stack', () => {
       platformNames.artifactsBucket(account, config.region),
       platformNames.sitesBucket(account, config.region),
       platformNames.storageBucket(account, config.region),
+      platformNames.replayBucket(account, config.region),
     ])
       template.hasResourceProperties('AWS::S3::Bucket', { BucketName: bucket });
     template.hasResourceProperties('AWS::DynamoDB::Table', { TableName: platformNames.stateTable });
@@ -64,7 +68,11 @@ describe('foundation stack', () => {
     template.hasResourceProperties('AWS::SNS::Topic', { TopicName: platformNames.alertsTopic });
     template.hasResourceProperties('AWS::SSM::Parameter', { Name: platformNames.runtimeConfigParameter });
     template.hasResourceProperties('AWS::AppSync::Api', { Name: platformNames.realtimeApi });
-    for (const fn of [platformNames.realtimeAuthorizer, platformNames.notFoundFunction])
+    for (const fn of [
+      platformNames.realtimeAuthorizer,
+      platformNames.notFoundFunction,
+      platformNames.analyticsFunction,
+    ])
       template.hasResourceProperties('AWS::Lambda::Function', { FunctionName: fn });
     template.hasResourceProperties('AWS::SES::EmailIdentity', { EmailIdentity: mailDomain });
   });
@@ -138,6 +146,197 @@ describe('foundation stack', () => {
           Statement: Match.arrayWith([
             Match.objectLike({ Sid: 'StageRealtime', Action: 'appsync:EventPublish' }),
           ]),
+        }),
+      });
+    });
+  });
+
+  describe('analytics', () => {
+    const ingest = () =>
+      logicalId('AWS::Lambda::Function', { FunctionName: platformNames.analyticsFunction });
+    const bucket = (name: string) => logicalId('AWS::S3::Bucket', { BucketName: name });
+    const replays = () => bucket(platformNames.replayBucket(account, config.region));
+
+    it('runs the ingest on arm64 with a cap on its concurrency and the config it reads', () => {
+      const pool = logicalId('AWS::Cognito::UserPool', { UserPoolName: platformNames.userPool });
+      const telemetry = logicalId('AWS::DynamoDB::Table', { TableName: platformNames.telemetryTable });
+      template.hasResourceProperties('AWS::Lambda::Function', {
+        FunctionName: platformNames.analyticsFunction,
+        Runtime: 'nodejs24.x',
+        Architectures: ['arm64'],
+        MemorySize: 512,
+        ReservedConcurrentExecutions: 50,
+        Environment: {
+          Variables: {
+            [INGEST_ENV.table]: { Ref: telemetry },
+            [INGEST_ENV.artifactsBucket]: {
+              Ref: bucket(platformNames.artifactsBucket(account, config.region)),
+            },
+            [INGEST_ENV.replayBucket]: { Ref: replays() },
+            [INGEST_ENV.secretParameter]: platformNames.analyticsSecretParameter,
+            [INGEST_ENV.issuer]: {
+              'Fn::Join': ['', [`https://cognito-idp.${config.region}.amazonaws.com/`, { Ref: pool }]],
+            },
+            [INGEST_ENV.jwksUri]: {
+              'Fn::Join': [
+                '',
+                [
+                  `https://cognito-idp.${config.region}.amazonaws.com/`,
+                  { Ref: pool },
+                  '/.well-known/jwks.json',
+                ],
+              ],
+            },
+            [INGEST_ENV.replaySessionsPerDay]: '1000',
+          },
+        },
+      });
+      expect(cognitoIssuer('r', 'p')).toBe('https://cognito-idp.r.amazonaws.com/p');
+    });
+
+    it('takes requests from anyone on its function URL, which the deploy hands the router', () => {
+      const url = logicalId('AWS::Lambda::Url', {
+        TargetFunctionArn: { 'Fn::GetAtt': [ingest(), 'Arn'] },
+        AuthType: 'NONE',
+      });
+      template.hasResourceProperties('AWS::Lambda::Permission', {
+        Action: 'lambda:InvokeFunctionUrl',
+        Principal: '*',
+        FunctionUrlAuthType: 'NONE',
+        FunctionName: { 'Fn::GetAtt': [ingest(), 'Arn'] },
+      });
+      template.hasResourceProperties('AWS::Lambda::Permission', {
+        Action: 'lambda:InvokeFunction',
+        Principal: '*',
+        InvokedViaFunctionUrl: true,
+        FunctionName: { 'Fn::GetAtt': [ingest(), 'Arn'] },
+      });
+      template.hasOutput(ANALYTICS_URL_OUTPUT, { Value: { 'Fn::GetAtt': [url, 'FunctionUrl'] } });
+    });
+
+    it('lets the ingest write only its own rows, browser log groups, replays and read maps and its secret', () => {
+      const policies = template.findResources('AWS::IAM::Policy') as Record<
+        string,
+        {
+          Properties: {
+            Roles: Array<{ Ref?: string }>;
+            PolicyDocument: {
+              Statement: Array<{ Action: string | string[]; Resource: unknown; Condition?: unknown }>;
+            };
+          };
+        }
+      >;
+      const statements = Object.values(policies)
+        .filter((p) => p.Properties.Roles.some((r) => r.Ref?.startsWith('AnalyticsServiceRole')))
+        .flatMap((p) => p.Properties.PolicyDocument.Statement);
+      const json = (v: unknown) => JSON.stringify(v);
+      const of = (action: string) => statements.filter((s) => [s.Action].flat().includes(action));
+      expect(statements.flatMap((s) => [s.Action].flat()).toSorted()).toEqual([
+        'dynamodb:GetItem',
+        'dynamodb:GetItem',
+        'dynamodb:PutItem',
+        'dynamodb:UpdateItem',
+        'kms:Decrypt',
+        'logs:CreateLogStream',
+        'logs:PutLogEvents',
+        's3:GetObject',
+        's3:PutObject',
+        'ssm:GetParameter',
+      ]);
+      expect(of('dynamodb:PutItem')[0]?.Condition).toEqual({
+        'ForAllValues:StringLike': {
+          'dynamodb:LeadingKeys': ['bs#*#*#*', 'bu#*#*#*', 'br#*#*', 'salt#analytics'],
+        },
+      });
+      const flags = of('dynamodb:GetItem').find((s) => !of('dynamodb:PutItem').includes(s));
+      expect(flags?.Condition).toEqual({
+        'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['flags#*#*'] },
+      });
+      expect(json(of('logs:PutLogEvents')[0]?.Resource)).toContain(
+        ':log-group:/platform/apps/*/*/browser:log-stream:*',
+      );
+      expect(json(of('s3:GetObject')[0]?.Resource)).toContain('/*/*/*/maps/*');
+      expect(json(of('s3:PutObject')[0]?.Resource)).toContain(replays());
+      expect(json(of('ssm:GetParameter')[0]?.Resource)).toContain(
+        `:parameter${platformNames.analyticsSecretParameter}`,
+      );
+    });
+
+    it('keeps replays private, encrypted and for 30 days, readable from the console', () => {
+      expect(REPLAY_RETENTION_DAYS).toBe(30);
+      template.hasResourceProperties('AWS::S3::Bucket', {
+        BucketName: platformNames.replayBucket(account, config.region),
+        PublicAccessBlockConfiguration: {
+          BlockPublicAcls: true,
+          BlockPublicPolicy: true,
+          IgnorePublicAcls: true,
+          RestrictPublicBuckets: true,
+        },
+        BucketEncryption: {
+          ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }],
+        },
+        LifecycleConfiguration: {
+          Rules: [
+            Match.objectLike({
+              Id: 'expire-replays',
+              ExpirationInDays: REPLAY_RETENTION_DAYS,
+              Status: 'Enabled',
+            }),
+          ],
+        },
+        CorsConfiguration: {
+          CorsRules: [
+            Match.objectLike({
+              AllowedOrigins: [`https://${config.consoleHost}`],
+              AllowedMethods: ['GET', 'HEAD'],
+            }),
+          ],
+        },
+      });
+    });
+
+    it('lets the control plane presign replays, and stage roles read only flags rows of the telemetry table', () => {
+      const role = Object.values(
+        template.findResources('AWS::IAM::Role', {
+          Properties: { RoleName: platformNames.controlPlaneRole },
+        }),
+      )[0] as {
+        Properties: {
+          Policies: Array<{ PolicyDocument: { Statement: Array<{ Sid?: string; Resource: unknown }> } }>;
+        };
+      };
+      const buckets = role.Properties.Policies[0]!.PolicyDocument.Statement.find(
+        (st) => st.Sid === 'PlatformBuckets',
+      );
+      expect(buckets?.Resource).toEqual(
+        expect.arrayContaining([
+          { 'Fn::Join': ['', ['arn:aws:s3:::', { Ref: replays() }]] },
+          { 'Fn::Join': ['', ['arn:aws:s3:::', { Ref: replays() }, '/*']] },
+        ]),
+      );
+      template.hasResourceProperties('AWS::IAM::ManagedPolicy', {
+        ManagedPolicyName: platformNames.boundaryPolicy,
+        PolicyDocument: Match.objectLike({
+          Statement: Match.arrayWith([
+            Match.objectLike({
+              Sid: 'StageFlags',
+              Action: 'dynamodb:GetItem',
+              Condition: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['flags#*#*'] } },
+            }),
+          ]),
+        }),
+      });
+    });
+
+    it('passes beacons through the default behavior: POST, bodies and cookies to the origin the router picks', () => {
+      template.hasResourceProperties('AWS::CloudFront::Distribution', {
+        DistributionConfig: Match.objectLike({
+          DefaultCacheBehavior: Match.objectLike({
+            AllowedMethods: ['GET', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'POST', 'DELETE'],
+            // Managed-AllViewerExceptHostHeader: every viewer header, cookie and query string, and
+            // CloudFront's own headers (the viewer's address and country).
+            OriginRequestPolicyId: 'b689b0a8-53d0-40ab-baf2-68738e2966ac',
+          }),
         }),
       });
     });
@@ -255,7 +454,7 @@ describe('foundation stack', () => {
       ...Object.keys(template.findResources('AWS::SES::EmailIdentity')),
     ];
     const resources = template.toJSON().Resources as Record<string, { DeletionPolicy?: string }>;
-    expect(retained).toHaveLength(11);
+    expect(retained).toHaveLength(12);
     for (const id of retained) expect(resources[id]?.DeletionPolicy, id).toBe('Retain');
   });
 
@@ -645,6 +844,7 @@ describe('foundation stack', () => {
     expect(literal).toContain(
       `"telemetryFunctionArn":"arn:aws:lambda:${config.region}:${account}:function:platform--prod--worker"`,
     );
+    expect(literal).toContain('"analytics":{"replayBucket":"');
   });
 
   it('subscribes the alert email only when one is given', () => {

@@ -75,6 +75,7 @@ const liveDeployment = (manifest: Partial<ResolvedManifest> = {}): DeploymentIte
     name: 'shop',
     listed: true,
     auth: { enabled: false, required: false },
+    flags: {},
     db: false,
     queues: {},
     events: [],
@@ -892,6 +893,7 @@ describe('observability', () => {
                 name: 'shop',
                 listed: true,
                 auth: { enabled: false, required: false },
+                flags: {},
                 db: false,
                 queues: {},
                 events: [],
@@ -1181,7 +1183,7 @@ describe('logs, traces and Logs Insights', () => {
       const badStream = encodeURIComponent(JSON.stringify({ streams: ['nope'] }));
       const tail2 = yield* request(`/v1/apps/shop/logs/tail?f=${badStream}`, { headers: bob });
       assert.deepStrictEqual(yield* json(tail2), {
-        error: { code: 'bad_request', message: 'stream must be web or worker' },
+        error: { code: 'bad_request', message: 'stream must be web, worker or browser' },
       });
     }),
   );
@@ -1323,6 +1325,7 @@ describe('manage', () => {
                 name: 'shop',
                 listed: true,
                 auth: { enabled: false, required: false },
+                flags: {},
                 db: false,
                 queues: {},
                 events: [],

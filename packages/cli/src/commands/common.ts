@@ -1,7 +1,7 @@
 import { type Command, Option } from 'commander';
 import { ApiClient } from '../api.ts';
 import { resolveAppName } from '../project.ts';
-import { reportError, setJsonMode } from '../util/output.ts';
+import { CliError, EXIT, reportError, setJsonMode } from '../util/output.ts';
 
 export interface CommonOpts {
   json?: boolean;
@@ -48,4 +48,19 @@ export function action<A extends unknown[]>(fn: (...args: A) => Promise<void> | 
       process.exitCode = reportError(err);
     }
   };
+}
+
+/** A usage error: exits with `EXIT.usage`. */
+export const usage = (message: string): CliError => new CliError(message, { exitCode: EXIT.usage });
+
+/** `value` if it is one of `literals`, else a usage error naming them. */
+export function oneOf<L extends string>(literals: readonly L[], value: string, flag: string): L {
+  const found = literals.find((l) => l === value);
+  if (found === undefined) throw usage(`${flag} is one of ${literals.join(', ')}, not "${value}"`);
+  return found;
+}
+
+/** A repeatable option's values. */
+export function collect(value: string, previous: string[] = []): string[] {
+  return [...previous, value];
 }

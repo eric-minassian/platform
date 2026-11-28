@@ -1,6 +1,6 @@
 {
   "name": "@ericminassian/platform",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Runtime SDK for apps on the platform, built on Effect: db, queues, events, storage, secrets, auth, realtime, email, metrics.",
   "license": "MIT",
   "repository": {
@@ -83,8 +83,10 @@
   "devDependencies": {
     "@effect/tsgo": "^0.69.0",
     "@ericminassian/platform-engine": "workspace:*",
+    "@rrweb/record": "^2.2.2",
     "@types/aws-lambda": "^8.10.164",
-    "effect": "^4.1.4"
+    "effect": "^4.1.4",
+    "web-vitals": "^6.2.3"
   },
   "peerDependencies": {
     "effect": "^4.1.4"

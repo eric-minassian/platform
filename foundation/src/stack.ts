@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
+  cognitoIssuer,
   EDGE_FLOOR_JOB,
   EDGE_LOG_FIELDS,
   EMAIL_LOGIN_LOCAL_PART,
@@ -17,13 +18,17 @@ import {
   PROD_STAGE,
   platformNames,
   REALTIME_TOKEN_PATTERN,
+  REPLAY_RETENTION_DAYS,
+  REPLAY_SESSIONS_PER_DAY,
   SITES_ORIGIN_ID,
   STORAGE_DEFAULT_CACHE_CONTROL,
   STORAGE_PATH,
   STORAGE_RESPONSE_HEADERS,
+  telemetryKeys,
 } from '@ericminassian/platform-core';
 import { buildRouterFunctionCode } from '@ericminassian/platform-core/cloudfront-function';
 import { platformTags, policies } from '@ericminassian/platform-engine';
+import { INGEST_ENV } from '@ericminassian/platform-engine/analytics';
 import {
   ArnFormat,
   aws_certificatemanager as acm,
@@ -54,6 +59,8 @@ import { CloudFrontTarget, UserPoolDomainTarget } from 'aws-cdk-lib/aws-route53-
 import type { Construct, IConstruct } from 'constructs';
 
 export const FOUNDATION_STACK = 'platform-foundation';
+/** The stack output holding the analytics ingest's function URL. */
+export const ANALYTICS_URL_OUTPUT = 'AnalyticsUrl';
 /** The control plane is deployed by the engine as an ordinary app, after this stack. */
 export const CONTROL_PLANE_APP = platformNames.controlPlaneApp;
 
@@ -180,6 +187,32 @@ export class FoundationStack extends Stack {
       removalPolicy: RemovalPolicy.RETAIN,
     });
     tag(storage, 'storage');
+
+    // Session replay chunks (browser analytics), written by the ingest below and read by the
+    // console's player through presigned URLs; deleted after REPLAY_RETENTION_DAYS.
+    const replays = new s3.Bucket(this, 'ReplayBucket', {
+      bucketName: platformNames.replayBucket(this.account, this.region),
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      cors: [
+        {
+          allowedOrigins: [`https://${config.consoleHost}`],
+          allowedMethods: [s3.HttpMethods.GET, s3.HttpMethods.HEAD],
+          allowedHeaders: ['*'],
+          maxAge: 3600,
+        },
+      ],
+      lifecycleRules: [
+        {
+          id: 'expire-replays',
+          expiration: Duration.days(REPLAY_RETENTION_DAYS),
+          abortIncompleteMultipartUploadAfter: Duration.days(1),
+        },
+      ],
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+    tag(replays, 'analytics');
 
     // ------------------------------------------------------------- tables
     // Apps, stages and deployments (layout in services/control-plane/src/records.ts).
@@ -708,6 +741,115 @@ export class FoundationStack extends Stack {
       sourceArn: realtimeApi.attrApiArn,
     });
 
+    // ------------------------------------------------------------- analytics
+    // The browser analytics ingest (src/analytics.ts): every stage's beacons reach it through the
+    // router, which adds the secret it checks (the deploy creates that and the router's entry,
+    // src/deploy.ts). Reserved concurrency caps what a flood of beacons can cost, and keeps it from
+    // taking the concurrency apps' servers and workers share. Its memory is for source maps: a
+    // decoded map stays cached, and CPU grows with memory.
+    const ingestLogs = new logs.LogGroup(this, 'AnalyticsLogs', {
+      logGroupName: `/aws/lambda/${platformNames.analyticsFunction}`,
+      retention: logs.RetentionDays.ONE_WEEK,
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    const ingest = new NodejsFunction(this, 'Analytics', {
+      functionName: platformNames.analyticsFunction,
+      description: "Browser analytics ingest: apps' beacons and replay chunks, from the router",
+      entry: fileURLToPath(new URL('./analytics.ts', import.meta.url)),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_24_X,
+      architecture: lambda.Architecture.ARM_64,
+      memorySize: 512,
+      timeout: Duration.seconds(10),
+      reservedConcurrentExecutions: 50,
+      logGroup: ingestLogs,
+      environment: {
+        [INGEST_ENV.table]: telemetry.tableName,
+        [INGEST_ENV.artifactsBucket]: artifacts.bucketName,
+        [INGEST_ENV.replayBucket]: replays.bucketName,
+        [INGEST_ENV.secretParameter]: platformNames.analyticsSecretParameter,
+        [INGEST_ENV.issuer]: cognitoIssuer(this.region, users.userPoolId),
+        [INGEST_ENV.jwksUri]: `${cognitoIssuer(this.region, users.userPoolId)}/.well-known/jwks.json`,
+        [INGEST_ENV.replaySessionsPerDay]: String(
+          config.limits.replaySessionsPerDay ?? REPLAY_SESSIONS_PER_DAY,
+        ),
+      },
+      bundling: {
+        format: OutputFormat.ESM,
+        target: 'node24',
+        minify: true,
+        // The Node.js runtime ships the AWS SDK v3.
+        externalModules: ['@aws-sdk/*'],
+      },
+    });
+    // Its own rows of the telemetry table: sessions, users seen, replay counts, salts; and stages'
+    // flags, read only.
+    const ingestRows = (keys: string[]) => ({ 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': keys } });
+    ingest.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'],
+        resources: [telemetry.tableArn],
+        conditions: ingestRows([
+          telemetryKeys.session('*', '*', '*'),
+          telemetryKeys.dayUsers('*', '*', '*'),
+          telemetryKeys.replays('*', '*'),
+          telemetryKeys.salt,
+        ]),
+      }),
+    );
+    ingest.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['dynamodb:GetItem'],
+        resources: [telemetry.tableArn],
+        conditions: ingestRows([telemetryKeys.flags('*', '*')]),
+      }),
+    );
+    // Stages' browser log groups only, which the engine creates: the ingest can't recreate a
+    // destroyed stage's.
+    const browserGroups = this.formatArn({
+      service: 'logs',
+      resource: 'log-group',
+      resourceName: names.logGroup('*', '*', 'browser'),
+      arnFormat: ArnFormat.COLON_RESOURCE_NAME,
+    });
+    ingest.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+        resources: [browserGroups, `${browserGroups}:log-stream:*`],
+      }),
+    );
+    ingest.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['s3:GetObject'],
+        resources: [artifacts.arnForObjects(names.sourceMapKey('*', '*', '*', '*'))],
+      }),
+    );
+    ingest.addToRolePolicy(
+      new iam.PolicyStatement({ actions: ['s3:PutObject'], resources: [replays.arnForObjects('*')] }),
+    );
+    ingest.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['ssm:GetParameter'],
+        resources: [
+          this.formatArn({
+            service: 'ssm',
+            resource: 'parameter',
+            resourceName: platformNames.analyticsSecretParameter.replace(/^\//, ''),
+          }),
+        ],
+      }),
+    );
+    ingest.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['kms:Decrypt'],
+        resources: [this.formatArn({ service: 'kms', resource: 'key', resourceName: '*' })],
+        conditions: { StringEquals: { 'kms:ViaService': `ssm.${this.region}.amazonaws.com` } },
+      }),
+    );
+    tag(ingest, 'analytics');
+    // Anyone can call it; it answers only requests carrying the router's secret.
+    const ingestUrl = ingest.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.NONE });
+
     // ---------------------------------------------------------------- alerts
     const alerts = new sns.Topic(this, 'Alerts', { topicName: platformNames.alertsTopic });
     // A fixed construct id: the default one would spell the address into the
@@ -733,6 +875,7 @@ export class FoundationStack extends Stack {
           storageBucket: storage.bucketName,
           realtimeApiId: realtimeApi.attrApiId,
           email: { identityArn: mail.emailIdentityArn, usageTable: telemetry.tableName },
+          telemetryTable: telemetry.tableName,
         }),
       ),
     });
@@ -760,6 +903,7 @@ export class FoundationStack extends Stack {
               alertsTopicArn: alerts.topicArn,
               realtime: { apiId: realtimeApi.attrApiId },
               email: { identityArn: mail.emailIdentityArn },
+              analytics: { replayBucket: replays.bucketName },
               distributionArn: distribution.distributionArn,
             },
           }),
@@ -827,6 +971,7 @@ export class FoundationStack extends Stack {
         realtimeDomain: realtimeApi.attrDnsRealtime,
       },
       email: { domain: mailDomain, identityArn: mail.emailIdentityArn },
+      analytics: { replayBucket: replays.bucketName },
     };
     new ssm.StringParameter(this, 'RuntimeConfig', {
       parameterName: platformNames.runtimeConfigParameter,
@@ -838,6 +983,8 @@ export class FoundationStack extends Stack {
     new CfnOutput(this, 'CiRoleArn', { value: ciRole.roleArn });
     new CfnOutput(this, 'DistributionDomainName', { value: distribution.distributionDomainName });
     new CfnOutput(this, 'RealtimeApiId', { value: realtimeApi.attrApiId });
+    // The deploy writes the router's entry for the ingest from it (src/deploy.ts).
+    new CfnOutput(this, ANALYTICS_URL_OUTPUT, { value: ingestUrl.url });
   }
 }
 

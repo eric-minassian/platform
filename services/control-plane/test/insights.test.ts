@@ -30,6 +30,8 @@ import {
 import { streamOfLogGroup, toLogLine } from '../src/logs.ts';
 
 const base = { _p: 1 as const, ts: 1_000, app: 'shop', stage: 'prod', rev: 'd1', trace: 'abcdef0123456789' };
+/** What the analytics ingest writes on every line. */
+const browser = { sid: 'sess12345678', country: 'US', dev: 'desktop' as const, br: 'Chrome', os: 'macOS' };
 
 describe('query values', () => {
   it('quotes only values that need no escaping', () => {
@@ -181,6 +183,68 @@ describe('levels', () => {
       [JSON.stringify({ ...base, t: 'metric', name: 'm', value: 1 }), 'info'],
       [JSON.stringify({ ...base, t: 'limit', name: 'l', ok: false }), 'info'],
       [JSON.stringify({ ...base, t: 'env', event: 'start', runtime: 'worker' }), 'info'],
+      // The analytics ingest's lines: a browser error is an error, a call no server answered a warning.
+      [
+        JSON.stringify({
+          ...base,
+          ...browser,
+          t: 'view',
+          path: '/b',
+          route: '/b',
+          ch: 'direct',
+          vis: 'v',
+          n: 1,
+          entry: '/b',
+          sb: 3,
+        }),
+        'info',
+      ],
+      [JSON.stringify({ ...base, ...browser, t: 'leave', path: '/b', route: '/b', ms: 900 }), 'info'],
+      [JSON.stringify({ ...base, ...browser, t: 'track', name: 'signup', src: 'browser' }), 'info'],
+      [
+        JSON.stringify({ ...base, ...browser, t: 'exposure', flag: 'f', variant: 'true', src: 'browser' }),
+        'info',
+      ],
+      [JSON.stringify({ ...base, ...browser, t: 'replay', seq: 0, bytes: 10 }), 'info'],
+      [
+        JSON.stringify({
+          ...base,
+          ...browser,
+          t: 'call',
+          method: 'GET',
+          route: '/api',
+          status: 0,
+          ms: 9,
+          reason: 'network',
+        }),
+        'warn',
+      ],
+      [
+        JSON.stringify({
+          ...base,
+          ...browser,
+          t: 'call',
+          method: 'GET',
+          route: '/api',
+          status: 502,
+          ms: 9,
+          reason: 'http',
+        }),
+        'error',
+      ],
+      [
+        JSON.stringify({
+          ...base,
+          ...browser,
+          t: 'err',
+          source: 'browser',
+          name: 'E',
+          message: 'm',
+          path: '/b',
+          fingerprint: '0123abcd',
+        }),
+        'error',
+      ],
       [
         JSON.stringify({ time: '2026-11-16T00:00:00Z', type: 'platform.report', record: { metrics: {} } }),
         'system',
@@ -194,15 +258,54 @@ describe('levels', () => {
     }
   });
 
+  it('summarizes the browser’s lines', () => {
+    const line = (e: Record<string, unknown>) =>
+      toLogLine('browser', 0, JSON.stringify({ ...base, ...browser, ...e })).message;
+    assert.strictEqual(
+      line({
+        t: 'view',
+        path: '/b/7',
+        route: '/b/:id',
+        ch: 'search',
+        ref: 'www.google.com',
+        vis: 'v',
+        n: 1,
+        entry: '/b/:id',
+        sb: 1,
+      }),
+      'view /b/7 (new session from www.google.com)',
+    );
+    assert.strictEqual(
+      line({ t: 'leave', path: '/b', route: '/b', ms: 12_340, lcp: 2400.4, cls: 0.12 }),
+      'leave /b after 12.3s visible, LCP 2400ms, CLS 0.12',
+    );
+    assert.strictEqual(
+      line({ t: 'track', name: 'list.shared', props: { size: 3 }, src: 'browser' }),
+      'track list.shared {"size":3}',
+    );
+    assert.strictEqual(
+      line({ t: 'call', method: 'POST', route: '/api/x', status: 0, ms: 30_000, reason: 'timeout' }),
+      'POST /api/x failed in the browser: timeout after 30000ms',
+    );
+    assert.strictEqual(
+      line({ t: 'exposure', flag: 'pricing', variant: 'cheap', src: 'server' }),
+      'flag pricing = cheap',
+    );
+  });
+
   it('selects each level with one condition', () => {
     assert.strictEqual(LEVEL_CONDITIONS.system, '(type like /^platform\\./ and not ispresent(`_p`))');
     assert.strictEqual(
       LEVEL_CONDITIONS.error,
-      '(`_p` = 1 and ((t = "log" and level = "error") or t = "err" or (t = "req" and status >= 500)))',
+      '(`_p` = 1 and ((t = "log" and level = "error") or t = "err" or (t in ["req", "call"] and status >= 500)))',
+    );
+    assert.strictEqual(
+      LEVEL_CONDITIONS.warn,
+      '(`_p` = 1 and ((t = "log" and level = "warn") or (t = "call" and status < 500)))',
     );
     assert.strictEqual(
       LEVEL_CONDITIONS.info,
-      '(`_p` = 1 and ((t = "log" and level = "info") or (t = "req" and status < 500) or t in ["job", "span", "metric", "limit", "env"]))',
+      '(`_p` = 1 and ((t = "log" and level = "info") or (t = "req" and status < 500) or t in ["job", "span", "metric", "limit", "env", "view", "leave", "track", "exposure", "replay"]))',
     );
   });
 });
@@ -385,7 +488,7 @@ describe('traces', () => {
         limit: 201,
       }),
       [
-        'filter toMillis(@timestamp) >= 0 and toMillis(@timestamp) <= 1000 and `_p` = 1 and t in ["req", "job"] and ispresent(trace) and not ispresent(parent)' +
+        'filter toMillis(@timestamp) >= 0 and toMillis(@timestamp) <= 1000 and `_p` = 1 and t in ["req", "job"] and ispresent(trace)' +
           ' and ((t = "req" and method = "GET" and route = "/a") or (t = "job" and kind = "queue" and name = "refresh"))' +
           ' and ((t = "req" and status >= 500) or (t = "job" and status = "error")) and dur >= 250 and ispresent(span)',
         'fields @timestamp, @message',
@@ -397,6 +500,48 @@ describe('traces', () => {
       tracesQuery({ filters: { kind: 'job', outcome: 'ok' }, from: 0, to: 1, limit: 1 }),
       /t = "job" and ispresent/,
     );
+    // Without filters on what calls did, page views are roots too; no `parent` condition, since a
+    // page load's requests name its view as theirs.
+    assert.strictEqual(
+      tracesQuery({ from: 0, to: 1, limit: 5 }),
+      [
+        'filter toMillis(@timestamp) >= 0 and toMillis(@timestamp) <= 1 and `_p` = 1 and t in ["view", "req", "job"] and ispresent(trace)',
+        'fields @timestamp, @message',
+        'sort @timestamp desc',
+        'limit 5',
+      ].join('\n| '),
+    );
+    assert.match(tracesQuery({ filters: { kind: 'view' }, from: 0, to: 1, limit: 1 }), /t = "view" and/);
+  });
+
+  it('maps a page view to its row, lasting until its first contentful paint', () => {
+    const view: Extract<TelemetryEvent, { t: 'view' }> = {
+      ...base,
+      ...browser,
+      span: 'v1',
+      ts: 5_000,
+      t: 'view',
+      path: '/board/7',
+      route: '/board/:id',
+      ch: 'direct',
+      vis: 'v',
+      n: 1,
+      entry: '/board/:id',
+      sb: 4,
+      fcp: 812.4,
+    };
+    assert.deepStrictEqual(traceSummary(view), {
+      trace: base.trace,
+      ts: new Date(5_000).toISOString(),
+      kind: 'view',
+      name: 'view /board/:id',
+      failed: false,
+      dur: 812,
+      recorded: true,
+      rev: 'd1',
+    });
+    const { fcp: _, ...routeChange } = view;
+    assert.strictEqual(traceSummary({ ...routeChange, n: 2 })?.dur, 0);
   });
 
   it('maps a root line to its row, starting when it started', () => {

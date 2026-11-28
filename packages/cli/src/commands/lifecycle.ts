@@ -90,14 +90,21 @@ export function registerLifecycle(program: Command): void {
           .default(String(PLATFORM_DEFAULTS.localPort))
           .env('PLAT_DEV_PORT'),
       )
-      .option('--spans', 'also print trace spans (db, queue, fetch calls)'),
+      .option('--spans', 'also print trace spans (db, queue, fetch calls)')
+      .option(
+        '--flag <name=value>',
+        'fix a feature flag for this run (repeatable): true/false, or a variant',
+        (value: string, all: string[]) => [...all, value],
+        [] as string[],
+      ),
   ).action(
-    action(async (opts: CommonOpts & { port: string; spans?: boolean }) => {
+    action(async (opts: CommonOpts & { port: string; spans?: boolean; flag: string[] }) => {
       const { runDev } = await import('../dev/index.ts');
       await runDev({
         cwd: process.cwd(),
         port: parsePort(opts.port),
         ...(opts.spans ? { spans: true } : {}),
+        ...(opts.flag.length ? { flags: opts.flag } : {}),
       });
     }),
   );

@@ -7,6 +7,8 @@ import {
   type TelemetryEvent,
   type TelemetryKind,
   traceSampled,
+  type Vital,
+  vitalRating,
 } from '@ericminassian/platform-core';
 import { tryBindings } from './bindings.ts';
 import { currentContext, type HeldSpans, type RequestContext, type SpanFields } from './context.ts';
@@ -173,6 +175,8 @@ export function endRoot<K extends 'req' | 'job'>(
   emit(t, {
     ...fields,
     ...(held.keep || isPretty() ? { span: ctx.span } : {}),
+    // The caller's span (a page view): the trace draws this request under it.
+    ...(ctx.parent ? { parent: ctx.parent } : {}),
     ...(held.unwritten > 0 ? { calls: held.unwritten, callMs: Math.round(held.unwrittenMs) } : {}),
   });
 }
@@ -335,8 +339,10 @@ export function pretty(e: TelemetryEvent): string {
       const color = e.status >= 500 ? 'red' : e.status >= 400 ? 'yellow' : 'green';
       return `${c('dim', time)} ${c(color, String(e.status))} ${e.method} ${e.path ?? e.route} ${c('dim', `${e.dur}ms${e.cold ? ' cold' : ''}`)}`;
     }
-    case 'err':
-      return `${c('dim', time)} ${c('red', `✖ ${e.name}: ${e.message}`)}${e.stack ? `\n${c('dim', e.stack.split('\n').slice(1, 6).join('\n'))}` : ''}`;
+    case 'err': {
+      const where = e.source === 'browser' && e.path ? ` ${c('dim', `(browser ${e.path})`)}` : '';
+      return `${c('dim', time)} ${c('red', `✖ ${e.name}: ${e.message}`)}${where}${e.stack ? `\n${c('dim', e.stack.split('\n').slice(1, 6).join('\n'))}` : ''}`;
+    }
     case 'job':
       return `${c('dim', time)} ${c(e.status === 'ok' ? 'cyan' : 'red', `${e.kind}:${e.name}`)} ${e.status} ${c('dim', duration(e.dur))}`;
     case 'span':
@@ -358,6 +364,36 @@ export function pretty(e: TelemetryEvent): string {
       const detail = e.initMs !== undefined ? ` (${e.initMs}ms)` : '';
       return c('dim', `${time} ${e.runtime} ${e.event}${detail}`);
     }
+    case 'view': {
+      const timing = [e.ttfb !== undefined && `ttfb ${e.ttfb}ms`, e.fcp !== undefined && `fcp ${e.fcp}ms`]
+        .filter(Boolean)
+        .join(' ');
+      return `${c('dim', time)} ${c('cyan', 'view')} ${e.path} ${c('dim', `#${e.n}${timing ? ` ${timing}` : ''}`)}`;
+    }
+    case 'leave': {
+      const vitals = (['lcp', 'inp', 'cls'] as const satisfies readonly Vital[])
+        .filter((v) => e[v] !== undefined)
+        .map((v) => {
+          const value = e[v]!;
+          const rating = vitalRating(v, value);
+          const text = `${v} ${v === 'cls' ? value : `${value}ms`}${rating === 'good' ? '' : ` (${e[`${v}El`] ?? rating})`}`;
+          return rating === 'poor'
+            ? c('red', text)
+            : rating === 'needs-improvement'
+              ? c('yellow', text)
+              : c('dim', text);
+        });
+      const frustration = [e.rage && `${e.rage} rage`, e.dead && `${e.dead} dead`].filter(Boolean).join(' ');
+      return `${c('dim', `${time} leave ${e.path} ${duration(e.ms)}`)}${vitals.length ? ` ${vitals.join(' ')}` : ''}${frustration ? ` ${c('yellow', frustration)}` : ''}`;
+    }
+    case 'track':
+      return `${c('dim', time)} ${c('cyan', `track ${e.name}`)}${e.props ? ` ${c('dim', safeStringify(e.props))}` : ''}${c('dim', e.src === 'server' ? ' (server)' : '')}`;
+    case 'call':
+      return `${c('dim', time)} ${c('red', `✖ ${e.method} ${e.route} ${e.status || e.reason}`)} ${c('dim', `${e.ms}ms (browser)`)}`;
+    case 'exposure':
+      return c('dim', `${time} flag ${e.flag}=${e.variant}${e.src === 'server' ? ' (server)' : ''}`);
+    case 'replay':
+      return c('dim', `${time} replay #${e.seq} ${Math.round(e.bytes / 1024)} KB`);
     default:
       return e satisfies never;
   }

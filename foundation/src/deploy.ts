@@ -2,7 +2,9 @@
  * Deploy the platform itself, in three phases. Safe to re-run.
  *
  *  1. foundation     the platform-foundation stack (CDK), plus the session
- *                    key, a generated secret CloudFormation can't hold
+ *                    key and the analytics ingest's secret (generated secrets
+ *                    CloudFormation can't hold), and the router's entry for
+ *                    the ingest
  *  2. control-plane  services/control-plane as the `platform` app, through
  *                    the engine like any other app; then realtime's public
  *                    subscribe key and route-store entry, the route-store
@@ -23,6 +25,8 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
 import {
+  ANALYTICS_KVS_KEY,
+  type AnalyticsKvsEntry,
   names,
   type PlatformRuntimeConfig,
   PROD_STAGE,
@@ -38,12 +42,14 @@ import {
   ensureParameterOnce,
   ensurePermission,
   ensureSubscriptionFilter,
+  getKey,
   getParameter,
+  putKey,
   removePermission,
 } from '@ericminassian/platform-engine';
 import config from '../../platform.config.ts';
 import { deployControlPlane } from './control-plane.ts';
-import { CONTROL_PLANE_APP, FOUNDATION_STACK } from './stack.ts';
+import { ANALYTICS_URL_OUTPUT, CONTROL_PLANE_APP, FOUNDATION_STACK } from './stack.ts';
 
 const PHASES = ['foundation', 'control-plane', 'telemetry'] as const;
 /** The worker's resource-policy statement that lets the edge floor's trigger invoke it. */
@@ -107,6 +113,26 @@ async function runtimeConfig(ctx: EngineContext): Promise<PlatformRuntimeConfig>
   return JSON.parse(raw) as PlatformRuntimeConfig;
 }
 
+/**
+ * The router's entry for the analytics ingest (`ANALYTICS_KVS_KEY`): its
+ * function URL's domain and the secret it answers to, created once. Beacons
+ * reach the ingest only once both exist.
+ */
+async function ensureAnalyticsEntry(ctx: EngineContext, runtime: PlatformRuntimeConfig): Promise<void> {
+  const secret = await ensureParameterOnce(ctx, {
+    name: platformNames.analyticsSecretParameter,
+    secure: true,
+    description: 'The secret the router sends the browser analytics ingest',
+    generate: () => randomBytes(32).toString('base64url'),
+  });
+  if (!runtime.kvsArn) return;
+  const entry: AnalyticsKvsEntry = { o: new URL(await stackOutput(ANALYTICS_URL_OUTPUT)).host, k: secret };
+  const value = JSON.stringify(entry);
+  if ((await getKey(ctx, runtime.kvsArn, ANALYTICS_KVS_KEY)) === value) return;
+  await putKey(ctx, runtime.kvsArn, ANALYTICS_KVS_KEY, value);
+  console.log(`    analytics: the router sends beacons to ${entry.o}`);
+}
+
 async function main(): Promise<void> {
   const phases = parsePhases(process.argv.slice(2));
   const engine = createEngine({ region: config.region, log: printEngineLog });
@@ -121,6 +147,7 @@ async function main(): Promise<void> {
       description: 'HMAC key for platform sessions and CLI tokens',
       generate: () => randomBytes(32).toString('base64url'),
     });
+    await ensureAnalyticsEntry(ctx, await runtimeConfig(ctx));
   }
 
   if (phases.includes('control-plane')) {
@@ -172,6 +199,7 @@ async function main(): Promise<void> {
     });
     // The processor's own log group is excluded so it can't feed itself, and the router's access
     // log has a filter of its own: none of its lines are telemetry lines, and all of them count.
+    // Stages' browser log groups (the analytics ingest's lines) are under it like their others.
     await ensureAccountSubscriptionFilter(ctx, {
       name: 'platform-telemetry',
       destinationArn: workerArn,

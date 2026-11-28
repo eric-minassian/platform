@@ -1,8 +1,9 @@
 import { useAtomSet, useAtomValue } from '@effect/atom-react';
 import { loginUrl, logoutUrl, type User } from '@ericminassian/platform/api';
+import { flag, track } from '@ericminassian/platform/client';
 import { Exit } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { type SubmitEvent, useState } from 'react';
+import { type SubmitEvent, useEffect, useState } from 'react';
 import type { Todo } from '../../src/domain.ts';
 import { ApiClient } from './client.ts';
 
@@ -46,6 +47,11 @@ function TodoList({ user }: { user: User }) {
   const remove = useAtomSet(removeTodo, { mode: 'promiseExit' });
   const [title, setTitle] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [showOpenCount, setShowOpenCount] = useState(false);
+
+  useEffect(() => {
+    void flag('open-count').then((on) => setShowOpenCount(on === true));
+  }, []);
 
   function submit(e: SubmitEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -67,6 +73,12 @@ function TodoList({ user }: { user: User }) {
       reactivityKeys: todosChanged,
     });
     if (Exit.isFailure(exit)) setError('Could not update that todo.');
+    else if (!todo.done) {
+      const open = AsyncResult.isSuccess(list)
+        ? list.value.filter((t) => !t.done && t.id !== todo.id).length
+        : 0;
+      track('todo.completed', { open });
+    }
   }
 
   async function del(todo: Todo) {
@@ -77,7 +89,12 @@ function TodoList({ user }: { user: User }) {
   return (
     <main className="card">
       <header>
-        <h1>Todos</h1>
+        <h1>
+          Todos
+          {showOpenCount && AsyncResult.isSuccess(list) && (
+            <span className="count"> {list.value.filter((t) => !t.done).length} open</span>
+          )}
+        </h1>
         <span>
           {user.email ?? user.name ?? user.id} · <a href={logoutUrl()}>Sign out</a>
         </span>

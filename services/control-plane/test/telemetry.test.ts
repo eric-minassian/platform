@@ -28,6 +28,8 @@ import { TelemetryWriter } from '../src/telemetry/write.ts';
 import { awsLayer, githubApp, memoryStore, runtime, settingsLayer } from './support.ts';
 
 const T = Date.parse('2026-11-14T10:15:30.000Z');
+/** Stages that declare no events or flags. */
+const undeclared = () => undefined;
 const base = { _p: 1 as const, app: 'todo', stage: 'prod', rev: 'd1' };
 
 const req = (over: Partial<Extract<TelemetryEvent, { t: 'req' }>> = {}): TelemetryEvent => ({
@@ -78,7 +80,10 @@ describe('parseLogMessage', () => {
       callMs: 3,
     };
     expect(parseLogMessage(JSON.stringify(job))).toEqual(job);
-    const { rollups } = aggregate([compact, req({ route: '/api/todos/:id', path: '/api/todos/7' })]);
+    const { rollups } = aggregate(
+      [compact, req({ route: '/api/todos/:id', path: '/api/todos/7' })],
+      undeclared,
+    );
     const routes = rollups.filter((r) => r.pk === 'r#todo#prod#1h').map((r) => [r.sk, r.add.req]);
     expect(routes).toEqual([
       ['2026-11-14T10:00:00.000Z#GET /api/todos', 1],
@@ -89,11 +94,14 @@ describe('parseLogMessage', () => {
 
 describe('aggregate', () => {
   it('merges requests into stage and route series per resolution', () => {
-    const agg = aggregate([
-      req(),
-      req({ status: 500, dur: 900 }),
-      req({ status: 404, dur: 3, cold: true, route: '/api/todos/:id', path: '/api/todos/7' }),
-    ]);
+    const agg = aggregate(
+      [
+        req(),
+        req({ status: 500, dur: 900 }),
+        req({ status: 404, dur: 3, cold: true, route: '/api/todos/:id', path: '/api/todos/7' }),
+      ],
+      undeclared,
+    );
     const minute = agg.rollups.find((r) => r.pk === 'm#todo#prod#1m');
     expect(minute).toMatchObject({ sk: '2026-11-14T10:15:00.000Z' });
     expect(minute!.add).toMatchObject({ req: 3, s2xx: 1, s4xx: 1, s5xx: 1, cold: 1, l0: 1, l3: 1, l7: 1 });
@@ -111,7 +119,7 @@ describe('aggregate', () => {
 
   it('leaves the platform’s health probes out of the traffic', () => {
     const health = { route: '/__platform/health', path: '/__platform/health' };
-    const agg = aggregate([req(health), req({ ...health, status: 500, cold: true }), req()]);
+    const agg = aggregate([req(health), req({ ...health, status: 500, cold: true }), req()], undeclared);
     const minute = agg.rollups.find((r) => r.pk === 'm#todo#prod#1m');
     // Only the app's request counts, its handling time included (the compute chooser reads `dur`).
     expect(minute!.add).toEqual({ req: 1, dur: 42, s2xx: 1, l3: 1 });
@@ -120,16 +128,19 @@ describe('aggregate', () => {
       '2026-11-14T10:00:00.000Z#GET /api/todos',
       '2026-11-14T00:00:00.000Z#GET /api/todos',
     ]);
-    expect(aggregate([req(health)]).rollups).toEqual([]);
+    expect(aggregate([req(health)], undeclared).rollups).toEqual([]);
   });
 
   it('tracks jobs, metrics and environment starts', () => {
-    const agg = aggregate([
-      { ...base, t: 'job', ts: T, kind: 'queue', name: 'emails', status: 'ok', dur: 20 },
-      { ...base, t: 'job', ts: T + 1000, kind: 'queue', name: 'emails', status: 'error', dur: 30 },
-      { ...base, t: 'metric', ts: T, name: 'signup', value: 2 },
-      { ...base, t: 'env', ts: T, event: 'start', runtime: 'web', initMs: 120 },
-    ]);
+    const agg = aggregate(
+      [
+        { ...base, t: 'job', ts: T, kind: 'queue', name: 'emails', status: 'ok', dur: 20 },
+        { ...base, t: 'job', ts: T + 1000, kind: 'queue', name: 'emails', status: 'error', dur: 30 },
+        { ...base, t: 'metric', ts: T, name: 'signup', value: 2 },
+        { ...base, t: 'env', ts: T, event: 'start', runtime: 'web', initMs: 120 },
+      ],
+      undeclared,
+    );
     const job = agg.rollups.find((r) => r.pk === 'j#todo#prod#1h');
     expect(job!.add).toMatchObject({ ok: 1, error: 1 });
     expect(job!.set).toMatchObject({ kind: 'queue', name: 'emails', lastRun: T + 1000 });
@@ -150,12 +161,15 @@ describe('aggregate', () => {
       name,
       ok,
     });
-    const agg = aggregate([
-      limit(T, 'signups', true),
-      limit(T + 1000, 'signups', false),
-      limit(T + 2000, 'signups', false),
-      limit(T, 'writes', true),
-    ]);
+    const agg = aggregate(
+      [
+        limit(T, 'signups', true),
+        limit(T + 1000, 'signups', false),
+        limit(T + 2000, 'signups', false),
+        limit(T, 'writes', true),
+      ],
+      undeclared,
+    );
     const hourly = agg.rollups.filter((r) => r.pk === 'l#todo#prod#1h');
     expect(hourly.map((r) => [r.sk, r.add, r.set])).toEqual([
       ['2026-11-14T10:00:00.000Z#signups', { allowed: 1, denied: 2 }, { name: 'signups' }],
@@ -170,15 +184,18 @@ describe('aggregate', () => {
   });
 
   it('writes every series by the minute, routes with each status class and cold starts', () => {
-    const agg = aggregate([
-      req(),
-      req({ status: 302, cold: true }),
-      req({ status: 503 }),
-      { ...base, t: 'job', ts: T, kind: 'queue', name: 'emails', status: 'ok', dur: 20 },
-      { ...base, t: 'metric', ts: T, name: 'cart', value: 40, unit: 'usd' },
-      { ...base, t: 'metric', ts: T + 1, name: 'cart', value: 90, unit: 'usd' },
-      { ...base, t: 'metric', ts: T + 2, name: 'cart', value: 10, unit: 'usd' },
-    ]);
+    const agg = aggregate(
+      [
+        req(),
+        req({ status: 302, cold: true }),
+        req({ status: 503 }),
+        { ...base, t: 'job', ts: T, kind: 'queue', name: 'emails', status: 'ok', dur: 20 },
+        { ...base, t: 'metric', ts: T, name: 'cart', value: 40, unit: 'usd' },
+        { ...base, t: 'metric', ts: T + 1, name: 'cart', value: 90, unit: 'usd' },
+        { ...base, t: 'metric', ts: T + 2, name: 'cart', value: 10, unit: 'usd' },
+      ],
+      undeclared,
+    );
     const minute = (prefix: string) => agg.rollups.find((r) => r.pk === `${prefix}#todo#prod#1m`);
     expect(minute('r')).toMatchObject({
       sk: '2026-11-14T10:15:00.000Z#GET /api/todos',
@@ -206,7 +223,7 @@ describe('aggregate', () => {
       fingerprint: 'abc',
       trace: `t${ts}`,
     });
-    const agg = aggregate([err(T + 5, 'second'), err(T, 'first')]);
+    const agg = aggregate([err(T + 5, 'second'), err(T, 'first')], undeclared);
     expect(agg.errors).toHaveLength(1);
     expect(agg.errors[0]).toMatchObject({
       pk: 'e#todo#prod',
@@ -527,7 +544,7 @@ describe('telemetry processor', () => {
     );
     return Effect.gen(function* () {
       yield* TelemetryWriter.use((w) =>
-        w.apply(aggregate([{ ...base, t: 'metric', ts: T, name: 'cart', value: 90 }])),
+        w.apply(aggregate([{ ...base, t: 'metric', ts: T, name: 'cart', value: 90 }], undeclared)),
       );
       const raised = updates.filter((u) => u.ConditionExpression === '#m < :m');
       assert.deepStrictEqual(
@@ -587,7 +604,7 @@ describe('telemetry processor', () => {
       ]),
     );
     return Effect.gen(function* () {
-      const agg = aggregate([req(), err('fp-new'), err('fp-back'), err('fp-known')]);
+      const agg = aggregate([req(), err('fp-new'), err('fp-back'), err('fp-known')], undeclared);
       const fresh = yield* TelemetryWriter.use((w) => w.apply(agg));
       assert.deepStrictEqual(
         fresh.map((g) => g.sk),

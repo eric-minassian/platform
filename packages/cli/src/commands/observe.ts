@@ -28,13 +28,16 @@ import {
   type TraceFilters,
   type TracesResponse,
   TRACE_SAMPLE_RATE,
+  type Vital,
+  VITALS,
 } from '@ericminassian/platform-core';
 import type { Command } from 'commander';
 import pc from 'picocolors';
 import { formatDuration, formatEvent } from '../dev/pretty.ts';
 import { CliError, EXIT, isJsonMode, result, sparkline, table } from '../util/output.ts';
 import { shortTime, sinceRange } from '../util/time.ts';
-import { action, apiFor, appFor, type CommonOpts, withTarget } from './common.ts';
+import { formatBrowserEvent } from './analytics.ts';
+import { action, apiFor, appFor, collect, type CommonOpts, oneOf, usage, withTarget } from './common.ts';
 
 type TargetOpts = CommonOpts & { stage: string };
 
@@ -87,17 +90,10 @@ export interface SeriesFlags {
   by?: string;
 }
 
-const usage = (message: string) => new CliError(message, { exitCode: EXIT.usage });
-
-const oneOf = <L extends string>(literals: readonly L[], value: string, flag: string): L => {
-  const found = literals.find((l) => l === value);
-  if (found === undefined) throw usage(`${flag} is one of ${literals.join(', ')}, not "${value}"`);
-  return found;
-};
-
 /**
  * `--filter key=value` flags as a query's filter: `route`, `status`, `job`
- * and `name` may repeat (any of them matches), `outcome` and `measure` can't.
+ * and `name` may repeat (any of them matches), `outcome`, `measure` and
+ * `vital` can't.
  */
 export function parseSeriesFilter(pairs: readonly string[]): SeriesFilter | undefined {
   const routes: string[] = [];
@@ -106,6 +102,7 @@ export function parseSeriesFilter(pairs: readonly string[]): SeriesFilter | unde
   const names: string[] = [];
   let outcome: SeriesOutcome | undefined;
   let measure: string | undefined;
+  let vital: Vital | undefined;
   for (const pair of pairs) {
     const at = pair.indexOf('=');
     const key = pair.slice(0, Math.max(at, 0)).trim();
@@ -115,11 +112,12 @@ export function parseSeriesFilter(pairs: readonly string[]): SeriesFilter | unde
     else if (key === 'status') status.push(oneOf(STATUS_CLASSES, value, 'status'));
     else if (key === 'job') jobs.push(value);
     else if (key === 'name') names.push(value);
-    else if ((key === 'outcome' && outcome) || (key === 'measure' && measure))
+    else if ((key === 'outcome' && outcome) || (key === 'measure' && measure) || (key === 'vital' && vital))
       throw usage(`--filter ${key} can be given once`);
     else if (key === 'outcome') outcome = oneOf(SeriesOutcome.literals, value, 'outcome');
     else if (key === 'measure') measure = value;
-    else throw usage(`--filter keys are route, status, job, name, outcome and measure, not "${key}"`);
+    else if (key === 'vital') vital = oneOf(VITALS, value, 'vital');
+    else throw usage(`--filter keys are route, status, job, name, outcome, measure and vital, not "${key}"`);
   }
   const filter: SeriesFilter = {
     ...(routes.length ? { routes } : {}),
@@ -128,6 +126,7 @@ export function parseSeriesFilter(pairs: readonly string[]): SeriesFilter | unde
     ...(names.length ? { names } : {}),
     ...(outcome ? { outcome } : {}),
     ...(measure ? { measure } : {}),
+    ...(vital ? { vital } : {}),
   };
   return Object.keys(filter).length ? filter : undefined;
 }
@@ -204,10 +203,10 @@ export function registerObserve(program: Command): void {
   withTarget(
     program
       .command('logs')
-      .description('search recent logs (web + worker); --follow streams live')
+      .description('search recent logs (web, worker and browser); --follow streams live')
       .option('--since <duration>', 'how far back', '1h')
       .option('--filter <text>', 'only lines containing this text / CloudWatch filter pattern')
-      .option('--stream <name>', 'only web or worker')
+      .option('--stream <name>', "only web, worker or browser (the analytics agent's lines)")
       .option('--level <level>', 'only error, warn, info, debug or system lines (repeatable)', collectList)
       .option('--route <pattern>', 'only lines of this route, e.g. /api/items/:id (repeatable)', collect)
       .option('--status <class>', 'only lines with a 2xx, 3xx, 4xx or 5xx status (repeatable)', collectList)
@@ -254,7 +253,7 @@ export function registerObserve(program: Command): void {
         }
         if (opts.around !== undefined) {
           if (!stream)
-            throw new CliError('--around needs --stream (web or worker)', {
+            throw new CliError('--around needs --stream (web, worker or browser)', {
               exitCode: EXIT.usage,
             });
           const lines = opts.context === undefined ? undefined : wholeNumber(opts.context, '--context', 200);
@@ -318,7 +317,7 @@ export function registerObserve(program: Command): void {
       .option('--stat <stat>', "how each bucket is summarized (default: the metric's own, e.g. count or p95)")
       .option(
         '--filter <key=value>',
-        'route, status, job, name (repeatable), outcome or measure',
+        'route, status, job, name (repeatable), outcome, measure or vital',
         (value: string, previous: string[] | undefined) => [...(previous ?? []), value],
       )
       .option('--by <dimension>', `one line per ${SeriesGroupBy.literals.join(', ')}`)
@@ -441,14 +440,16 @@ export function registerObserve(program: Command): void {
     program
       .command('errors [fingerprint]')
       .description('grouped errors for a stage; with a fingerprint (the id column), that group')
+      .option('--source <source>', "only the browser's errors, or only the server's")
       .option('--occurrences', 'how often the group happened over --since, and on which deployments')
       .option('--since <duration>', 'range for --occurrences', '7d'),
   ).action(
     action(
       async (
         fingerprint: string | undefined,
-        opts: TargetOpts & { occurrences?: boolean; since: string },
+        opts: TargetOpts & { source?: string; occurrences?: boolean; since: string },
       ) => {
+        const source = opts.source === undefined ? undefined : oneOf(ERROR_SOURCES, opts.source, '--source');
         const api = apiFor(opts);
         const app = await appFor(opts);
         if (opts.occurrences) {
@@ -461,7 +462,8 @@ export function registerObserve(program: Command): void {
           result(res, (r) => formatOccurrences(r, opts.since));
           return;
         }
-        const groups = await api.errors(app, { stage: opts.stage });
+        const all = await api.errors(app, { stage: opts.stage });
+        const groups = source ? all.filter((g) => (g.source === 'browser') === (source === 'browser')) : all;
         if (fingerprint) {
           const group = groups.find((g) => g.fingerprint === fingerprint);
           if (!group)
@@ -479,7 +481,7 @@ export function registerObserve(program: Command): void {
               status: e.status === 'open' ? pc.red('open') : e.status,
               count: e.count,
               error: `${e.name}: ${e.message}`.slice(0, 80),
-              where: e.sample.route ?? e.sample.job ?? '',
+              where: e.sample.route ?? e.sample.job ?? e.sample.path ?? '',
               last: shortTime(e.lastSeen),
               trace: e.sample.trace ?? '',
             })),
@@ -619,20 +621,25 @@ export function parsePartition(pairs: string[]): string {
 }
 
 export function logStream(name: string): string {
-  if (name === 'web' || name === 'worker') return name;
-  throw new CliError(`--stream takes web or worker, got "${name}"`, { exitCode: EXIT.usage });
+  if (name === 'web' || name === 'worker' || name === 'browser') return name;
+  throw new CliError(`--stream takes web, worker or browser, got "${name}"`, { exitCode: EXIT.usage });
 }
 
 export function formatLogLine(l: LogLine): string {
   const ts = pc.dim(shortTime(l.ts));
-  const body = l.event ? (formatEvent(l.event, { spans: true }) ?? l.message) : l.message;
+  const body = l.event
+    ? ((l.stream === 'browser' ? formatBrowserEvent(l.event) : undefined) ??
+      formatEvent(l.event, { spans: true }) ??
+      l.message)
+    : l.message;
   return `${ts} ${streamLabel(l.stream)} ${body}`;
 }
 
 function streamLabel(stream: string): string {
-  if (stream === 'web') return pc.green('web   ');
-  if (stream === 'worker') return pc.yellow('worker');
-  return stream.padEnd(6);
+  if (stream === 'web') return pc.green('web    ');
+  if (stream === 'worker') return pc.yellow('worker ');
+  if (stream === 'browser') return pc.cyan('browser');
+  return stream.padEnd(7);
 }
 
 export function formatTrace(events: readonly TelemetryEvent[]): string {
@@ -672,11 +679,6 @@ export function readStdin(): string {
 
 // ---------------------------------------------------------------- log filters, Logs Insights, traces
 
-/** A repeatable option's values. */
-export function collect(value: string, previous: string[] = []): string[] {
-  return [...previous, value];
-}
-
 /** A repeatable option that also takes comma-separated values. */
 export function collectList(value: string, previous: string[] = []): string[] {
   return [
@@ -689,6 +691,9 @@ export function collectList(value: string, previous: string[] = []): string[] {
 }
 
 const LEVELS: readonly LogLevelName[] = ['error', 'warn', 'info', 'debug', 'system'];
+
+/** `--source`: a browser error is `source: 'browser'`; every other source is the server's. */
+const ERROR_SOURCES = ['browser', 'server'] as const;
 
 interface LogFilterOpts {
   level?: string[];
@@ -809,11 +814,20 @@ export function formatErrorGroup(g: ErrorGroup): string {
   ];
   if (g.sample.route) rows.push(['route', g.sample.route]);
   if (g.sample.job) rows.push(['job', g.sample.job]);
+  if (g.sample.path) rows.push(['page', g.sample.path]);
+  const client = [
+    g.sample.br && g.sample.os ? `${g.sample.br} on ${g.sample.os}` : (g.sample.br ?? g.sample.os),
+    g.sample.dev,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  if (client) rows.push(['browser', client]);
+  if (g.sample.sid) rows.push(['session', g.sample.sid]);
   if (g.sample.rev) rows.push(['rev', g.sample.rev]);
   if (g.sample.trace) rows.push(['trace', g.sample.trace]);
   return [
     pc.bold(`${g.name}: ${g.message}`),
-    ...rows.map(([k, v]) => `  ${k.padEnd(7)}${v}`),
+    ...rows.map(([k, v]) => `  ${k.padEnd(9)}${v}`),
     ...(g.sample.stack ? ['', pc.dim(g.sample.stack)] : []),
   ].join('\n');
 }

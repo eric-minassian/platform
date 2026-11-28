@@ -534,7 +534,7 @@ describe('logs', () => {
       assert.strictEqual(one.lines.length, 1);
 
       const bad = yield* Effect.flip(search({ stream: 'service:ais' }));
-      assert.strictEqual(bad.message, 'stream must be web or worker');
+      assert.strictEqual(bad.message, 'stream must be web, worker or browser');
       const forged = Buffer.from(JSON.stringify({ '../../other': 'x' })).toString('base64url');
       assert.strictEqual((yield* Effect.flip(search({ nextToken: forged }))).message, 'invalid next token');
     }),
@@ -712,6 +712,7 @@ describe('pinger', () => {
     name: 'shop',
     listed: true,
     auth: { enabled: false, required: false },
+    flags: {},
     db: false,
     queues: {},
     events: [],

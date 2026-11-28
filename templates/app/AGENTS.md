@@ -29,19 +29,20 @@ reference over anything you remember about Effect 2 or 3.
 
 ## Layout
 
-| Path                         | What                                                                                                    |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `plat.config.ts`             | Everything the app needs (web, auth, db, queues, events, crons, storage, secrets, env, realtime, email) |
-| `src/domain.ts`              | Schemas and tagged errors, shared by server, worker and web                                             |
-| `src/api.ts`                 | The HTTP API as an `HttpApi` definition. The web app imports it: no server-only code                    |
-| `src/todos.ts`               | The `Todos` service: the app's rules, over the platform's services                                      |
-| `src/http.ts`                | Handlers for `src/api.ts` (`HttpLive`)                                                                  |
-| `src/server.ts`              | `export default toFetchHandler(HttpLive.pipe(Layer.provide(Platform.layer)))`                           |
-| `src/worker.ts`              | Background handlers: `defineWorker({ layer, queues, events, crons })`                                   |
-| `web/`                       | React SPA (Vite) on a client generated from `src/api.ts`; built into `web/dist`                         |
-| `test/*.test.ts`             | Unit tests on the in-memory platform (`pnpm test`)                                                      |
-| `test/*.integration.test.ts` | The real services against the AWS Emulator (`plat test`)                                                |
-| `e2e/*.spec.ts`              | Browser tests (Playwright) against a running stage (`pnpm test:e2e`)                                    |
+| Path                         | What                                                                                                     |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `plat.config.ts`             | Everything the app needs (web, auth, db, jobs, storage, secrets, env, realtime, email, analytics, flags) |
+| `src/domain.ts`              | Schemas and tagged errors, shared by server, worker and web                                              |
+| `src/api.ts`                 | The HTTP API as an `HttpApi` definition. The web app imports it: no server-only code                     |
+| `src/todos.ts`               | The `Todos` service: the app's rules, over the platform's services                                       |
+| `src/http.ts`                | Handlers for `src/api.ts` (`HttpLive`)                                                                   |
+| `src/server.ts`              | `export default toFetchHandler(HttpLive.pipe(Layer.provide(Platform.layer)))`                            |
+| `src/worker.ts`              | Background handlers: `defineWorker({ layer, queues, events, crons })`                                    |
+| `web/`                       | React SPA (Vite) on a client generated from `src/api.ts`; built into `web/dist`                          |
+| `web/src/ErrorBoundary.tsx`  | Reports render errors with `captureError` and shows a fallback                                           |
+| `test/*.test.ts`             | Unit tests on the in-memory platform (`pnpm test`)                                                       |
+| `test/*.integration.test.ts` | The real services against the AWS Emulator (`plat test`)                                                 |
+| `e2e/*.spec.ts`              | Browser tests (Playwright) against a running stage (`pnpm test:e2e`)                                     |
 
 Requests for `/api/*` and `/__platform/*` go to the server; files go to `web/dist`. Any other path
 serves `index.html`, which is how client-side routing works. Change the server prefixes with
@@ -67,6 +68,7 @@ serves `index.html`, which is how client-side routing works. Change the server p
 
 ```ts
 import {
+  Analytics,
   AppInfo,
   Auth,
   clientInfo,
@@ -74,6 +76,7 @@ import {
   Db,
   Email,
   Events,
+  Flags,
   Jobs,
   Metrics,
   Platform,
@@ -84,7 +87,7 @@ import {
   Storage,
 } from '@ericminassian/platform';
 import { Authentication, RateLimited, User, loginUrl, logoutUrl } from '@ericminassian/platform/api'; // browser-safe
-import { RealtimeClient } from '@ericminassian/platform/client'; // browser only
+import { captureError, flag, RealtimeClient, track } from '@ericminassian/platform/client'; // browser only
 ```
 
 | Export                           | Example                                                                                                   |
@@ -107,6 +110,11 @@ import { RealtimeClient } from '@ericminassian/platform/client'; // browser only
 | `Email`                          | `yield* email.send({ to, subject, text, html, replyTo })` → `{ id }`; fails `EmailNotSent`                |
 | `RealtimeClient` (browser)       | `RealtimeClient.subscribe('boards/b1')` → `Stream` of events; `.status` → `Stream` of connection states   |
 | `storageUrl` (browser)           | `fetch(storageUrl('exports', 'fires/latest.json'))`: a public store's file, from the edge                 |
+| `track` (browser)                | `track('todo.completed', { open: 3 })`: an event declared under `analytics.events`, with its props        |
+| `flag` (browser)                 | `await flag('open-count')` → `true`/`false` or a variant; `undefined` where there's no agent (tests)      |
+| `captureError` (browser)         | `captureError(error)` from an error boundary: grouped with the app's other errors                         |
+| `Analytics`                      | `yield* analytics.track('todo.completed', { open })` on the server or worker, with the request's user     |
+| `Flags`                          | `yield* flags.get('open-count')` for the request's user or session; a worker passes `{ key: user.id }`    |
 | `Authentication`, `CurrentUser`  | `.middleware(Authentication)` on a group, then `yield* CurrentUser` in its handlers; signed out → 401     |
 | `Auth`                           | `yield* auth.currentUser` → `Option<User>` for endpoints that work signed in or out                       |
 | `loginUrl/logoutUrl`             | `loginUrl('/dashboard')` → `/__platform/auth/login?redirect=...`                                          |
@@ -287,6 +295,35 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
   `example.net`, `example.org`, `*.test`, `*.example`, `*.invalid`, `localhost`) with a log line, so use
   those in tests and seed data.
 
+- **Analytics.** `analytics` in `plat.config.ts` adds the platform's agent to every page at deploy:
+  page views (client-side route changes too), visitors and sessions (no cookies or device storage),
+  signed-in users, Core Web Vitals with the element behind each poor score, JavaScript errors
+  (source-mapped through `build.sourcemap: 'hidden'`), failed API calls, time on page, scroll depth,
+  rage and dead clicks. Every API call joins the page view's trace. Nothing else to instrument.
+  1. Declare the app's own events and their props: `events: { 'todo.completed': tracked<{ open: number }>() }`.
+     Props are flat strings, numbers and booleans, at most 20.
+  2. Record one where it happens: `track('todo.completed', { open })` in the browser, or
+     `yield* analytics.track(...)` on the server or in a worker. Undeclared names are a type error.
+  3. Keep the error boundary around the app (`web/src/main.tsx`): what it catches reaches the console's
+     Errors with the session it happened in.
+
+  `replay: true` (or a share, `0.25`) in `analytics` records sessions for the console's player. Every
+  input is masked; add `data-plat-mask` to an element to mask its text and `data-plat-block` to leave it
+  out. Browsers sending Global Privacy Control aren't recorded.
+
+- **Feature flags.** Declare them in `plat.config.ts`: `flags: { 'open-count': flag() }` (on or off), or
+  `flag({ variants: ['control', 'compact'] })` (the first is the default). Who gets what is set per stage
+  in the console or with `plat flags`, without a deploy; a new flag is off.
+  - In the browser: `await flag('open-count')`. It resolves about one round trip after the page loads,
+    or with the default after 3 s. Render the default until it resolves (see `web/src/App.tsx`).
+  - On the server: `yield* flags.get('open-count')`, for the signed-in user, else the browser session,
+    so a page and its API agree. In a worker, `flags.get('open-count', { key: user.id })`.
+  - Anonymous visitors are bucketed per session; signed-in users keep their value across devices.
+  - An experiment runs on a flag (console or `plat experiments`): it splits units between the
+    variants, counts a goal (a declared event or a page view), and reports each variant's conversion
+    and its chance to beat the control. Reads record exposures automatically.
+  - `plat dev --flag open-count=true` fixes a value locally.
+
 - **WebSocket source.** A feed that pushes (WebSocket, server-sent events) is read by a cron that
   listens for a while each run, in a function of its own:
   `listen: { schedule: '*/5 * * * *', memoryMb: 256, timeoutSeconds: 120 }` under `crons`. Its handler
@@ -315,7 +352,11 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
   `Platform.Memory` returns what was sent (queue messages and `emails`), published (events and realtime)
   and counted. `layerMemory({ email: { dailyLimit: 1 } })` or `{ email: { paused: true } }` makes
   `Email.send` fail as a deployed stage would. The in-memory `Db` follows DynamoDB's key, index, ordering
-  and cursor rules.
+  and cursor rules. `layerMemory({ flags: { 'open-count': true } })` sets what `Flags.get` reads (an
+  unset flag is a defect); `Platform.Memory`'s `tracked` and `exposures` list `Analytics.track` events
+  and flag reads.
+- **Browser code** needs no setup: without the agent, `track()` and `captureError()` do nothing and
+  `flag()` resolves `undefined`. `overrideFlags({ 'open-count': true })` fixes values for a test or story.
 - **Worker tests** run the handlers as Lambda does (`createWorkerHandler`), fed `queueJob('emails', body)`.
   From `@ericminassian/platform/testing`, `captureEmails()` records what they send and `captureJobs()` what
   a failed run retries (`scheduled`) or dead-letters (`dead`) (see `test/worker.test.ts`).
@@ -347,6 +388,7 @@ plat dev run-cron cleanup    # fire a cron in the running `plat dev`
 - The server and the worker restart when you edit.
 - Sign-in uses a local page where any email works.
 - State is in memory and is gone when it stops.
+- Pages get the analytics agent; browser errors and poor vitals print in the terminal.
 - It needs the `aws-emulator` binary (see the hint it prints).
 
 Browser tests need Chromium once: `pnpm exec playwright install chromium`.
@@ -377,13 +419,23 @@ plat errors                         # grouped errors with sample stack + trace i
 plat traces <traceId>               # one request across server → queue → worker
 plat metrics --since 6h             # requests, 5xx, p95, cold starts, per-route, per-job and rate-limit stats
 plat metrics --metric page_views --since 7d --res 1d   # pages served, static ones too (up to an hour behind)
+plat analytics [--by page|entry|channel|referrer|utm|country|device|browser|os]
+plat vitals [--page /board]         # p75 LCP, INP, CLS, FCP and TTFB, with the elements behind poor scores
+plat events [todo.completed] [--by open]
+plat funnel view:/ track:todo.completed [--within 1d]
+plat retention [--weeks 8]          # weekly cohorts of signed-in users
+plat sessions [--errors] | plat sessions <sid>   # a session's pages, events, errors, calls and replay
+plat errors --source browser
+plat flags                          # each flag's rules on the stage
+plat experiments                    # running and past experiments with their results
 plat jobs dead                      # queue messages, events and cron runs that failed every attempt
 plat jobs redrive <id>... | --all   # run them again from the first attempt; `plat jobs discard` drops them
 plat data todos --partition userId=<id>
 plat deployments / plat stages / plat rollback
 ```
 
-The console at https://platform.ericminassian.com shows the same data with graphs.
+The console at https://platform.ericminassian.com shows the same data with graphs, and its Analytics,
+Vitals, Events, Sessions and Flags pages the browser's.
 
 A trace shows every call (db, queue, `fetch` …) only for requests and jobs that failed or took 1 s or
 more, and for 1 in 20 traces; the rest show how many calls they made and how long those took.

@@ -6,6 +6,12 @@ export type RouteDecision =
   | { t: 'health' }
   | { t: 'realtime' }
   | { t: 'storage'; key: string }
+  | { t: 'agent'; key: string }
+  | { t: 'beacon' }
   | { t: 'notfound' };
 
-export declare function decide(rec: RouteRecord | null | undefined, uri: string): RouteDecision;
+export declare function decide(
+  rec: RouteRecord | null | undefined,
+  uri: string,
+  method?: string,
+): RouteDecision;

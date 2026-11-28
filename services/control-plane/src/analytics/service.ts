@@ -1,0 +1,805 @@
+/**
+ * Browser analytics' reads: rollups from the telemetry table for the
+ * unfiltered numbers, Logs Insights (through `Logs.rows`) for filters,
+ * funnels, retention, sessions and experiments, and the replay bucket for
+ * replays. The shapes are built in rollups.ts and queries.ts (pure).
+ */
+import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
+import { QueryCommand } from '@aws-sdk/lib-dynamodb';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import {
+  type AnalyticsDimension,
+  type AnalyticsFilters,
+  type AnalyticsResponse,
+  type AnalyticsStep,
+  type BreakdownResponse,
+  type EventPropsResponse,
+  type EventsResponse,
+  type Experiment,
+  type FunnelResponse,
+  type FunnelWithin,
+  names,
+  QUERY_RESOLUTION_MS,
+  RESOLUTION_MS,
+  type ReplayResponse,
+  type RetentionPeriod,
+  type RetentionResponse,
+  type SessionFilters,
+  type SessionResponse,
+  type SessionsResponse,
+  type SessionSummary,
+  type TelemetryEvent,
+  telemetryKeys,
+  utcDay,
+  type VitalElementsResponse,
+  type VitalsResponse,
+} from '@ericminassian/platform-core';
+import { BadRequest, NotFound } from '@ericminassian/platform-core/platform-api';
+import { Clock, Context, Effect, Layer } from 'effect';
+import { Aws, tryAws } from '../aws.ts';
+import { Settings } from '../config.ts';
+import type { VariantCounts } from '../experiments.ts';
+import { Logs, type StageStream, streamOfLogGroup } from '../logs.ts';
+import { parseLogMessage } from '../telemetry/aggregate.ts';
+import { type SeriesRange, seriesBuckets, seriesPlan } from '../telemetry/query.ts';
+import {
+  breakdownOf,
+  breakdownQuery,
+  eventPropsOf,
+  eventPropsQuery,
+  experimentCountsOf,
+  experimentQuery,
+  FUNNEL_WINDOW_MS,
+  funnelOf,
+  funnelQuery,
+  MAX_ROWS,
+  retentionOf,
+  retentionQuery,
+  sampleShare,
+  sessionCountsQuery,
+  sessionLinesQuery,
+  sessionsOf,
+  sessionsQuery,
+  sessionsWithQuery,
+  summaryOf,
+  summaryQuery,
+  vitalDevicesOf,
+  vitalElementsOf,
+  vitalElementsQuery,
+  vitalPagesOf,
+  vitalSeriesOf,
+  vitalSummariesOf,
+  vitalsQueries,
+} from './queries.ts';
+import {
+  analyticsSeries,
+  analyticsTotals,
+  coarseBounds,
+  coarseResolution,
+  exposuresByFlag,
+  rowsIn,
+  toBreakdown,
+  toEvents,
+  vitalDevices,
+  vitalHistograms,
+  vitalPages,
+  vitalSeries,
+  vitalSummaries,
+} from './rollups.ts';
+
+type Item = Record<string, unknown>;
+
+/** Rows a rollup read takes at most (a month of hourly rows of a few hundred pages). */
+const MAX_ROLLUP_ROWS = 200_000;
+/** Pages the Vitals page lists. */
+const VITAL_PAGES = 50;
+/** How long a replay chunk's link works: long enough to watch an hour-long recording. */
+const REPLAY_URL_SECONDS = 3_600;
+/** How many UTC days a replay listing reads (a session lasts at most a day). */
+const REPLAY_DAYS = 31;
+
+const BROWSER: ReadonlyArray<StageStream> = ['browser'];
+const EVERY_STREAM: ReadonlyArray<StageStream> = ['browser', 'web', 'worker'];
+
+const iso = (ms: number) => new Date(ms).toISOString();
+
+export class Analytics extends Context.Service<
+  Analytics,
+  {
+    summary(
+      app: string,
+      stage: string,
+      range: SeriesRange,
+      filters: AnalyticsFilters,
+    ): Effect.Effect<AnalyticsResponse, BadRequest>;
+    breakdown(
+      app: string,
+      stage: string,
+      range: SeriesRange,
+      by: AnalyticsDimension,
+      filters: AnalyticsFilters,
+      limit: number,
+    ): Effect.Effect<BreakdownResponse, BadRequest>;
+    vitals(
+      app: string,
+      stage: string,
+      range: SeriesRange,
+      filters: AnalyticsFilters,
+    ): Effect.Effect<VitalsResponse, BadRequest>;
+    vitalElements(
+      app: string,
+      stage: string,
+      o: {
+        readonly vital: 'lcp' | 'inp' | 'cls';
+        readonly from: number;
+        readonly to: number;
+        readonly limit: number;
+      },
+    ): Effect.Effect<VitalElementsResponse, BadRequest>;
+    /** `declared`: the live deployment's events. */
+    events(
+      app: string,
+      stage: string,
+      range: SeriesRange,
+      declared: ReadonlyArray<string>,
+    ): Effect.Effect<EventsResponse>;
+    eventProps(
+      app: string,
+      stage: string,
+      o: {
+        readonly name: string;
+        readonly prop: string;
+        readonly from: number;
+        readonly to: number;
+        readonly limit: number;
+      },
+    ): Effect.Effect<EventPropsResponse, BadRequest>;
+    funnel(
+      app: string,
+      stage: string,
+      o: {
+        readonly steps: ReadonlyArray<AnalyticsStep>;
+        readonly within: FunnelWithin;
+        readonly from: number;
+        readonly to: number;
+      },
+    ): Effect.Effect<FunnelResponse, BadRequest>;
+    retention(
+      app: string,
+      stage: string,
+      o: {
+        readonly period: RetentionPeriod;
+        readonly start: AnalyticsStep | undefined;
+        readonly return: AnalyticsStep | undefined;
+        readonly from: number;
+        readonly to: number;
+      },
+    ): Effect.Effect<RetentionResponse, BadRequest>;
+    sessions(
+      app: string,
+      stage: string,
+      o: {
+        readonly filters: SessionFilters | undefined;
+        readonly from: number;
+        readonly to: number;
+        readonly limit: number;
+      },
+    ): Effect.Effect<SessionsResponse, BadRequest>;
+    session(
+      app: string,
+      stage: string,
+      o: { readonly sid: string; readonly from: number; readonly to: number },
+    ): Effect.Effect<SessionResponse, BadRequest | NotFound>;
+    replay(
+      app: string,
+      stage: string,
+      o: { readonly sid: string; readonly from: number; readonly to: number },
+    ): Effect.Effect<ReplayResponse, NotFound>;
+    /** Exposures by flag and variant in `from`..`to`, from hourly rollups. */
+    exposures(
+      app: string,
+      stage: string,
+      from: number,
+      to: number,
+    ): Effect.Effect<ReadonlyMap<string, Readonly<Record<string, number>>>>;
+    /** Units exposed and converted per variant of an experiment, from its start to `to`. */
+    experimentCounts(
+      app: string,
+      stage: string,
+      experiment: Pick<Experiment, 'flag' | 'goal' | 'variants'>,
+      from: number,
+      to: number,
+    ): Effect.Effect<Readonly<Record<string, VariantCounts>>, BadRequest>;
+  }
+>()('@ericminassian/platform-control-plane/Analytics') {
+  static readonly layer: Layer.Layer<Analytics, never, Aws | Logs | Settings> = Layer.effect(
+    Analytics,
+    Effect.gen(function* () {
+      const aws = yield* Aws;
+      const logs = yield* Logs;
+      const settings = yield* Settings;
+
+      const readRows = Effect.fnUntraced(function* (pk: string, fromSk: string, toSk: string, dim?: string) {
+        const { telemetryTable } = yield* settings.runtime;
+        const items: Item[] = [];
+        let ExclusiveStartKey: Record<string, unknown> | undefined;
+        do {
+          const res = yield* tryAws(() =>
+            aws.ddb().send(
+              new QueryCommand({
+                TableName: telemetryTable,
+                KeyConditionExpression: 'pk = :pk AND sk BETWEEN :a AND :b',
+                ...(dim
+                  ? {
+                      FilterExpression: '#dim = :dim',
+                      ExpressionAttributeNames: { '#dim': 'dim' },
+                      ExpressionAttributeValues: { ':pk': pk, ':a': fromSk, ':b': toSk, ':dim': dim },
+                    }
+                  : { ExpressionAttributeValues: { ':pk': pk, ':a': fromSk, ':b': toSk } }),
+                ExclusiveStartKey,
+              }),
+            ),
+          );
+          items.push(...(res.Items ?? []));
+          ExclusiveStartKey = res.LastEvaluatedKey;
+        } while (ExclusiveStartKey && items.length < MAX_ROLLUP_ROWS);
+        return items;
+      }, Effect.orDie);
+
+      /** `b#`/`be#` rows for a series range, at the resolution its plan reads. */
+      const seriesRows = Effect.fnUntraced(function* (
+        key: (app: string, stage: string, res: '1m' | '1h' | '1d') => string,
+        app: string,
+        stage: string,
+        range: SeriesRange,
+      ) {
+        const plan = seriesPlan(range, yield* Clock.currentTimeMillis);
+        const step = QUERY_RESOLUTION_MS[plan.range.res];
+        const first = Math.floor(plan.range.from / step) * step;
+        const items = yield* readRows(
+          key(app, stage, plan.stored),
+          telemetryKeys.time(first),
+          `${telemetryKeys.time(plan.range.to)}￿`,
+        );
+        return { plan, first, items };
+      });
+
+      /** The rows of the same length of time just before `range`. */
+      const previousRows = Effect.fnUntraced(function* (
+        key: (app: string, stage: string, res: '1m' | '1h' | '1d') => string,
+        app: string,
+        stage: string,
+        range: SeriesRange,
+        before: number,
+      ) {
+        const length = range.to - range.from;
+        const { items } = yield* seriesRows(key, app, stage, {
+          ...range,
+          from: range.from - length,
+          to: range.from,
+        });
+        return rowsIn(items, 0, before);
+      });
+
+      const coarseRows = Effect.fnUntraced(function* (
+        key: (app: string, stage: string, res: '1h' | '1d') => string,
+        app: string,
+        stage: string,
+        from: number,
+        to: number,
+        dim?: string,
+      ) {
+        const res = coarseResolution(from, to, yield* Clock.currentTimeMillis);
+        const [a, b] = coarseBounds(from, to, res);
+        return yield* readRows(key(app, stage, res), a, b, dim);
+      });
+
+      /**
+       * Sessions started in the last 5 minutes (minute rollups): rows can't
+       * tell which earlier sessions are still going, so this is a floor of
+       * the visitors on the site now, and close to it for most sites.
+       */
+      const live = Effect.fnUntraced(function* (app: string, stage: string) {
+        const now = yield* Clock.currentTimeMillis;
+        const minute = Math.floor(now / RESOLUTION_MS['1m']) * RESOLUTION_MS['1m'];
+        const items = yield* readRows(
+          telemetryKeys.browser(app, stage, '1m'),
+          telemetryKeys.time(minute - 4 * RESOLUTION_MS['1m']),
+          `${telemetryKeys.time(now)}￿`,
+        );
+        return analyticsTotals(items).sessions;
+      });
+
+      const insights = (o: {
+        readonly app: string;
+        readonly stage: string;
+        readonly streams?: ReadonlyArray<StageStream>;
+        readonly from: number;
+        readonly to: number;
+        readonly query: string;
+        readonly what: string;
+      }) => logs.rows({ ...o, streams: o.streams ?? BROWSER });
+
+      const summary = Effect.fn('Analytics.summary')(function* (
+        app: string,
+        stage: string,
+        range: SeriesRange,
+        filters: AnalyticsFilters,
+      ) {
+        const window = { stage, from: iso(range.from), to: iso(range.to) };
+        if (filters.length === 0) {
+          const [{ plan, first, items }, liveNow] = yield* Effect.all(
+            [seriesRows(telemetryKeys.browser, app, stage, range), live(app, stage)],
+            { concurrency: 'unbounded' },
+          );
+          const previous = yield* previousRows(telemetryKeys.browser, app, stage, range, first);
+          return {
+            ...window,
+            res: plan.range.res,
+            totals: analyticsTotals(items),
+            previous: analyticsTotals(previous),
+            series: analyticsSeries(items, plan.range),
+            live: liveNow,
+            source: 'rollups',
+          } satisfies AnalyticsResponse;
+        }
+        const { step, times } = seriesBuckets(range);
+        const length = range.to - range.from;
+        const [current, before, liveNow] = yield* Effect.all(
+          [
+            insights({
+              app,
+              stage,
+              from: range.from,
+              to: range.to,
+              what: 'the filtered summary',
+              query: summaryQuery({ filters, from: range.from, to: range.to, step }),
+            }),
+            insights({
+              app,
+              stage,
+              from: range.from - length,
+              to: range.from,
+              what: 'the previous period',
+              query: summaryQuery({ filters, from: range.from - length, to: range.from, step: length + 1 }),
+            }),
+            live(app, stage),
+          ],
+          { concurrency: 'unbounded' },
+        );
+        const now = summaryOf(current, times, step);
+        return {
+          ...window,
+          res: range.res,
+          totals: now.totals,
+          previous: summaryOf(before, [], step).totals,
+          series: now.series,
+          live: liveNow,
+          source: 'insights',
+        } satisfies AnalyticsResponse;
+      });
+
+      const breakdown = Effect.fn('Analytics.breakdown')(function* (
+        app: string,
+        stage: string,
+        range: SeriesRange,
+        by: AnalyticsDimension,
+        filters: AnalyticsFilters,
+        limit: number,
+      ) {
+        if (filters.length === 0) {
+          const pages = by === 'page' || by === 'entry';
+          const items = pages
+            ? yield* coarseRows(telemetryKeys.browserPage, app, stage, range.from, range.to)
+            : yield* coarseRows(telemetryKeys.browserDim, app, stage, range.from, range.to, by);
+          return { by, rows: toBreakdown(items, by, limit), source: 'rollups' } satisfies BreakdownResponse;
+        }
+        const rows = yield* insights({
+          app,
+          stage,
+          from: range.from,
+          to: range.to,
+          what: 'the breakdown',
+          query: breakdownQuery({ by, filters, from: range.from, to: range.to, limit }),
+        });
+        return { by, rows: breakdownOf(rows), source: 'insights' } satisfies BreakdownResponse;
+      });
+
+      const vitals = Effect.fn('Analytics.vitals')(function* (
+        app: string,
+        stage: string,
+        range: SeriesRange,
+        filters: AnalyticsFilters,
+      ) {
+        const window = { stage, from: iso(range.from), to: iso(range.to) };
+        if (filters.length === 0) {
+          const [{ plan, items }, pages, devices] = yield* Effect.all(
+            [
+              seriesRows(telemetryKeys.browser, app, stage, range),
+              coarseRows(telemetryKeys.browserPage, app, stage, range.from, range.to),
+              coarseRows(telemetryKeys.browserDim, app, stage, range.from, range.to, 'device'),
+            ],
+            { concurrency: 'unbounded' },
+          );
+          return {
+            ...window,
+            res: plan.range.res,
+            vitals: vitalSummaries(vitalHistograms(items)),
+            series: vitalSeries(items, plan.range),
+            pages: vitalPages(pages, VITAL_PAGES),
+            devices: vitalDevices(devices),
+            source: 'rollups',
+          } satisfies VitalsResponse;
+        }
+        const q = vitalsQueries({
+          filters,
+          from: range.from,
+          to: range.to,
+          res: range.res,
+          limit: VITAL_PAGES,
+        });
+        const run = (query: string) =>
+          insights({ app, stage, from: range.from, to: range.to, query, what: 'the vitals' });
+        const [totals, series, pages, devices] = yield* Effect.all(
+          [run(q.totals), run(q.series), run(q.pages), run(q.devices)],
+          { concurrency: 'unbounded' },
+        );
+        return {
+          ...window,
+          res: range.res,
+          vitals: vitalSummariesOf(totals[0]),
+          series: vitalSeriesOf(series, seriesBuckets(range).times, range.res),
+          pages: vitalPagesOf(pages),
+          devices: vitalDevicesOf(devices),
+          source: 'insights',
+        } satisfies VitalsResponse;
+      });
+
+      const vitalElements = Effect.fn('Analytics.vitalElements')(function* (
+        app: string,
+        stage: string,
+        o: {
+          readonly vital: 'lcp' | 'inp' | 'cls';
+          readonly from: number;
+          readonly to: number;
+          readonly limit: number;
+        },
+      ) {
+        const rows = yield* insights({
+          app,
+          stage,
+          from: o.from,
+          to: o.to,
+          what: 'the elements',
+          query: vitalElementsQuery(o),
+        });
+        return { vital: o.vital, rows: vitalElementsOf(o.vital, rows) } satisfies VitalElementsResponse;
+      });
+
+      const events = Effect.fn('Analytics.events')(function* (
+        app: string,
+        stage: string,
+        range: SeriesRange,
+        declared: ReadonlyArray<string>,
+      ) {
+        const { plan, first, items } = yield* seriesRows(telemetryKeys.browserEvent, app, stage, range);
+        const previous = yield* previousRows(telemetryKeys.browserEvent, app, stage, range, first);
+        return {
+          stage,
+          from: iso(range.from),
+          to: iso(range.to),
+          res: plan.range.res,
+          ...toEvents(items, previous, declared, plan.range),
+        } satisfies EventsResponse;
+      });
+
+      const eventProps = Effect.fn('Analytics.eventProps')(function* (
+        app: string,
+        stage: string,
+        o: {
+          readonly name: string;
+          readonly prop: string;
+          readonly from: number;
+          readonly to: number;
+          readonly limit: number;
+        },
+      ) {
+        const rows = yield* insights({
+          app,
+          stage,
+          streams: EVERY_STREAM,
+          from: o.from,
+          to: o.to,
+          what: 'the event’s props',
+          query: eventPropsQuery(o),
+        });
+        return { name: o.name, prop: o.prop, rows: eventPropsOf(rows) } satisfies EventPropsResponse;
+      });
+
+      /**
+       * A query answering one row per unit, sampled when it would answer
+       * more than Insights returns: `count` sizes the sample.
+       */
+      const sampledRows = Effect.fnUntraced(function* (o: {
+        readonly app: string;
+        readonly stage: string;
+        readonly from: number;
+        readonly to: number;
+        readonly unit: 'session' | 'user';
+        readonly streams: ReadonlyArray<StageStream>;
+        readonly what: string;
+        readonly query: (keep: number | undefined, count: boolean) => string;
+      }) {
+        const run = (query: string) => insights({ ...o, query });
+        const rows = yield* run(o.query(undefined, false));
+        if (rows.length < MAX_ROWS) return { rows, sampled: undefined };
+        const [total] = yield* run(o.query(undefined, true));
+        const { keep, share } = sampleShare(Number(total?.units ?? total?.rows ?? MAX_ROWS), o.unit);
+        return { rows: yield* run(o.query(keep, false)), sampled: share };
+      });
+
+      const funnel = Effect.fn('Analytics.funnel')(function* (
+        app: string,
+        stage: string,
+        o: {
+          readonly steps: ReadonlyArray<AnalyticsStep>;
+          readonly within: FunnelWithin;
+          readonly from: number;
+          readonly to: number;
+        },
+      ) {
+        const unit = o.within === 'session' ? ('session' as const) : ('user' as const);
+        // Server `track` lines (web, worker) carry the request's session and user.
+        const { rows, sampled } = yield* sampledRows({
+          app,
+          stage,
+          from: o.from,
+          to: o.to,
+          unit,
+          streams: EVERY_STREAM,
+          what: 'the funnel',
+          query: (keep, count) => funnelQuery({ steps: o.steps, unit, from: o.from, to: o.to, keep, count }),
+        });
+        return funnelOf(rows, o.steps, {
+          unit,
+          windowMs: o.within === 'session' ? undefined : FUNNEL_WINDOW_MS[o.within],
+          sampled,
+        });
+      });
+
+      const retention = Effect.fn('Analytics.retention')(function* (
+        app: string,
+        stage: string,
+        o: {
+          readonly period: RetentionPeriod;
+          readonly start: AnalyticsStep | undefined;
+          readonly return: AnalyticsStep | undefined;
+          readonly from: number;
+          readonly to: number;
+        },
+      ) {
+        const { rows, sampled } = yield* sampledRows({
+          app,
+          stage,
+          from: o.from,
+          to: o.to,
+          unit: 'user',
+          streams: EVERY_STREAM,
+          what: 'the retention',
+          query: (keep, count) => retentionQuery({ ...o, keep, count }),
+        });
+        return retentionOf(rows, { period: o.period, from: o.from, to: o.to, sampled });
+      });
+
+      const sessions = Effect.fn('Analytics.sessions')(function* (
+        app: string,
+        stage: string,
+        o: {
+          readonly filters: SessionFilters | undefined;
+          readonly from: number;
+          readonly to: number;
+          readonly limit: number;
+        },
+      ) {
+        const { from, to } = o;
+        const run = (query: string, what = 'the sessions') => insights({ app, stage, from, to, query, what });
+        // Errors and replays are other lines than views: find their sessions first.
+        const kind = o.filters?.errors ? 'err' : o.filters?.replay ? 'replay' : undefined;
+        const only = kind
+          ? (yield* run(sessionsWithQuery({ kind, from, to, limit: o.limit }))).flatMap((r) =>
+              r.sid ? [r.sid] : [],
+            )
+          : undefined;
+        if (only?.length === 0) return { sessions: [] } satisfies SessionsResponse;
+        const views = yield* run(sessionsQuery({ filters: o.filters, sids: only, from, to, limit: o.limit }));
+        const sids = views.flatMap((r) => (r.sid ? [r.sid] : []));
+        const counts = sids.length ? yield* run(sessionCountsQuery({ sids, from, to })) : [];
+        let list = sessionsOf(views, counts);
+        // The second filter, when both are asked for.
+        if (o.filters?.errors && o.filters.replay) list = list.filter((s) => s.replay);
+        return { sessions: list } satisfies SessionsResponse;
+      });
+
+      const session = Effect.fn('Analytics.session')(function* (
+        app: string,
+        stage: string,
+        o: { readonly sid: string; readonly from: number; readonly to: number },
+      ) {
+        const rows = yield* insights({
+          app,
+          stage,
+          streams: EVERY_STREAM,
+          from: o.from,
+          to: o.to,
+          what: 'the session',
+          query: sessionLinesQuery(o.sid, o.from, o.to),
+        });
+        const items = rows.flatMap((r) => {
+          const event = r['@message'] ? parseLogMessage(r['@message']) : null;
+          if (!event) return [];
+          const stream = streamOfLogGroup(r['@log'] ?? '') as 'browser' | 'web' | 'worker';
+          return [{ ts: iso(event.ts), stream, event }];
+        });
+        const found = sessionSummary(
+          o.sid,
+          items.filter((i) => i.stream === 'browser').map((i) => i.event),
+          items,
+        );
+        if (!found) return yield* NotFound.of(`session ${o.sid}`);
+        return {
+          session: found,
+          items: items.toSorted((a, b) => a.event.ts - b.event.ts),
+        } satisfies SessionResponse;
+      });
+
+      const replay = Effect.fn('Analytics.replay')(
+        function* (
+          app: string,
+          stage: string,
+          o: { readonly sid: string; readonly from: number; readonly to: number },
+        ) {
+          const bucket = (yield* settings.runtime).analytics?.replayBucket;
+          if (!bucket)
+            return yield* new NotFound({ code: 'not_found', message: 'this platform has no replay bucket' });
+          const days: string[] = [];
+          for (let t = o.from; t <= o.to + 86_400_000 && days.length < REPLAY_DAYS; t += 86_400_000) {
+            const day = utcDay(t);
+            if (!days.includes(day)) days.push(day);
+          }
+          const listed = yield* Effect.forEach(
+            days,
+            (day) =>
+              Effect.gen(function* () {
+                const prefix = `${names.replayPrefix(app, stage)}${day}/${o.sid}/`;
+                const objects: Array<{ key: string; size: number }> = [];
+                let token: string | undefined;
+                do {
+                  const res = yield* tryAws(() =>
+                    aws.s3().send(
+                      new ListObjectsV2Command({
+                        Bucket: bucket,
+                        Prefix: prefix,
+                        ...(token ? { ContinuationToken: token } : {}),
+                      }),
+                    ),
+                  );
+                  for (const c of res.Contents ?? [])
+                    if (c.Key) objects.push({ key: c.Key, size: c.Size ?? 0 });
+                  token = res.NextContinuationToken;
+                } while (token);
+                return objects;
+              }),
+            { concurrency: 4 },
+          );
+          const chunks = listed
+            .flat()
+            .map((c) => ({ ...c, seq: Number(c.key.slice(c.key.lastIndexOf('/') + 1)) }))
+            .filter((c) => Number.isInteger(c.seq))
+            .toSorted((a, b) => a.seq - b.seq);
+          if (chunks.length === 0) return yield* NotFound.of(`replay of session ${o.sid}`);
+          const urls = yield* Effect.forEach(
+            chunks,
+            (c) =>
+              tryAws(() =>
+                getSignedUrl(aws.s3(), new GetObjectCommand({ Bucket: bucket, Key: c.key }), {
+                  expiresIn: REPLAY_URL_SECONDS,
+                }),
+              ),
+            { concurrency: 16 },
+          );
+          return {
+            sid: o.sid,
+            chunks: chunks.map((c, i) => ({ seq: c.seq, bytes: c.size, url: urls[i]! })),
+          } satisfies ReplayResponse;
+        },
+        Effect.catchTag('AwsError', Effect.die),
+      );
+
+      const exposures = Effect.fn('Analytics.exposures')(function* (
+        app: string,
+        stage: string,
+        from: number,
+        to: number,
+      ) {
+        const [a, b] = coarseBounds(from, to, '1h');
+        return exposuresByFlag(yield* readRows(telemetryKeys.browserExposure(app, stage, '1h'), a, b));
+      });
+
+      const experimentCounts = Effect.fn('Analytics.experimentCounts')(function* (
+        app: string,
+        stage: string,
+        experiment: Pick<Experiment, 'flag' | 'goal' | 'variants'>,
+        from: number,
+        to: number,
+      ) {
+        const rows = yield* insights({
+          app,
+          stage,
+          streams: EVERY_STREAM,
+          from,
+          to,
+          what: 'the experiment’s results',
+          query: experimentQuery({ experiment, from, to }),
+        });
+        return experimentCountsOf(rows, experiment.variants);
+      });
+
+      return Analytics.of({
+        summary,
+        breakdown,
+        vitals,
+        vitalElements,
+        events,
+        eventProps,
+        funnel,
+        retention,
+        sessions,
+        session,
+        replay,
+        exposures,
+        experimentCounts,
+      });
+    }),
+  );
+}
+
+/**
+ * A session's summary from its lines (pure): the browser's say where it
+ * started and on what; any line extends it. None without a browser line.
+ */
+export function sessionSummary(
+  sid: string,
+  browser: ReadonlyArray<TelemetryEvent>,
+  all: ReadonlyArray<{ readonly event: TelemetryEvent }>,
+): SessionSummary | undefined {
+  if (browser.length === 0) return undefined;
+  const sorted = browser.toSorted((a, b) => a.ts - b.ts);
+  const views = sorted.filter((e): e is Extract<TelemetryEvent, { t: 'view' }> => e.t === 'view');
+  const first = views[0];
+  const times = all.map((i) => i.event.ts);
+  const start = Math.min(...times);
+  const end = Math.max(...times);
+  const user = sorted.findLast((e) => 'user' in e && typeof e.user === 'string') as
+    | { user?: string }
+    | undefined;
+  const opt = <K extends 'ch' | 'ref' | 'country' | 'dev' | 'br' | 'os'>(k: K) =>
+    first?.[k] !== undefined ? { [k]: first[k] } : {};
+  return {
+    sid,
+    start: iso(start),
+    end: iso(end),
+    durationMs: end - start,
+    pages: views.length,
+    entry: first?.entry ?? first?.route ?? '',
+    ...opt('ch'),
+    ...opt('ref'),
+    ...opt('country'),
+    ...opt('dev'),
+    ...opt('br'),
+    ...opt('os'),
+    ...(user?.user ? { user: user.user } : {}),
+    errors: sorted.filter((e) => e.t === 'err').length,
+    events: sorted.filter((e) => e.t === 'track').length,
+    replay: sorted.some((e) => e.t === 'replay'),
+  };
+}

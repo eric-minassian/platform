@@ -1,7 +1,8 @@
 /**
  * Log search, stats, context, live tail, traces and Logs Insights over an app
- * stage's CloudWatch log groups (`/platform/apps/<app>/<stage>/{web,worker}`).
- * The Insights queries themselves are built in insights.ts.
+ * stage's CloudWatch log groups (`/platform/apps/<app>/<stage>/{web,worker,browser}`:
+ * `browser` holds the analytics ingest's lines). The Insights queries
+ * themselves are built in insights.ts.
  */
 import {
   DescribeLogGroupsCommand,
@@ -63,7 +64,14 @@ import {
 } from './insights.ts';
 import { parseLogMessage } from './telemetry/aggregate.ts';
 
-const isStream = (name: string): name is 'web' | 'worker' => name === 'web' || name === 'worker';
+/** A stage's streams, each a log group. */
+export const STREAMS = ['web', 'worker', 'browser'] as const;
+export type StageStream = (typeof STREAMS)[number];
+
+const isStream = (name: string): name is StageStream => (STREAMS as ReadonlyArray<string>).includes(name);
+
+/** What a request naming another stream is told. */
+export const STREAM_MESSAGE = `stream must be ${STREAMS.slice(0, -1).join(', ')} or ${STREAMS.at(-1)}`;
 
 /** The log group a stream is read from; none for a name that isn't one of the stage's streams. */
 export function logGroupOf(app: string, stage: string, stream: LogStream): string | undefined {
@@ -72,7 +80,8 @@ export function logGroupOf(app: string, stage: string, stream: LogStream): strin
 
 /** The stream a log group belongs to, from its name or ARN (Live Tail reports either; Logs Insights' `@log` is `<account>:<name>`). */
 export function streamOfLogGroup(group: string): LogStream {
-  return /\/worker(?::\*)?$/.test(group) ? 'worker' : 'web';
+  const m = /\/(worker|browser)(?::\*)?$/.exec(group);
+  return m ? m[1]! : 'web';
 }
 
 /** The streams a search reads: those both `stream` and `filters.streams` allow (undefined: every one). */
@@ -162,6 +171,22 @@ export function describe(e: TelemetryEvent): string {
       return `limit ${e.name} ${e.ok ? 'ok' : 'over'}`;
     case 'env':
       return `${e.runtime} environment ${e.event}${e.initMs ? ` (init ${e.initMs}ms)` : ''}`;
+    case 'view':
+      return `view ${e.path}${e.n === 1 ? ` (new session${e.ref ? ` from ${e.ref}` : ''})` : ''}`;
+    case 'leave': {
+      const vitals = (['lcp', 'inp', 'cls'] as const)
+        .filter((v) => e[v] !== undefined)
+        .map((v) => `${v.toUpperCase()} ${v === 'cls' ? e[v] : `${Math.round(e[v]!)}ms`}`);
+      return `leave ${e.path} after ${Math.round(e.ms / 100) / 10}s visible${vitals.length ? `, ${vitals.join(', ')}` : ''}`;
+    }
+    case 'track':
+      return `track ${e.name}${e.props && Object.keys(e.props).length ? ` ${JSON.stringify(e.props)}` : ''}`;
+    case 'call':
+      return `${e.method} ${e.route} failed in the browser: ${e.status ? `${e.status}` : e.reason} after ${Math.round(e.ms)}ms`;
+    case 'exposure':
+      return `flag ${e.flag} = ${e.variant}`;
+    case 'replay':
+      return `replay chunk ${e.seq} (${e.bytes} bytes)`;
     default:
       return absurd(e);
   }
@@ -270,7 +295,7 @@ const FINISHED = new Set(['Complete', 'Failed', 'Cancelled', 'Timeout']);
 /** How long a request waits for its Logs Insights queries. */
 const QUERY_TIMEOUT = '25 seconds';
 
-const invalidStream = () => BadRequest.of('stream must be web or worker');
+const invalidStream = () => BadRequest.of(STREAM_MESSAGE);
 
 export class Logs extends Context.Service<
   Logs,
@@ -341,6 +366,20 @@ export class Logs extends Context.Service<
       readonly from: number;
       readonly to: number;
     }): Effect.Effect<ErrorOccurrencesResponse, BadRequest>;
+    /**
+     * The rows of a Logs Insights query the control plane built from
+     * validated values (never a member's text), over the stage's log groups
+     * of `streams` that exist. `what` names it when it times out.
+     */
+    rows(options: {
+      readonly app: string;
+      readonly stage: string;
+      readonly streams: ReadonlyArray<StageStream>;
+      readonly from: number;
+      readonly to: number;
+      readonly query: string;
+      readonly what: string;
+    }): Effect.Effect<ReadonlyArray<Row>, BadRequest>;
   }
 >()('@ericminassian/platform-control-plane/Logs') {
   static readonly layer: Layer.Layer<Logs, never, Aws | Settings> = Layer.effect(
@@ -350,8 +389,9 @@ export class Logs extends Context.Service<
       const settings = yield* Settings;
 
       /**
-       * Every stream of the stage with its log group: web and worker when the
-       * stage has them. `web.local` (Web Function environments) isn't one.
+       * Every stream of the stage with its log group: web, worker and browser
+       * when the stage has them. `web.local` (Web Function environments)
+       * isn't one.
        */
       const stageStreams = Effect.fnUntraced(function* (app: string, stage: string) {
         const prefix = names.logGroupPrefix(app, stage);
@@ -854,7 +894,29 @@ export class Logs extends Context.Service<
         Effect.catchTag('AwsError', (e) => BadRequest.of(e.message)),
       );
 
-      return Logs.of({ search, stats, context, tail, trace, traces, insights, errorOccurrences });
+      const rows = Effect.fn('Logs.rows')(
+        function* (options: {
+          readonly app: string;
+          readonly stage: string;
+          readonly streams: ReadonlyArray<StageStream>;
+          readonly from: number;
+          readonly to: number;
+          readonly query: string;
+          readonly what: string;
+        }) {
+          const groups = yield* existingGroups(options.app, options.stage, options.streams);
+          const done = yield* runQuery({
+            groups,
+            from: options.from,
+            to: options.to,
+            query: options.query,
+          }).pipe(Effect.timeoutOrElse({ duration: QUERY_TIMEOUT, orElse: timedOut(options.what) }));
+          return rowsOf(done);
+        },
+        Effect.catchTag('AwsError', (e) => BadRequest.of(e.message)),
+      );
+
+      return Logs.of({ search, stats, context, tail, trace, traces, insights, errorOccurrences, rows });
     }),
   );
 }

@@ -150,7 +150,7 @@ export const names = {
    * A stage's log groups. Lambda also writes a Web Function's environments to
    * `<web group>.local`, so the engine creates that one too.
    */
-  logGroup: (app: string, stage: string, component: 'web' | 'web.local' | 'worker') =>
+  logGroup: (app: string, stage: string, component: 'web' | 'web.local' | 'worker' | 'browser') =>
     `/platform/apps/${app}/${stage}/${component}`,
   logGroupPrefix: (app: string, stage?: string) =>
     stage ? `/platform/apps/${app}/${stage}/` : `/platform/apps/${app}/`,
@@ -168,6 +168,17 @@ export const names = {
   sitePrefix: (app: string, stage: string, deploymentId: string) => `${app}/${stage}/${deploymentId}`,
   artifactKey: (app: string, stage: string, deploymentId: string, file: string) =>
     `${app}/${stage}/${deploymentId}/${file}`,
+  /**
+   * A deployment's source maps in the artifacts bucket: the engine moves `*.map` files of the static
+   * build here (they're never served), and the analytics ingest maps browser stacks with them.
+   * `path` is the map's path in the build, e.g. `assets/index-abc123.js.map`.
+   */
+  sourceMapKey: (app: string, stage: string, deploymentId: string, path: string) =>
+    `${app}/${stage}/${deploymentId}/maps/${path.replace(/^\/+/, '')}`,
+  /** A replay chunk in the replay bucket: `<app>/<stage>/<YYYY-MM-DD>/<sid>/<seq>` (gzipped rrweb events). */
+  replayKey: (app: string, stage: string, day: string, sid: string, seq: number) =>
+    `${app}/${stage}/${day}/${sid}/${String(seq).padStart(8, '0')}`,
+  replayPrefix: (app: string, stage: string) => `${app}/${stage}/`,
 } as const;
 
 /** All per-stage IAM roles live under this path so policies can scope to it. */
@@ -178,6 +189,8 @@ export const platformNames = {
   artifactsBucket: (accountId: string, region: string) => `platform-${accountId}-${region}-artifacts`,
   sitesBucket: (accountId: string, region: string) => `platform-${accountId}-${region}-sites`,
   storageBucket: (accountId: string, region: string) => `platform-${accountId}-${region}-storage`,
+  /** Session replay chunks, deleted by a lifecycle rule after `REPLAY_RETENTION_DAYS`. */
+  replayBucket: (accountId: string, region: string) => `platform-${accountId}-${region}-replays`,
   stateTable: 'platform',
   telemetryTable: 'platform-telemetry',
   keyValueStore: 'platform-routes',
@@ -189,6 +202,10 @@ export const platformNames = {
   routerFunction: 'platform-router',
   /** The router's not-found origin: a function URL that serves a build's `404.html`. */
   notFoundFunction: 'platform-not-found',
+  /** The browser analytics ingest: a function URL the router sends beacons to (`analytics.ts`). */
+  analyticsFunction: 'platform-analytics',
+  /** The secret the router sends it (`ANALYTICS_ORIGIN_HEADER`), a SecureString. */
+  analyticsSecretParameter: '/platform/config/analytics-secret',
   userPool: 'platform-users',
   boundaryPolicy: 'platform-app-boundary',
   /** The AppSync Event API every stage's channel namespace lives in. */

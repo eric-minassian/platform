@@ -27,6 +27,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from '../../components/u
 import { Kbd } from '../../components/ui/kbd.tsx';
 import { Segmented } from '../../components/ui/segmented.tsx';
 import { family } from '../../data/atoms.ts';
+import { useLiveManifest } from '../../data/hooks.ts';
 import { fmtNum } from '../../format.ts';
 import { useAutoRefresh, useStage, useSticky, useTime } from '../../lib/hooks.ts';
 import { usePrefs } from '../../lib/prefs.tsx';
@@ -109,6 +110,18 @@ export function LogsPage() {
   const setFilters = (f: LogFilters) => setSearch({ f: hasFilters(f) ? f : undefined });
 
   const scope = { app, stage, q: search.q, filters, utc };
+  const manifest = useLiveManifest(app, stage);
+  const streams = useMemo(
+    () =>
+      manifest
+        ? [
+            ...(manifest.web ? ['web'] : []),
+            ...(manifest.worker ? ['worker'] : []),
+            ...(manifest.analytics ? ['browser'] : []),
+          ]
+        : [],
+    [manifest],
+  );
   return (
     <>
       <PageHeader
@@ -155,9 +168,10 @@ export function LogsPage() {
                   filters={filters}
                   onChange={setFilters}
                   note="No counts for a filter pattern."
+                  streams={streams}
                 />
               ) : (
-                <CountedFacets {...scope} time={time.search} onChange={setFilters} />
+                <CountedFacets {...scope} time={time.search} streams={streams} onChange={setFilters} />
               )}
             </aside>
             {mode === 'live' ? (
@@ -240,12 +254,13 @@ function CountedFacets({
   time,
   q,
   filters,
+  streams,
   onChange,
-}: StatsProps & { onChange: (f: LogFilters) => void }) {
+}: StatsProps & { streams: readonly string[]; onChange: (f: LogFilters) => void }) {
   const stats = Option.getOrUndefined(
     AsyncResult.value(useSticky(useAtomValue(statsAtom({ app, stage, time, q, f: filters })))),
   );
-  return <Facets stats={stats} filters={filters} onChange={onChange} />;
+  return <Facets stats={stats} filters={filters} onChange={onChange} streams={streams} />;
 }
 
 /** Whether the list has room for the line panel beside it; otherwise the panel is a drawer. */

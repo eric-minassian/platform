@@ -5,13 +5,16 @@ import {
   emailUsageDay,
   names,
   storagePath,
+  type TrackProps,
 } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Layer, Option, Redacted } from 'effect';
 import { HttpServerRequest } from 'effect/http';
+import { Analytics, Flags, makeAnalytics, makeFlags, type UserLookup } from './analytics.ts';
 import type { User } from './api.ts';
 import { Db } from './db.ts';
 import { makeRateLimits, memoryCounters, type RateLimitCheck, RateLimits } from './rate-limit.ts';
 import { emailRefusals } from './runtime/email.ts';
+import { firstExposure } from './runtime/flags.ts';
 import { encodeRealtimeEvents, realtimeChannelError } from './runtime/realtime.ts';
 import { objectKey, type StoredObject } from './runtime/storage.ts';
 import {
@@ -69,6 +72,19 @@ export interface RecordedMetric {
   readonly unit?: string;
 }
 
+/** An `Analytics.track`, with the signed-in user's id when the request had one. */
+export interface TrackedEvent {
+  readonly name: string;
+  readonly props?: TrackProps;
+  readonly userId?: string;
+}
+
+/** A flag's first read in a request or job (each read outside one). */
+export interface FlagExposure {
+  readonly flag: string;
+  readonly variant: string;
+}
+
 /** What `Platform.layerMemory` recorded, for assertions in tests. */
 export class PlatformMemory extends Context.Service<
   PlatformMemory,
@@ -83,6 +99,10 @@ export class PlatformMemory extends Context.Service<
     readonly rateLimits: Effect.Effect<ReadonlyArray<RateLimitCheck>>;
     /** Jobs invoked with `Jobs.invoke`; nothing runs them. */
     readonly invoked: Effect.Effect<ReadonlyArray<InvokedJob>>;
+    /** `Analytics.track` events, oldest first. */
+    readonly tracked: Effect.Effect<ReadonlyArray<TrackedEvent>>;
+    /** Flags read with `Flags.get`, once per request or job and flag. */
+    readonly exposures: Effect.Effect<ReadonlyArray<FlagExposure>>;
   }
 >()('@ericminassian/platform/PlatformMemory') {}
 
@@ -106,17 +126,24 @@ export interface MemoryOptions {
    * as SES does for a paused stage. Both fail with `EmailNotSent`.
    */
   readonly email?: { readonly dailyLimit?: number; readonly paused?: boolean };
+  /**
+   * What `Flags.get` reads, by flag: `true`/`false`, or a variant. Reading a
+   * flag not given here is a defect naming it.
+   */
+  readonly flags?: Readonly<Record<string, boolean | string>>;
 }
 
 /** Every platform service in memory, plus `PlatformMemory`. Each build starts empty. */
 export const layerMemory = (
   options: MemoryOptions = {},
 ): Layer.Layer<
+  | Analytics
   | AppInfo
   | Auth
   | Db
   | Email
   | Events
+  | Flags
   | Jobs
   | Metrics
   | Queues
@@ -145,6 +172,14 @@ export const layerMemory = (
         const invoked: InvokedJob[] = [];
         const limitChecks: RateLimitCheck[] = [];
         const users = new Map((options.users ?? []).map((u) => [u.id, u]));
+        const bearerUser = (request: HttpServerRequest.HttpServerRequest) => {
+          const token = /^Bearer\s+(.+)$/i.exec(request.headers.authorization ?? '')?.[1];
+          return token === undefined ? undefined : users.get(token);
+        };
+        const memoryUser: UserLookup = (request) => Effect.sync(() => bearerUser(request));
+        const tracked: TrackedEvent[] = [];
+        const exposures: FlagExposure[] = [];
+        const flagValues = new Map(Object.entries(options.flags ?? {}));
         const secrets = new Map(Object.entries(options.secrets ?? {}));
         const appInfo = AppInfo.of({
           name: 'test-app',
@@ -196,10 +231,9 @@ export const layerMemory = (
           Context.add(
             Auth,
             Auth.of({
-              currentUser: Effect.map(HttpServerRequest.HttpServerRequest, (request) => {
-                const token = /^Bearer\s+(.+)$/i.exec(request.headers.authorization ?? '')?.[1];
-                return Option.fromUndefinedOr(token === undefined ? undefined : users.get(token));
-              }),
+              currentUser: Effect.map(HttpServerRequest.HttpServerRequest, (request) =>
+                Option.fromUndefinedOr(bearerUser(request)),
+              ),
             }),
           ),
           Context.add(
@@ -268,6 +302,28 @@ export const layerMemory = (
             Jobs.of({ invoke: (name, payload) => Effect.sync(() => void invoked.push({ name, payload })) }),
           ),
           Context.add(
+            Analytics,
+            makeAnalytics(memoryUser, ({ name, props, user }) =>
+              tracked.push({ name, ...(props ? { props } : {}), ...(user ? { userId: user.id } : {}) }),
+            ),
+          ),
+          Context.add(
+            Flags,
+            makeFlags(
+              (name) =>
+                Effect.suspend(() => {
+                  const value = flagValues.get(name);
+                  return value === undefined
+                    ? Effect.die(new Error(`Flag ${name} is not set in Platform.layerMemory({ flags })`))
+                    : Effect.succeed({ variant: String(value), value, reason: 'override' as const });
+                }),
+              memoryUser,
+              (flag, evaluation) => {
+                if (firstExposure(flag)) exposures.push({ flag, variant: evaluation.variant });
+              },
+            ),
+          ),
+          Context.add(
             PlatformMemory,
             PlatformMemory.of({
               sent: Effect.sync(() => [...sent]),
@@ -277,6 +333,8 @@ export const layerMemory = (
               metrics: Effect.sync(() => [...recorded]),
               rateLimits: Effect.sync(() => [...limitChecks]),
               invoked: Effect.sync(() => [...invoked]),
+              tracked: Effect.sync(() => [...tracked]),
+              exposures: Effect.sync(() => [...exposures]),
             }),
           ),
         );

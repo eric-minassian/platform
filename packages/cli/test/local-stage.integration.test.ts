@@ -5,10 +5,16 @@ import { request as httpsRequest } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import {
+  CloudWatchLogsClient,
+  DescribeLogStreamsCommand,
+  GetLogEventsCommand,
+} from '@aws-sdk/client-cloudwatch-logs';
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
   APPSYNC_SUBPROTOCOL,
+  BEACON_PATH,
   type CapturedEmail,
   channelPath,
   DEV_UPLOAD_PATH,
@@ -16,11 +22,15 @@ import {
   publicStores,
   REALTIME_PATH,
   type RealtimeClientConfig,
+  names,
   type ResolvedManifest,
   STORAGE_PATH,
+  type TelemetryEvent,
+  type ViewResponse,
 } from '@ericminassian/platform-core';
 import { findEmulatorBinary } from '@ericminassian/platform-engine';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { startLocalAnalytics } from '../src/dev/analytics.ts';
 import { spawnWebServer } from '../src/dev/index.ts';
 import { emulatorClientConfig, type LocalStage, localEnv, startLocalStage } from '../src/dev/local-stage.ts';
 import { createInbox, localMailUrl } from '../src/dev/mail.ts';
@@ -466,5 +476,90 @@ describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator'
     } finally {
       relayRouter.close();
     }
+  });
+});
+
+describe.skipIf(!findEmulatorBinary())('local analytics on the AWS Emulator', () => {
+  const measured: ResolvedManifest = {
+    ...manifest,
+    analytics: { events: [], replay: 1 },
+    flags: { beta: {} },
+  };
+  const printed: TelemetryEvent[] = [];
+  let stage: LocalStage;
+  let router: Server;
+  let base: string;
+
+  beforeAll(async () => {
+    stage = await startLocalStage({
+      root,
+      manifest: measured,
+      stage: 'test',
+      port: 3995,
+      flags: { beta: true },
+    });
+    const record = localRouteRecord({
+      app: measured.name,
+      stage: 'test',
+      deploymentId: stage.deploymentId,
+      hasServer: false,
+      hasStatic: true,
+      serverRoutes: ['/api/'],
+      spa: true,
+      analytics: { replay: 1 },
+    });
+    const analytics = startLocalAnalytics(stage, measured, {
+      flags: { beta: true },
+      ca: readFileSync(stage.conn.caFile),
+      print: (line) => printed.push(line),
+      onError: (e) => {
+        throw e;
+      },
+    });
+    router = await startLocalRouter({ port: 0, state: () => ({ record, staticDir: root, analytics }) });
+    base = `http://127.0.0.1:${(router.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    router?.close();
+    await stage?.stop();
+  });
+
+  it('binds the agent and the run’s flags', () => {
+    expect(stage.bindings.analytics?.agent).toMatch(/^\/__platform\/page\.[A-Za-z0-9_-]+\.js$/);
+    expect(stage.bindings.flags).toEqual({ table: stage.platform.telemetryTable, local: { beta: true } });
+  });
+
+  it('answers beacons like the platform’s ingest, into the stage’s browser log group', async () => {
+    const send = (body: unknown) =>
+      fetch(`${base}${BEACON_PATH}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'text/plain',
+          'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0',
+        },
+        body: JSON.stringify(body),
+      });
+    const view = { t: 'view', ts: Date.now(), view: '0123456789abcdef', trace: 'a'.repeat(32), path: '/' };
+    const res = await send({ v: 1, rev: stage.deploymentId, e: [view] });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as ViewResponse;
+    expect(body).toMatchObject({ n: 1, flags: { beta: true }, replay: true });
+    const err = { t: 'err', ts: Date.now(), path: '/', name: 'TypeError', message: 'boom', via: 'error' };
+    expect((await send({ v: 1, rev: stage.deploymentId, sid: body.sid, e: [err] })).status).toBe(204);
+    expect(printed.map((l) => l.t)).toEqual(['view', 'err']);
+
+    const logs = new CloudWatchLogsClient(emulatorClientConfig(stage.conn));
+    const group = names.logGroup(measured.name, 'test', 'browser');
+    const streams = await logs.send(new DescribeLogStreamsCommand({ logGroupName: group }));
+    const events = await logs.send(
+      new GetLogEventsCommand({
+        logGroupName: group,
+        logStreamName: streams.logStreams![0]!.logStreamName,
+        startFromHead: true,
+      }),
+    );
+    expect(events.events?.map((e) => (JSON.parse(e.message!) as { t: string }).t)).toEqual(['view', 'err']);
+    logs.destroy();
   });
 });

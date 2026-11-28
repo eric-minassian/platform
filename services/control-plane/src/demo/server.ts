@@ -18,9 +18,6 @@ import {
   names,
   newId,
   QUERY_RESOLUTION_MS,
-  type QueryResolution,
-  RESOLUTION_TTL_DAYS,
-  autoQueryResolution,
 } from '@ericminassian/platform-core';
 import {
   Authenticated,
@@ -35,7 +32,14 @@ import { Effect, Layer, Stream } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
 import { RequestValidationLive, RouterErrorsLive } from '../api/errors.ts';
 import { directoryDays, publicApp } from '../api/public.ts';
-import { parseRange } from '../telemetry/query.ts';
+import { AnalyticsDemo, FlagsDemo, ReplayChunksDemo } from './analytics-api.ts';
+import {
+  browserErrorGroups,
+  browserLines,
+  manifestAnalytics,
+  viewTraceEvents,
+  viewTraceSummaries,
+} from './analytics.ts';
 import {
   APPS,
   bucketTraffic,
@@ -63,34 +67,16 @@ import {
   traceSummaries,
   type Window,
 } from './observe.ts';
+import { demoApp, resOf, storedRes, windowOf } from './window.ts';
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const iso = (ms: number) => new Date(ms).toISOString();
 
-const demoApp = (name: string) => {
-  const app = findApp(name);
-  return app ? Effect.succeed(app) : Effect.fail(NotFound.of(`app ${name}`));
-};
-
-const windowOf = (
-  q: { from?: string | undefined; to?: string | undefined; range?: string | undefined },
-  fallback = '24h',
-): Window => {
-  const r = parseRange({ from: q.from, to: q.to, range: q.range ?? fallback }, T0);
-  return { from: r.from, to: r.to };
-};
-
-const QUERY_RES = new Set(['1m', '5m', '10m', '15m', '30m', '1h', '1d']);
-const resOf = (w: Window, res: string | undefined): QueryResolution =>
-  res && QUERY_RES.has(res)
-    ? (res as QueryResolution)
-    : autoQueryResolution(w.from, w.to, T0, RESOLUTION_TTL_DAYS['1m'] * DAY);
-
-/** Rollup-shaped answers keep the old endpoints' `1m | 1h | 1d`. */
-const storedRes = (w: Window): '1m' | '1h' | '1d' =>
-  w.to - w.from <= 6 * HOUR ? '1m' : w.to - w.from <= 14 * DAY ? '1h' : '1d';
+/** The stage's log lines with the browser's among them. */
+const linesOf = (app: DemoApp, stage: string, w: Window, opts: Parameters<typeof logLines>[3]) =>
+  logLines(app, stage, w, { ...opts, extra: (minute) => browserLines(app, stage, minute) });
 
 // ---------------------------------------------------------------------------
 // In-memory state: alert rules, triage
@@ -382,6 +368,7 @@ const DeploymentsDemo = HttpApiBuilder.group(PlatformApi, 'deployments', (h) =>
             env: {},
             ...(app.realtime ? { realtime: { subscribe: 'signed-in' as const, channels: ['notes/*'] } } : {}),
             ...(app.email ? { email: { name: 'Inbox', dailyLimit: 200 } } : {}),
+            ...manifestAnalytics(app.record.name),
           } as never,
         });
       },
@@ -665,7 +652,7 @@ const ObserveDemo = HttpApiBuilder.group(PlatformApi, 'observe', (h) =>
         }),
       errors: ({ params, query }) =>
         Effect.map(demoApp(params.app), (a) =>
-          errorGroups(a, query.stage ?? 'prod')
+          [...errorGroups(a, query.stage ?? 'prod'), ...browserErrorGroups(a, query.stage ?? 'prod')]
             .map((g) => ({ ...g, status: errorStatus.get(`${a.record.name}/${g.fingerprint}`) ?? g.status }))
             .filter((g) => !query.status || g.status === query.status)
             .toSorted((x, y) => y.lastSeen.localeCompare(x.lastSeen)),
@@ -732,7 +719,7 @@ const ObserveDemo = HttpApiBuilder.group(PlatformApi, 'observe', (h) =>
       logs: ({ params, query }) =>
         Effect.map(demoApp(params.app), (a) => {
           const w = windowOf(query, '1h');
-          const page = logLines(a, query.stage ?? 'prod', w, {
+          const page = linesOf(a, query.stage ?? 'prod', w, {
             q: query.q,
             stream: query.stream,
             f: query.f,
@@ -763,18 +750,27 @@ const ObserveDemo = HttpApiBuilder.group(PlatformApi, 'observe', (h) =>
       trace: ({ params, query }) =>
         Effect.map(demoApp(params.app), (a) => ({
           trace: params.trace,
-          events: traceEvents(a, query.stage ?? 'prod', params.trace),
+          // A page view's trace holds the view and the calls its page made while it loaded.
+          events:
+            viewTraceEvents(a, query.stage ?? 'prod', params.trace) ??
+            traceEvents(a, query.stage ?? 'prod', params.trace),
         })),
       traces: ({ params, query }) =>
-        Effect.map(demoApp(params.app), (a) =>
-          traceSummaries(
-            a,
-            query.stage ?? 'prod',
-            windowOf(query, '6h'),
-            query.f,
-            Math.min(query.limit ?? 200, 1000),
-          ),
-        ),
+        Effect.map(demoApp(params.app), (a) => {
+          const limit = Math.min(query.limit ?? 200, 1000);
+          const stage = query.stage ?? 'prod';
+          const w = windowOf(query, '6h');
+          const calls = traceSummaries(a, stage, w, query.f, limit);
+          // Page views lead their traces unless the filters pick calls (as the real list does).
+          const f = query.f;
+          const narrowed =
+            f?.routes?.length || f?.jobs?.length || f?.outcome || f?.minMs !== undefined || f?.recorded;
+          const views =
+            f?.kind === 'req' || f?.kind === 'job' || narrowed ? [] : viewTraceSummaries(a, stage, w, limit);
+          if (f?.kind === 'view') return { traces: views.slice(0, limit), truncated: views.length > limit };
+          const all = [...views, ...calls.traces].toSorted((x, y) => y.ts.localeCompare(x.ts));
+          return { traces: all.slice(0, limit), truncated: calls.truncated || all.length > limit };
+        }),
       logStats: ({ params, query }) =>
         Effect.map(demoApp(params.app), (a) => {
           const w = windowOf(query, '1h');
@@ -811,7 +807,7 @@ const ObserveDemo = HttpApiBuilder.group(PlatformApi, 'observe', (h) =>
             for (let i = 0; i < sample; i++) {
               const m = t + Math.floor((i * step) / sample / MIN) * MIN;
               if (m > T0) break;
-              const lines = logLines(
+              const lines = linesOf(
                 a,
                 query.stage ?? 'prod',
                 { from: m, to: m + MIN },
@@ -857,13 +853,13 @@ const ObserveDemo = HttpApiBuilder.group(PlatformApi, 'observe', (h) =>
           const at = Number(query.ts);
           const before = Math.min(query.before ?? 50, 200);
           const after = Math.min(query.after ?? 50, 200);
-          const older = logLines(
+          const older = linesOf(
             a,
             query.stage ?? 'prod',
             { from: at - 30 * MIN, to: at + 1 },
             { stream: query.stream, limit: before + 1 },
           ).lines.toReversed();
-          const newer = logLines(
+          const newer = linesOf(
             a,
             query.stage ?? 'prod',
             { from: at + 1, to: at + 30 * MIN },
@@ -913,7 +909,7 @@ const ObserveDemo = HttpApiBuilder.group(PlatformApi, 'observe', (h) =>
               bytesScanned: 1_830_000,
             });
           }
-          const lines = logLines(a, payload.stage ?? 'prod', w, { limit: 100 }).lines;
+          const lines = linesOf(a, payload.stage ?? 'prod', w, { limit: 100 }).lines;
           return Effect.succeed({
             columns: ['@timestamp', '@logStream', '@message'],
             rows: lines.map((l) => [l.ts.replace('T', ' ').slice(0, 23), l.stream, l.message]),
@@ -1165,7 +1161,11 @@ const AuthenticatedDemo = Layer.succeed(
   ),
 );
 
-export const DemoLive = Layer.mergeAll(HttpApiBuilder.layer(PlatformApi), RouterErrorsLive).pipe(
+export const DemoLive = Layer.mergeAll(
+  HttpApiBuilder.layer(PlatformApi),
+  RouterErrorsLive,
+  ReplayChunksDemo,
+).pipe(
   Layer.provide([
     SessionDemo,
     PublicDemo,
@@ -1175,6 +1175,8 @@ export const DemoLive = Layer.mergeAll(HttpApiBuilder.layer(PlatformApi), Router
     ObserveDemo,
     AlertsDemo,
     ManageDemo,
+    AnalyticsDemo,
+    FlagsDemo,
     AdminDemo,
   ]),
   Layer.provide([AuthenticatedDemo, RequestValidationLive]),

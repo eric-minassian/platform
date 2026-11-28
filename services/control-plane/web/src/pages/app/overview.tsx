@@ -1,6 +1,7 @@
 /**
  * An app stage at a glance: the deployment that's live and where it came
- * from, five figures against the previous period, page views and the charts
+ * from, five figures against the previous period (and with analytics, visitors
+ * and the Core Web Vitals' p75 as browsers measured them), page views and the charts
  * that explain most incidents (status, latency, errors, and job runs when the
  * app has jobs) on one cursor with deployment markers, the busiest routes, what
  * happened lately, and the custom metrics and rate limits the stage recorded.
@@ -34,8 +35,10 @@ import {
 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { ApiClient, fresh, timeToLive } from '../../client.ts';
+import { VitalValue } from '../../components/analytics/vitals.tsx';
 import { Sparkline } from '../../components/charts/sparkline.tsx';
 import { columns, DataTable } from '../../components/data-table.tsx';
+import { Delta } from '../../components/delta.tsx';
 import {
   actorLabel,
   COMPUTE_LABEL,
@@ -60,9 +63,11 @@ import {
 } from '../../components/page.tsx';
 import { Badge } from '../../components/ui/badge.tsx';
 import { Button } from '../../components/ui/button.tsx';
+import { summaryAtom, vitalsAtom } from '../../data/analytics.ts';
 import { alertRulesAtom, deploymentsAtom, family, seriesAtom } from '../../data/atoms.ts';
 import { stageOf, useAppSummary, useDeployment, useLiveManifest, visitOf } from '../../data/hooks.ts';
 import { fmtMs, fmtNum, fmtPct, fmtUsd, relTime, shortId } from '../../format.ts';
+import { VITAL_LABELS } from '../../lib/analytics.ts';
 import { useAutoRefresh, useStage, useSticky, useTime } from '../../lib/hooks.ts';
 import { formatterFor } from '../../lib/series.ts';
 import { resolveWindow, type TimeSearch } from '../../lib/time.ts';
@@ -212,30 +217,6 @@ const figuresAtom = family(
     }),
 );
 
-function Delta({
-  now,
-  before,
-  better,
-}: {
-  now: number | null;
-  before: number | null;
-  better: 'up' | 'down' | 'none';
-}) {
-  if (now === null || before === null || before === 0) return <span>no earlier data</span>;
-  const change = (now - before) / before;
-  if (Math.abs(change) < 0.005) return <span>same as the previous period</span>;
-  const good = better === 'none' ? undefined : change > 0 === (better === 'up');
-  return (
-    <span>
-      <span className={good === undefined ? undefined : good ? 'text-ok' : 'text-bad'}>
-        {change > 0 ? '+' : '−'}
-        {fmtPct(Math.abs(change), Math.abs(change) < 0.1 ? 1 : 0)}
-      </span>{' '}
-      vs previous period
-    </span>
-  );
-}
-
 export function OverviewPage() {
   const { app } = overviewRoute.useParams();
   const stage = useStage();
@@ -262,6 +243,7 @@ export function OverviewPage() {
       <Header app={app} stage={stage} />
       <LiveDeployment app={app} stage={stage} />
       <Figures app={app} stage={stage} time={time.search} cost={summary?.costMonthToDateUsd} />
+      <BrowserFigures app={app} stage={stage} time={time.search} />
       <Charts app={app} stage={stage} time={time.search} />
       <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[3fr_2fr]">
         <TopRoutes app={app} stage={stage} time={time.search} />
@@ -703,6 +685,71 @@ function Figures({
           </Stats>
         );
       }}
+    </Loaded>
+  );
+}
+
+const CORE_VITALS = ['lcp', 'inp', 'cls'] as const;
+
+const figureLink =
+  'rounded-sm outline-hidden hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid';
+
+/** With analytics, what browsers measured: visitors against the previous period, and the Core Web Vitals' p75. */
+function BrowserFigures({ app, stage, time }: { app: string; stage: string; time: TimeSearch }) {
+  const manifest = useLiveManifest(app, stage);
+  if (!manifest?.analytics) return null;
+  return <BrowserFiguresOf app={app} stage={stage} time={time} />;
+}
+
+function BrowserFiguresOf({ app, stage, time }: { app: string; stage: string; time: TimeSearch }) {
+  const visits = summaryAtom({ app, stage, time, f: undefined });
+  const measures = vitalsAtom({ app, stage, time, f: undefined });
+  useAutoRefresh(visits, time.from === undefined);
+  useAutoRefresh(measures, time.from === undefined);
+  const summary = useSticky(useAtomValue(visits));
+  const vitals = Option.getOrUndefined(AsyncResult.value(useSticky(useAtomValue(measures))));
+  return (
+    <Loaded result={summary} loading={<div className="h-[109px] rounded-xl border" />}>
+      {(s) => (
+        <Stats>
+          <Stat
+            label={
+              <Link to="/apps/$app/analytics" params={{ app }} className={figureLink}>
+                Visitors
+              </Link>
+            }
+            value={fmtNum(s.totals.visitors)}
+            trend={<Sparkline values={s.series.map((p) => p.visitors)} width={80} height={28} />}
+            note={<Delta now={s.totals.visitors} before={s.previous.visitors} better="up" />}
+          />
+          {CORE_VITALS.map((v) => {
+            const measured = vitals?.vitals.find((x) => x.vital === v);
+            return (
+              <Stat
+                key={v}
+                label={
+                  <Link
+                    to="/apps/$app/vitals"
+                    params={{ app }}
+                    search={v === 'lcp' ? {} : { vital: v }}
+                    className={figureLink}
+                  >
+                    {VITAL_LABELS[v]} p75
+                  </Link>
+                }
+                value={
+                  vitals ? <VitalValue vital={v} value={measured?.p75} className="[&>span]:size-2" /> : '–'
+                }
+                note={
+                  measured?.count
+                    ? `${fmtPct(measured.good, 0)} of ${fmtNum(measured.count)} page loads good`
+                    : 'no page loads reported it'
+                }
+              />
+            );
+          })}
+        </Stats>
+      )}
     </Loaded>
   );
 }

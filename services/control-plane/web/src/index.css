@@ -130,6 +130,7 @@
   --s4xx: var(--chart-4);
   --s5xx: #d03b3b;
   --p50: light-dark(#86b6ef, #256abf);
+  --p75: light-dark(#6ea7eb, #3175ca);
   --p90: light-dark(#5598e7, #3f80d6);
   --p95: light-dark(#2a78d6, #5598e7);
   --p99: light-dark(#184f95, #9ec5f4);

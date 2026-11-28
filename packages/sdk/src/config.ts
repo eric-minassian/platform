@@ -9,6 +9,7 @@
  */
 
 export {
+  type AnalyticsConfig,
   type AppConfig,
   type ChannelConfig,
   type CronConfig,
@@ -17,9 +18,13 @@ export {
   type EmailConfig,
   type EventConfig,
   event,
+  type FlagConfig,
+  flag,
   type QueueConfig,
   queue,
   type RealtimeConfig,
+  type TrackedConfig,
+  tracked,
   type WebConfig,
   type WorkerConfig,
 } from '@ericminassian/platform-core';

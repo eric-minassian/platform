@@ -338,6 +338,25 @@ export function Loading({ className, rows = 0 }: { className?: string; rows?: nu
 }
 
 /**
+ * A table's placeholder: its header and `rows` rows at the table's own row
+ * height, so the table takes the same room when it arrives.
+ */
+export function TableLoading({ rows, rowHeight = 45 }: { rows: number; rowHeight?: number }) {
+  return (
+    <div aria-busy className="px-5">
+      <div className="flex h-10 items-center border-b">
+        <Skeleton className="h-3 w-24" />
+      </div>
+      {Array.from({ length: rows }, (_, i) => (
+        <div key={i} className="flex items-center border-b last:border-0" style={{ height: rowHeight }}>
+          <Skeleton className="h-4" style={{ width: `${88 - (i % 3) * 14}%` }} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**
  * A query's value, or its loading and error states. While a refetch runs the
  * previous value stays on screen, dimmed.
  */

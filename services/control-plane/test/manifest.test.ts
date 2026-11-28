@@ -24,6 +24,7 @@ describe('control plane plat.config.ts', () => {
     expect(m.web?.compute).toBe('instance');
     expect(Object.keys(m.crons).toSorted()).toEqual([
       'alerts',
+      'analytics-salt',
       'compute',
       'cost',
       'pinger',

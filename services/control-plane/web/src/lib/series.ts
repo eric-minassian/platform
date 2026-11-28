@@ -36,6 +36,7 @@ export const STATUS_COLORS: Record<string, string> = {
 
 export const PERCENTILE_COLORS: Record<string, string> = {
   p50: 'var(--p50)',
+  p75: 'var(--p75)',
   p90: 'var(--p90)',
   p95: 'var(--p95)',
   p99: 'var(--p99)',
@@ -63,6 +64,9 @@ function makeFormatter(unit: string): (value: number) => string {
       return (v) => `${v >= 100 ? fmtNum(v) : v >= 1 ? v.toFixed(1) : v.toFixed(2)}/s`;
     case 'count':
       return (v) => (Number.isInteger(v) || v >= 100 ? fmtNum(v) : v.toFixed(2));
+    case 'score':
+      // CLS: a unitless score, read to two decimals against its 0.1 and 0.25 thresholds.
+      return (v) => v.toFixed(v === 0 ? 0 : 2);
     default:
       return (v) => `${Number.isInteger(v) || v >= 100 ? fmtNum(v) : v.toFixed(2)} ${unit}`;
   }

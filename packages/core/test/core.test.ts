@@ -3,11 +3,24 @@ import { Schema } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { buildRouterFunctionCode } from '../src/cloudfront-function.ts';
 import {
+  AGENT_CACHE_HOST,
+  AGENT_PATH_PREFIX,
+  AGENT_SITES_PREFIX,
+  ANALYTICS_APP_HEADER,
+  ANALYTICS_KVS_KEY,
+  ANALYTICS_ORIGIN_HEADER,
+  ANALYTICS_REPLAY_HEADER,
+  ANALYTICS_STAGE_HEADER,
+  type AnalyticsKvsEntry,
+  agentPath,
+  agentSitesKey,
   appHost,
+  BEACON_PATH,
   decide,
   definePlatformConfig,
   errorFingerprint,
   HEALTH_PATH,
+  HOST_HEADER,
   handlerFunctionName,
   handlerSettings,
   type HostRecord,
@@ -29,6 +42,7 @@ import {
   REALTIME_KVS_KEY,
   REALTIME_PATH,
   REALTIME_TOKEN_PATH,
+  REPLAY_PATH,
   type RealtimeEdgeEntry,
   ResolvedManifest,
   resolveHost,
@@ -392,10 +406,44 @@ describe('router decide', () => {
     expect(decide(files, '/__platform/auth/me')).toEqual({ t: 'notfound' });
   });
 
+  it('serves the analytics agent and takes beacons only for stages with analytics', () => {
+    const site: RouteRecord = { v: 1, app: 'docs', stage: 'prod', d: 'd7', s: 'docs/prod/d7', spa: 1 };
+    const measured: RouteRecord = { ...both, an: {} };
+    const agent = agentPath('3f9a0c1d');
+    // The file names decide.js spells out are core's.
+    expect(agent.startsWith(AGENT_PATH_PREFIX)).toBe(true);
+    expect(decide(measured, agent, 'GET')).toEqual({ t: 'agent', key: `/${agentSitesKey('3f9a0c1d')}` });
+    expect(agentSitesKey('3f9a0c1d').startsWith(AGENT_SITES_PREFIX)).toBe(true);
+    expect(decide(measured, agent, 'HEAD')).toEqual({ t: 'agent', key: '/_platform/page.3f9a0c1d.js' });
+    expect(decide(measured, agent)).toEqual({ t: 'agent', key: '/_platform/page.3f9a0c1d.js' });
+    expect(decide(measured, BEACON_PATH, 'POST')).toEqual({ t: 'beacon' });
+    expect(decide(measured, REPLAY_PATH, 'POST')).toEqual({ t: 'beacon' });
+    expect(decide({ ...site, an: { r: 0.5 } }, BEACON_PATH, 'POST')).toEqual({ t: 'beacon' });
+    for (const [uri, method] of [
+      [agent, 'POST'],
+      [BEACON_PATH, 'GET'],
+      [REPLAY_PATH, 'PUT'],
+      [`${AGENT_PATH_PREFIX}../x.js`, 'GET'],
+      [`${AGENT_PATH_PREFIX}a/b.js`, 'GET'],
+      [`${AGENT_PATH_PREFIX}abc.css`, 'GET'],
+      [`${AGENT_PATH_PREFIX}.js`, 'GET'],
+    ] as const) {
+      expect(decide(measured, uri, method), `${method} ${uri}`).toEqual({ t: 'notfound' });
+    }
+    // Without analytics the paths stay the router's: they never reach the server.
+    expect(decide(both, agent, 'GET')).toEqual({ t: 'notfound' });
+    expect(decide(both, BEACON_PATH, 'POST')).toEqual({ t: 'notfound' });
+    expect(decide(both, REPLAY_PATH, 'POST')).toEqual({ t: 'notfound' });
+    expect(decide(site, BEACON_PATH, 'POST')).toEqual({ t: 'notfound' });
+    // Neighbouring platform paths are the server's as before.
+    expect(decide(measured, '/__platform/pages', 'GET')).toEqual({ t: 'server' });
+    expect(decide(measured, '/__platform/page/other', 'POST')).toEqual({ t: 'server' });
+  });
+
   it('builds a CloudFront Function with the decision inlined', () => {
     const code = buildRouterFunctionCode({ kvsId: 'kvs-123' });
     expect(code).toContain('cf.kvs("kvs-123")');
-    expect(code).toContain('function decide(rec, uri)');
+    expect(code).toContain('function decide(rec, uri, method)');
     expect(code).toContain("if (d.t === 'health') return health(rec);");
     expect(code).not.toContain('export ');
     expect(code.length).toBeLessThan(10 * 1024);
@@ -403,8 +451,14 @@ describe('router decide', () => {
     expect(code).not.toMatch(/\(\s*await\b/);
   });
 
+  it('leaves the router room under CloudFront Functions’ 10 KB', () => {
+    // A real store's id is a UUID; past this, the next feature needs the code made smaller first.
+    const code = buildRouterFunctionCode({ kvsId: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d' });
+    expect(new TextEncoder().encode(code).byteLength).toBeLessThan(9_800);
+  });
+
   /** Runs the generated function with a stub `cloudfront` module serving `routes`. */
-  function edge(routes: Record<string, RouteRecord | RealtimeEdgeEntry | HostRecord>) {
+  function edge(routes: Record<string, RouteRecord | RealtimeEdgeEntry | HostRecord | AnalyticsKvsEntry>) {
     const origins: string[] = [];
     const originConfigs: Array<Record<string, unknown>> = [];
     const originGroups: Array<Record<string, unknown>> = [];
@@ -635,6 +689,99 @@ describe('router decide', () => {
     expect((await request('example.com', HEALTH_PATH)).headers.location?.value).toBe(
       `https://www.example.com${HEALTH_PATH}`,
     );
+  });
+
+  it('serves the agent from the sites bucket under one cache entry for every host', async () => {
+    const measured: RouteRecord = { ...both, an: {} };
+    const { request, origins, originGroups } = edge({
+      'shop.example.com': measured,
+      'docs.example.com': { v: 1, app: 'docs', stage: 'prod', d: 'd7', s: 'docs/prod/d7', spa: 1, an: {} },
+      'plain.example.com': both,
+    });
+    const res = await request(
+      'shop.example.com',
+      agentPath('3f9a0c1d'),
+      { authorization: { value: 'Bearer x' }, [HOST_HEADER]: { value: 'forged' } },
+      { method: 'GET', querystring: { v: { value: '2' } }, cookies: { __plat_id: { value: 'jwt' } } },
+    );
+    expect(res.statusCode).toBeUndefined();
+    expect(res.uri).toBe('/_platform/page.3f9a0c1d.js');
+    expect(res.headers[HOST_HEADER]?.value).toBe(AGENT_CACHE_HOST);
+    expect(res.headers.authorization).toBeUndefined();
+    expect(res.querystring).toEqual({});
+    expect(res.cookies).toEqual({});
+    const other = await request('docs.example.com', agentPath('3f9a0c1d'), {}, { method: 'GET' });
+    expect(other.uri).toBe(res.uri);
+    expect(other.headers[HOST_HEADER]?.value).toBe(AGENT_CACHE_HOST);
+    // The sites bucket is the default behavior's origin; the file always exists, so no failover.
+    expect(origins).toEqual([]);
+    expect(originGroups).toEqual([]);
+    expect(
+      (await request('plain.example.com', agentPath('3f9a0c1d'), {}, { method: 'GET' })).statusCode,
+    ).toBe(404);
+  });
+
+  it('passes beacons to the ingest with its secret and the route’s stage, never the viewer’s', async () => {
+    const entry: AnalyticsKvsEntry = { o: 'ingest.lambda-url.example', k: 'ingest-secret' };
+    const { request, origins, originConfigs } = edge({
+      'shop.example.com': { ...both, an: { r: 0.25 } },
+      'docs.example.com': { v: 1, app: 'docs', stage: 'pr-4', d: 'd7', s: 'docs/pr-4/d7', spa: 1, an: {} },
+      'www.example.com': { v: 1, a: 'shop.example.com' },
+      [ANALYTICS_KVS_KEY]: entry,
+    });
+    const forged = {
+      [ANALYTICS_ORIGIN_HEADER]: { value: 'guess' },
+      [ANALYTICS_APP_HEADER]: { value: 'other' },
+      [ANALYTICS_STAGE_HEADER]: { value: 'prod' },
+      [ANALYTICS_REPLAY_HEADER]: { value: '1' },
+    };
+    const res = await request('shop.example.com', BEACON_PATH, forged, {
+      method: 'POST',
+      cookies: { __plat_id: { value: 'jwt' } },
+    });
+    expect(res.statusCode).toBeUndefined();
+    expect(res.uri).toBe(BEACON_PATH);
+    // CloudFront answers 502 when a viewer header has the name of a custom origin header.
+    for (const name of Object.keys(forged)) expect(res.headers[name], name).toBeUndefined();
+    // The ingest reads the session cookie.
+    expect(res.cookies).toEqual({ __plat_id: { value: 'jwt' } });
+    expect(origins).toEqual(['ingest.lambda-url.example']);
+    expect(originConfigs[0]).toMatchObject({
+      originAccessControlConfig: { enabled: false },
+      customHeaders: {
+        [ANALYTICS_ORIGIN_HEADER]: 'ingest-secret',
+        [ANALYTICS_APP_HEADER]: 'a',
+        [ANALYTICS_STAGE_HEADER]: 'prod',
+        [ANALYTICS_REPLAY_HEADER]: '0.25',
+      },
+    });
+
+    // Replay chunks keep their query; a stage that records nothing sends no share.
+    const frames = await request(
+      'docs.example.com',
+      REPLAY_PATH,
+      {},
+      {
+        method: 'POST',
+        querystring: { sid: { value: '0123456789abcdef' }, seq: { value: '3' } },
+      },
+    );
+    expect(frames.querystring).toEqual({ sid: { value: '0123456789abcdef' }, seq: { value: '3' } });
+    expect(originConfigs[1]).toMatchObject({
+      customHeaders: { [ANALYTICS_APP_HEADER]: 'docs', [ANALYTICS_STAGE_HEADER]: 'pr-4' },
+    });
+    expect(originConfigs[1]?.customHeaders).not.toHaveProperty(ANALYTICS_REPLAY_HEADER);
+
+    // An alias's beacons belong to the app it serves.
+    await request('www.example.com', BEACON_PATH, {}, { method: 'POST' });
+    expect(originConfigs[2]).toMatchObject({ customHeaders: { [ANALYTICS_APP_HEADER]: 'a' } });
+    expect((await request('shop.example.com', BEACON_PATH, {}, { method: 'GET' })).statusCode).toBe(404);
+  });
+
+  it('answers 404 for beacons until the platform entry exists', async () => {
+    const { request, origins } = edge({ 'shop.example.com': { ...both, an: {} } });
+    expect((await request('shop.example.com', BEACON_PATH, {}, { method: 'POST' })).statusCode).toBe(404);
+    expect(origins).toEqual([]);
   });
 
   it('pairs a file with the not-found origin, for the requests CloudFront fails over', async () => {

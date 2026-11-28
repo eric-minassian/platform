@@ -10,6 +10,7 @@
  * arrives up to an hour late.
  */
 import { Schema } from 'effect';
+import { VITALS } from './analytics.ts';
 
 const optional = Schema.optional;
 
@@ -75,6 +76,15 @@ export function autoQueryResolution(
  * - `custom`: the app's `Metrics.count`/`value` series
  * - `rate_limit`: `RateLimits` checks
  * - `realtime`: AppSync Events activity (CloudWatch)
+ *
+ * Browser analytics (`analytics`), from the agent's lines:
+ * - `visitors`: visitors first seen in the bucket (a day's are distinct; days add up as visitor-days)
+ * - `sessions`: sessions started
+ * - `browser_views`: page views the agent reported (SPA route changes included)
+ * - `browser_errors`: JavaScript errors in pages
+ * - `failed_calls`: same-origin calls that failed in the browser
+ * - `vitals`: a Core Web Vital (`filter.vital`), from fixed-bucket histograms
+ * - `events`: `track()` events, by name
  */
 export const SeriesMetric = Schema.Literals([
   'requests',
@@ -87,6 +97,13 @@ export const SeriesMetric = Schema.Literals([
   'custom',
   'rate_limit',
   'realtime',
+  'visitors',
+  'sessions',
+  'browser_views',
+  'browser_errors',
+  'failed_calls',
+  'vitals',
+  'events',
 ]);
 export type SeriesMetric = typeof SeriesMetric.Type;
 
@@ -99,7 +116,8 @@ export type SeriesMetric = typeof SeriesMetric.Type;
  *   requests, failed % of runs, denied % of checks)
  * - `sum`, `avg`, `max`: of recorded values (custom metrics, realtime)
  * - `p50`…`p99`: latency percentiles, from the rollups' fixed-bucket histograms
- *   (each is the upper bound of the bucket holding it)
+ *   (each is the upper bound of the bucket holding it); `p75` is the vitals'
+ *   usual one (interpolated within its bucket)
  * - `histogram`: every latency bucket's count, for heatmaps
  */
 export const SeriesStat = Schema.Literals([
@@ -110,6 +128,7 @@ export const SeriesStat = Schema.Literals([
   'avg',
   'max',
   'p50',
+  'p75',
   'p90',
   'p95',
   'p99',
@@ -143,6 +162,8 @@ export const SeriesFilter = Schema.Struct({
   outcome: optional(SeriesOutcome),
   /** `realtime`: `events`, `publishes`, `subscribes` or `errors`. */
   measure: optional(nonEmpty),
+  /** `vitals`: which one. */
+  vital: optional(Schema.Literals(VITALS)),
 });
 export type SeriesFilter = typeof SeriesFilter.Type;
 
@@ -168,6 +189,13 @@ export const METRIC_STATS: Record<SeriesMetric, readonly SeriesStat[]> = {
   custom: ['sum', 'avg', 'count', 'max'],
   rate_limit: ['count', 'percent'],
   realtime: ['sum'],
+  visitors: ['count'],
+  sessions: ['count', 'rate'],
+  browser_views: ['count', 'rate'],
+  browser_errors: ['count', 'rate'],
+  failed_calls: ['count', 'rate'],
+  vitals: ['p75', 'p50', 'p90', 'p95', 'p99', 'histogram'],
+  events: ['count', 'rate'],
 };
 
 /** The dimensions each metric can be grouped by. */
@@ -182,6 +210,13 @@ export const METRIC_GROUP_BY: Record<SeriesMetric, readonly SeriesGroupBy[]> = {
   custom: ['name'],
   rate_limit: ['name', 'outcome'],
   realtime: [],
+  visitors: [],
+  sessions: [],
+  browser_views: [],
+  browser_errors: [],
+  failed_calls: [],
+  vitals: [],
+  events: ['name'],
 };
 
 /** Metrics alert rules can watch: those read from rollups written as their events happen. */
@@ -193,6 +228,12 @@ export const ALERT_METRICS: readonly SeriesMetric[] = [
   'job_duration',
   'custom',
   'rate_limit',
+  'sessions',
+  'browser_views',
+  'browser_errors',
+  'failed_calls',
+  'vitals',
+  'events',
 ];
 
 export const REALTIME_MEASURES = ['events', 'publishes', 'subscribes', 'errors'] as const;
@@ -232,9 +273,11 @@ export function checkSeriesQuery(
         : `${q.metric} doesn't filter by outcome`;
     }
   }
-  if (f.names?.length && q.metric !== 'custom' && q.metric !== 'rate_limit') {
-    return 'only custom metrics and rate limits filter by name';
+  if (f.names?.length && q.metric !== 'custom' && q.metric !== 'rate_limit' && q.metric !== 'events') {
+    return 'only custom metrics, rate limits and events filter by name';
   }
+  if (q.metric === 'vitals' && !f.vital) return `a vitals query names its vital: ${VITALS.join(', ')}`;
+  if (q.metric !== 'vitals' && f.vital) return 'only vitals queries take a vital';
   if (q.metric === 'custom' && !f.names?.length && q.groupBy !== 'name') {
     return 'a custom metric query names its metric, or groups by name';
   }
@@ -260,6 +303,7 @@ const STAT_UNIT: Record<SeriesStat, string> = {
   avg: 'count',
   max: 'count',
   p50: 'ms',
+  p75: 'ms',
   p90: 'ms',
   p95: 'ms',
   p99: 'ms',
@@ -267,6 +311,8 @@ const STAT_UNIT: Record<SeriesStat, string> = {
 };
 
 export function seriesUnit(q: Pick<SeriesQuery, 'metric' | 'stat' | 'filter'>): string {
+  // CLS is a score, not a duration.
+  if (q.metric === 'vitals' && q.filter?.vital === 'cls' && q.stat !== 'count') return 'score';
   return STAT_UNIT[q.stat];
 }
 
@@ -281,6 +327,13 @@ const METRIC_NOUN: Record<SeriesMetric, string> = {
   custom: 'custom metric',
   rate_limit: 'rate limit checks',
   realtime: 'realtime',
+  visitors: 'visitors',
+  sessions: 'sessions',
+  browser_views: 'browser page views',
+  browser_errors: 'browser errors',
+  failed_calls: 'failed calls',
+  vitals: 'vitals',
+  events: 'events',
 };
 
 /**
@@ -326,6 +379,12 @@ export function describeQuery(q: SeriesQuery): string {
           : `${subset ? `${subset} ` : ''}rate limit checks`;
       if (f.names?.length) head += ` (${f.names.join(', ')})`;
       break;
+    case 'vitals':
+      head = `${q.stat === 'histogram' ? '' : `${q.stat} `}${(f.vital ?? 'vital').toUpperCase()}${q.stat === 'histogram' ? ' distribution' : ''}`;
+      break;
+    case 'events':
+      head = `${q.stat === 'rate' ? 'events per second' : 'events'}${f.names?.length ? ` (${f.names.join(', ')})` : ''}`;
+      break;
     case 'requests':
     case 'page_views':
     case 'edge_requests':
@@ -333,6 +392,11 @@ export function describeQuery(q: SeriesQuery): string {
     case 'cold_starts':
     case 'jobs':
     case 'job_duration':
+    case 'visitors':
+    case 'sessions':
+    case 'browser_views':
+    case 'browser_errors':
+    case 'failed_calls':
       head = generic();
       break;
   }
@@ -397,7 +461,8 @@ export const LogFilters = Schema.Struct({
 export type LogFilters = typeof LogFilters.Type;
 
 export const TraceFilters = Schema.Struct({
-  kind: optional(Schema.Literals(['req', 'job'])),
+  /** The root's kind: a request, a job, or a page view (whose trace holds the calls it made). */
+  kind: optional(Schema.Literals(['req', 'job', 'view'])),
   /** `METHOD /pattern`. */
   routes: optional(Schema.Array(nonEmpty)),
   /** `kind:name`. */

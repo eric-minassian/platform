@@ -22,6 +22,7 @@ import { clientInfoFromHeaders } from './client-info.ts';
 import { setBindings } from './runtime/bindings.ts';
 import { resetClients, type SendClient, setClient } from './runtime/clients.ts';
 import { setEmailCapture } from './runtime/email.ts';
+import { resetFlagsCache } from './runtime/flags.ts';
 import { setRealtimeTransport } from './runtime/realtime.ts';
 import { clearSecretsCache } from './runtime/secrets.ts';
 import { setTelemetrySink, setTraceSampler, uninstallInstrumentation } from './runtime/telemetry.ts';
@@ -240,6 +241,7 @@ export async function waitForEmail(
 /** Reset all SDK module state (bindings, clients, caches, telemetry sink, realtime and email capture). */
 export function resetPlatform(): void {
   setBindings(undefined);
+  resetFlagsCache();
   setRealtimeTransport(undefined);
   setEmailCapture(undefined);
   resetClients();

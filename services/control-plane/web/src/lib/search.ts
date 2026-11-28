@@ -19,7 +19,9 @@ export function searchSchema<F extends Fields>(fields: F): (search: Record<strin
     for (const [key, decode] of decoders) {
       if (search[key] === undefined) continue;
       const value = decode(search[key]);
-      if (Option.isSome(value)) out[key] = value.value;
+      // An undecodable value is set to undefined rather than left out: the router merges each route's
+      // search over the root's raw one, where the bad value would otherwise survive.
+      out[key] = Option.isSome(value) ? value.value : undefined;
     }
     return out;
   };

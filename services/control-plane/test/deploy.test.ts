@@ -6,8 +6,9 @@ import { Effect, Exit, Layer, Option } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import { Artifacts } from '../src/artifacts.ts';
 import { Deployer, DeployFailed, StageEngine } from '../src/deploy.ts';
-import { type DeploymentItem, type StageItem, Store } from '../src/store.ts';
-import { awsLayer, memoryStore, settingsLayer } from './support.ts';
+import { Flags } from '../src/flags.ts';
+import { type DeploymentItem, type FlagItem, type StageItem, Store } from '../src/store.ts';
+import { awsLayer, memoryStore, settingsLayer, telemetryTable } from './support.ts';
 
 const shop: AppRecord = {
   name: 'shop',
@@ -67,9 +68,13 @@ const deployer = (options: {
   readonly store?: (store: Store['Service']) => Store['Service'];
   /** The account's Lambda concurrency limit (default 1,000). */
   readonly accountConcurrency?: number;
+  readonly flags?: ReadonlyArray<FlagItem>;
+  /** Receives what the deployer writes to the telemetry table (the flags document). */
+  readonly telemetryWrites?: Array<Record<string, unknown>>;
 }) =>
   Deployer.layer.pipe(
     Layer.provide([
+      Flags.layer.pipe(Layer.provide([telemetryTable(options.telemetryWrites), settingsLayer()])),
       awsLayer({
         lambda: () =>
           ({
@@ -100,6 +105,7 @@ const deployer = (options: {
               log({ level: 'info', msg: 'table shop--prod', resource: 'table shop--prod' });
               return deployed;
             })),
+        destroy: () => Effect.void,
         // The engine answers the route it wrote, which can differ from the target's recorded one.
         rollback: (input) =>
           Effect.sync(() => {
@@ -124,7 +130,12 @@ const deployer = (options: {
         }),
       ).pipe(
         Layer.provide(
-          memoryStore({ apps: [shop], deployments: options.deployments, stages: options.stages ?? [] }),
+          memoryStore({
+            apps: [shop],
+            deployments: options.deployments,
+            stages: options.stages ?? [],
+            flags: options.flags ?? [],
+          }),
         ),
       ),
     ),
@@ -518,4 +529,301 @@ describe('Deployer.rollback', () => {
       Effect.provide(deployer({ deployments: [previous], stages: [{ ...liveStage, status: 'active' }] })),
     ),
   );
+});
+
+describe('flags across deploys', () => {
+  const rule = (name: string, over: Partial<FlagItem['state']> = {}): FlagItem => ({
+    app: 'shop',
+    stage: 'prod',
+    name,
+    state: { enabled: true, rollout: 30, salt: 'old', ...over },
+    updatedAt: '2026-11-01T00:00:00.000Z',
+    updatedBy: 'bob',
+  });
+  const manifest = {
+    name: 'shop',
+    web: { server: 'src/server.ts' },
+    analytics: true,
+    flags: { 'new-board': {}, pricing: { variants: ['control', 'cheap'] } },
+  };
+  const documentOf = (writes: ReadonlyArray<Record<string, unknown>>) => {
+    const doc = writes.findLast((w) => w.pk === 'flags#shop#prod')?.doc;
+    return typeof doc === 'string'
+      ? (JSON.parse(doc) as { flags: Record<string, { enabled: boolean; variants?: string[] }> })
+      : undefined;
+  };
+  const flagsIn = (writes: ReadonlyArray<Record<string, unknown>>) =>
+    Object.keys(documentOf(writes)?.flags ?? {}).toSorted();
+  /** A recorded deployment's manifest declaring `flags`. */
+  const declaring = (flags: Record<string, object>) =>
+    ({
+      name: 'shop',
+      listed: true,
+      auth: { enabled: false, required: false },
+      db: false,
+      queues: {},
+      events: [],
+      eventOptions: {},
+      crons: {},
+      storage: [],
+      storageOptions: {},
+      secrets: [],
+      env: {},
+      analytics: { events: [], replay: 0 },
+      flags,
+    }) as unknown as DeploymentItem['manifest'];
+  const live = deployment('d0', {
+    status: 'succeeded',
+    route: route('d0'),
+    manifest: declaring({ 'old-board': {}, pricing: {} }),
+  });
+
+  it.effect('writes both deployments’ flags before the route moves, and the new one’s after it', () => {
+    const writes: Array<Record<string, unknown>> = [];
+    let atFlip: ReturnType<typeof documentOf>;
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      assert.strictEqual((yield* read).dep.status, 'succeeded');
+      // While the old code serves, it keeps `old-board` and `pricing` as it knows it; the new
+      // code finds `new-board`.
+      assert.deepStrictEqual(Object.keys(atFlip?.flags ?? {}).toSorted(), [
+        'new-board',
+        'old-board',
+        'pricing',
+      ]);
+      assert.isUndefined(atFlip?.flags.pricing?.variants);
+      // Once the new code is live: its flags, `pricing` with its variants now.
+      assert.deepStrictEqual(flagsIn(writes), ['new-board', 'pricing']);
+      assert.deepStrictEqual(documentOf(writes)?.flags.pricing?.variants, ['control', 'cheap']);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [live, deployment('d1')],
+          stages: [liveStage],
+          manifest,
+          telemetryWrites: writes,
+          deploy: () =>
+            Effect.sync(() => {
+              atFlip = documentOf(writes);
+              return deployed;
+            }),
+        }),
+      ),
+    );
+  });
+
+  it.effect('fails a deployment before anything changes when the flags can’t be written first', () => {
+    let engineCalls = 0;
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      const { dep, stage } = yield* read;
+      assert.strictEqual(engineCalls, 0);
+      assert.strictEqual(dep.status, 'failed');
+      assert.match(dep.error ?? '', /^could not write the stage's flags, so nothing changed/);
+      assert.deepStrictEqual([stage.status, stage.currentDeployment], ['active', 'd0']);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [live, deployment('d1')],
+          stages: [liveStage],
+          manifest,
+          deploy: () => Effect.sync(() => (engineCalls++, deployed)),
+          store: (store) => Store.of({ ...store, listFlags: () => Effect.die(new Error('throttled')) }),
+        }),
+      ),
+    );
+  });
+
+  it.effect('writes nothing for an app that declares no flags', () => {
+    const writes: Array<Record<string, unknown>> = [];
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      assert.strictEqual((yield* read).dep.status, 'succeeded');
+      assert.deepStrictEqual(writes, []);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [
+            deployment('d0', { status: 'succeeded', route: route('d0'), manifest: declaring({}) }),
+            deployment('d1'),
+          ],
+          stages: [liveStage],
+          telemetryWrites: writes,
+        }),
+      ),
+    );
+  });
+
+  it.effect(
+    'gives new flags rules, brings variants up to date, and writes the document of declared flags',
+    () => {
+      const writes: Array<Record<string, unknown>> = [];
+      return Effect.gen(function* () {
+        yield* Deployer.use((d) => d.run('d1'));
+        const { dep, messages } = yield* read;
+        assert.strictEqual(dep.status, 'succeeded');
+        assert.include(messages, "new flags, off until they're turned on: new-board");
+        const rules = yield* (yield* Store).listFlags('shop', 'prod');
+        const byName = Object.fromEntries(rules.map((r) => [r.name, r]));
+        // A new flag is off, with a salt of its own; one the deployment dropped keeps its rules.
+        assert.deepStrictEqual(
+          [
+            byName['new-board']?.state.enabled,
+            byName['new-board']?.state.rollout,
+            byName['new-board']?.updatedBy,
+          ],
+          [false, 0, 'bob'],
+        );
+        assert.match(byName['new-board']?.state.salt ?? '', /^[0-9a-f]{16}$/);
+        assert.deepStrictEqual(byName.pricing?.state.variants, ['control', 'cheap']);
+        assert.strictEqual(byName.pricing?.state.serve, undefined);
+        assert.strictEqual(byName.retired?.state.enabled, true);
+        assert.deepStrictEqual(Object.keys(documentOf(writes)?.flags ?? {}).toSorted(), [
+          'new-board',
+          'pricing',
+        ]);
+      }).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [deployment('d1')],
+            stages: [liveStage],
+            manifest,
+            telemetryWrites: writes,
+            // `pricing` was an on/off flag serving `true`; `retired` is no longer declared.
+            flags: [rule('pricing', { serve: 'true' }), rule('retired')],
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect('warns, and still succeeds, when the flags can’t be narrowed after: the deploy is live', () => {
+    let flipped = false;
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      const { dep, messages } = yield* read;
+      assert.strictEqual(dep.status, 'succeeded');
+      assert.isTrue(messages.some((m) => m.startsWith("could not update the stage's flags")));
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [deployment('d1')],
+          stages: [liveStage],
+          manifest,
+          deploy: () => Effect.sync(() => ((flipped = true), deployed)),
+          store: (store) =>
+            Store.of({
+              ...store,
+              listFlags: (app, stage) =>
+                flipped ? Effect.die(new Error('throttled')) : store.listFlags(app, stage),
+            }),
+        }),
+      ),
+    );
+  });
+
+  it.effect('follows a rollback to the flags of the deployment it brings back', () => {
+    const writes: Array<Record<string, unknown>> = [];
+    let atRouteWrite: string[] = [];
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.rollback('shop', 'prod'));
+      // Both deployments' flags while the route moves, then the one brought back's.
+      assert.deepStrictEqual(atRouteWrite, ['new-board', 'old-board']);
+      assert.deepStrictEqual(flagsIn(writes), ['old-board']);
+      const rules = yield* (yield* Store).listFlags('shop', 'prod');
+      assert.deepStrictEqual(rules.map((r) => r.name).toSorted(), ['new-board', 'old-board']);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [
+            deployment('d0', {
+              status: 'succeeded',
+              route: route('d0'),
+              manifest: declaring({ 'old-board': {} }),
+            }),
+            deployment('d1', {
+              status: 'succeeded',
+              route: route('d1'),
+              manifest: declaring({ 'new-board': {} }),
+            }),
+          ],
+          stages: [{ ...liveStage, status: 'active', currentDeployment: 'd1', previousDeployment: 'd0' }],
+          flags: [rule('new-board')],
+          telemetryWrites: writes,
+          rollback: () => {
+            atRouteWrite = flagsIn(writes);
+          },
+        }),
+      ),
+    );
+  });
+
+  it.effect(
+    'still rolls back when the flags can’t be written first: undoing a bad deploy comes first',
+    () => {
+      let routeWrites = 0;
+      return Effect.gen(function* () {
+        yield* Deployer.use((d) => d.rollback('shop', 'prod'));
+        assert.strictEqual(routeWrites, 1);
+        const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'prod'));
+        assert.strictEqual(stage.currentDeployment, 'd0');
+      }).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [
+              live,
+              deployment('d1', {
+                status: 'succeeded',
+                route: route('d1'),
+                manifest: declaring({ 'new-board': {} }),
+              }),
+            ],
+            stages: [{ ...liveStage, status: 'active', currentDeployment: 'd1', previousDeployment: 'd0' }],
+            rollback: () => {
+              routeWrites++;
+            },
+            store: (store) => Store.of({ ...store, listFlags: () => Effect.die(new Error('throttled')) }),
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect('still marks a preview destroyed when its flags can’t be deleted', () =>
+    Effect.gen(function* () {
+      yield* Deployer.use((d) => d.destroy('shop', 'pr-7'));
+      const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'pr-7'));
+      assert.strictEqual(stage.status, 'destroyed');
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [],
+          stages: [{ ...liveStage, stage: 'pr-7', preview: true }],
+          flags: [{ ...rule('new-board'), stage: 'pr-7' }],
+          store: (store) => Store.of({ ...store, listFlags: () => Effect.die(new Error('throttled')) }),
+        }),
+      ),
+    ),
+  );
+
+  it.effect('deletes a destroyed preview’s rules, experiments and document; prod keeps them', () => {
+    const writes: Array<Record<string, unknown>> = [];
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.destroy('shop', 'pr-7'));
+      yield* Deployer.use((d) => d.destroy('shop', 'prod'));
+      const store = yield* Store;
+      assert.deepStrictEqual(yield* store.listFlags('shop', 'pr-7'), []);
+      assert.strictEqual((yield* store.listFlags('shop', 'prod')).length, 1);
+      assert.deepStrictEqual(writes, [{ deleted: { pk: 'flags#shop#pr-7', sk: 'rules' } }]);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [],
+          stages: [liveStage, { ...liveStage, stage: 'pr-7', preview: true }],
+          flags: [rule('new-board'), { ...rule('new-board'), stage: 'pr-7' }],
+          telemetryWrites: writes,
+        }),
+      ),
+    );
+  });
 });

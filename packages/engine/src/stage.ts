@@ -3,7 +3,11 @@ import { DescribeEventBusCommand } from '@aws-sdk/client-eventbridge';
 import { GetRoleCommand } from '@aws-sdk/client-iam';
 import { GetWebFunctionCommand } from '@aws-sdk/client-lambda-web';
 import {
+  ANALYTICS_RETENTION_DAYS,
   AUTH_ROUTES,
+  agentPath,
+  agentScriptTag,
+  agentSitesKey,
   appHost,
   BINDINGS_ENV,
   type Bindings,
@@ -15,11 +19,13 @@ import {
   emailDailyLimit,
   emailFromAddress,
   encodeBindings,
+  flagDefaults,
   type HandlerKind,
   handlerFunctionName,
   handlerKey,
   handlerSettings,
   IAM_APP_PATH,
+  injectAgentTag,
   isJobSchedule,
   JOB_MARKER,
   LOCAL_STAGE,
@@ -43,6 +49,7 @@ import {
   workerHandlers,
   webMaxEnvironments,
 } from '@ericminassian/platform-core';
+import { agentBundle } from './agent-bundle.ts';
 import {
   deleteChannelNamespace,
   ensureChannelNamespace,
@@ -81,7 +88,9 @@ import {
   deletePrefix,
   hasObjects,
   listChildPrefixes,
+  objectExists,
   publishStaticZip,
+  putObject,
 } from './drivers/s3.ts';
 import {
   deleteSchedule,
@@ -126,6 +135,7 @@ import type {
 } from './index.ts';
 import { loginBranding } from './login-branding.ts';
 import { configurationSetArn, stageRolePolicy, stageTrustPolicy } from './policy.ts';
+import { IMMUTABLE } from './static.ts';
 import { type EngineContext, ignoreNotFound, stageTags } from './util.ts';
 
 /**
@@ -188,6 +198,10 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
     throw new Error(
       "plat.config.ts declares email, but this platform has no mail domain yet (its foundation predates it): deploy the platform's foundation first",
     );
+  if (m.analytics && !platform.analytics)
+    throw new Error(
+      "plat.config.ts declares analytics, but this platform has no analytics ingest yet (its foundation predates it): deploy the platform's foundation first",
+    );
 
   ctx.log('info', `deploying ${app}/${stage} (${deploymentId})`);
 
@@ -213,6 +227,22 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
     });
   }
   if (hasWorker) await ensureLogGroup(ctx, { name: workerLogGroup, retentionDays: retention, tags });
+  // Browser analytics' raw lines (the ingest writes them), kept longer than server logs for funnels
+  // and retention. When analytics goes the group stays, as the table does without `db`.
+  const browserLogGroup = names.logGroup(app, stage, 'browser');
+  if (m.analytics) {
+    await ensureLogGroup(ctx, {
+      name: browserLogGroup,
+      retentionDays: input.analyticsRetentionDays ?? ANALYTICS_RETENTION_DAYS[prod ? 'prod' : 'other'],
+      tags,
+    });
+  } else if (platform.analytics && (await listLogGroups(ctx, browserLogGroup)).includes(browserLogGroup)) {
+    ctx.log(
+      'warn',
+      'analytics is off in plat.config.ts but the browser log group still exists; keeping it (data)',
+      `log-group ${browserLogGroup}`,
+    );
+  }
 
   // 2. Data.
   let table: string | undefined;
@@ -328,6 +358,14 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
   // 7c. Email: the stage's SES tenant, ready before any code that sends with it.
   const email = await reconcileStageEmail(ctx, { app, stage, manifest: m, platform, tags, resources });
 
+  // 7d. Analytics: the agent every page loads, by content hash. The deployment's pages name this
+  // version, so they and their agent roll back together.
+  const agent = m.analytics ? agentPath(agentBundle.agent.hash) : undefined;
+  // Flags' defaults go in static pages' tags only, never the bindings: Lambda caps a function's
+  // whole environment at 4 KB, which a hundred flags' defaults would pass.
+  const declaredFlags = Object.keys(m.flags).length ? flagDefaults(m.flags) : undefined;
+  if (m.analytics) await uploadAgent(ctx, platform.sitesBucket);
+
   // 8. Bindings.
   const jobs: Bindings['jobs'] = deadLetters
     ? {
@@ -380,6 +418,15 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
     ...(auth ? { auth } : {}),
     ...(realtime ? { realtime } : {}),
     ...(email ? { email } : {}),
+    ...(m.analytics && agent
+      ? {
+          analytics: {
+            agent,
+            ...(m.analytics.replay > 0 ? { replay: m.analytics.replay } : {}),
+          },
+        }
+      : {}),
+    ...(declaredFlags ? { flags: { table: platform.telemetryTable } } : {}),
     ...(hasWorker ? { worker: workerName } : {}),
     stageKey,
   };
@@ -457,13 +504,27 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
   await retireLegacyQueues(ctx, { app, stage, legacy, deadLetters });
 
   // 10. Static files (new prefix per deployment; the old one keeps serving until the route flips).
+  // With analytics every page gets the agent's tag, and source maps stay private: the ingest maps
+  // browser stacks with them.
   let staticPrefix: string | undefined;
   if (input.artifacts.static) {
     staticPrefix = names.sitePrefix(app, stage, deploymentId);
+    const tag = agent
+      ? agentScriptTag({ path: agent, rev: deploymentId, ...(declaredFlags ? { flags: declaredFlags } : {}) })
+      : undefined;
     await publishStaticZip(ctx, {
       source: input.artifacts.static,
       bucket: platform.sitesBucket,
       prefix: staticPrefix,
+      ...(tag
+        ? {
+            html: (html: string) => injectAgentTag(html, tag),
+            maps: {
+              bucket: platform.artifactsBucket,
+              key: (path: string) => names.sourceMapKey(app, stage, deploymentId, path),
+            },
+          }
+        : {}),
     });
     resources.push({ type: 'static', name: staticPrefix });
   }
@@ -562,6 +623,7 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
           }
         : {}),
       ...(servedStores.length ? { p: servedStores } : {}),
+      ...(m.analytics ? { an: m.analytics.replay > 0 ? { r: m.analytics.replay } : {} } : {}),
     };
     if (platform.kvsArn) {
       await putRoute(ctx, platform.kvsArn, host, route);
@@ -655,6 +717,26 @@ export async function reconcileStageEmail(
     dailyLimit: emailDailyLimit(stage, declared.dailyLimit),
     usageTable: platform.telemetryTable,
   };
+}
+
+/**
+ * The analytics agent and its replay recorder in the sites bucket, where the
+ * router serves them to every app (`agentSitesKey`). Content-addressed, so
+ * each version is uploaded once and cached for a year.
+ */
+async function uploadAgent(ctx: EngineContext, bucket: string): Promise<void> {
+  for (const file of [agentBundle.agent, agentBundle.recorder]) {
+    const key = agentSitesKey(file.hash);
+    if (await objectExists(ctx, bucket, key)) continue;
+    await putObject(ctx, {
+      bucket,
+      key,
+      body: file.code,
+      contentType: 'text/javascript; charset=utf-8',
+      cacheControl: IMMUTABLE,
+    });
+    ctx.log('info', 'uploaded the analytics agent', `static ${key}`);
+  }
 }
 
 /** Destroy: the tenant (associations first), then its configuration set. */
@@ -1106,6 +1188,9 @@ export async function destroyStage(ctx: EngineContext, input: DestroyStageInput)
   for (const g of await listLogGroups(ctx, names.logGroupPrefix(app, stage))) await deleteLogGroup(ctx, g);
   await deletePrefix(ctx, platform.sitesBucket, `${app}/${stage}/`);
   await deletePrefix(ctx, platform.artifactsBucket, `${app}/${stage}/`);
+  // Session replays go with the stage's other raw browser data (its log group, above).
+  if (platform.analytics)
+    await deletePrefix(ctx, platform.analytics.replayBucket, names.replayPrefix(app, stage));
   if (!input.keepData) {
     await deleteTable(ctx, names.table(app, stage));
     await deletePrefix(ctx, platform.storageBucket, names.storagePrefix(app, stage));

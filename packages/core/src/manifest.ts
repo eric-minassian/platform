@@ -1,6 +1,15 @@
 import { Effect, Schema } from 'effect';
+import { ANALYTICS_EVENT_MESSAGE, ANALYTICS_EVENT_PATTERN, type TrackProps } from './analytics.ts';
 import { validateCron } from './cron.ts';
 import { EMAIL_DEFAULT_DAILY_LIMIT, EMAIL_NAME_MESSAGE, EMAIL_NAME_PATTERN } from './email.ts';
+import {
+  FLAG_NAME_MESSAGE,
+  FLAG_NAME_PATTERN,
+  MAX_FLAGS,
+  MAX_VARIANTS,
+  VARIANT_MESSAGE,
+  VARIANT_PATTERN,
+} from './flags.ts';
 import { DEFAULT_ATTEMPTS, MAX_ATTEMPTS } from './jobs.ts';
 import {
   APP_NAME_PATTERN,
@@ -150,6 +159,33 @@ const RealtimeSchema = Schema.Struct({
   channels: recordOf(CHANNEL_DECLARATION_PATTERN, Schema.Struct({}), CHANNEL_MESSAGE),
 });
 
+/** A share of sessions, 0 < share ≤ 1. */
+const Share = Schema.Finite.check(
+  Schema.makeFilter((n) => (n > 0 && n <= 1 ? undefined : 'must be more than 0 and at most 1')),
+);
+
+const AnalyticsSchema = Schema.Union([
+  Schema.Boolean,
+  Schema.Struct({
+    events: recordOf(ANALYTICS_EVENT_PATTERN, Schema.Struct({}), ANALYTICS_EVENT_MESSAGE).pipe(orElse({})),
+    replay: Schema.Union([Schema.Boolean, Share]).pipe(orElse(false)),
+  }),
+]);
+
+const FlagSchema = Schema.Struct({
+  variants: Schema.optional(
+    Schema.Array(Schema.String.check(Schema.isPattern(VARIANT_PATTERN, { message: VARIANT_MESSAGE }))).check(
+      Schema.makeFilter((v) =>
+        v.length < 2 || v.length > MAX_VARIANTS
+          ? `must list 2-${MAX_VARIANTS} variants`
+          : new Set(v).size !== v.length
+            ? 'must not repeat a variant'
+            : undefined,
+      ),
+    ),
+  ),
+});
+
 export const ManifestSchema = Schema.Struct({
   // Reserved names are enforced when an app is registered (API), not here:
   // the control plane itself is the app named `platform`.
@@ -178,6 +214,14 @@ export const ManifestSchema = Schema.Struct({
   env: recordOf(ENV_NAME_PATTERN, Schema.String).pipe(orElse({})),
   realtime: Schema.optional(RealtimeSchema),
   email: EmailSchema.pipe(orElse(false)),
+  analytics: AnalyticsSchema.pipe(orElse(false)),
+  flags: recordOf(FLAG_NAME_PATTERN, FlagSchema, FLAG_NAME_MESSAGE)
+    .check(
+      Schema.makeFilter((f) =>
+        Object.keys(f).length > MAX_FLAGS ? `at most ${MAX_FLAGS} flags` : undefined,
+      ),
+    )
+    .pipe(orElse({})),
   // Long-running services ran on Fargate until 0.5.0. Each paid for its vCPU, memory and public
   // IPv4 address all month, the only part of an app billed while idle.
   services: removed(
@@ -194,6 +238,22 @@ export const ManifestSchema = Schema.Struct({
     });
     return issues.map((i) => ({ path: ['realtime', ...i.path], issue: i.message }));
   }),
+  // Browsers get their flags from the analytics agent, and experiments measure with it.
+  Schema.makeFilter((m) =>
+    Object.keys(m.flags).length > 0 && m.analytics === false
+      ? [
+          {
+            path: ['flags'],
+            issue: 'flags need `analytics`: browsers read them through it, and experiments measure with it',
+          },
+        ]
+      : undefined,
+  ),
+  Schema.makeFilter((m) =>
+    m.analytics !== false && !m.web
+      ? [{ path: ['analytics'], issue: 'analytics needs `web`: it measures the pages the app serves' }]
+      : undefined,
+  ),
 );
 
 /** The evaluated config as JSON: what the CLI sends and deployments store. */
@@ -361,6 +421,34 @@ export interface EmailConfig {
   dailyLimit?: number;
 }
 
+/** Declare one with `tracked<Props>()` to type a `track()` event's props. */
+export type TrackedConfig<Props extends TrackProps = TrackProps> = Payload<Props>;
+
+/**
+ * Browser analytics: page views, visitors and sessions (no cookies or device
+ * storage), Core Web Vitals, JavaScript errors, failed calls and product
+ * events, for every page the app serves. The deploy adds the platform's
+ * agent to each HTML page; app code only calls `track()` for its own events.
+ */
+export interface AnalyticsConfig {
+  /**
+   * Product events and their props: `'list.shared': tracked<{ size: number }>()`.
+   * `track()` in the browser and `Analytics.track` on the server take only these.
+   */
+  events?: { readonly [name: string]: TrackedConfig };
+  /**
+   * Record sessions for replay in the console: `true` for every session (up to
+   * the platform's `limits.replaySessionsPerDay`), or the share to record,
+   * e.g. `0.25`. Every input is masked. Default `false`.
+   */
+  replay?: boolean | number;
+}
+
+/** Declare one with `flag()` (on or off) or `flag({ variants: ['control', 'b'] })` (the first is the default). */
+export interface FlagConfig<Variant extends string = string> {
+  readonly variants?: readonly Variant[];
+}
+
 export interface AppConfig {
   /** 3-30 chars of a-z, 0-9 and single hyphens; also the app's host name. */
   name: string;
@@ -399,6 +487,14 @@ export interface AppConfig {
   realtime?: RealtimeConfig;
   /** Send email with the SDK's `Email` service: `true`, or `{ name, dailyLimit }`. */
   email?: boolean | EmailConfig;
+  /** Browser analytics: `true`, or `{ events, replay }`. Needs `web`. */
+  analytics?: boolean | AnalyticsConfig;
+  /**
+   * Feature flags, set per stage in the console or with `plat flags` (no
+   * deploy): `{ 'new-board': flag(), pricing: flag({ variants: ['control', 'cheap'] }) }`.
+   * Names are 1-40 chars of a-z, 0-9 and single hyphens. Needs `analytics`.
+   */
+  flags?: { readonly [name: string]: FlagConfig };
 }
 
 /**
@@ -438,6 +534,24 @@ export function event<Detail>(options: EventOptions = {}): EventConfig<Detail> {
 /** A realtime channel whose events are `Event`: `realtime: { channels: { board: channel<BoardEvent>() } }`. */
 export function channel<Event>(): ChannelConfig<Event> {
   return {};
+}
+
+/** A product event whose props are `Props`: `analytics: { events: { 'list.shared': tracked<{ size: number }>() } }`. */
+export function tracked<Props extends TrackProps = {}>(): TrackedConfig<NoInfer<Props>> {
+  // NoInfer: inside `analytics.events`, `tracked()` would otherwise take its props from the
+  // declaration's type (any props) instead of its default (none).
+  return {};
+}
+
+/**
+ * A feature flag: `flag()` is on or off (off by default); `flag({ variants:
+ * ['control', 'cheap'] })` serves one of its variants (the first by default).
+ */
+export function flag<const Variant extends string = never>(
+  options: { readonly variants?: readonly Variant[] } = {},
+): FlagConfig<NoInfer<Variant>> {
+  // NoInfer: `flag()` inside `flags` would otherwise take `string` variants from the declaration's type.
+  return options;
 }
 
 // ---------------------------------------------------------------------------
@@ -485,6 +599,16 @@ export const ResolvedManifest = Schema.Struct({
   ),
   /** Present when the stage sends email. `dailyLimit` is the declared one (prod's). */
   email: Schema.optional(Schema.Struct({ name: Schema.optional(Schema.String), dailyLimit: Schema.Finite })),
+  /**
+   * Present when the stage has browser analytics: its declared event names,
+   * and the share of sessions it records for replay (0: none).
+   */
+  analytics: Schema.optional(Schema.Struct({ events: Schema.Array(Schema.String), replay: Schema.Finite })),
+  /** Declared flags, by name: their variants, absent for on/off flags. */
+  flags: Schema.Record(
+    Schema.String,
+    Schema.Struct({ variants: Schema.optional(Schema.Array(Schema.String)) }),
+  ).pipe(orElse({})),
 });
 export type ResolvedManifest = typeof ResolvedManifest.Type;
 
@@ -546,6 +670,18 @@ export function resolveManifest(m: Manifest): ResolvedManifest {
           ...(m.email !== true && m.email.name ? { name: m.email.name } : {}),
           dailyLimit: (m.email !== true && m.email.dailyLimit) || EMAIL_DEFAULT_DAILY_LIMIT,
         };
+  const analytics: ResolvedManifest['analytics'] =
+    m.analytics === false
+      ? undefined
+      : m.analytics === true
+        ? { events: [], replay: 0 }
+        : {
+            events: Object.keys(m.analytics.events),
+            replay: m.analytics.replay === true ? 1 : m.analytics.replay === false ? 0 : m.analytics.replay,
+          };
+  const flags: ResolvedManifest['flags'] = Object.fromEntries(
+    Object.entries(m.flags).map(([name, f]) => [name, f.variants ? { variants: [...f.variants] } : {}]),
+  );
   const crons: ResolvedManifest['crons'] = Object.fromEntries(
     Object.entries(m.crons).map(([key, c]) => [key, typeof c === 'string' ? { schedule: c } : c]),
   );
@@ -572,6 +708,8 @@ export function resolveManifest(m: Manifest): ResolvedManifest {
       ? { realtime: { subscribe: m.realtime.subscribe, channels: Object.keys(m.realtime.channels) } }
       : {}),
     ...(email ? { email } : {}),
+    ...(analytics ? { analytics } : {}),
+    flags,
   };
 }
 

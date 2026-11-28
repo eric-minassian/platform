@@ -23,12 +23,20 @@ import {
   deploymentKey,
   EdgeFloorItem,
   edgeFloorKey,
+  ExperimentItem,
+  experimentItem,
+  experimentKey,
+  experimentPrefix,
+  FlagItem,
+  flagItem,
+  flagKey,
+  flagPrefix,
   StageItem,
   stageItem,
   stageKey,
 } from './records.ts';
 
-export { DeploymentItem, EdgeFloorItem, StageItem } from './records.ts';
+export { DeploymentItem, EdgeFloorItem, ExperimentItem, FlagItem, StageItem } from './records.ts';
 
 /** `createApp` found an app with that name. */
 export class AlreadyExists extends Schema.TaggedError<AlreadyExists, { readonly brand: unique symbol }>()(
@@ -86,6 +94,22 @@ export class Store extends Context.Service<
      * once, the first one's `since` and `why` stay.
      */
     setEdgeFloor(item: EdgeFloorItem): Effect.Effect<boolean>;
+
+    /** A stage's flag rules, read consistently: the stage's flags document is built from them. */
+    listFlags(app: string, stage: string): Effect.Effect<ReadonlyArray<FlagItem>>;
+    getFlag(app: string, stage: string, name: string): Effect.Effect<Option.Option<FlagItem>>;
+    /**
+     * Writes a flag's rules if they are still as read: `ifUpdatedAt` is the
+     * `updatedAt` read, or undefined for a flag that had none. Answers false
+     * when someone changed them meanwhile.
+     */
+    putFlag(flag: FlagItem, ifUpdatedAt: string | undefined): Effect.Effect<boolean>;
+    deleteFlag(app: string, stage: string, name: string): Effect.Effect<void>;
+    /** A stage's experiments, newest first. */
+    listExperiments(app: string, stage: string): Effect.Effect<ReadonlyArray<ExperimentItem>>;
+    getExperiment(app: string, stage: string, id: string): Effect.Effect<Option.Option<ExperimentItem>>;
+    putExperiment(experiment: ExperimentItem): Effect.Effect<void>;
+    deleteExperiment(app: string, stage: string, id: string): Effect.Effect<void>;
   }
 >()('@ericminassian/platform-control-plane/Store') {
   static readonly layer: Layer.Layer<Store, never, Aws | Settings> = Layer.effect(
@@ -99,6 +123,8 @@ export class Store extends Context.Service<
       const decodeStage = Schema.decodeUnknownEffect(StageItem);
       const decodeDeployment = Schema.decodeUnknownEffect(DeploymentItem);
       const decodeEdgeFloor = Schema.decodeUnknownEffect(EdgeFloorItem);
+      const decodeFlag = Schema.decodeUnknownEffect(FlagItem);
+      const decodeExperiment = Schema.decodeUnknownEffect(ExperimentItem);
 
       const queryAll = Effect.fnUntraced(function* (
         input: Omit<QueryCommandInput, 'TableName' | 'ExclusiveStartKey'>,
@@ -345,6 +371,82 @@ export class Store extends Context.Service<
         );
       }, Effect.orDie);
 
+      const listFlags = Effect.fn('Store.listFlags')(function* (app: string, stage: string) {
+        const items = yield* queryAll({
+          KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+          ExpressionAttributeValues: { ':p': `APP#${app}`, ':s': flagPrefix(stage) },
+          ConsistentRead: true,
+        });
+        return yield* Effect.forEach(items, (item) => decodeFlag(item));
+      }, Effect.orDie);
+
+      const getFlag = Effect.fn('Store.getFlag')(function* (app: string, stage: string, name: string) {
+        const item = yield* getItem(flagKey(app, stage, name), true);
+        return Option.isSome(item) ? Option.some(yield* decodeFlag(item.value)) : Option.none();
+      }, Effect.orDie);
+
+      const putFlag = Effect.fn('Store.putFlag')(function* (flag: FlagItem, ifUpdatedAt: string | undefined) {
+        const TableName = yield* table;
+        return yield* tryAws(() =>
+          aws.ddb().send(
+            new PutCommand({
+              TableName,
+              Item: flagItem(flag),
+              ...(ifUpdatedAt === undefined
+                ? { ConditionExpression: 'attribute_not_exists(pk)' }
+                : {
+                    ConditionExpression: '#u = :u',
+                    ExpressionAttributeNames: { '#u': 'updatedAt' },
+                    ExpressionAttributeValues: { ':u': ifUpdatedAt },
+                  }),
+            }),
+          ),
+        ).pipe(
+          Effect.as(true),
+          Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.succeed(false)),
+        );
+      }, Effect.orDie);
+
+      const deleteFlag = Effect.fn('Store.deleteFlag')(function* (app: string, stage: string, name: string) {
+        const TableName = yield* table;
+        yield* tryAws(() => aws.ddb().send(new DeleteCommand({ TableName, Key: flagKey(app, stage, name) })));
+      }, Effect.orDie);
+
+      const listExperiments = Effect.fn('Store.listExperiments')(function* (app: string, stage: string) {
+        const items = yield* queryAll({
+          KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+          ExpressionAttributeValues: { ':p': `APP#${app}`, ':s': experimentPrefix(stage) },
+          // Ids are time-sortable.
+          ScanIndexForward: false,
+        });
+        return yield* Effect.forEach(items, (item) => decodeExperiment(item));
+      }, Effect.orDie);
+
+      const getExperiment = Effect.fn('Store.getExperiment')(function* (
+        app: string,
+        stage: string,
+        id: string,
+      ) {
+        const item = yield* getItem(experimentKey(app, stage, id), true);
+        return Option.isSome(item) ? Option.some(yield* decodeExperiment(item.value)) : Option.none();
+      }, Effect.orDie);
+
+      const putExperiment = Effect.fn('Store.putExperiment')(function* (experiment: ExperimentItem) {
+        const TableName = yield* table;
+        yield* tryAws(() => aws.ddb().send(new PutCommand({ TableName, Item: experimentItem(experiment) })));
+      }, Effect.orDie);
+
+      const deleteExperiment = Effect.fn('Store.deleteExperiment')(function* (
+        app: string,
+        stage: string,
+        id: string,
+      ) {
+        const TableName = yield* table;
+        yield* tryAws(() =>
+          aws.ddb().send(new DeleteCommand({ TableName, Key: experimentKey(app, stage, id) })),
+        );
+      }, Effect.orDie);
+
       return Store.of({
         getApp,
         listApps,
@@ -363,6 +465,14 @@ export class Store extends Context.Service<
         appendDeploymentEvents,
         getEdgeFloor,
         setEdgeFloor,
+        listFlags,
+        getFlag,
+        putFlag,
+        deleteFlag,
+        listExperiments,
+        getExperiment,
+        putExperiment,
+        deleteExperiment,
       });
     }),
   );

@@ -157,7 +157,7 @@ describe('filtered log search', () => {
       assert.match((yield* search({ q: '{ $.status = 500 }' })).message, /filter pattern/);
       assert.strictEqual(
         (yield* search({ filters: { levels: ['warn'], streams: ['../other'] } })).message,
-        'stream must be web or worker',
+        'stream must be web, worker or browser',
       );
       assert.match((yield* search({ filters: { routes: ['/a" or "'] } })).message, /path pattern/);
       assert.deepStrictEqual(logs.started(), []);
@@ -368,6 +368,102 @@ describe('trace list', () => {
       );
       assert.match(bad.message, /kind:name/);
     }),
+  );
+
+  /** The trace list over lines Logs Insights answers (newest first), as `Logs.traces` reads them. */
+  const listOf = (lines: ReadonlyArray<TelemetryEvent>, limit: number) =>
+    settle(
+      logsWith(
+        insights(() =>
+          lines.map((e) => ({ '@timestamp': insightsTime(e.ts), '@message': JSON.stringify(e) })),
+        ),
+      ).use((l) => l.traces({ app: 'shop', stage: 'prod', from: T0, to: T0 + 60_000, limit })),
+    );
+
+  it.effect('fills a busy app’s list: one row per root line, read once', () =>
+    Effect.gen(function* () {
+      // 301 requests in under a second, each its own trace.
+      const lines = Array.from({ length: 301 }, (_, i): TelemetryEvent => ({
+        ...base,
+        trace: `t${i}`,
+        ts: T0 + 1_000 - i * 3,
+        t: 'req',
+        method: 'GET',
+        route: '/api/x',
+        status: 200,
+        dur: 20,
+      }));
+      const res = yield* listOf(lines, 300);
+      assert.deepStrictEqual([res.traces.length, res.truncated], [300, true]);
+    }),
+  );
+
+  it.effect(
+    'lists every root line of a trace: a request and the job it queued, a page view and its calls',
+    () =>
+      Effect.gen(function* () {
+        const res = yield* listOf(
+          [
+            {
+              ...base,
+              trace: 'tq',
+              ts: T0 + 9_000,
+              t: 'job',
+              kind: 'queue',
+              name: 'send',
+              status: 'error',
+              dur: 300,
+            },
+            {
+              ...base,
+              trace: 'tq',
+              ts: T0 + 8_000,
+              t: 'req',
+              method: 'POST',
+              route: '/api/send',
+              status: 202,
+              dur: 15,
+            },
+            {
+              ...base,
+              trace: 'tv',
+              ts: T0 + 6_000,
+              t: 'req',
+              method: 'GET',
+              route: '/api/board',
+              status: 200,
+              dur: 40,
+              parent: 'v1',
+            },
+            {
+              ...base,
+              trace: 'tv',
+              span: 'v1',
+              sid: 'sess12345678',
+              ts: T0 + 5_000,
+              t: 'view',
+              path: '/board/7',
+              route: '/board/:id',
+              ch: 'direct',
+              vis: 'v',
+              n: 1,
+              entry: '/board/:id',
+              sb: 1,
+              fcp: 640,
+            },
+          ],
+          10,
+        );
+        assert.deepStrictEqual(
+          res.traces.map((t) => [t.trace, t.kind, t.name, t.failed]),
+          [
+            ['tq', 'job', 'queue send', true],
+            ['tq', 'req', 'POST /api/send', false],
+            ['tv', 'req', 'GET /api/board', false],
+            ['tv', 'view', 'view /board/:id', false],
+          ],
+        );
+      }),
   );
 
   it.effect('checks an error group’s fingerprint before querying', () =>

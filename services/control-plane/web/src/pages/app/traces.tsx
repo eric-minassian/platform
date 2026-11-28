@@ -36,6 +36,7 @@ import { Segmented } from '../../components/ui/segmented.tsx';
 import { Switch } from '../../components/ui/switch.tsx';
 import { type PickerOption, ValuePicker } from '../../components/value-picker.tsx';
 import { family } from '../../data/atoms.ts';
+import { useLiveManifest } from '../../data/hooks.ts';
 import { fmtMs, fmtNum, shortId } from '../../format.ts';
 import { useAutoRefresh, useStage, useSticky, useTime } from '../../lib/hooks.ts';
 import { usePrefs } from '../../lib/prefs.tsx';
@@ -83,6 +84,8 @@ const KINDS = [
   { value: 'req', label: 'Requests' },
   { value: 'job', label: 'Jobs' },
 ] as const;
+/** With analytics, a page view starts the trace of the calls its page made while loading. */
+const KINDS_WITH_VIEWS = [...KINDS, { value: 'view', label: 'Page views' }] as const;
 
 const OUTCOMES = [
   { value: 'any', label: 'Any outcome' },
@@ -111,7 +114,7 @@ function traceColumns(app: string, utc: boolean, longest: number) {
       ),
     }),
     col.accessor('name', {
-      header: 'Request or job',
+      header: 'Started by',
       cell: ({ row, getValue }) => (
         <Link
           to="/apps/$app/traces/$trace"
@@ -191,6 +194,7 @@ export function TracesPage() {
   useAutoRefresh(spreadAtom, time.search.from === undefined);
   const spread = Option.getOrUndefined(AsyncResult.value(useSticky(useAtomValue(spreadAtom))));
   const [minDraft, setMinDraft] = useState<number | null>(f.minMs ?? null);
+  const views = useLiveManifest(app, stage)?.analytics !== undefined || f.kind === 'view';
 
   const routeOptions: PickerOption[] = Option.getOrElse(
     AsyncResult.value(useAtomValue(routesAtom({ app, stage, time: time.search }))),
@@ -238,7 +242,7 @@ export function TracesPage() {
           label="Kind"
           value={f.kind ?? 'all'}
           onChange={(k) => setFilters({ ...f, kind: k === 'all' ? undefined : k })}
-          options={KINDS}
+          options={views ? KINDS_WITH_VIEWS : KINDS}
         />
         {f.kind !== 'job' && (
           <ValuePicker
@@ -250,7 +254,7 @@ export function TracesPage() {
             allowCustom
           />
         )}
-        {f.kind !== 'req' && jobOptions.length > 0 && (
+        {f.kind !== 'req' && f.kind !== 'view' && jobOptions.length > 0 && (
           <ValuePicker
             label="All jobs"
             name="Jobs"
