@@ -88,7 +88,7 @@ describe('explorer queries from flags', () => {
     const q = { metric: 'requests', stat: 'percent', groupBy: 'route' } as const;
     expect(plain(formatSeries(r, q, 'shop prod')).split('\n')).toEqual([
       'shop prod',
-      'all % of requests by route · 5m buckets',
+      'share of requests by route · 5m buckets',
       '',
       'series  avg   max  over time',
       'GET /a  2.5%  4%   ▁ █      ',
@@ -159,9 +159,9 @@ describe('alert rules from flags', () => {
   it('lists rules with their state and value, and history newest first', () => {
     const out = plain(formatAlertRules([rule, { ...rule, id: 'a02', enabled: false, value: null }]));
     expect(out.split('\n')).toEqual([
-      'id   name    stage  state  watches                                value  since                 notify',
-      'a01  Errors  prod   alarm  5xx % of requests above 2% over 5 min  3.42%  2026-11-16 14:03:00Z  yes   ',
-      'a02  Errors  prod   off    5xx % of requests above 2% over 5 min  -      2026-11-16 14:03:00Z  yes   ',
+      'id   name    stage  state  watches                       value  since                 notify',
+      'a01  Errors  prod   alarm  5xx rate above 2% over 5 min  3.42%  2026-11-16 14:03:00Z  yes   ',
+      'a02  Errors  prod   off    5xx rate above 2% over 5 min  -      2026-11-16 14:03:00Z  yes   ',
     ]);
     expect(plain(formatAlertRules([]))).toBe('(no alert rules; add one with `plat alerts create`)');
     expect(

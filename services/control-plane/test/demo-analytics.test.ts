@@ -1,6 +1,7 @@
 import {
   AnalyticsResponse,
   BreakdownResponse,
+  EventPropNamesResponse,
   EventPropsResponse,
   EventsResponse,
   ExperimentResults,
@@ -76,6 +77,27 @@ describe('the demo’s analytics', () => {
     );
     expect(funnel.unit).toBe('user');
     expect(funnel.steps[1]!.count).toBeLessThan(funnel.steps[0]!.count);
+    // Asked for no steps, the first funnel: the home page, then the first declared event.
+    const first = decode(
+      FunnelResponse,
+      (
+        await call('/v1/apps/atlas/funnel', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ within: 'session' }),
+        })
+      ).body,
+    );
+    expect(first.steps.map((s) => s.step)).toEqual([
+      { kind: 'page', route: '/' },
+      { kind: 'event', name: 'search.run' },
+    ]);
+    const names = decode(
+      EventPropNamesResponse,
+      (await call('/v1/apps/atlas/events/search.run/prop-names?range=24h')).body,
+    );
+    expect(names.props.map((p) => p.prop)).toEqual(['results', 'layout']);
+    expect(names.props.every((p) => p.count === names.seen)).toBe(true);
     expect(
       decode(RetentionResponse, (await call('/v1/apps/atlas/retention')).body).cohorts.length,
     ).toBeGreaterThan(7);
@@ -106,6 +128,13 @@ describe('the demo’s analytics', () => {
     const chunk = await call(replay.chunks[0]!.url);
     const events = chunk.body as Array<{ type: number }>;
     expect(events.slice(0, 2).map((e) => e.type)).toEqual([4, 2]);
+    // Like a real recording, it spans its session: the player's length is the session's duration.
+    const parts = await Promise.all(replay.chunks.map((c) => call(c.url)));
+    const times = parts.flatMap((p) => (p.body as Array<{ timestamp: number }>).map((e) => e.timestamp));
+    expect([Math.min(...times), Math.max(...times)]).toEqual([
+      Date.parse(one.session.start),
+      Date.parse(one.session.end),
+    ]);
     expect((await call(`/v1/apps/notes/sessions/${sid}/replay`)).status).toBe(404);
   });
 
@@ -139,5 +168,8 @@ describe('the demo’s analytics', () => {
     const results = decode(ExperimentResults, (await call('/v1/apps/atlas/experiments/x_layout')).body);
     expect(results.control).toBe('list');
     expect(results.variants[1]!.lift).toBeGreaterThan(0);
+    // The running one's results come with the list; a stopped one's are read when it's opened.
+    const { experiment: _, ...outcome } = results;
+    expect(experiments.experiments.map((x) => x.results)).toEqual([outcome, undefined]);
   });
 });

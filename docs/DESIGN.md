@@ -952,9 +952,15 @@ writing any instrumentation:
   `src/insights.ts`):
   - _Series_ (the Metrics explorer, alert rules, `plat metrics --metric`): a
     query's statistic per bucket from the rollups. 5 to 30 minute buckets are
-    sums of minute rows, and histograms add, so percentiles stay exact. A
-    window older than minute rows falls back to hours with a note. Grouped
-    queries keep the top 10 groups. Realtime series come from AppSync's
+    sums of minute rows, 3 and 6 hour ones of hourly rows, and histograms
+    add, so percentiles stay exact; a job bucket of one run reads its own
+    duration (job rows also sum `dur`). A window older than minute rows falls
+    back to hours with a note. An estimate from requests (a latency
+    percentile, a 5xx or cold start rate) needs 20 requests behind a bucket,
+    a p99 100: a quiet app's are answered in wider buckets (up to an hour,
+    with a note), a bucket with fewer has none, and each line says its
+    buckets' requests, so the console draws one on too few as a dot rather
+    than a trend (every one, when most buckets are that quiet). Grouped queries keep the top 10 groups. Realtime series come from AppSync's
     CloudWatch metrics.
   - _Log search:_ text or a filter pattern runs on FilterLogEvents. Any
     structured filter but streams (level, route, status class, deployment,
@@ -988,7 +994,8 @@ writing any instrumentation:
   Geist: neutral greys, light, dark or the device's setting (saved per
   browser, applied before the first paint).
   - **Layout:** a sidebar on the canvas and the page in a panel beside it;
-    the sidebar folds to icons (⌘B) and is a drawer on phones. At the top
+    the sidebar folds to icons (⌘B, and by itself below 1200px wide unless
+    someone chose) and is a drawer on phones. At the top
     level: Apps and Platform (admins). In an app: Overview and Deployments,
     then Observe (Logs, Traces, Metrics, Errors, Alerts), Run (Jobs, and
     Email and Realtime when a stage declares them), Data (Database,

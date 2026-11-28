@@ -16,6 +16,7 @@ import {
   agentSitesKey,
   appHost,
   BEACON_PATH,
+  bucketPercentile,
   decide,
   definePlatformConfig,
   errorFingerprint,
@@ -36,7 +37,9 @@ import {
   ownFunctionHandlers,
   parseManifest,
   parseStageHost,
+  durationPercentile,
   percentile,
+  percentileMinRequests,
   type PlatformConfig,
   publicStores,
   REALTIME_KVS_KEY,
@@ -845,12 +848,44 @@ describe('hosts', () => {
 });
 
 describe('telemetry', () => {
-  it('computes percentiles from fixed buckets', () => {
+  it('computes percentiles from fixed buckets, linear inside the bucket that holds them', () => {
     const hist = Array.from({ length: 13 }, () => 0);
     for (const ms of [3, 8, 40, 40, 90, 200, 400, 900, 2000, 20000]) hist[latencyBucket(ms)]!++;
+    // Rank 2.5 of 10 is a quarter into the 25–50ms bucket's two requests.
+    expect(percentile(hist, 25)).toBe(31);
     expect(percentile(hist, 50)).toBe(100);
-    expect(percentile(hist, 95)).toBe(30000);
+    expect(percentile(hist, 95)).toBe(20000);
+    // The first bucket starts at 0.
+    expect(percentile([4], 50)).toBe(3);
+    // Requests spread over a bucket read in between its bounds, not at its top.
+    const spread = Array.from({ length: 13 }, () => 0);
+    spread[latencyBucket(300)] = 100;
+    expect(percentile(spread, 50)).toBe(375);
+    expect(percentile(spread, 95)).toBe(488);
+    expect(percentile(spread, 99)).toBe(498);
+    // The open-ended last bucket has no upper bound, so its lower one stands.
+    const overflow = Array.from({ length: 13 }, () => 0);
+    overflow[latencyBucket(40_000)] = 2;
+    expect(percentile(overflow, 99)).toBe(30000);
     expect(percentile([], 50)).toBeNull();
+    expect(percentile([0, 0], 50)).toBeNull();
+    // A lone run whose duration was kept is that duration; more runs, or none kept, interpolate.
+    const one = Array.from({ length: 13 }, () => 0);
+    one[latencyBucket(520)] = 1;
+    expect(durationPercentile(one, 95, 520)).toBe(520);
+    expect(durationPercentile(one, 95, undefined)).toBe(975);
+    one[latencyBucket(610)]! += 1;
+    expect(durationPercentile(one, 95, 1130)).toBe(975);
+    expect(durationPercentile([], 95, 0)).toBeNull();
+    // A chart's bucket of a handful of requests plots no percentile; twenty are enough.
+    expect(bucketPercentile(hist, 50)).toBeNull();
+    const twenty = spread.map((c) => c / 5);
+    expect(bucketPercentile(twenty, 50)).toBe(375);
+    // A p99 needs a request above it: of twenty it is the slowest one, so it waits for a hundred.
+    expect(percentileMinRequests(95)).toBe(20);
+    expect(percentileMinRequests(99)).toBe(100);
+    expect(bucketPercentile(twenty, 99)).toBeNull();
+    expect(bucketPercentile(spread, 99)).toBe(498);
   });
   it('groups similar errors', () => {
     const a = errorFingerprint('Error', 'user 123 not found', 'Error\n    at handler (/app/src/x.ts:1:2)');

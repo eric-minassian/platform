@@ -2,6 +2,7 @@ import type { MetricsView, SeriesResponse, TelemetryEvent } from '@ericminassian
 import { describe, expect, it } from 'vitest';
 import { evalExpr, exprRefs, parseExpr } from '../web/src/lib/expr.ts';
 import { chartOf } from '../web/src/lib/insights.ts';
+import { dotsOnly } from '../web/src/lib/series.ts';
 import {
   apiTime,
   describeTime,
@@ -227,10 +228,89 @@ describe('explorer views', () => {
     ]);
   });
 
-  it('picks one bucket size for every query of a window', () => {
+  it('says when a quiet bucket is a dot and a p99 is left out', () => {
+    const view: MetricsView = {
+      kind: 'metrics',
+      queries: [
+        { id: 'a', metric: 'latency', stat: 'p95', label: 'p95' },
+        { id: 'b', metric: 'latency', stat: 'p99', label: 'p99' },
+      ],
+      chart: 'line',
+    };
+    // 40 requests then 400: the first p95 is a dot, and the first p99 isn't drawn.
+    const resolved = resolveView(view, [
+      answer([{ key: 'all', values: [12, 30], samples: [40, 400] }], 'ms'),
+      answer([{ key: 'all', values: [null, 80], samples: [40, 400] }], 'ms'),
+    ]);
+    expect(resolved.lines.map((l) => l.samples)).toEqual([
+      [40, 400],
+      [40, 400],
+    ]);
+    expect(resolved.notes).toEqual([
+      'dots: buckets under 100 requests',
+      'p99 only in buckets with 100+ requests',
+    ]);
+    // Busy buckets need no note.
+    expect(
+      resolveView(view, [
+        answer([{ key: 'all', values: [12, 30], samples: [400, 400] }], 'ms'),
+        answer([{ key: 'all', values: [40, 80], samples: [400, 400] }], 'ms'),
+      ]).notes,
+    ).toEqual([]);
+    // Nor does the bucket still counting: its few requests so far are no news.
+    expect(
+      resolveView(
+        view,
+        [
+          answer([{ key: 'all', values: [12, 30], samples: [400, 40] }], 'ms'),
+          answer([{ key: 'all', values: [40, null], samples: [400, 40] }], 'ms'),
+        ],
+        Date.parse(ts[1]!) + 60_000,
+      ).notes,
+    ).toEqual([]);
+  });
+
+  it('draws a series all as dots when most of its buckets are quiet', () => {
+    const view: MetricsView = {
+      kind: 'metrics',
+      queries: [{ id: 'a', metric: 'latency', stat: 'p95', label: 'p95' }],
+      chart: 'line',
+    };
+    const quiet = { ...answer([], 'ms'), timestamps: [...ts, '2026-11-16T10:20:00.000Z'] };
+    expect(dotsOnly([40, 400, 30])).toBe(true);
+    expect(dotsOnly([40, 400, 300])).toBe(false);
+    expect(dotsOnly([0, null, 0])).toBe(false);
+    expect(
+      resolveView(view, [{ ...quiet, series: [{ key: 'all', values: [12, 30, 9], samples: [40, 400, 30] }] }])
+        .notes,
+    ).toEqual(['too few requests for a line: each bucket is a dot']);
+  });
+
+  it('names a job without its kind unless another kind shares the name', () => {
+    const view: MetricsView = {
+      kind: 'metrics',
+      queries: [{ id: 'a', metric: 'job_duration', stat: 'p95', groupBy: 'job' }],
+      chart: 'line',
+    };
+    const { lines } = resolveView(view, [
+      answer(
+        [
+          { key: 'queue:refresh', values: [1, 2] },
+          { key: 'cron:digest', values: [3, null] },
+          { key: 'queue:send', values: [1, 1] },
+          { key: 'cron:send', values: [1, 1] },
+        ],
+        'ms',
+      ),
+    ]);
+    expect(lines.map((l) => l.label)).toEqual(['refresh', 'digest', 'queue:send', 'cron:send']);
+  });
+
+  it('picks one bucket size for every chart of a window, whatever its width or kind', () => {
     const now = Date.UTC(2026, 10, 16, 14, 0);
     expect(viewResolution({ range: '1h' }, now)).toBe('1m');
-    expect(viewResolution({ range: '24h' }, now)).toBe('10m');
+    expect(viewResolution({ range: '24h' }, now)).toBe('30m');
+    expect(viewResolution({ range: '7d' }, now)).toBe('3h');
     expect(viewResolution({ range: '30d' }, now)).toBe('1d');
   });
 });

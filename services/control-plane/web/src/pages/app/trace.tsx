@@ -24,8 +24,11 @@ import {
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, Copy, ScrollText } from 'lucide-react';
 import { type ReactNode, useMemo, useState } from 'react';
 import { ApiClient, fresh, timeToLive } from '../../client.ts';
+import { ValueText, valueLabel } from '../../components/analytics/filters.tsx';
+import { linearAxis, tickLabel } from '../../components/charts/axis.ts';
 import { stackFrames } from '../../components/logs/stack.tsx';
 import {
+  BackLink,
   EmptyState,
   Fact,
   Facts,
@@ -39,6 +42,7 @@ import {
 } from '../../components/page.tsx';
 import { Button } from '../../components/ui/button.tsx';
 import { toast } from '../../components/ui/overlays.tsx';
+import { Skeleton } from '../../components/ui/skeleton.tsx';
 import { Tip } from '../../components/ui/tooltip.tsx';
 import { family } from '../../data/atoms.ts';
 import { fmtMs, fmtNum, shortId } from '../../format.ts';
@@ -86,22 +90,117 @@ export function TracePage() {
   const stage = useStage();
   const result = useAtomValue(traceAtom({ app, stage, trace }));
   return (
-    <Loaded result={result}>
-      {(t) =>
-        t.events.length === 0 ? (
-          <>
-            <PageHeader title={<Mono className="truncate text-xl">{trace}</Mono>} />
-            <Panel>
-              <EmptyState title="No events with this trace id in the last 7 days">
-                Check the stage (traces are per stage), or that the id is complete.
-              </EmptyState>
-            </Panel>
-          </>
-        ) : (
-          <TraceView app={app} trace={trace} events={t.events} />
-        )
-      }
-    </Loaded>
+    <>
+      <BackLink to="/apps/$app/traces" params={{ app }}>
+        Traces
+      </BackLink>
+      <Loaded result={result} loading={<TraceLoading />}>
+        {(t) =>
+          t.events.length === 0 ? (
+            <>
+              <PageHeader title={<Mono className="truncate text-xl">{trace}</Mono>} />
+              <Panel>
+                <EmptyState title="No events with this trace id in the last 7 days">
+                  Check the stage (traces are per stage), or that the id is complete.
+                </EmptyState>
+              </Panel>
+            </>
+          ) : (
+            <TraceView app={app} trace={trace} events={t.events} />
+          )
+        }
+      </Loaded>
+    </>
+  );
+}
+
+/** Where a span's skeleton sits: its depth, and its bar's start and width in percent. */
+const SKELETON_SPANS = [
+  { depth: 0, name: 'w-40', start: 0, width: 100 },
+  { depth: 1, name: 'w-28', start: 2, width: 26 },
+  { depth: 1, name: 'w-32', start: 30, width: 34 },
+  { depth: 2, name: 'w-24', start: 32, width: 14 },
+  { depth: 2, name: 'w-20', start: 48, width: 15 },
+  { depth: 1, name: 'w-28', start: 66, width: 32 },
+];
+
+const FACT_CELLS =
+  'grid min-w-0 grid-cols-2 overflow-hidden rounded-xl border bg-card @min-[40rem]:grid-cols-4 [&>div]:-mt-px [&>div]:-ml-px [&>div]:border-t [&>div]:border-l';
+
+/** The trace page's shape while it loads: its header, facts, waterfall and span panel. */
+function TraceLoading() {
+  return (
+    <div aria-busy className="flex flex-col gap-5">
+      <div className="flex flex-wrap items-end gap-x-6 gap-y-3 pb-1">
+        <div className="min-w-0 flex-1 basis-64">
+          <div className="flex h-8 items-center gap-3">
+            <Skeleton className="h-4 w-9" />
+            <Skeleton className="h-6 w-64 max-w-[60%]" />
+          </div>
+          <Skeleton className="mt-2.5 h-4 w-72 max-w-full" />
+        </div>
+        <div className="flex gap-2">
+          <Skeleton className="h-7 w-18" />
+          <Skeleton className="h-7 w-22" />
+        </div>
+      </div>
+      <div className={FACT_CELLS}>
+        {['Outcome', 'Duration', 'Started', 'Deployment'].map((label) => (
+          <div key={label} className="flex min-w-0 flex-col gap-1 px-5 py-3.5">
+            <span className="text-[13px] text-muted-foreground">{label}</span>
+            <Skeleton className="my-0.5 h-4 w-20" />
+          </div>
+        ))}
+      </div>
+      <div className="grid grid-cols-1 items-start gap-4 @min-[56rem]:grid-cols-[minmax(0,1fr)_24rem]">
+        <div className="flex min-w-0 flex-col rounded-xl border bg-card pb-1">
+          <div className="flex min-h-12 flex-col gap-1.5 px-5 pt-4 pb-2">
+            <h2 className="text-[15px] font-semibold tracking-tight">Spans</h2>
+            <Skeleton className="h-3.5 w-36" />
+          </div>
+          <div className="grid h-8 grid-cols-[minmax(0,2fr)_4.5rem_minmax(0,3fr)] items-center gap-x-3 border-b px-5 text-xs text-muted-foreground">
+            <span>Span</span>
+            <span className="text-right">Duration</span>
+          </div>
+          {SKELETON_SPANS.map((s) => (
+            <div
+              key={`${s.depth}-${s.start}`}
+              className="grid h-8 grid-cols-[minmax(0,2fr)_4.5rem_minmax(0,3fr)] items-center gap-x-3 px-5"
+            >
+              <div className="min-w-0" style={{ paddingLeft: `${s.depth + 1.5}rem` }}>
+                <Skeleton className={cn('h-3 max-w-full', s.name)} />
+              </div>
+              <Skeleton className="h-3 w-10 justify-self-end" />
+              <div className="relative h-full">
+                <Skeleton
+                  className="absolute inset-y-2 rounded-[3px]"
+                  style={{ left: `${s.start}%`, width: `${s.width}%` }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="flex min-w-0 flex-col gap-5 rounded-xl border bg-card px-5 pt-4 pb-5">
+          <div className="flex min-h-8 items-start gap-3">
+            <div className="flex min-w-0 flex-1 flex-col gap-2">
+              <Skeleton className="h-4 w-40 max-w-full" />
+              <Skeleton className="h-3.5 w-16" />
+            </div>
+            <Skeleton className="h-5 w-12 rounded-full" />
+          </div>
+          <dl className="grid grid-cols-[6rem_1fr] gap-y-2.5 text-[13px]">
+            {['Starts', 'Duration'].map((label) => (
+              <div key={label} className="col-span-2 grid grid-cols-subgrid items-center">
+                <dt className="text-muted-foreground">{label}</dt>
+                <dd>
+                  <Skeleton className="h-3.5 w-14" />
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -118,14 +217,12 @@ function TraceView({
   const layout = useMemo(() => layoutTrace(events), [events]);
   const root = layout.root;
   const when = timeFormat(utc, {
-    year: 'numeric',
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
     fractionalSecondDigits: 3,
-    hourCycle: 'h23',
   });
   const [selected, setSelected] = useState(root?.value ?? null);
   const span = (selected ? layout.byValue.get(selected) : undefined) ?? root;
@@ -138,7 +235,6 @@ function TraceView({
             <>
               <span className="shrink-0 font-mono text-base font-medium text-subtle">{root.op}</span>
               <span className="min-w-0 truncate font-mono text-xl">{root.name}</span>
-              <StatusPill tone={toneOf(root)}>{statusWord(root)}</StatusPill>
             </>
           ) : (
             <Mono className="truncate text-xl">{trace}</Mono>
@@ -173,14 +269,14 @@ function TraceView({
         }
       />
 
-      <dl className="grid min-w-0 grid-cols-2 overflow-hidden rounded-xl border bg-card md:grid-cols-4 [&>div]:-mt-px [&>div]:-ml-px [&>div]:border-t [&>div]:border-l">
+      <dl className={FACT_CELLS}>
         <HeaderFact label="Outcome">
           {root ? (
             <StatusText tone={toneOf(root)}>
               {root.event.t === 'req' ? `${root.status}${root.failed ? ' error' : ''}` : statusWord(root)}
             </StatusText>
           ) : (
-            '–'
+            '—'
           )}
         </HeaderFact>
         <HeaderFact label="Duration">
@@ -199,12 +295,12 @@ function TraceView({
               {shortId(root.event.rev)}
             </Link>
           ) : (
-            '–'
+            '—'
           )}
         </HeaderFact>
       </dl>
 
-      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_24rem]">
+      <div className="grid grid-cols-1 items-start gap-4 @min-[56rem]:grid-cols-[minmax(0,1fr)_24rem]">
         <SpanWaterfall layout={layout} selected={span?.value ?? null} onSelect={setSelected} />
         {span && <SpanDetails app={app} layout={layout} span={span} />}
       </div>
@@ -223,6 +319,8 @@ function HeaderFact({ label, children }: { label: string; children: ReactNode })
   );
 }
 
+const tickMs = tickLabel(fmtMs);
+
 function SpanWaterfall({
   layout,
   selected,
@@ -237,6 +335,9 @@ function SpanWaterfall({
     [layout],
   );
   const [controller] = useState(() => createWaterfallController());
+  // Round ticks over the whole trace: the axis runs on to the first one at or past its end.
+  const axis = useMemo(() => linearAxis(layout.total, { intervals: 4 }), [layout.total]);
+  const range: [number, number] = [axis.domain[0], axis.domain[1]];
   // Traces are short enough to open whole.
   const [expanded, setExpanded] = useState(branches);
   const rows = visibleWaterfallRows(layout.spans, expanded);
@@ -244,6 +345,8 @@ function SpanWaterfall({
   const spanCount = layout.byValue.size;
   const kept = [...layout.byValue.values()].some((s) => s.event.t === 'span');
   const unrecorded = layout.root?.unrecorded;
+  // A page view and the requests its page made are always written; the note is about a call's own spans.
+  const view = layout.root?.event.t === 'view';
 
   return (
     <Panel
@@ -277,11 +380,11 @@ function SpanWaterfall({
         )
       }
       footer={
-        !kept ? (
+        !kept && !view ? (
           <span>
-            This trace kept no spans
+            This trace&rsquo;s spans were not kept
             {unrecorded
-              ? `: ${fmtNum(unrecorded.calls)} ${unrecorded.calls === 1 ? 'call' : 'calls'} (${fmtMs(unrecorded.ms)}) weren't written`
+              ? ` (${fmtNum(unrecorded.calls)} ${unrecorded.calls === 1 ? 'call' : 'calls'}, ${fmtMs(unrecorded.ms)})`
               : ''}
             . Spans are kept for failures, for requests and jobs taking {SLOW_TRACE_MS / 1000}s or longer, and
             for 1 in {Math.round(1 / TRACE_SAMPLE_RATE)} traces.
@@ -293,7 +396,7 @@ function SpanWaterfall({
         <Waterfall
           aria-label="Spans of this trace"
           items={layout.spans}
-          range={[0, layout.total]}
+          range={range}
           controller={controller}
           expanded={expanded}
           onExpandedChange={setExpanded}
@@ -310,15 +413,19 @@ function SpanWaterfall({
             <WaterfallColumnHeader>Span</WaterfallColumnHeader>
             <WaterfallColumnHeader className="text-right">Duration</WaterfallColumnHeader>
             <WaterfallColumnHeader aria-label="Timeline" className="relative h-full">
-              <WaterfallAxis maxTicks={6} className="absolute inset-0">
-                {({ ticks }) =>
-                  ticks.map((tick) => (
+              <WaterfallAxis className="absolute inset-0">
+                {() =>
+                  axis.ticks.map((time) => (
+                    // A zero-width anchor at the tick's time holds its gridline; the label centers on it,
+                    // except at the ends, where it stays inside the column.
                     <WaterfallTick
-                      key={tick.time}
-                      time={tick.time}
-                      className="absolute inset-y-0 start-(--waterfall-tick) flex items-center font-mono text-[11px] text-subtle tabular after:absolute after:start-0 after:top-full after:h-[200vh] after:w-px after:bg-(--chart-grid) [&:not(:first-child)]:-translate-x-1/2"
+                      key={time}
+                      time={time}
+                      className="group/tick absolute inset-y-0 start-(--waterfall-tick) w-0 after:absolute after:start-0 after:top-full after:h-[200vh] after:w-px after:bg-(--chart-grid)"
                     >
-                      {tick.label}
+                      <span className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 text-[11px] whitespace-nowrap text-subtle tabular group-first/tick:translate-x-0 group-last/tick:-translate-x-full">
+                        {tickMs(time)}
+                      </span>
                     </WaterfallTick>
                   ))
                 }
@@ -398,7 +505,33 @@ const SHOWN_BY_KIND: Record<TraceSpan['event']['t'], readonly string[]> = {
   req: ['method', 'route', 'status', 'calls', 'callMs'],
   job: ['kind', 'name', 'status', 'calls', 'callMs'],
   span: ['op', 'name', 'status'],
-  view: ['path', 'route', 'view', 'sid'],
+  // Its facts say these in words (`ViewFacts`); the rest are the ingest's own bookkeeping.
+  view: [
+    'path',
+    'route',
+    'view',
+    'sid',
+    'n',
+    'ref',
+    'ch',
+    'us',
+    'um',
+    'uc',
+    'country',
+    'dev',
+    'br',
+    'os',
+    'sw',
+    'user',
+    'ttfb',
+    'fcp',
+    'vis',
+    'entry',
+    'nv',
+    'nu',
+    'sb',
+    'unb',
+  ],
 };
 
 const ROOT_KIND: Record<TraceSpan['event']['t'], string> = {
@@ -430,7 +563,7 @@ function SpanDetails({ app, layout, span }: { app: string; layout: TraceLayout; 
       }
       description={span.depth === 0 ? ROOT_KIND[span.event.t] : `In ${parent?.label ?? 'its caller'}`}
       actions={<StatusPill tone={toneOf(span)}>{statusWord(span)}</StatusPill>}
-      className="xl:sticky xl:top-4"
+      className="@min-[56rem]:sticky @min-[56rem]:top-4"
     >
       <div className="flex flex-col gap-5">
         <Facts className="grid-cols-[6rem_1fr] gap-y-2 text-[13px]">
@@ -455,18 +588,7 @@ function SpanDetails({ app, layout, span }: { app: string; layout: TraceLayout; 
               </span>
             </Fact>
           )}
-          {span.event.t === 'view' && span.event.sid && (
-            <Fact label="Session">
-              <Link
-                to="/apps/$app/sessions/$sid"
-                params={{ app, sid: span.event.sid }}
-                search={(prev) => ({ ...prev, at: span.event.ts })}
-                className="rounded-sm font-mono text-[12px] outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
-              >
-                {span.event.sid}
-              </Link>
-            </Fact>
-          )}
+          {span.event.t === 'view' && <ViewFacts app={app} view={span.event} />}
           {span.event.span && (
             <Fact label="Span id">
               <Mono className="text-[12px] break-all">{span.event.span}</Mono>
@@ -493,6 +615,62 @@ function SpanDetails({ app, layout, span }: { app: string; layout: TraceLayout; 
         ))}
       </div>
     </Panel>
+  );
+}
+
+/** A page view's facts in words: its page, session, where it came from and on what, and its paint times. */
+function ViewFacts({ app, view: e }: { app: string; view: Extract<TraceSpan['event'], { t: 'view' }> }) {
+  const campaign = [e.us, e.um, e.uc].filter(Boolean).join(' / ');
+  const device = [e.dev && valueLabel('device', e.dev), e.br, e.os].filter(Boolean).join(' · ');
+  const paint = [
+    e.ttfb !== undefined && `TTFB ${fmtMs(e.ttfb)}`,
+    e.fcp !== undefined && `FCP ${fmtMs(e.fcp)}`,
+  ].filter(Boolean);
+  return (
+    <>
+      <Fact label="Page">
+        <Mono className="text-[12px] break-all">{e.path}</Mono>
+      </Fact>
+      {e.sid && (
+        <Fact label="Session">
+          <Link
+            to="/apps/$app/sessions/$sid"
+            params={{ app, sid: e.sid }}
+            search={(prev) => ({ ...prev, at: e.ts })}
+            className="rounded-sm font-mono text-[12px] outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+          >
+            {e.sid}
+          </Link>
+          <span className="text-muted-foreground">
+            {' '}
+            · {e.n === 1 ? 'its first page' : `page ${fmtNum(e.n)}`}
+          </span>
+        </Fact>
+      )}
+      <Fact label="Came from">
+        {e.ref ? <Mono className="text-[12px] break-all">{e.ref}</Mono> : valueLabel('channel', e.ch)}
+      </Fact>
+      {campaign && <Fact label="Campaign">{campaign}</Fact>}
+      {e.country && (
+        <Fact label="Where">
+          <ValueText dim="country" value={e.country} />
+        </Fact>
+      )}
+      {device && (
+        <Fact label="Device">
+          {device}
+          {e.sw !== undefined && <span className="text-muted-foreground"> · {Math.round(e.sw)}px wide</span>}
+        </Fact>
+      )}
+      <Fact label="User">
+        {e.user ? <Mono className="text-[12px] break-all">{e.user}</Mono> : 'Anonymous'}
+      </Fact>
+      {paint.length > 0 && (
+        <Fact label="First paint">
+          <span className="tabular">{paint.join(' · ')}</span>
+        </Fact>
+      )}
+    </>
   );
 }
 
@@ -547,7 +725,7 @@ function TraceLines({ layout }: { layout: TraceLayout }) {
           return (
             <li
               key={l.key}
-              className="grid grid-cols-[5rem_3.5rem_minmax(0,1fr)] gap-x-3 border-b px-5 py-1.5 last:border-0 md:grid-cols-[5rem_3.5rem_minmax(0,1fr)_minmax(0,14rem)]"
+              className="grid grid-cols-[5rem_3.5rem_minmax(0,1fr)] gap-x-3 border-b px-5 py-1.5 last:border-0 @min-[40rem]:grid-cols-[5rem_3.5rem_minmax(0,1fr)_minmax(0,14rem)]"
             >
               <span className="text-muted-foreground tabular">+{fmtMs(l.at)}</span>
               <span className={LEVEL_TEXT[l.level] ?? 'text-muted-foreground'}>{l.level}</span>
@@ -555,7 +733,9 @@ function TraceLines({ layout }: { layout: TraceLayout }) {
                 {l.text}
                 {fields && <span className="text-subtle"> {fields}</span>}
               </span>
-              <span className="hidden truncate text-right text-subtle md:block">{owner?.label}</span>
+              <span className="hidden truncate text-right text-subtle @min-[40rem]:block">
+                {owner?.label}
+              </span>
             </li>
           );
         })}

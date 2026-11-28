@@ -34,15 +34,18 @@ function Tip({
   side = 'top',
   shortcut,
   type,
+  disabled,
 }: {
   label: ReactNode;
   children: ReactElement;
   side?: 'top' | 'bottom' | 'left' | 'right';
   shortcut?: string;
   type?: 'label' | 'description';
+  /** Keeps the hint from opening, without unwrapping (and so remounting) its element. */
+  disabled?: boolean;
 }) {
   return (
-    <Tooltip delay={400} shortcut={shortcut} type={type}>
+    <Tooltip delay={400} shortcut={shortcut} type={type} disabled={disabled}>
       <TooltipTrigger render={children} />
       <TooltipContent side={side}>
         <span className="inline-flex items-center gap-2">

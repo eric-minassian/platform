@@ -28,8 +28,9 @@ import {
 } from '@tanstack/react-router';
 import { Schema } from 'effect';
 import { Shell } from './components/shell/shell.tsx';
+import { RETENTION_SPANS } from './lib/analytics.ts';
 import { searchSchema } from './lib/search.ts';
-import { type TimeSearch, validateTimeSearch } from './lib/time.ts';
+import { type AtLeast, type TimeSearch, validateTimeSearch } from './lib/time.ts';
 import { NotFoundPage } from './pages/not-found.tsx';
 import { RouteError } from './pages/route-error.tsx';
 
@@ -44,6 +45,22 @@ declare module '@tanstack/react-router' {
     readonly title?: string;
     /** The page fills the panel's height and scrolls inside its own parts, like a log list. */
     readonly fill?: boolean;
+    /**
+     * A page whose search picks a view of its own (Events' tabs): the view's name for the tab's
+     * title, and the least span it reads, which the time picker then shows when the range is shorter.
+     */
+    readonly view?: (
+      search: Record<string, unknown>,
+    ) => { readonly title: string; readonly atLeast?: AtLeast } | undefined;
+    /** A page about one thing of a list: the list's page, in the breadcrumb before it. */
+    readonly parent?: {
+      readonly title: string;
+      readonly to:
+        | '/apps/$app/deployments'
+        | '/apps/$app/traces'
+        | '/apps/$app/sessions'
+        | '/apps/$app/flags';
+    };
   }
 }
 
@@ -52,6 +69,7 @@ declare module '@tanstack/react-router' {
 const page = <K extends string>(load: () => Promise<Record<K, React.ComponentType>>, name: K) =>
   lazyRouteComponent(load, name);
 
+// A path nothing matches gets the console's frame around the message (the shell route is pathless).
 const rootRoute = createRootRoute({ component: Outlet, notFoundComponent: NotFoundPage });
 
 export const loginRoute = createRoute({
@@ -93,6 +111,7 @@ export const appRoute = createRoute({
   validateSearch: searchSchema({ stage: Schema.String }),
   search: { middlewares: [retainSearchParams<TimeSearch & { stage?: string | undefined }>(['stage'])] },
   component: page(() => import('./pages/app/layout.tsx'), 'AppLayout'),
+  notFoundComponent: page(() => import('./pages/app/layout.tsx'), 'AppPageNotFound'),
 });
 
 const child = <P extends string>(
@@ -141,7 +160,7 @@ export const tracesRoute = createRoute({
 export const traceRoute = createRoute({
   getParentRoute: () => appRoute,
   path: 'traces/$trace',
-  staticData: { title: 'Trace' },
+  staticData: { title: 'Trace', parent: { title: 'Traces', to: '/apps/$app/traces' } },
   component: page(() => import('./pages/app/trace.tsx'), 'TracePage'),
 });
 
@@ -194,11 +213,13 @@ export const vitalsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: 'vitals',
   staticData: { title: 'Vitals', time: true },
-  // `vital`: the one charted and listed by page; `elements`: whose poor values are explained.
+  // `vital`: the one charted and listed by page; `elements`: whose poor values are explained;
+  // `by`: the breakdown's rows (pages unless it says devices).
   validateSearch: searchSchema({
     f: AnalyticsFilters,
     vital: Schema.Literals(VITALS),
     elements: Schema.Literals(['lcp', 'inp', 'cls']),
+    by: Schema.Literals(['page', 'device']),
   }),
   component: page(() => import('./pages/app/vitals.tsx'), 'VitalsPage'),
 });
@@ -206,7 +227,17 @@ export const vitalsRoute = createRoute({
 export const eventsRoute = createRoute({
   getParentRoute: () => appRoute,
   path: 'events',
-  staticData: { title: 'Events', time: true },
+  staticData: {
+    title: 'Events',
+    time: true,
+    // Retention reads at least eight weeks of cohorts (fourteen days by day).
+    view: (search) =>
+      search.tab === 'funnels'
+        ? { title: 'Funnels' }
+        : search.tab === 'retention'
+          ? { title: 'Retention', atLeast: RETENTION_SPANS[search.period === 'day' ? 'day' : 'week'] }
+          : undefined,
+  },
   validateSearch: searchSchema({
     tab: Schema.Literals(['trends', 'funnels', 'retention']),
     // Trends: the event whose props are broken down, and by which prop.
@@ -234,7 +265,7 @@ export const sessionsRoute = createRoute({
 export const sessionRoute = createRoute({
   getParentRoute: () => appRoute,
   path: 'sessions/$sid',
-  staticData: { title: 'Session' },
+  staticData: { title: 'Session', parent: { title: 'Sessions', to: '/apps/$app/sessions' } },
   // `at`: a moment of the session (epoch ms; its start, from the list), so its lines are read from
   // the day either side rather than the whole window.
   validateSearch: searchSchema({ at: Schema.Finite }),
@@ -251,7 +282,7 @@ export const flagsRoute = createRoute({
 export const flagRoute = createRoute({
   getParentRoute: () => appRoute,
   path: 'flags/$flag',
-  staticData: { title: 'Flag' },
+  staticData: { title: 'Flag', parent: { title: 'Flags', to: '/apps/$app/flags' } },
   // `experiment`: whose results are shown (the running one by default).
   validateSearch: searchSchema({ experiment: Schema.String }),
   component: page(() => import('./pages/app/flag.tsx'), 'FlagPage'),
@@ -284,7 +315,7 @@ export const deploymentsRoute = createRoute({
 export const deploymentRoute = createRoute({
   getParentRoute: () => appRoute,
   path: 'deployments/$deployment',
-  staticData: { title: 'Deployment' },
+  staticData: { title: 'Deployment', parent: { title: 'Deployments', to: '/apps/$app/deployments' } },
   component: page(() => import('./pages/app/deployment.tsx'), 'DeploymentPage'),
 });
 

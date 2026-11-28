@@ -24,11 +24,15 @@ import {
   type LimitStats,
   type MetricsPoint,
   type MetricsResponse,
+  isSampled,
+  MIN_BUCKET_REQUESTS,
   type MinuteTraffic,
   PROD_STAGE,
   QUERY_RESOLUTION_MS,
   type QueryResolution,
+  durationPercentile,
   percentile,
+  percentileMinRequests,
   type Resolution,
   RESOLUTION_MS,
   RESOLUTION_TTL_DAYS,
@@ -38,12 +42,14 @@ import {
   type SeriesResponse,
   seriesUnit,
   STATUS_CLASSES,
+  sampledResolution,
   type StatusClass,
   type UptimePoint,
   VITAL_SPECS,
   type Vital,
   vitalAttr,
   vitalPercentile,
+  widerSampledNote,
 } from '@ericminassian/platform-core';
 import { absurd, Clock, Context, Duration, Effect, Exit, Layer, Option, Schema } from 'effect';
 import { Aws, AwsError, tryAws } from '../aws.ts';
@@ -221,13 +227,32 @@ export function toJobStats(
 ): JobStats[] {
   const acc = new Map<
     string,
-    { kind: JobStats['kind']; name: string; ok: number; error: number; hist: number[]; last: number }
+    {
+      kind: JobStats['kind'];
+      name: string;
+      ok: number;
+      error: number;
+      hist: number[];
+      /** Runs on rows that kept their summed duration, and that sum. */
+      timed: number;
+      dur: number;
+      last: number;
+    }
   >();
   const get = (kind: JobStats['kind'], name: string) => {
     const key = `${kind}:${name}`;
     let a = acc.get(key);
     if (!a) {
-      a = { kind, name, ok: 0, error: 0, hist: Array.from({ length: HIST_LEN }, () => 0), last: 0 };
+      a = {
+        kind,
+        name,
+        ok: 0,
+        error: 0,
+        hist: Array.from({ length: HIST_LEN }, () => 0),
+        timed: 0,
+        dur: 0,
+        last: 0,
+      };
       acc.set(key, a);
     }
     return a;
@@ -239,7 +264,12 @@ export function toJobStats(
     const a = get(i.kind, String(i.name));
     a.ok += num(i.ok);
     a.error += num(i.error);
-    addHist(a.hist, histogramOf(i));
+    const hist = histogramOf(i);
+    addHist(a.hist, hist);
+    if (typeof i.dur === 'number') {
+      a.timed += hist.reduce((n, c) => n + c, 0);
+      a.dur += i.dur;
+    }
     a.last = Math.max(a.last, num(i.lastRun));
   }
   return [...acc.entries()]
@@ -249,7 +279,8 @@ export function toJobStats(
       name: a.name,
       ok: a.ok,
       error: a.error,
-      p95: percentile(a.hist, 95),
+      // As its chart's bucket reads it: one run's p95 is how long it took.
+      p95: durationPercentile(a.hist, 95, a.timed === a.ok + a.error ? a.dur : undefined),
       ...(a.last ? { lastRun: new Date(a.last).toISOString() } : {}),
     }));
 }
@@ -422,7 +453,7 @@ export function seriesBuckets(range: SeriesRange) {
 /** How far back rows of a stored resolution reach (their TTL). */
 export const storedHorizonMs = (res: Resolution): number => RESOLUTION_TTL_DAYS[res] * 86_400_000;
 
-/** The stored rows each resolution is built from: 5m–30m are sums of minute rows. */
+/** The stored rows each resolution is built from: 5m–30m are sums of minute rows, 3h and 6h of hourly ones. */
 const STORED_RES: Record<QueryResolution, Resolution> = {
   '1m': '1m',
   '5m': '1m',
@@ -430,6 +461,8 @@ const STORED_RES: Record<QueryResolution, Resolution> = {
   '15m': '1m',
   '30m': '1m',
   '1h': '1h',
+  '3h': '1h',
+  '6h': '1h',
   '1d': '1d',
 };
 
@@ -622,7 +655,9 @@ function rowContributions(
       if (!isJobKind(i.kind) || !keep(f.jobs, key)) return [];
       const hist = histogramOf(i);
       const n = hist.reduce((a, b) => a + b, 0);
-      return [[q.groupBy === 'job' ? key : ALL_SERIES, { num: n, den: n, hist }]];
+      // The runs' summed duration, on rows that keep it: one run's percentiles are its duration.
+      const timed = typeof i.dur === 'number' ? { cnt: n, sum: i.dur } : {};
+      return [[q.groupBy === 'job' ? key : ALL_SERIES, { num: n, den: n, hist, ...timed }]];
     }
     case 'custom': {
       const name = str(i.name, key);
@@ -701,7 +736,7 @@ const tidy = (v: number): number => Number(v.toPrecision(6));
  * are 0 with nothing behind them; shares, averages, maxima and percentiles
  * are null. `histogram` answers the event count (its buckets go in the
  * response's `histogram`). A vital's percentiles are interpolated in its own
- * buckets; latency's are the upper bound of the bucket holding them.
+ * buckets; latency's are interpolated inside the bucket holding them.
  */
 function statValue(
   a: Acc,
@@ -710,7 +745,12 @@ function statValue(
 ): number | null {
   const { stat } = q;
   const vital = q.metric === 'vitals' ? q.filter?.vital : undefined;
-  const pct = (p: number) => (vital ? vitalPct(vital, a.vhist, p) : percentile(a.hist, p));
+  // Latency and durations: exact for a lone run whose duration was kept (`cnt` counts the timed
+  // ones), else interpolated inside the histogram bucket.
+  const pct = (p: number) =>
+    vital
+      ? vitalPct(vital, a.vhist, p)
+      : durationPercentile(a.hist, p, a.cnt === a.num ? a.sum : undefined);
   switch (stat) {
     case 'count':
     case 'histogram':
@@ -766,15 +806,30 @@ const NATURAL_ORDER: readonly string[] = [...STATUS_CLASSES, 'ok', 'error', 'all
  * `range.res` from `range.from` to `range.to`, oldest first, one line per
  * group (the top `MAX_SERIES_LINES` by volume) or one `all` line. Rows are
  * summed into coarser buckets, histograms included, so 5-minute buckets are
- * built from minute rows.
+ * built from minute rows. A sampled query (`isSampled`: a latency
+ * percentile, a share of requests) of a quiet app is answered in wider
+ * buckets (`sampledResolution`, with a `note`), left out of a bucket with
+ * too few requests (`MIN_BUCKET_REQUESTS`, `percentileMinRequests`), and
+ * says each bucket's requests (`samples`).
  */
 export function toSeriesResponse(
   items: readonly Item[],
   q: SeriesQuery,
   family: SeriesFamily,
-  range: SeriesRange,
+  asked: SeriesRange,
   note?: string,
 ): SeriesResponse {
+  const sampled = isSampled(q);
+  const range = sampled
+    ? {
+        ...asked,
+        res: sampledResolution(
+          asked.res,
+          (res) => requestCounts(items, q, family, { ...asked, res }),
+          MIN_BUCKET_REQUESTS,
+        ),
+      }
+    : asked;
   const { step, times, slot } = seriesBuckets(range);
 
   const groups = new Map<string, { total: Acc; buckets: Array<Acc | undefined>; unit?: string }>();
@@ -801,6 +856,7 @@ export function toSeriesResponse(
   }
 
   const notes = note ? [note] : [];
+  if (range.res !== asked.res) notes.push(widerSampledNote(range.res));
   let keys: string[];
   if (!q.groupBy) {
     group(ALL_SERIES);
@@ -826,10 +882,20 @@ export function toSeriesResponse(
 
   const seconds = step / 1000;
   const empty = emptyAcc();
-  const series = keys.map((key) => ({
-    key,
-    values: groups.get(key)!.buckets.map((b) => statValue(b ?? empty, q, seconds)),
-  }));
+  // A sampled statistic is plotted only where a bucket has the requests behind it (`den`: requests).
+  const fewest = !sampled
+    ? 0
+    : q.stat === 'percent'
+      ? MIN_BUCKET_REQUESTS
+      : percentileMinRequests(Number(q.stat.slice(1)));
+  const series = keys.map((key) => {
+    const buckets = groups.get(key)!.buckets.map((b) => b ?? empty);
+    return {
+      key,
+      values: buckets.map((b) => (b.den < fewest ? null : statValue(b, q, seconds))),
+      ...(sampled ? { samples: buckets.map((b) => b.den) } : {}),
+    };
+  });
   // A custom metric's values are in its own unit, when every line records the same one.
   const units = new Set(keys.map((k) => groups.get(k)!.unit));
   const [only] = units;
@@ -856,6 +922,21 @@ export function toSeriesResponse(
       : {}),
     ...(notes.length ? { note: notes.join('; ') } : {}),
   };
+}
+
+/** Each bucket's requests behind a sampled query, its groups together: what its estimates stand on. */
+function requestCounts(items: readonly Item[], q: SeriesQuery, family: SeriesFamily, range: SeriesRange) {
+  const { step, times, slot } = seriesBuckets(range);
+  const counts = times.map(() => 0);
+  const { groupBy: _, ...ungrouped } = q;
+  for (const i of items) {
+    const sk = String(i.sk);
+    const at = sk.indexOf('#');
+    const index = slot.get(Math.floor(Date.parse(at === -1 ? sk : sk.slice(0, at)) / step) * step);
+    if (index === undefined) continue;
+    for (const [, c] of rowContributions(ungrouped, family, i)) counts[index]! += c.den ?? 0;
+  }
+  return counts;
 }
 
 /**

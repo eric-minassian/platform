@@ -9,18 +9,17 @@ import type { SessionFilters, SessionSummary } from '@ericminassian/platform-cor
 import { Link, useNavigate } from '@tanstack/react-router';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { MonitorPlay, Search } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { MonitorPlay, Search, X } from 'lucide-react';
+import { type ReactNode, useMemo, useState } from 'react';
 import { ValueText } from '../../components/analytics/filters.tsx';
-import { RequiresAnalytics } from '../../components/analytics/gate.tsx';
 import { columns, DataTable } from '../../components/data-table.tsx';
 import {
   EmptyState,
-  ErrorNotice,
+  Flagged,
+  Loaded,
   Mono,
   PageHeader,
   Panel,
-  StatusPill,
   TableLoading,
 } from '../../components/page.tsx';
 import { Button } from '../../components/ui/button.tsx';
@@ -33,6 +32,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '../../components/ui/select.tsx';
+import { Skeleton } from '../../components/ui/skeleton.tsx';
 import { Switch } from '../../components/ui/switch.tsx';
 import { breakdownAtom, sessionsAtom } from '../../data/analytics.ts';
 import { fmtNum } from '../../format.ts';
@@ -45,14 +45,24 @@ import { sessionsRoute } from '../../router.tsx';
 
 const DEVICES = ['desktop', 'mobile', 'tablet'] as const;
 
+/** Sessions one read lists (the API's most). */
+const LIMIT = 100;
+
+/** Rows' height in the table (two lines each), for its placeholder. */
+const ROW_HEIGHT = 53;
+
+const capitalized = (v: string) => (v ? v[0]!.toUpperCase() + v.slice(1) : v);
+
 export function SessionsPage() {
   const { app } = sessionsRoute.useParams();
   const stage = useStage();
-  return (
-    <RequiresAnalytics app={app} stage={stage} title="Sessions">
-      <Sessions app={app} stage={stage} />
-    </RequiresAnalytics>
-  );
+  return <Sessions app={app} stage={stage} />;
+}
+
+/** How many sessions the list holds: "12 sessions in this range", "One session matches". */
+function countLine(n: number, filtered: boolean): string {
+  const what = n === 1 ? 'One session' : `${fmtNum(n)} sessions`;
+  return filtered ? `${what} ${n === 1 ? 'matches' : 'match'}` : `${what} in this range`;
 }
 
 function Sessions({ app, stage }: { app: string; stage: string }) {
@@ -60,6 +70,7 @@ function Sessions({ app, stage }: { app: string; stage: string }) {
   const navigate = useNavigate({ from: sessionsRoute.fullPath });
   const time = useTime();
   const f: SessionFilters = useMemo(() => search.f ?? {}, [search.f]);
+  const filtered = Object.keys(f).length > 0;
   const setFilters = (next: SessionFilters) => {
     const clean = Object.fromEntries(
       Object.entries(next).filter(([, v]) => v !== undefined && v !== '' && v !== false),
@@ -69,29 +80,71 @@ function Sessions({ app, stage }: { app: string; stage: string }) {
   const atom = sessionsAtom({ app, stage, time: time.search, f });
   useAutoRefresh(atom, time.search.from === undefined);
   const result = useSticky(useAtomValue(atom));
-  const value = AsyncResult.isSuccess(result) ? result.value : undefined;
+  const value = Option.getOrUndefined(AsyncResult.value(result));
   const open = (s: SessionSummary) =>
     void navigate({
       to: '/apps/$app/sessions/$sid',
       params: { app, sid: s.sid },
       search: (prev) => ({ ...prev, at: Date.parse(s.start) }),
+      // Its page draws the layout it will have (replay or not) while it loads.
+      state: (prev) => ({ ...prev, replay: s.replay }),
     });
   return (
     <>
       <PageHeader
         title="Sessions"
-        description="Visits to this stage’s pages, newest first. Open one for its timeline and replay."
+        description="Visits to the stage’s pages. Open one for its timeline and replay."
       />
-      <Filters app={app} stage={stage} time={time.search} f={f} onChange={setFilters} />
-      <Panel flush footer={value?.sampled !== undefined ? sourceNote('insights', value.sampled) : undefined}>
-        {result._tag === 'Failure' && <ErrorNotice error={result.cause} className="m-4" />}
-        {value ? (
-          <div className={cn('transition-opacity', result.waiting && 'opacity-70')}>
-            <SessionsTable app={app} sessions={value.sessions} onOpen={open} />
-          </div>
-        ) : (
-          result._tag !== 'Failure' && <TableLoading rows={12} rowHeight={53} />
-        )}
+      <Filters
+        key={`${app}/${stage}`}
+        app={app}
+        stage={stage}
+        time={time.search}
+        f={f}
+        onChange={setFilters}
+      />
+      <Panel
+        flush
+        title="Newest first"
+        // Always a line (how many, or that there are more), held while the first answer loads, so the
+        // table doesn't move when it arrives.
+        description={
+          result._tag === 'Failure' ? undefined : !value ? (
+            <Skeleton className="my-1 h-3 w-40" />
+          ) : value.sessions.length >= LIMIT ? (
+            `The newest ${fmtNum(LIMIT)} that match; narrow the range or filters for the rest.`
+          ) : (
+            countLine(value.sessions.length, filtered)
+          )
+        }
+        // Always read from logs: the note holds its line while the first answer loads, and goes on failure.
+        footer={result._tag === 'Failure' ? undefined : sourceNote('insights', value?.sampled)}
+      >
+        <Loaded result={result} loading={<TableLoading rows={12} rowHeight={ROW_HEIGHT} />}>
+          {(r) => (
+            <SessionsTable
+              app={app}
+              sessions={r.sessions}
+              onOpen={open}
+              empty={
+                filtered ? (
+                  <EmptyState
+                    icon={<MonitorPlay />}
+                    title="No sessions match these filters"
+                    className="py-16"
+                    action={
+                      <Button variant="outline" size="sm" onClick={() => setFilters({})}>
+                        Clear filters
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <EmptyState icon={<MonitorPlay />} title="No sessions in this range" className="py-16" />
+                )
+              }
+            />
+          )}
+        </Loaded>
       </Panel>
     </>
   );
@@ -113,7 +166,16 @@ function Filters({
   const pages = useKnown(app, stage, time, 'page');
   const countries = useKnown(app, stage, time, 'country');
   const [user, setUser] = useState(f.user ?? '');
-  const any = Object.keys(f).length > 0;
+  // Another link (or Clear) changes the filter under the field: the field follows it.
+  const [shownUser, setShownUser] = useState(f.user);
+  if (shownUser !== f.user) {
+    setShownUser(f.user);
+    setUser(f.user ?? '');
+  }
+  const commitUser = () => {
+    const next = user.trim() || undefined;
+    if (next !== f.user) onChange({ ...f, user: next });
+  };
   return (
     <div className="flex flex-wrap items-center gap-2">
       <div className="flex items-center gap-2 pr-1">
@@ -165,39 +227,34 @@ function Filters({
         label="Device"
         any="Any device"
         value={f.device}
-        options={DEVICES.map((d) => ({ value: d, label: d[0]!.toUpperCase() + d.slice(1) }))}
+        options={DEVICES.map((d) => ({ value: d, label: capitalized(d) }))}
         onChange={(device) => onChange({ ...f, device })}
       />
       <form
+        className="max-sm:basis-full"
         onSubmit={(e) => {
           e.preventDefault();
-          onChange({ ...f, user: user.trim() || undefined });
+          commitUser();
         }}
       >
-        <InputGroup size="sm" className="w-56">
+        <InputGroup size="sm" className="w-56 max-sm:w-full">
           <InputGroupAddon>
             <Search />
           </InputGroupAddon>
           <InputGroupInput
-            aria-label="User"
+            aria-label="User hash"
             placeholder="User hash"
             value={user}
             onValueChange={setUser}
-            onBlur={() => onChange({ ...f, user: user.trim() || undefined })}
+            onBlur={commitUser}
             className="font-mono text-[12px] placeholder:font-sans placeholder:text-[13px]"
           />
         </InputGroup>
       </form>
-      {any && (
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => {
-            setUser('');
-            onChange({});
-          }}
-        >
-          Clear
+      {Object.keys(f).length > 0 && (
+        <Button variant="ghost" size="sm" onClick={() => onChange({})}>
+          <X />
+          Clear filters
         </Button>
       )}
     </div>
@@ -244,6 +301,11 @@ function Choice({
 
 const col = columns<SessionSummary>();
 
+/** Columns a phone leaves out: a row keeps when, where it entered, its errors and whether it was recorded. */
+const WIDE_ONLY = { className: 'max-sm:hidden', headerClassName: 'max-sm:hidden' };
+/** Counts the page leaves out until it's wide enough for every column (the table never scrolls sideways). */
+const WIDEST_ONLY = { className: '@max-[64rem]:hidden', headerClassName: '@max-[64rem]:hidden' };
+
 function sessionColumns(app: string, utc: boolean) {
   const when = timeFormat(utc, {
     month: 'short',
@@ -252,6 +314,8 @@ function sessionColumns(app: string, utc: boolean) {
     minute: '2-digit',
     hourCycle: 'h23',
   });
+  const day = timeFormat(utc, { month: 'short', day: 'numeric' });
+  const clock = timeFormat(utc, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   return col.columns([
     col.accessor('start', {
       header: 'Started',
@@ -261,39 +325,50 @@ function sessionColumns(app: string, utc: boolean) {
           to="/apps/$app/sessions/$sid"
           params={{ app, sid: row.original.sid }}
           search={(prev) => ({ ...prev, at: Date.parse(getValue()) })}
+          state={(prev) => ({ ...prev, replay: row.original.replay })}
           onClick={(e) => e.stopPropagation()}
+          // One name, whichever of the two layouts shows.
+          aria-label={when(getValue())}
           className="rounded-sm whitespace-nowrap text-muted-foreground tabular outline-hidden hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
         >
-          {when(getValue())}
+          <span className="max-sm:hidden">{when(getValue())}</span>
+          {/* On a phone the time over the day, as narrow as the column can be. */}
+          <span className="flex flex-col sm:hidden">
+            <span>{clock(getValue())}</span>
+            <span className="text-xs">{day(getValue())}</span>
+          </span>
         </Link>
       ),
     }),
     col.accessor('entry', {
       header: 'Entry',
+      // On a phone it takes the room the other columns leave, and truncates there.
+      meta: { className: 'max-sm:w-full max-sm:max-w-0' },
       cell: ({ row }) => (
         <span className="flex min-w-0 flex-col">
           <Mono className="max-w-64 truncate">{row.original.entry}</Mono>
-          {(row.original.ref || row.original.ch) && (
-            <span className="truncate text-xs text-muted-foreground">
-              {row.original.ref ?? <ValueText dim="channel" value={row.original.ch ?? ''} />}
-            </span>
-          )}
+          {/* The second line holds its height when there's nothing to say, so every row is as tall. */}
+          <span className="truncate text-xs text-muted-foreground">
+            {row.original.ref ??
+              (row.original.ch ? <ValueText dim="channel" value={row.original.ch} /> : '\u200b')}
+          </span>
         </span>
       ),
     }),
     col.accessor('pages', {
       header: 'Pages',
-      meta: { numeric: true },
+      meta: { numeric: true, ...WIDEST_ONLY },
       cell: ({ getValue }) => fmtNum(getValue()),
     }),
     col.accessor('durationMs', {
-      header: 'Time',
-      meta: { numeric: true },
+      header: 'Duration',
+      meta: { numeric: true, ...WIDE_ONLY },
       cell: ({ getValue }) => <span className="whitespace-nowrap">{fmtSpan(getValue())}</span>,
     }),
     col.accessor((s) => s.country ?? '', {
       id: 'where',
       header: 'Where',
+      meta: WIDE_ONLY,
       cell: ({ row }) => {
         const s = row.original;
         return (
@@ -304,7 +379,7 @@ function sessionColumns(app: string, utc: boolean) {
               <span className="text-subtle">Unknown</span>
             )}
             <span className="truncate text-xs text-muted-foreground">
-              {[s.dev && s.dev[0]!.toUpperCase() + s.dev.slice(1), s.br, s.os].filter(Boolean).join(' · ')}
+              {[s.dev && capitalized(s.dev), s.br, s.os].filter(Boolean).join(' · ')}
             </span>
           </span>
         );
@@ -313,9 +388,12 @@ function sessionColumns(app: string, utc: boolean) {
     col.accessor((s) => s.user ?? '', {
       id: 'user',
       header: 'User',
+      meta: WIDE_ONLY,
       cell: ({ getValue }) =>
         getValue() ? (
-          <Mono className="text-muted-foreground">{getValue().slice(0, 10)}</Mono>
+          <Mono className="text-muted-foreground" title={getValue()}>
+            {getValue().slice(0, 10)}
+          </Mono>
         ) : (
           <span className="text-subtle">Anonymous</span>
         ),
@@ -323,16 +401,13 @@ function sessionColumns(app: string, utc: boolean) {
     col.accessor('errors', {
       header: 'Errors',
       meta: { numeric: true },
-      cell: ({ getValue }) =>
-        getValue() > 0 ? (
-          <StatusPill tone="bad">{fmtNum(getValue())}</StatusPill>
-        ) : (
-          <span className="text-subtle">0</span>
-        ),
+      cell: ({ getValue }) => (
+        <Flagged tone={getValue() > 0 ? 'bad' : undefined}>{fmtNum(getValue())}</Flagged>
+      ),
     }),
     col.accessor('events', {
       header: 'Events',
-      meta: { numeric: true },
+      meta: { numeric: true, ...WIDEST_ONLY },
       cell: ({ getValue }) => fmtNum(getValue()),
     }),
     col.accessor((s) => (s.replay ? 1 : 0), {
@@ -353,10 +428,12 @@ function SessionsTable({
   app,
   sessions,
   onOpen,
+  empty,
 }: {
   app: string;
   sessions: readonly SessionSummary[];
   onOpen: (s: SessionSummary) => void;
+  empty: ReactNode;
 }) {
   const { utc } = usePrefs();
   const tableColumns = useMemo(() => sessionColumns(app, utc), [app, utc]);
@@ -367,7 +444,7 @@ function SessionsTable({
       getRowId={(s) => s.sid}
       onRowClick={onOpen}
       dense
-      empty={<EmptyState icon={<MonitorPlay />} title="No sessions in this range" className="py-16" />}
+      empty={empty}
     />
   );
 }

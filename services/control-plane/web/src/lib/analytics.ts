@@ -10,6 +10,7 @@ import {
   type AnalyticsFilters,
   type AnalyticsStep,
   type AnalyticsTotals,
+  type RetentionPeriod,
   type Vital,
   VITAL_SPECS,
   type VitalRating,
@@ -17,6 +18,17 @@ import {
 } from '@ericminassian/platform-core';
 import type { Tone } from '../components/page.tsx';
 import { fmtNum, fmtPct } from '../format.ts';
+import type { AtLeast } from './time.ts';
+
+declare module '@tanstack/react-router' {
+  interface HistoryState {
+    /**
+     * Whether the session a link opens was recorded, from a list that knows: its page draws the
+     * matching layout (replay beside the timeline, or the timeline alone) from the first frame.
+     */
+    readonly replay?: boolean | undefined;
+  }
+}
 
 export const DIMENSION_LABELS: Record<AnalyticsDimension, string> = {
   page: 'Page',
@@ -76,13 +88,15 @@ export function fmtOffset(ms: number): string {
   return hh ? `${hh}:${String(mm).padStart(2, '0')}:${ss}` : `${mm}:${ss}`;
 }
 
-/** What a result says about how it was answered: from raw lines, and on a sample of sessions. */
+/**
+ * What a result says about how it was answered: from raw lines (where the
+ * page's other numbers come from rollups), and on a sample of sessions.
+ */
 export function sourceNote(source: 'rollups' | 'insights' | undefined, sampled: number | undefined): string {
-  const parts: string[] = [];
-  if (source === 'insights') parts.push('From Logs Insights');
-  if (sampled !== undefined && sampled < 1)
-    parts.push(`sampled, ${fmtPct(sampled, sampled < 0.1 ? 1 : 0)} of sessions`);
-  return parts.join(', ');
+  const fromLogs = source === 'insights';
+  if (sampled === undefined || sampled >= 1) return fromLogs ? 'Read from logs' : '';
+  const share = `${fmtPct(sampled, sampled < 0.1 ? 1 : 0)} of sessions`;
+  return fromLogs ? `Read from logs, sampled at ${share}` : `Sampled at ${share}`;
 }
 
 /** The bucket length of a `res` (`1m`, `1h`, `1d`, or minutes such as `15m`), ms. */
@@ -98,7 +112,7 @@ export function bucketWord(res: string): string {
   if (ms === 60_000) return 'minute';
   if (ms === 3_600_000) return 'hour';
   if (ms === 86_400_000) return 'day';
-  return `${Math.round(ms / 60_000)} minutes`;
+  return ms % 3_600_000 === 0 ? `${ms / 3_600_000} hours` : `${Math.round(ms / 60_000)} minutes`;
 }
 
 // ---------------------------------------------------------------------------
@@ -130,14 +144,31 @@ export const VITAL_ABOUT: Record<Vital, string> = {
   ttfb: 'How long until the first byte of the page arrived',
 };
 
-/** A vital's value in its unit: `2.41 s`, `180 ms`, `0.08`. */
+/**
+ * A vital's value in its unit, as the console writes durations (`fmtMs`) but to
+ * the hundredth of a second, where Google's bounds fall: `2.41s`, `180ms`, `0.08`.
+ * A value just past a bound keeps the digits that show it's past (`2.503s`, not
+ * a `2.50s` rated "needs improvement" beside "good up to 2.5s").
+ */
 export function fmtVital(vital: Vital, value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  if (VITAL_SPECS[vital].unit === 'score') return value < 0.01 && value > 0 ? '< 0.01' : value.toFixed(2);
-  return value >= 1000 ? `${(value / 1000).toFixed(2)} s` : `${Math.round(value)} ms`;
+  const spec = VITAL_SPECS[vital];
+  if (spec.unit === 'score' && value < 0.01 && value > 0) return '< 0.01';
+  // The unit it's written in (seconds from one up), and the digits it's written to.
+  const { per, unit, digits } =
+    spec.unit === 'score'
+      ? { per: 1, unit: '', digits: 2 }
+      : value >= 1000
+        ? { per: 1000, unit: 's', digits: 2 }
+        : { per: 1, unit: 'ms', digits: 0 };
+  const scaled = value / per;
+  let d = digits;
+  const hidesBound = (b: number) => scaled > b / per && Number(scaled.toFixed(d)) <= b / per;
+  while (d < digits + 3 && (hidesBound(spec.good) || hidesBound(spec.poor))) d++;
+  return `${scaled.toFixed(d)}${unit}`;
 }
 
-/** An axis tick's shorter form: `2.5s`, `200ms`, `0.1`. */
+/** An axis tick's shorter form, and a bound's: `2.5s`, `200ms`, `0.1`. */
 export function fmtVitalTick(vital: Vital): (value: number) => string {
   if (VITAL_SPECS[vital].unit === 'score') return (v) => (v === 0 ? '0' : v.toFixed(v < 0.1 ? 2 : 1));
   return (v) =>
@@ -160,9 +191,9 @@ export const RATING_LABEL: Record<VitalRating, string> = {
 export const ratingOf = (vital: Vital, value: number | null | undefined): VitalRating | undefined =>
   value === null || value === undefined ? undefined : vitalRating(vital, value);
 
-/** Where a vital's ratings change, in words: `Good up to 2.50 s, poor above 4.00 s`. */
+/** Where a vital's ratings change, in words: `good up to 2.5s, poor above 4s`. */
 export const thresholdsOf = (vital: Vital): string =>
-  `Good up to ${fmtVital(vital, VITAL_SPECS[vital].good)}, poor above ${fmtVital(vital, VITAL_SPECS[vital].poor)}`;
+  `good up to ${fmtVitalTick(vital)(VITAL_SPECS[vital].good)}, poor above ${fmtVitalTick(vital)(VITAL_SPECS[vital].poor)}`;
 
 // ---------------------------------------------------------------------------
 // Steps (funnels, retention, experiment goals)
@@ -180,6 +211,15 @@ export function stepOf(key: string): AnalyticsStep | undefined {
 
 /** How a step reads: `list.shared`, or `Viewed /board`. */
 export const stepLabel = (s: AnalyticsStep): string => (s.kind === 'event' ? s.name : `Viewed ${s.route}`);
+
+/**
+ * The least a retention view reads (the API's own defaults: a day's window
+ * holds one weekly cohort), and the spans the time picker offers it.
+ */
+export const RETENTION_SPANS: Record<RetentionPeriod, AtLeast> = {
+  week: { range: '56d', presets: ['56d', '84d'], reason: 'Retention reads at least 8 weeks.' },
+  day: { range: '14d', presets: ['14d', '30d'], reason: 'Daily retention reads at least 14 days.' },
+};
 
 // ---------------------------------------------------------------------------
 // Places

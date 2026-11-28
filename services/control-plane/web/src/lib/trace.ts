@@ -8,7 +8,9 @@
  *
  * Events log at their end, so an event starts at `ts - dur` unless a span says
  * where it started (`start`, relative to its request or job). A page view logs
- * as it starts, and lasts until the last call its page made while loading ends.
+ * as it starts, and lasts until its first contentful paint (what the trace list
+ * gives as its duration) or until the last call its page made while loading
+ * ends, whichever is later.
  */
 import type { TelemetryEvent } from '@ericminassian/platform-core';
 import { fmtMs } from '../format.ts';
@@ -165,7 +167,7 @@ export function layoutTrace(events: readonly TelemetryEvent[]): TraceLayout {
       value: keyOf(e),
       label: `${d.op} ${d.name}`.trim(),
       start,
-      duration: view ? Math.max(0, ...kids.map((k) => k.start + k.duration - start)) : durOf(e),
+      duration: view ? Math.max(e.fcp ?? 0, ...kids.map((k) => k.start + k.duration - start)) : durOf(e),
       ...(kids.length ? { children: kids } : {}),
       event: e,
       ...d,

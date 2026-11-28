@@ -537,7 +537,7 @@ export function QueryEditor({
           Expression
         </Button>
         <span className="text-xs text-muted-foreground">
-          Expressions combine queries by id per bucket; a grouped query stands for the sum of its groups.
+          Math on the queries by letter, e.g. <code className="font-mono">100 * b / a</code>.
         </span>
       </div>
     </section>

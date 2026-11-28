@@ -6,6 +6,7 @@ import {
   hostLabels,
   hostsOf,
   PROD_STAGE,
+  stageFeatures,
   stageHost,
   validateAppName,
 } from '@ericminassian/platform-core';
@@ -53,10 +54,14 @@ export const AppsLive = HttpApiBuilder.group(
     const telemetry = yield* TelemetryQuery;
     const exists = (name: string) => new Conflict({ code: 'exists', message: `app ${name} already exists` });
 
-    /** `alerts`: the app's counts, when the rules could be read. */
+    /**
+     * `alerts`: the app's counts, when the rules could be read. `everyStage`: read every live
+     * stage's deployment for its parts (one app's page), not prod's alone (the list of apps).
+     */
     const summarize = Effect.fn('summarize')(function* (
       app: AppRecord,
       alertsOf: Option.Option<AlertCounts>,
+      everyStage = false,
     ) {
       const [stages, deployments, cost] = yield* Effect.all(
         [
@@ -77,6 +82,19 @@ export const AppsLive = HttpApiBuilder.group(
             { concurrency: 'unbounded' },
           )
         : [Option.none(), Option.none(), Option.none()];
+      const others = everyStage
+        ? stages.filter((s) => s !== prod && s.status === 'active' && s.currentDeployment)
+        : [];
+      const lives = yield* Effect.forEach(
+        others,
+        (s) => Effect.map(store.getDeployment(s.currentDeployment!), (d) => [s.stage, d] as const),
+        { concurrency: 'unbounded' },
+      );
+      const features = Object.fromEntries(
+        [...(prod ? [[prod.stage, live] as const] : []), ...lives].flatMap(([stage, d]) =>
+          Option.isSome(d) && d.value.manifest ? [[stage, stageFeatures(d.value.manifest)]] : [],
+        ),
+      );
       const lastDeployment = deployments[0];
       const hosts = hostsOf(settings.platform.hosts, app.name);
       return {
@@ -88,6 +106,7 @@ export const AppsLive = HttpApiBuilder.group(
         ...(Option.isSome(traffic) ? { traffic: traffic.value } : {}),
         ...(Option.isSome(alertsOf) ? { alerts: alertsOf.value } : {}),
         ...(Option.isSome(live) ? { listed: live.value.manifest?.listed ?? true } : {}),
+        ...(Object.keys(features).length ? { features } : {}),
         ...(hosts.length ? { hosts } : {}),
       } satisfies AppSummary;
     });
@@ -157,7 +176,7 @@ export const AppsLive = HttpApiBuilder.group(
             'alerts',
             Effect.map(alerts.list(app.name), (rules) => alertCounts(rules).get(app.name) ?? noAlerts),
           );
-          return yield* summarize(app, counts);
+          return yield* summarize(app, counts, true);
         }),
 
       update: ({ params, payload }) =>

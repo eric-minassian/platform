@@ -14,6 +14,7 @@ import {
   type RetentionPeriod,
   type SessionFilters,
   SYSTEM_EVENTS,
+  defaultFunnelSteps,
 } from '@ericminassian/platform-core';
 import { BadRequest, PlatformApi } from '@ericminassian/platform-core/platform-api';
 import { Clock, Effect, Option, Schema } from 'effect';
@@ -168,6 +169,15 @@ export const AnalyticsLive = HttpApiBuilder.group(
           );
         }),
 
+      eventPropNames: ({ params, query }) =>
+        Effect.gen(function* () {
+          const { app, stage } = yield* scope(params.app, query.stage);
+          if (!isEventName(params.name))
+            return yield* BadRequest.of(`${JSON.stringify(params.name)} isn't an event name`);
+          const { from, to } = yield* windowOf(query, '7d');
+          return yield* analytics.eventPropNames(app, stage, { name: params.name, from, to });
+        }),
+
       eventProps: ({ params, query }) =>
         Effect.gen(function* () {
           const { app, stage } = yield* scope(params.app, query.stage);
@@ -191,14 +201,16 @@ export const AnalyticsLive = HttpApiBuilder.group(
       funnel: ({ params, payload }) =>
         Effect.gen(function* () {
           const { app, stage } = yield* scope(params.app, payload.stage);
-          yield* Effect.forEach(payload.steps, step, { discard: true });
           const { from, to } = yield* windowOf(payload, '7d');
-          return yield* analytics.funnel(app, stage, {
-            steps: payload.steps,
-            within: payload.within,
-            from,
-            to,
-          });
+          // Without steps, the stage's first funnel; none to make (no declared events) answers no steps.
+          const steps =
+            payload.steps ??
+            defaultFunnelSteps(
+              Option.getOrUndefined(yield* access.liveManifest(app, stage))?.analytics?.events ?? [],
+            );
+          if (!steps) return { unit: payload.within === 'session' ? 'session' : 'user', steps: [] } as const;
+          yield* Effect.forEach(steps, step, { discard: true });
+          return yield* analytics.funnel(app, stage, { steps, within: payload.within, from, to });
         }),
 
       retention: ({ params, query }) =>

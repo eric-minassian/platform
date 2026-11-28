@@ -40,6 +40,17 @@ test('jobs: dead letters can be redriven and discarded, and discarding asks a pe
   expect(refused.ok).toBe(false);
 });
 
+test('jobs: a cron run started here shows as running until a read has it', async () => {
+  await renderConsole('/apps/atlas/jobs', 'Jobs');
+  const run = await screen.findByRole('button', { name: 'Run digest now' });
+  const row = run.closest('tr')!;
+  expect(within(row).queryByText('Running…')).toBeNull();
+  await agent.act({ steps: [{ ref: 'Run digest now', action: 'press' }] });
+  expect(await within(row).findByText('Running…')).toBeTruthy();
+  // The demo's read never has the run, so the button stays off until the wait runs out.
+  expect(within(row).getByRole('button', { name: 'Run digest now' }).hasAttribute('disabled')).toBe(true);
+});
+
 test('email: removing a suppressed address asks first', async () => {
   await renderConsole('/apps/inbox/email', 'Email');
   await screen.findByRole('button', { name: 'Remove bounced@example.net' });

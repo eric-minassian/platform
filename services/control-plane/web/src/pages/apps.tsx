@@ -1,13 +1,22 @@
 /** Every app at a glance, trouble first: health, traffic, errors, latency, alerts, cost and last deploy. */
 import { useAtomValue } from '@effect/atom-react';
-import type { AppSummary } from '@ericminassian/platform-core';
+import {
+  type AppSummary,
+  QUERY_RESOLUTION_MS,
+  type QueryResolution,
+  type SeriesQuery,
+  type SeriesResponse,
+} from '@ericminassian/platform-core';
 import { Link, useNavigate } from '@tanstack/react-router';
+import { Option } from 'effect';
+import { AsyncResult, Atom } from 'effect/reactivity';
 import { Search } from 'lucide-react';
-import { useMemo, useState } from 'react';
-import { Sparkline } from '../components/charts/sparkline.tsx';
+import { type ReactNode, useMemo, useState } from 'react';
+import { Sparkline, settled } from '../components/charts/sparkline.tsx';
 import { columns, DataTable } from '../components/data-table.tsx';
 import {
   EmptyState,
+  Flagged,
   Loaded,
   Mono,
   PageHeader,
@@ -20,9 +29,11 @@ import {
   type Tone,
 } from '../components/page.tsx';
 import { InputGroup, InputGroupAddon, InputGroupInput } from '../components/ui/input.tsx';
-import { appsAtom } from '../data/atoms.ts';
+import { Skeleton } from '../components/ui/skeleton.tsx';
+import { appsAtom, family, seriesAtom } from '../data/atoms.ts';
 import { fmtMs, fmtNum, fmtPct, fmtUsd, relTime } from '../format.ts';
-import { useAutoRefresh } from '../lib/hooks.ts';
+import { useAutoRefresh, useMediaQuery, useNow } from '../lib/hooks.ts';
+import { viewResolution } from '../lib/view.ts';
 
 /** How an app is doing, as one word: firing alerts and a down prod come first. */
 export function appHealth(s: AppSummary): { tone: Tone; label: string; rank: number } {
@@ -35,34 +46,70 @@ export function appHealth(s: AppSummary): { tone: Tone; label: string; rank: num
   return { tone: 'ok', label: 'Up', rank: 3 };
 }
 
-const col = columns<AppSummary>();
+/**
+ * An app as the list shows it: its summary, with `traffic` the day the
+ * Overview charts (`dayTrafficAtom`) once that has arrived.
+ */
+interface AppRow extends AppSummary {
+  /** The day's read is on its way: the figure waits for it rather than changing under the reader. */
+  readonly dayLoading?: boolean;
+  /** `traffic` without the bucket still counting, for the sparkline (`settled`). */
+  readonly trend?: readonly number[];
+}
+
+/**
+ * Prod's requests over the last 24 hours, read exactly as the Overview reads
+ * its default window (the same query, window and buckets, so the same
+ * cached answer): the list and the Overview give one figure. The summary's
+ * hourly `traffic` starts on the hour, so it would differ by up to an hour.
+ */
+const DAY_QUERY: SeriesQuery = { metric: 'requests', stat: 'count', groupBy: 'status' };
+
+const dayTrafficAtom = family((k: { apps: readonly string[]; res: QueryResolution }) => {
+  const reads = k.apps.map((app) =>
+    seriesAtom({ app, stage: 'prod', time: {}, res: k.res, query: DAY_QUERY }),
+  );
+  return Atom.readable(
+    (get) => new Map(k.apps.map((app, i) => [app, get(reads[i]!)] as const)),
+    (refresh) => {
+      for (const r of reads) refresh(r);
+    },
+  );
+});
+
+/** Each bucket's requests, every status class together. */
+const requestsOf = (s: SeriesResponse): number[] =>
+  s.timestamps.map((_, i) => s.series.reduce((n, line) => n + (line.values[i] ?? 0), 0));
+
+const col = columns<AppRow>();
 
 const appColumns = col.columns([
   col.accessor((s) => s.app.name, {
     id: 'app',
     header: 'App',
+    // The column takes the table's spare width, and the description truncates at its edge.
+    meta: { className: 'w-full max-w-0' },
     cell: ({ row }) => {
       const s = row.original;
       const prod = s.stages.find((st) => st.stage === 'prod');
       return (
-        <div className="flex min-w-0 items-center gap-3">
-          <StatusDot tone={appHealth(s).tone} label={appHealth(s).label} />
-          <div className="min-w-0">
-            <Link
-              to="/apps/$app"
-              params={{ app: s.app.name }}
-              className="rounded-sm font-medium outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {s.app.name}
-            </Link>
-            <div className="max-w-80 truncate text-xs text-muted-foreground">
-              {s.app.description ?? prod?.host ?? s.app.repo}
-            </div>
+        <div className="min-w-48">
+          <Link
+            to="/apps/$app"
+            params={{ app: s.app.name }}
+            className="rounded-sm font-medium outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {s.app.name}
+          </Link>
+          <div className="truncate text-xs text-muted-foreground" title={blurbOf(s, prod?.host)}>
+            {blurbOf(s, prod?.host)}
           </div>
         </div>
       );
     },
+    // app-2 before app-11.
+    sortFn: 'alphanumeric',
   }),
   col.accessor((s) => appHealth(s).rank, {
     id: 'status',
@@ -72,16 +119,22 @@ const appColumns = col.columns([
       return <StatusPill tone={h.tone}>{h.label}</StatusPill>;
     },
   }),
-  col.accessor((s) => s.health?.reqPerMin ?? -1, {
+  col.accessor((s) => dayTotal(s) ?? -1, {
     id: 'traffic',
     header: 'Requests, 24h',
     cell: ({ row }) => {
       const s = row.original;
-      return (
+      const total = dayTotal(s);
+      return s.dayLoading ? (
+        <div aria-busy className="flex h-[22px] items-center gap-3">
+          <Skeleton className="h-3.5 w-20" />
+          <Skeleton className="h-3 w-8" />
+        </div>
+      ) : (
         <div className="flex items-center gap-3">
-          <Sparkline values={s.traffic ?? []} width={96} height={22} />
+          <Sparkline values={s.trend ?? s.traffic ?? []} width={80} height={22} />
           <span className="text-xs text-muted-foreground tabular">
-            {s.health ? `${fmtNum(s.health.reqPerMin)}/min` : '–'}
+            {total === undefined ? '—' : fmtNum(total)}
           </span>
         </div>
       );
@@ -89,45 +142,119 @@ const appColumns = col.columns([
   }),
   col.accessor((s) => s.health?.errorRate ?? -1, {
     id: 'errors',
-    header: '5xx',
+    header: '5xx, 1h',
     meta: { numeric: true },
     cell: ({ row }) => {
       const rate = row.original.health?.errorRate;
       return (
-        <span className={rate !== undefined && rate > 0.01 ? 'text-bad' : undefined}>
-          {rate === undefined ? '–' : fmtPct(rate)}
-        </span>
+        <Flagged tone={rate !== undefined && rate > 0.01 ? 'bad' : undefined}>
+          {rate === undefined ? '—' : fmtPct(rate)}
+        </Flagged>
       );
     },
   }),
   col.accessor((s) => s.health?.p95 ?? -1, {
     id: 'p95',
-    header: 'p95',
+    header: 'p95, 1h',
     meta: { numeric: true },
     cell: ({ row }) => fmtMs(row.original.health?.p95),
   }),
   col.accessor((s) => s.costMonthToDateUsd ?? -1, {
     id: 'cost',
-    header: 'Cost, month to date',
+    header: 'Cost, MTD',
     meta: { numeric: true },
     cell: ({ row }) => fmtUsd(row.original.costMonthToDateUsd),
   }),
   col.accessor((s) => s.lastDeployment?.createdAt ?? '', {
     id: 'deployed',
     header: 'Last deploy',
-    cell: ({ row }) => {
-      const d = row.original.lastDeployment;
-      if (!d) return <span className="text-muted-foreground">Never deployed</span>;
-      return (
-        <div className="flex items-center gap-2 whitespace-nowrap">
-          <StatusDot tone={statusTone(d.status)} label={d.status} />
-          <Mono className="text-muted-foreground">{d.commit?.slice(0, 7) ?? d.stage}</Mono>
-          <span className="text-muted-foreground">{relTime(d.createdAt)}</span>
-        </div>
-      );
-    },
+    cell: ({ row }) => <LastDeploy summary={row.original} />,
   }),
 ]);
+
+/** Prod's requests over the last 24 hours: the counts its sparkline draws, summed. */
+const dayTotal = (s: AppRow): number | undefined =>
+  s.dayLoading ? undefined : s.traffic?.reduce((n, v) => n + v, 0);
+
+/** What the app is, in a line: its description, else where prod serves, else its repo. */
+const blurbOf = (s: AppSummary, host: string | undefined): string => s.app.description ?? host ?? s.app.repo;
+
+function LastDeploy({ summary }: { summary: AppSummary }) {
+  const d = summary.lastDeployment;
+  if (!d) return <span className="text-muted-foreground">Never deployed</span>;
+  return (
+    <div className="flex items-center gap-2 whitespace-nowrap">
+      <StatusDot tone={statusTone(d.status)} label={d.status} />
+      <Mono className="text-muted-foreground">{d.commit?.slice(0, 7) ?? d.stage}</Mono>
+      <span className="text-muted-foreground">{relTime(d.createdAt)}</span>
+    </div>
+  );
+}
+
+/** The table's rows as stacked cards, for narrow screens. Each links to its app. */
+function AppCards({ apps }: { apps: readonly AppRow[] }) {
+  if (apps.length === 0) return <EmptyState title="No app matches">Try another name.</EmptyState>;
+  return (
+    <ul className="flex flex-col border-t">
+      {apps.map((s) => {
+        const h = appHealth(s);
+        const prod = s.stages.find((st) => st.stage === 'prod');
+        const rate = s.health?.errorRate;
+        const total = dayTotal(s);
+        return (
+          <li key={s.app.name} className="border-b last:border-0">
+            <Link
+              to="/apps/$app"
+              params={{ app: s.app.name }}
+              className="flex flex-col gap-3 px-5 py-4 outline-hidden hover:bg-muted focus-visible:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring focus-visible:outline-solid active:bg-accent"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="truncate font-medium">{s.app.name}</div>
+                  <div className="truncate text-xs text-muted-foreground">{blurbOf(s, prod?.host)}</div>
+                </div>
+                <StatusPill tone={h.tone}>{h.label}</StatusPill>
+              </div>
+              {/* The first label is the longest. */}
+              <dl className="grid max-w-lg grid-cols-[1.3fr_1fr_1fr_1fr] gap-2 text-sm">
+                <CardFigure label="Requests, 24h">
+                  {s.dayLoading ? (
+                    <span className="flex h-5 items-center">
+                      <Skeleton className="h-3.5 w-10" />
+                    </span>
+                  ) : total === undefined ? (
+                    '—'
+                  ) : (
+                    fmtNum(total)
+                  )}
+                </CardFigure>
+                <CardFigure label="5xx">
+                  <Flagged tone={rate !== undefined && rate > 0.01 ? 'bad' : undefined}>
+                    {rate === undefined ? '—' : fmtPct(rate)}
+                  </Flagged>
+                </CardFigure>
+                <CardFigure label="p95">{fmtMs(s.health?.p95)}</CardFigure>
+                <CardFigure label="Cost, MTD">{fmtUsd(s.costMonthToDateUsd)}</CardFigure>
+              </dl>
+              <div className="text-[13px]">
+                <LastDeploy summary={s} />
+              </div>
+            </Link>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function CardFigure({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="min-w-0">
+      <dt className="truncate text-xs text-muted-foreground">{label}</dt>
+      <dd className="truncate tabular">{children}</dd>
+    </div>
+  );
+}
 
 export function AppsPage() {
   const result = useAtomValue(appsAtom);
@@ -165,18 +292,42 @@ function AppsBody({
   setFilter: (v: string) => void;
   onOpen: (app: string) => void;
 }) {
+  // Below lg the seven columns would scroll inside the card; a list of cards shows them all.
+  const narrow = useMediaQuery('(max-width: 1023px)');
+  const now = useNow(60_000);
+  const res = viewResolution({}, now);
+  const prodApps = useMemo(() => apps.filter((s) => s.health).map((s) => s.app.name), [apps]);
+  const dayAtom = dayTrafficAtom({ apps: prodApps, res });
+  useAutoRefresh(dayAtom, true);
+  const days = useAtomValue(dayAtom);
+  const rows = useMemo(
+    () =>
+      apps.map((s): AppRow => {
+        const day = days.get(s.app.name);
+        if (!day) return s;
+        const value = Option.getOrUndefined(AsyncResult.value(day));
+        // A failed read keeps the summary's own hours rather than a blank.
+        if (!value) return AsyncResult.isFailure(day) ? s : { ...s, dayLoading: true };
+        const traffic = requestsOf(value);
+        const starts = value.timestamps.map((t) => Date.parse(t));
+        return { ...s, traffic, trend: settled(traffic, starts, QUERY_RESOLUTION_MS[value.res], now) };
+      }),
+    [apps, days, now],
+  );
   const shown = useMemo(() => {
     const f = filter.trim().toLowerCase();
     const matching = f
-      ? apps.filter((s) =>
+      ? rows.filter((s) =>
           [s.app.name, s.app.description ?? '', s.app.repo].some((v) => v.toLowerCase().includes(f)),
         )
-      : apps;
-    // Trouble first, then by name.
+      : rows;
+    // Trouble first, then by name, numbers in names by value (app-2 before app-11).
     return matching.toSorted(
-      (a, b) => appHealth(a).rank - appHealth(b).rank || a.app.name.localeCompare(b.app.name),
+      (a, b) =>
+        appHealth(a).rank - appHealth(b).rank ||
+        a.app.name.localeCompare(b.app.name, undefined, { numeric: true }),
     );
-  }, [apps, filter]);
+  }, [rows, filter]);
 
   if (apps.length === 0) {
     return (
@@ -190,22 +341,42 @@ function AppsBody({
   }
 
   const firing = apps.reduce((n, s) => n + (s.alerts?.alarm ?? 0), 0);
+  const withProd = apps.filter((s) => s.health).length;
   const down = apps.filter((s) => s.health?.up === false).length;
+  const up = apps.filter((s) => s.health?.up === true).length;
+  // How many serve, and whether they're up: "4 up", "3 with a prod stage, 1 down".
+  const appsNote = [
+    withProd < apps.length && `${withProd} with a prod stage`,
+    down > 0
+      ? `${down} down`
+      : up > 0 && up === withProd && (withProd === apps.length ? `${up} up` : 'all up'),
+  ]
+    .filter(Boolean)
+    .join(', ');
+  const filterBox = (
+    <InputGroup className="w-64">
+      <InputGroupAddon>
+        <Search />
+      </InputGroupAddon>
+      <InputGroupInput
+        aria-label="Filter apps"
+        placeholder="Filter by name or repo"
+        value={filter}
+        onValueChange={setFilter}
+      />
+    </InputGroup>
+  );
   const reqPerMin = apps.reduce((n, s) => n + (s.health?.reqPerMin ?? 0), 0);
   const cost = apps.reduce((n, s) => n + (s.costMonthToDateUsd ?? 0), 0);
   return (
     <div className="flex flex-col gap-4">
       <Stats>
-        <Stat
-          label="Apps"
-          value={apps.length}
-          note={`${apps.filter((s) => s.health).length} with a prod stage`}
-        />
+        <Stat label="Apps" value={apps.length} note={appsNote || undefined} />
         <Stat
           label="Firing alerts"
           value={firing}
           tone={firing ? 'bad' : undefined}
-          note={down ? `${down} prod ${down === 1 ? 'stage' : 'stages'} down` : 'every prod stage up'}
+          note={firing ? 'across prod stages' : 'none firing'}
         />
         <Stat label="Requests" value={`${fmtNum(reqPerMin)}/min`} note="all prod stages, last hour" />
         <Stat label="Cost, month to date" value={fmtUsd(cost)} note="tagged to apps" />
@@ -213,27 +384,20 @@ function AppsBody({
       <Panel
         flush
         title={`${shown.length} ${shown.length === 1 ? 'app' : 'apps'}`}
-        actions={
-          <InputGroup className="w-64">
-            <InputGroupAddon>
-              <Search />
-            </InputGroupAddon>
-            <InputGroupInput
-              aria-label="Filter apps"
-              placeholder="Filter by name or repo"
-              value={filter}
-              onValueChange={setFilter}
-            />
-          </InputGroup>
-        }
+        actions={filterBox}
+        actionsFill
       >
-        <DataTable
-          columns={appColumns}
-          data={shown}
-          getRowId={(s) => s.app.name}
-          onRowClick={(s) => onOpen(s.app.name)}
-          empty={<EmptyState title="No app matches">Try another name.</EmptyState>}
-        />
+        {narrow ? (
+          <AppCards apps={shown} />
+        ) : (
+          <DataTable
+            columns={appColumns}
+            data={shown}
+            getRowId={(s) => s.app.name}
+            onRowClick={(s) => onOpen(s.app.name)}
+            empty={<EmptyState title="No app matches">Try another name.</EmptyState>}
+          />
+        )}
       </Panel>
     </div>
   );

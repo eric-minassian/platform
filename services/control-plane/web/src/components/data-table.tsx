@@ -82,7 +82,8 @@ export function DataTable<Row extends RowData>({
   const rows = table.getRowModel().rows;
   const cellY = dense ? 'py-1.5' : 'py-3';
   return (
-    <div className={cn('min-w-0 overflow-x-auto', className)}>
+    // Positioned, so screen-reader-only labels (absolutely placed) stay inside the scroller.
+    <div className={cn('relative min-w-0 overflow-x-auto', className)}>
       <table className="w-full border-collapse text-sm">
         <thead>
           {table.getHeaderGroups().map((group) => (
@@ -147,9 +148,10 @@ export function DataTable<Row extends RowData>({
                   : undefined
               }
               className={cn(
-                'border-b transition-colors last:border-0 data-selected:bg-accent',
+                // Selected reads apart from hovered by the bar on its leading edge, as in the log list.
+                'border-b transition-colors last:border-0 data-selected:bg-accent data-selected:shadow-[inset_2px_0_0_var(--foreground)]',
                 onRowClick &&
-                  'cursor-pointer outline-hidden hover:bg-muted focus-visible:bg-muted focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring',
+                  'cursor-pointer outline-hidden hover:bg-muted focus-visible:bg-muted focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring active:bg-accent',
               )}
             >
               {row.getAllCells().map((cell) => {

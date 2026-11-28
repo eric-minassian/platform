@@ -3,21 +3,35 @@
  * apps whose traffic, latency, jobs and logs are pure functions of time, so
  * every endpoint agrees with every other one and a page looks the same on
  * every load. One incident is built in: a deploy of atlas 14½ hours before
- * the server started broke a route until a fix shipped 80 minutes later.
+ * the server started broke a route until a fix shipped 80 minutes later;
+ * and atlas's refresh jobs are failing now (`THROTTLED`). Telemetry runs up
+ * to the reader's now, not the server's start: logs, traces, alerts and
+ * charts keep moving while it runs.
  */
 import {
   type AppRecord,
   type DeploymentRecord,
   LATENCY_BUCKETS_MS,
+  latencyBucket,
   percentile,
   type StageRecord,
 } from '@ericminassian/platform-core';
 
-/** When the demo server started: every sample time is relative to it. */
+/** When the demo server started: deployments and incidents are placed relative to it. */
 export const T0 = Math.floor(Date.now() / 60_000) * 60_000;
 const MIN = 60_000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
+
+/** The start of the minute now falls in: the last one any telemetry is read for. */
+export const nowMinute = (): number => Math.floor(Date.now() / MIN) * MIN;
+
+/**
+ * How much of prod's traffic and jobs a stage sees: a preview gets a few
+ * people's clicks. Applied minute by minute (`routeMinute`, `jobRunsAt`), so
+ * a preview's buckets of any size, its routes and its totals add up alike.
+ */
+export const stageScale = (stage: string): number => (stage === 'prod' ? 1 : 0.04);
 
 export const INCIDENT = { from: T0 - 14.5 * HOUR, to: T0 - 13.2 * HOUR } as const;
 
@@ -37,6 +51,15 @@ export function diurnal(ts: number): number {
 }
 
 export const inIncident = (ts: number) => ts >= INCIDENT.from && ts < INCIDENT.to;
+
+/**
+ * A second, smaller incident that's still going on: a feed host has been
+ * rate-limiting atlas's refresh jobs since 50 minutes before the server
+ * started, so about half of them fail. It's why "Refresh jobs failing" is firing.
+ */
+export const THROTTLED = { from: T0 - 50 * MIN, to: Number.POSITIVE_INFINITY } as const;
+
+export const inThrottled = (ts: number) => ts >= THROTTLED.from && ts < THROTTLED.to;
 
 // ---------------------------------------------------------------------------
 // Apps
@@ -63,8 +86,11 @@ export interface DemoApp {
   readonly jobs: ReadonlyArray<{
     kind: 'queue' | 'event' | 'cron';
     name: string;
+    /** Runs an hour; a cron runs on its `schedule` instead. */
     perHour: number;
     median: number;
+    /** A cron's schedule, UTC: `cronRuns` reads `M H * * D` with numbers or `*`. */
+    schedule?: string;
   }>;
   readonly metrics: ReadonlyArray<{ name: string; unit?: string; perMinute: number; value?: number }>;
   readonly limits: readonly string[];
@@ -108,7 +134,7 @@ export const APPS: readonly DemoApp[] = [
     ],
     jobs: [
       { kind: 'queue', name: 'refresh', perHour: 70, median: 1600 },
-      { kind: 'cron', name: 'digest', perHour: 1, median: 410 },
+      { kind: 'cron', name: 'digest', perHour: 1 / 24, median: 410, schedule: '0 7 * * *' },
       { kind: 'event', name: 'source.updated', perHour: 22, median: 90 },
     ],
     metrics: [
@@ -130,7 +156,7 @@ export const APPS: readonly DemoApp[] = [
       { method: 'PUT', route: '/api/notes/:id', share: 0.3, median: 44, spread: 2.4 },
       { method: 'GET', route: '/', share: 0.2, median: 16, spread: 2 },
     ],
-    jobs: [{ kind: 'cron', name: 'compact', perHour: 1, median: 2300 }],
+    jobs: [{ kind: 'cron', name: 'compact', perHour: 1, median: 2300, schedule: '15 * * * *' }],
     metrics: [{ name: 'notes_saved', perMinute: 4 }],
     limits: [],
     email: false,
@@ -148,7 +174,7 @@ export const APPS: readonly DemoApp[] = [
     ],
     jobs: [
       { kind: 'queue', name: 'send', perHour: 40, median: 380 },
-      { kind: 'cron', name: 'weekly-digest', perHour: 0.05, median: 9000 },
+      { kind: 'cron', name: 'weekly-digest', perHour: 1 / 168, median: 9000, schedule: '0 8 * * 1' },
     ],
     metrics: [],
     limits: ['send-per-hour'],
@@ -202,13 +228,42 @@ export const STAGE_DEPLOYMENTS: Record<
   'shortlinks/prod': [{ at: T0 - 12 * DAY, commit: '0d5be8c412', message: 'Count clicks per link' }],
 };
 
+const CROCKFORD = '0123456789abcdefghjkmnpqrstvwxyz';
+
+/** The day the demo's ids count time from, so an id is the same on every start of the server. */
+const ID_EPOCH = Date.UTC(2026, 10, 20);
+
+/**
+ * An id shaped like a real one (`newDeploymentId`: `d`, ten characters of time, sixteen random),
+ * with the deployment's offset from T0 for its time and a hash of where it sits for the rest, so
+ * tests and screenshots can name it.
+ */
+function demoDeploymentId(app: string, stage: string, index: number, at: number): string {
+  let ts = Math.floor(ID_EPOCH + at - T0);
+  let time = '';
+  for (let i = 0; i < 10; i++) {
+    time = CROCKFORD[ts % 32]! + time;
+    ts = Math.floor(ts / 32);
+  }
+  // FNV-1a over the place, then xorshift for each character.
+  let h = 0x811c9dc5;
+  for (const c of `${app}/${stage}/${index}`) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193);
+  let rand = '';
+  for (let i = 0; i < 16; i++) {
+    h ^= h << 13;
+    h ^= h >>> 17;
+    h ^= h << 5;
+    rand += CROCKFORD[(h >>> 0) % 32];
+  }
+  return `d${time}${rand}`;
+}
+
 export function deploymentsOf(app: string, stage?: string): DeploymentRecord[] {
   const stages = stage ? [stage] : (findApp(app)?.stages ?? []);
   return stages
     .flatMap((s) =>
       (STAGE_DEPLOYMENTS[`${app}/${s}`] ?? []).map((d, i) => ({
-        // Real ids end in random characters; these end in the commit, which reads better in pictures.
-        id: `dep_${app}_${s}_${d.commit.slice(0, 8)}`,
+        id: demoDeploymentId(app, s, i, d.at),
         app,
         stage: s,
         status: d.status ?? (i === 0 ? 'succeeded' : 'succeeded'),
@@ -286,13 +341,48 @@ const lnCdf = (x: number, mu: number, sigma: number) =>
       ? 1
       : 0.5 * (1 + erf((Math.log(x) - mu) / (sigma * Math.SQRT2)));
 
-/** `count` requests spread over the latency buckets for a median and p95/median spread. */
-export function histogramFor(count: number, median: number, spread: number): number[] {
+/** Requests up to this many are each drawn from the distribution; more are spread by expected share. */
+const SAMPLED_UP_TO = 64;
+
+/**
+ * `count` requests spread over the latency buckets for a median and
+ * p95/median spread. With a `seed`, a handful of requests are each drawn
+ * from the distribution (Box–Muller over `noise`), so a quiet route's
+ * minutes land across the buckets as real ones do; rounding expected shares
+ * would put every lone request in the likeliest bucket and pin an hour's
+ * p95 to that bucket's bound. More requests than that, or no seed, are
+ * spread by share, the largest remainders taking what rounding down leaves,
+ * so the buckets always add up to `count`.
+ */
+export function histogramFor(
+  count: number,
+  median: number,
+  spread: number,
+  seed?: { readonly ts: number; readonly salt: number },
+): number[] {
   const mu = Math.log(median);
   const sigma = Math.log(spread) / 1.645;
-  return EDGES.slice(0, -1).map((lo, i) =>
-    Math.round(count * (lnCdf(EDGES[i + 1]!, mu, sigma) - lnCdf(lo, mu, sigma))),
+  if (seed && count <= SAMPLED_UP_TO) {
+    const hist = Array.from({ length: EDGES.length - 1 }, () => 0);
+    for (let i = 0; i < count; i++) {
+      const u = 1 - noise(seed.ts, seed.salt + 2 * i);
+      const v = noise(seed.ts, seed.salt + 2 * i + 1);
+      const ms = Math.exp(mu + sigma * Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v));
+      hist[latencyBucket(ms)]!++;
+    }
+    return hist;
+  }
+  const shares = EDGES.slice(0, -1).map(
+    (lo, i) => count * (lnCdf(EDGES[i + 1]!, mu, sigma) - lnCdf(lo, mu, sigma)),
   );
+  const hist = shares.map(Math.floor);
+  const left = count - hist.reduce((n, c) => n + c, 0);
+  shares
+    .map((share, i) => ({ i, rest: share - Math.floor(share) }))
+    .toSorted((a, b) => b.rest - a.rest)
+    .slice(0, left)
+    .forEach(({ i }) => hist[i]!++);
+  return hist;
 }
 
 export interface MinuteRoute {
@@ -305,31 +395,42 @@ export interface MinuteRoute {
   readonly cold: number;
 }
 
-/** One route's requests in the minute starting at `ts`. */
-export function routeMinute(app: DemoApp, route: DemoRoute, ts: number): MinuteRoute {
+const DEPLOY_TIMES = Object.values(STAGE_DEPLOYMENTS).flatMap((ds) => ds.map((d) => d.at));
+
+/**
+ * One route's requests on `stage` in the minute starting at `ts`; `hist` is
+ * left empty unless `withHist`.
+ */
+export function routeMinute(
+  app: DemoApp,
+  route: DemoRoute,
+  ts: number,
+  stage: string,
+  withHist = true,
+): MinuteRoute {
   const salt = route.route.length * 31 + route.method.length;
-  const rate = app.peak * route.share * diurnal(ts) * (0.75 + 0.5 * noise(ts, salt));
+  const rate = app.peak * stageScale(stage) * route.share * diurnal(ts) * (0.75 + 0.5 * noise(ts, salt));
   const req = Math.max(0, Math.round(rate + noise(ts, salt + 1) - 0.5));
   const broken = route.broken && inIncident(ts);
   const s5xx = broken
     ? Math.round(req * (0.45 + 0.3 * noise(ts, salt + 2)))
-    : noise(ts, salt + 3) < 0.004 * req
+    : noise(ts, salt + 3) < 0.001 * req
       ? 1
       : 0;
   const s4xx = Math.min(req - s5xx, noise(ts, salt + 4) < 0.02 * req ? 1 : 0);
   const s3xx = route.route === '/' ? Math.round((req - s5xx - s4xx) * 0.1) : 0;
-  const slow = broken ? 2.3 : inIncident(ts) && route.route === '/api/search' ? 1.6 : 1;
+  const slow = broken ? 2.3 : inIncident(ts) && route.route === '/api/search' ? 3 : 1;
   const median = route.median * slow * (0.9 + 0.2 * noise(ts, salt + 5));
-  const deployed = Object.values(STAGE_DEPLOYMENTS)
-    .flat()
-    .some((d) => ts >= d.at && ts < d.at + 3 * MIN);
+  const deployed = DEPLOY_TIMES.some((at) => ts >= at && ts < at + 3 * MIN);
   return {
     req,
     s2xx: req - s5xx - s4xx - s3xx,
     s3xx,
     s4xx,
     s5xx,
-    hist: histogramFor(req, median, route.spread * (broken ? 1.4 : 1)),
+    hist: withHist
+      ? histogramFor(req, median, route.spread * (broken ? 1.4 : 1), { ts, salt: salt + 100 })
+      : [],
     cold: req > 0 && (deployed || noise(ts, salt + 6) < 0.01) ? 1 : 0,
   };
 }
@@ -351,23 +452,28 @@ export function sumMinutes(parts: readonly MinuteRoute[]): MinuteRoute {
 }
 
 /**
- * A bucket's traffic: each minute is summed for buckets up to an hour;
- * longer ones sample 30 minutes and scale, which keeps a 30-day query fast.
+ * A stage's traffic in a bucket: each minute is summed for buckets up to an
+ * hour; longer ones sample 30 minutes and scale, which keeps a 30-day query
+ * fast.
  */
 export function bucketTraffic(
   app: DemoApp,
   routes: readonly DemoRoute[],
   from: number,
   step: number,
+  stage: string,
 ): MinuteRoute {
   const minutes = Math.max(1, Math.round(step / MIN));
-  const sample = Math.min(minutes, 30);
+  // Buckets up to an hour are read minute by minute: sampling them would miss a preview's rare 5xx,
+  // so its hourly 5xx rate would read 0% beside counts that show them.
+  const sample = Math.min(minutes, 60);
   const stride = minutes / sample;
   const parts: MinuteRoute[] = [];
+  const last = nowMinute();
   for (let i = 0; i < sample; i++) {
     const ts = from + Math.floor(i * stride) * MIN;
-    if (ts > T0) break;
-    for (const r of routes) parts.push(routeMinute(app, r, ts));
+    if (ts > last) break;
+    for (const r of routes) parts.push(routeMinute(app, r, ts, stage));
   }
   const total = sumMinutes(parts);
   if (stride === 1) return total;
@@ -392,16 +498,145 @@ export const PAGE_VIEW_SHARE = 0.15;
 
 export const pct = (hist: readonly number[], p: number) => percentile(hist, p);
 
+/**
+ * When a demo cron fires in `from`..`to` (up to now), oldest first. Its
+ * schedule is `M H * * D`, each of the three a number or `*`: enough for the
+ * demo's daily, hourly and weekly crons.
+ */
+export function cronRuns(schedule: string, from: number, to: number): number[] {
+  const [minute, hour, , , weekday] = schedule.split(' ');
+  const matches = (field: string | undefined, value: number) => field === '*' || Number(field) === value;
+  const out: number[] = [];
+  const end = Math.min(to, nowMinute() + MIN);
+  for (let t = Math.ceil(from / HOUR) * HOUR - HOUR; t < end; t += HOUR) {
+    const at = t + Number(minute) * MIN;
+    const d = new Date(at);
+    if (at >= from && at < end && matches(hour, d.getUTCHours()) && matches(weekday, d.getUTCDay()))
+      out.push(at);
+  }
+  return out;
+}
+
+type DemoJob = DemoApp['jobs'][number];
+
+/** A job's runs in a window, and how many of them failed. */
+export interface JobRuns {
+  readonly ok: number;
+  readonly error: number;
+}
+
+/**
+ * A run's chance of failing at `ts`. Only atlas's refresh fails: through the
+ * incident, while the feed host is rate-limiting it, and now and then at
+ * other times (the host's 429s, the Errors page's `fp_fetch429`).
+ */
+function failShare(job: DemoJob, ts: number): number {
+  if (job.name !== 'refresh') return 0;
+  if (inIncident(ts)) return 0.4;
+  return inThrottled(ts) ? 0.5 : 0.002;
+}
+
+/** One run of a job: when it finished, whether it failed, and how long it took (ms). */
+export interface JobRun {
+  readonly at: number;
+  readonly failed: boolean;
+  readonly dur: number;
+}
+
+/**
+ * A job's runs on `stage` in the minute starting at `ts`, up to now, oldest
+ * first: a cron's when its schedule says, the rest about `perHour`, busier
+ * some hours than others; a preview runs a few of prod's (`stageScale`).
+ * Each run has its own duration, so a run is as long in a day's figure as in
+ * its chart's bucket. Every jobs answer, log line and alert reads these, so
+ * a day's total, its buckets and the failed-runs chart agree.
+ */
+export function jobRunsAt(job: DemoJob, ts: number, stage: string): JobRun[] {
+  if (ts > nowMinute()) return [];
+  const salt = job.name.length * 17;
+  const k = stageScale(stage);
+  if (k < 1 && noise(ts, job.name.length + 40) >= k) return [];
+  let runs: number;
+  if (job.schedule) runs = cronRuns(job.schedule, ts, ts + MIN).length;
+  else {
+    const rate = (job.perHour / 60) * (0.7 + 0.6 * noise(Math.floor(ts / HOUR) * HOUR, salt));
+    runs = Math.floor(rate) + (noise(ts, salt + 1) < rate - Math.floor(rate) ? 1 : 0);
+  }
+  const share = failShare(job, ts);
+  const sigma = Math.log(2.4) / 1.645;
+  const now = Date.now();
+  return Array.from({ length: runs }, (_, i) => {
+    const failed = noise(ts, salt + 2 + 3 * i) < share;
+    // Box–Muller over two hashes; failed runs wait out their retries, so they take longer.
+    const u = 1 - noise(ts, salt + 60 + 2 * i);
+    const v = noise(ts, salt + 61 + 2 * i);
+    const z = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+    return {
+      at: ts + Math.floor(noise(ts, salt + 3 + 3 * i) * 59_000),
+      failed,
+      dur: Math.max(1, Math.round(job.median * (failed ? 1.8 : 1) * Math.exp(sigma * z))),
+    };
+  })
+    .filter((r) => r.at <= now)
+    .toSorted((a, b) => a.at - b.at);
+}
+
+export function jobMinute(job: DemoJob, ts: number, stage: string): JobRuns {
+  const runs = jobRunsAt(job, ts, stage);
+  const error = runs.filter((r) => r.failed).length;
+  return { ok: runs.length - error, error };
+}
+
+/** The minutes of `from`..`to` a job may have run in: a cron's few, or every one. */
+function jobMinutes(job: DemoJob, from: number, to: number): number[] {
+  const end = Math.min(to, nowMinute() + MIN);
+  return job.schedule
+    ? cronRuns(job.schedule, from, end)
+    : Array.from({ length: Math.max(0, Math.ceil((end - from) / MIN)) }, (_, i) => from + i * MIN);
+}
+
+/**
+ * A job's runs on `stage` in `from`..`from + step` (up to now): how many
+ * succeeded and failed, their durations' histogram, and those summed (`dur`),
+ * as the platform's job rollups keep them.
+ */
 export function jobBucket(
-  job: DemoApp['jobs'][number],
+  job: DemoJob,
   from: number,
   step: number,
-): { ok: number; error: number; hist: number[] } {
-  const hours = step / HOUR;
-  const salt = job.name.length * 17;
-  const expected = job.perHour * hours * (0.7 + 0.6 * noise(from, salt));
-  const runs = Math.max(0, Math.round(expected + noise(from, salt + 1) - 0.5));
-  const failing = job.name === 'refresh' && from < INCIDENT.to && from + step > INCIDENT.from;
-  const error = failing ? Math.round(runs * 0.4) : noise(from, salt + 2) < 0.03 ? Math.min(1, runs) : 0;
-  return { ok: runs - error, error, hist: histogramFor(runs, job.median * (failing ? 1.8 : 1), 2.4) };
+  stage: string,
+): JobRuns & { hist: number[]; dur: number } {
+  let ok = 0;
+  let error = 0;
+  let dur = 0;
+  const hist = Array.from({ length: EDGES.length - 1 }, () => 0);
+  for (const t of jobMinutes(job, from, from + step)) {
+    for (const run of jobRunsAt(job, t, stage)) {
+      if (run.failed) error++;
+      else ok++;
+      dur += run.dur;
+      hist[latencyBucket(run.dur)]!++;
+    }
+  }
+  return { ok, error, hist, dur };
+}
+
+/** When a job last ran on `stage`, up to now. */
+export function jobLastRun(job: DemoJob, stage: string): number {
+  const now = nowMinute();
+  const minutes = jobMinutes(job, now - 8 * DAY, now + MIN);
+  for (let i = minutes.length - 1; i >= 0; i--) {
+    const last = jobRunsAt(job, minutes[i]!, stage).at(-1);
+    if (last) return last.at;
+  }
+  return now - 8 * DAY;
+}
+
+/** When a job's runs on `stage` failed in `from`..`to`, oldest first. */
+export function jobFailures(job: DemoJob, from: number, to: number, stage: string): number[] {
+  return jobMinutes(job, from, to).flatMap((t) =>
+    jobRunsAt(job, t, stage)
+      .filter((r) => r.failed && r.at < to)
+      .map((r) => r.at),
+  );
 }

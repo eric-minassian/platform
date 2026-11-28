@@ -6,8 +6,8 @@
  * error also its page, browser, and the session (and replay) it happened in.
  */
 import { useAtomSet, useAtomValue } from '@effect/atom-react';
-import type { ErrorGroup, ErrorStatus } from '@ericminassian/platform-core';
-import { QUERY_RESOLUTION_MS, SESSION_MAX_MS } from '@ericminassian/platform-core';
+import type { ErrorGroup, ErrorStatus, QueryResolution } from '@ericminassian/platform-core';
+import { autoQueryResolution, QUERY_RESOLUTION_MS, SESSION_MAX_MS } from '@ericminassian/platform-core';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
@@ -22,10 +22,13 @@ import {
   RotateCcw,
   ScrollText,
 } from 'lucide-react';
-import { type ReactNode, useMemo } from 'react';
+import { type ReactNode, useMemo, useRef } from 'react';
 import { ApiClient, fresh, timeToLive } from '../../client.ts';
 import { report } from '../../components/actions/report.ts';
+import { barBudget } from '../../components/charts/axis.ts';
+import { ChartSkeleton } from '../../components/charts/frame.tsx';
 import { TimeChart } from '../../components/charts/time-chart.tsx';
+import { useElementWidth } from '../../components/charts/use-width.ts';
 import { columns, DataTable } from '../../components/data-table.tsx';
 import { StackTrace } from '../../components/logs/stack.tsx';
 import {
@@ -37,6 +40,7 @@ import {
   PageHeader,
   Panel,
   RouteLabel,
+  Loading,
   StatusPill,
   StatusText,
   statusTone,
@@ -78,15 +82,22 @@ const errorsAtom = family((k: { app: string; stage: string; status: StatusFilter
   ),
 );
 
-const occurrencesAtom = family((k: { app: string; stage: string; fingerprint: string; time: TimeSearch }) =>
-  fresh(
-    ApiClient.query('observe', 'errorOccurrences', {
-      params: { app: k.app, fingerprint: k.fingerprint },
-      query: { stage: k.stage, ...apiTime(k.time) },
-      timeToLive,
-    }),
-    { staleTime: '1 minute' },
-  ),
+const occurrencesAtom = family(
+  (k: {
+    app: string;
+    stage: string;
+    fingerprint: string;
+    time: TimeSearch;
+    res: QueryResolution | undefined;
+  }) =>
+    fresh(
+      ApiClient.query('observe', 'errorOccurrences', {
+        params: { app: k.app, fingerprint: k.fingerprint },
+        query: { stage: k.stage, ...apiTime(k.time), ...(k.res ? { res: k.res } : {}) },
+        timeToLive,
+      }),
+      { staleTime: '1 minute' },
+    ),
 );
 
 const updateError = ApiClient.mutation('observe', 'updateError');
@@ -94,6 +105,8 @@ const updateError = ApiClient.mutation('observe', 'updateError');
 const col = columns<ErrorGroup>();
 const errorColumn = col.accessor('name', {
   header: 'Error',
+  // Takes the room the other columns leave, and truncates there rather than widening the table.
+  meta: { className: 'w-full max-w-0' },
   cell: ({ row }) => (
     <div className="max-w-[40rem] min-w-0">
       {/* The row opens the error on a click; the link is its way in from the keyboard. */}
@@ -108,7 +121,7 @@ const errorColumn = col.accessor('name', {
       </Link>
       <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[13px] text-muted-foreground">
         {isBrowser(row.original) && (
-          <Badge variant="outline" className="h-[18px] px-1.5 text-[11px]">
+          <Badge variant="outline" className="h-[18px] shrink-0 px-1.5 text-[11px]">
             Browser
           </Badge>
         )}
@@ -118,8 +131,9 @@ const errorColumn = col.accessor('name', {
   ),
 });
 const countColumns = [
+  // The list isn't read for the page's window: its counts are every event since the group was first seen.
   col.accessor('count', {
-    header: 'Events',
+    header: 'Events, all time',
     meta: { numeric: true },
     cell: ({ getValue }) => fmtNum(getValue()),
   }),
@@ -172,50 +186,51 @@ export function ErrorsPage() {
       <PageHeader
         title="Errors"
         description="Grouped by name, message and the first frame of the app's own code."
-        actions={
-          <>
-            {sources && (
-              <Segmented<SourceFilter>
-                label="Source"
-                value={source}
-                onChange={(next) =>
-                  void navigate({
-                    search: (prev) => ({ ...prev, source: next === 'all' ? undefined : next, fp: undefined }),
-                  })
-                }
-                options={[
-                  { value: 'all', label: 'All sources' },
-                  { value: 'server', label: 'Server' },
-                  { value: 'browser', label: 'Browser' },
-                ]}
-              />
-            )}
-            <Segmented<StatusFilter>
-              label="Status"
-              value={status}
-              onChange={(next) =>
-                void navigate({
-                  search: (prev) => ({ ...prev, status: next === 'open' ? undefined : next, fp: undefined }),
-                })
-              }
-              options={[
-                { value: 'open', label: 'Open' },
-                { value: 'resolved', label: 'Resolved' },
-                { value: 'ignored', label: 'Ignored' },
-                { value: 'all', label: 'All' },
-              ]}
-            />
-          </>
-        }
       />
+      {/* A row of their own, which wraps on a phone: side by side, the two don't fit in a header. */}
+      <div className="flex flex-wrap items-center gap-2">
+        <Segmented<StatusFilter>
+          label="Status"
+          value={status}
+          onChange={(next) =>
+            void navigate({
+              search: (prev) => ({ ...prev, status: next === 'open' ? undefined : next, fp: undefined }),
+            })
+          }
+          options={[
+            { value: 'open', label: 'Open' },
+            { value: 'resolved', label: 'Resolved' },
+            { value: 'ignored', label: 'Ignored' },
+            { value: 'all', label: 'All' },
+          ]}
+        />
+        {/* Last in the row: known once the stage's manifest is, it moves nothing when it comes. */}
+        {sources && (
+          <Segmented<SourceFilter>
+            label="Source"
+            value={source}
+            onChange={(next) =>
+              void navigate({
+                search: (prev) => ({ ...prev, source: next === 'all' ? undefined : next, fp: undefined }),
+              })
+            }
+            options={[
+              { value: 'all', label: 'All sources' },
+              { value: 'server', label: 'Server' },
+              { value: 'browser', label: 'Browser' },
+            ]}
+            className="animate-fade-in"
+          />
+        )}
+      </div>
       <div
         className={cn(
           'grid grid-cols-1 items-start gap-5',
-          groups.length > 0 && 'xl:grid-cols-[minmax(0,1fr)_minmax(0,30rem)]',
+          groups.length > 0 && '@min-[56rem]:grid-cols-[minmax(0,1fr)_minmax(0,30rem)]',
         )}
       >
         <Panel flush>
-          <Loaded result={result} loading={<div className="h-64" />}>
+          <Loaded result={result} loading={<Loading rows={5} />}>
             {(list) => (
               <DataTable
                 columns={status === 'all' ? COLUMNS.all : COLUMNS.one}
@@ -261,6 +276,7 @@ function ErrorSession({ app, stage, sid, seen }: { app: string; stage: string; s
       to="/apps/$app/sessions/$sid"
       params={{ app, sid }}
       search={(prev) => ({ ...prev, at })}
+      state={(prev) => ({ ...prev, replay: session?.replay })}
       {...(hash ? { hash } : {})}
     />
   );
@@ -268,12 +284,13 @@ function ErrorSession({ app, stage, sid, seen }: { app: string; stage: string; s
     <>
       <Button variant="outline" size="sm" render={link()}>
         <History />
-        Its session
+        View session
       </Button>
+      {/* Known once the session is read; last in the row, so it moves nothing when it comes. */}
       {session?.replay && (
-        <Button variant="outline" size="sm" render={link('replay')}>
+        <Button variant="outline" size="sm" className="animate-fade-in" render={link('replay')}>
           <MonitorPlay />
-          Its replay
+          Watch replay
         </Button>
       )}
     </>
@@ -281,12 +298,8 @@ function ErrorSession({ app, stage, sid, seen }: { app: string; stage: string; s
 }
 
 function Detail({ app, stage, group }: { app: string; stage: string; group: ErrorGroup }) {
-  const time = useTime();
   const { utc } = usePrefs();
   const setStatus = useAtomSet(updateError, { mode: 'promiseExit' });
-  const occurrences = useAtomValue(
-    occurrencesAtom({ app, stage, fingerprint: group.fingerprint, time: time.search }),
-  );
   const when = timeFormat(utc, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const triage = (next: ErrorStatus) =>
     void report(
@@ -298,18 +311,6 @@ function Detail({ app, stage, group }: { app: string; stage: string; group: Erro
       }),
       next === 'open' ? 'Reopened' : next === 'resolved' ? 'Marked resolved' : 'Ignored',
     );
-  const series = useMemo(() => {
-    const o = Option.getOrUndefined(AsyncResult.value(occurrences));
-    return o
-      ? {
-          timestamps: o.timestamps.map((t) => Date.parse(t)),
-          stepMs: QUERY_RESOLUTION_MS[o.res],
-          series: [{ key: 'events', label: 'events', color: 'var(--s5xx)', values: o.counts }],
-          revs: o.revs,
-        }
-      : undefined;
-  }, [occurrences]);
-
   return (
     <section aria-label={group.name} className="flex min-w-0 flex-col rounded-xl border bg-card">
       <header className="px-5 pt-4 pb-4">
@@ -343,7 +344,7 @@ function Detail({ app, stage, group }: { app: string; stage: string; group: Erro
       </header>
       <div className="border-t px-5 py-4">
         <Facts>
-          <Fact label="Events">
+          <Fact label="Events, all time">
             <span className="tabular">{fmtNum(group.count)}</span>
           </Fact>
           <Fact label="First seen">{when(group.firstSeen)}</Fact>
@@ -387,50 +388,7 @@ function Detail({ app, stage, group }: { app: string; stage: string; group: Erro
           )}
         </Facts>
       </div>
-      <div className="border-t px-5 py-4">
-        <h3 className="text-sm font-semibold">Occurrences</h3>
-        <p className="mt-0.5 text-[13px] text-muted-foreground">
-          Events in the window, with deployments marked
-        </p>
-        <div className="mt-3">
-          <Loaded result={occurrences} loading={<div className="h-[150px]" />}>
-            {() =>
-              series && (
-                <>
-                  <TimeChart
-                    timestamps={series.timestamps}
-                    stepMs={series.stepMs}
-                    series={series.series}
-                    kind="bar"
-                    format={fmtNum}
-                    height={150}
-                    ariaLabel={`${group.name} events over time`}
-                  />
-                  {series.revs.length > 0 && (
-                    <ul aria-label="Events by deployment" className="mt-3 flex flex-col text-[13px]">
-                      {series.revs.map((r) => (
-                        <li
-                          key={r.value}
-                          className="flex h-8 items-center justify-between gap-3 border-t first:border-t-0"
-                        >
-                          <Link
-                            to="/apps/$app/deployments/$deployment"
-                            params={{ app, deployment: r.value }}
-                            className="rounded-sm font-mono outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
-                          >
-                            {shortId(r.value)}
-                          </Link>
-                          <span className="text-muted-foreground tabular">{fmtNum(r.count)} events</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </>
-              )
-            }
-          </Loaded>
-        </div>
-      </div>
+      <Occurrences app={app} stage={stage} fingerprint={group.fingerprint} name={group.name} />
       <div className="border-t px-5 py-4">
         <h3 className="mb-3 text-sm font-semibold">Stack</h3>
         {group.sample.stack ? (
@@ -456,7 +414,7 @@ function Detail({ app, stage, group }: { app: string; stage: string; group: Erro
           }
         >
           <ScrollText />
-          Its log lines
+          View logs
         </Button>
         {group.sample.trace && (
           <Button
@@ -473,5 +431,138 @@ function Detail({ app, stage, group }: { app: string; stage: string; group: Erro
         )}
       </footer>
     </section>
+  );
+}
+
+const OCCURRENCES_HEIGHT = 150;
+
+/**
+ * An error group's events over the page's window, in bars as wide as the
+ * panel has room for, and the same events by the deployment they hit. Both
+ * count the window only, so they add up to each other, not to the group's
+ * total.
+ */
+function Occurrences({
+  app,
+  stage,
+  fingerprint,
+  name,
+}: {
+  app: string;
+  stage: string;
+  fingerprint: string;
+  name: string;
+}) {
+  const frame = useRef<HTMLDivElement>(null);
+  const width = useElementWidth(frame);
+  return (
+    <div className="border-t px-5 py-4">
+      <h3 className="text-sm font-semibold">Occurrences</h3>
+      <div ref={frame}>
+        {/* The width decides the bucket size, so nothing is asked before it's known. */}
+        {width === undefined ? (
+          <OccurrencesNote total={undefined} chart={<ChartSkeleton height={OCCURRENCES_HEIGHT} />} />
+        ) : (
+          <OccurrencesBody app={app} stage={stage} fingerprint={fingerprint} name={name} width={width} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function OccurrencesNote({ total, chart }: { total: number | undefined; chart: ReactNode }) {
+  return (
+    <>
+      <p className="mt-0.5 text-[13px] text-muted-foreground">
+        {total === undefined
+          ? 'Events in this range'
+          : `${fmtNum(total)} ${total === 1 ? 'event' : 'events'} in this range`}
+        , with deployments marked
+      </p>
+      <div className="mt-3">{chart}</div>
+    </>
+  );
+}
+
+function OccurrencesBody({
+  app,
+  stage,
+  fingerprint,
+  name,
+  width,
+}: {
+  app: string;
+  stage: string;
+  fingerprint: string;
+  name: string;
+  /** 0 where layout isn't measured: the range's own buckets then. */
+  width: number;
+}) {
+  const time = useTime();
+  const { from, to } = time.window;
+  const res = width
+    ? autoQueryResolution(from, to, to, Number.POSITIVE_INFINITY, barBudget(width))
+    : undefined;
+  const occurrences = useAtomValue(occurrencesAtom({ app, stage, fingerprint, time: time.search, res }));
+  const o = Option.getOrUndefined(AsyncResult.value(occurrences));
+  const series = useMemo(
+    () =>
+      o
+        ? {
+            timestamps: o.timestamps.map((t) => Date.parse(t)),
+            stepMs: QUERY_RESOLUTION_MS[o.res],
+            series: [{ key: 'events', label: 'Events', color: 'var(--s5xx)', values: o.counts }],
+          }
+        : undefined,
+    [o],
+  );
+  return (
+    <OccurrencesNote
+      total={o?.counts.reduce((n, c) => n + c, 0)}
+      chart={
+        <Loaded result={occurrences} loading={<ChartSkeleton height={OCCURRENCES_HEIGHT} />}>
+          {(answer) =>
+            series && (
+              <>
+                <TimeChart
+                  timestamps={series.timestamps}
+                  stepMs={series.stepMs}
+                  series={series.series}
+                  kind="bar"
+                  format={fmtNum}
+                  height={OCCURRENCES_HEIGHT}
+                  empty="No events in this range"
+                  ariaLabel={`${name} events over time`}
+                />
+                {answer.revs.length > 0 && (
+                  <div className="mt-4">
+                    <h4 className="text-[13px] font-medium">By deployment</h4>
+                    <ul aria-label="Events by deployment" className="mt-1 flex flex-col text-[13px]">
+                      {answer.revs.map((r) => (
+                        <li
+                          key={r.value}
+                          className="flex h-8 items-center justify-between gap-3 border-t first:border-t-0"
+                        >
+                          <Link
+                            to="/apps/$app/deployments/$deployment"
+                            params={{ app, deployment: r.value }}
+                            className="rounded-sm font-mono outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+                          >
+                            {shortId(r.value)}
+                          </Link>
+                          <span className="text-muted-foreground tabular">
+                            {fmtNum(r.count)} {r.count === 1 ? 'event' : 'events'}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </>
+            )
+          }
+        </Loaded>
+      }
+    />
   );
 }

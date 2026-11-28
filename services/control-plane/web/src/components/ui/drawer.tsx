@@ -42,7 +42,7 @@ function DrawerContent({
             {typeof children === 'function' ? children(state) : children}
             <DrawerClose
               aria-label={closeLabel}
-              className="absolute top-3.5 right-3.5 grid size-7 place-items-center rounded-md text-subtle outline-hidden hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+              className="absolute top-3.5 right-3.5 grid size-7 place-items-center rounded-md text-subtle outline-hidden hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid active:bg-active"
             >
               <X aria-hidden className="size-4" />
             </DrawerClose>

@@ -16,6 +16,7 @@ import { ConfirmAction } from '../../components/actions/confirm-action.tsx';
 import { report } from '../../components/actions/report.ts';
 import {
   actorLabel,
+  askRollback,
   COMPUTE_LABEL,
   DeploymentSource,
   DeploymentState,
@@ -32,18 +33,17 @@ import {
   Mono,
   PageHeader,
   Panel,
+  PanelLoading,
   StatusText,
   statusTone,
 } from '../../components/page.tsx';
 import { Badge } from '../../components/ui/badge.tsx';
 import { Button } from '../../components/ui/button.tsx';
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '../../components/ui/menu.tsx';
-import { confirm } from '../../components/ui/overlays.tsx';
 import { appChanged, deploymentsAtom } from '../../data/atoms.ts';
 import { stageOf, useAppSummary } from '../../data/hooks.ts';
 import { fmtDateTime, relTime, shortId } from '../../format.ts';
 import { useStage } from '../../lib/hooks.ts';
-import { cn } from '../../lib/utils.ts';
 import { appRoute } from '../../router.tsx';
 
 const destroyAtom = ApiClient.mutation('stages', 'destroy');
@@ -64,16 +64,8 @@ export function DeploymentsPage(): ReactElement {
   return (
     <>
       <PageHeader title="Deployments" description="Every stage of the app, and what was deployed to each." />
-      {summary && <Stages app={app} stage={stage} stages={summary.stages} />}
-      <Panel
-        flush
-        title={
-          <>
-            Deployments to <Mono className="text-sm">{stage}</Mono>
-          </>
-        }
-        description="Newest first"
-      >
+      {summary ? <Stages app={app} stage={stage} stages={summary.stages} /> : <PanelLoading rows={2} />}
+      <Panel flush title={`Deployments to ${stage}`} description="Newest first">
         <Loaded result={list} loading={<Loading rows={5} />}>
           {(ds) =>
             ds.length === 0 ? (
@@ -118,7 +110,7 @@ function Stages({ app, stage, stages }: { app: string; stage: string; stages: re
       (r) => (r.status === 'destroyed' ? `${s.stage} was already gone` : `Destroying ${s.stage}`),
     );
   return (
-    <Panel flush title="Stages" description="Choose one to see its deployments">
+    <Panel flush title="Stages">
       {ordered.length === 0 ? (
         <EmptyState title="No stages yet">
           Push to main, open a pull request, or run <Mono>plat deploy</Mono>.
@@ -129,7 +121,8 @@ function Stages({ app, stage, stages }: { app: string; stage: string; stages: re
             <li
               key={s.stage}
               data-selected={s.stage === stage || undefined}
-              className="relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-1 border-t px-5 py-3 first:border-t-0 hover:bg-muted data-selected:bg-accent/60 md:grid-cols-[10rem_6rem_minmax(0,1fr)_8rem_5rem_4.5rem]"
+              // One line of columns from xl; below it two lines, as the fixed columns wouldn't fit.
+              className="relative grid grid-cols-[minmax(0,1fr)_auto_4.5rem] items-center gap-x-4 gap-y-1 border-t px-5 py-3 first:border-t-0 hover:bg-muted active:bg-accent data-selected:bg-accent data-selected:shadow-[inset_2px_0_0_var(--foreground)] @min-[56rem]:grid-cols-[10rem_6rem_minmax(0,1fr)_8rem_5rem_4.5rem] @min-[56rem]:gap-x-6"
             >
               <Link
                 to="/apps/$app/deployments"
@@ -139,16 +132,17 @@ function Stages({ app, stage, stages }: { app: string; stage: string; stages: re
                 className="flex min-w-0 items-center gap-2 rounded-sm outline-hidden after:absolute after:inset-0 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
               >
                 <Mono className="truncate text-sm font-medium">{s.stage}</Mono>
-                {s.preview ? (
-                  <Badge variant="outline">Preview</Badge>
-                ) : (
-                  <Badge variant="info">Production</Badge>
-                )}
+                {/* One neutral badge says which kind; the accent is kept for "Current" alone. */}
+                {/* Outlined, so it holds its shape on the highlighted (selected) row. */}
+                <Badge variant="outline">{s.preview ? 'Preview' : 'Production'}</Badge>
               </Link>
-              <StatusText tone={statusTone(s.status)} className="max-md:hidden">
+              <StatusText
+                tone={statusTone(s.status)}
+                className="@max-[56rem]:col-start-2 @max-[56rem]:row-start-1 @max-[56rem]:justify-self-end"
+              >
                 {STAGE_LABEL[s.status]}
               </StatusText>
-              <span className="min-w-0 truncate max-md:col-span-2">
+              <span className="min-w-0 truncate @max-[56rem]:col-start-1 @max-[56rem]:row-start-2">
                 {s.status === 'destroyed' ? (
                   <span className="text-muted-foreground">{s.host}</span>
                 ) : (
@@ -163,19 +157,19 @@ function Stages({ app, stage, stages }: { app: string; stage: string; stages: re
                   </a>
                 )}
               </span>
-              <span className="truncate text-muted-foreground max-md:hidden">
-                {s.compute ? COMPUTE_LABEL[s.compute] : '–'}
+              <span className="truncate text-muted-foreground @max-[56rem]:hidden">
+                {s.compute ? COMPUTE_LABEL[s.compute] : '—'}
               </span>
               <span
-                className="text-right text-muted-foreground tabular max-md:hidden"
+                className="text-right text-muted-foreground tabular @max-[56rem]:col-start-2 @max-[56rem]:row-start-2"
                 title={fmtDateTime(s.updatedAt)}
               >
                 {relTime(s.updatedAt)}
               </span>
-              <span className="relative z-10 flex justify-end max-md:col-start-2 max-md:row-start-1">
+              <span className="relative z-10 flex justify-end @max-[56rem]:col-start-3 @max-[56rem]:row-span-2 @max-[56rem]:row-start-1">
                 {s.preview && s.status !== 'destroying' && s.status !== 'destroyed' && (
                   <ConfirmAction
-                    trigger={<Button variant="ghost" size="xs" />}
+                    trigger={<Button variant="outline" size="xs" className="text-bad hover:text-bad" />}
                     disabled={destroy.waiting}
                     title={`Destroy ${s.stage}?`}
                     description={`Removes the preview at ${s.host} and everything it created: its data, files and secrets. Its deployments stay listed.`}
@@ -209,13 +203,8 @@ function DeploymentList({
 }) {
   const navigate = useNavigate();
   const { busy, rollBack } = useRollback(app);
-  const askRollback = async (d: DeploymentRecord) => {
-    const yes = await confirm({
-      title: `Roll ${stage} back to ${deploymentName(d)}?`,
-      description: `${stage} goes back to serving this deployment's build${d.message ? ` (${d.message.split('\n')[0]})` : ''}, without a new build.`,
-      confirmLabel: `Roll back to ${deploymentName(d)}`,
-    });
-    if (yes) await rollBack(stage, d);
+  const ask = async (d: DeploymentRecord) => {
+    if (await askRollback(stage, d)) await rollBack(stage, d);
   };
   return (
     <ul aria-label={`Deployments to ${stage}`}>
@@ -225,7 +214,8 @@ function DeploymentList({
         return (
           <li
             key={d.id}
-            className="relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-1.5 border-t px-5 py-3.5 first:border-t-0 hover:bg-muted md:grid-cols-[minmax(9rem,12rem)_minmax(7rem,9rem)_minmax(0,1fr)_minmax(8rem,auto)_2rem]"
+            // One line of columns from xl; below it two lines: what and its state, then source and when.
+            className="relative grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-4 gap-y-1.5 border-t px-5 py-3.5 first:border-t-0 hover:bg-muted @min-[56rem]:grid-cols-[minmax(9rem,12rem)_minmax(7rem,9rem)_minmax(0,1fr)_minmax(8rem,auto)_2rem] @min-[56rem]:gap-x-6"
           >
             <div className="flex min-w-0 flex-col gap-0.5">
               <Link
@@ -241,12 +231,30 @@ function DeploymentList({
                 {d.computeSwitchOf && ' · compute switch'}
               </span>
             </div>
-            <DeploymentState d={d} className="max-md:hidden" />
-            <DeploymentSource d={d} repo={repo} className="max-md:col-span-2" />
-            <div className="text-right text-[13px] whitespace-nowrap text-muted-foreground max-md:hidden">
-              <span title={fmtDateTime(d.createdAt)}>{relTime(d.createdAt)}</span> by {actorLabel(d.actor)}
+            <DeploymentState
+              d={d}
+              className="@max-[56rem]:col-start-2 @max-[56rem]:row-start-1 @max-[56rem]:justify-self-end @max-[56rem]:text-[13px]"
+            />
+            {/* On phones the message gets a line of its own (below), as it can't share one with the source. */}
+            <DeploymentSource
+              d={d}
+              repo={repo}
+              className="@max-[56rem]:col-start-1 @max-[56rem]:row-start-2"
+              messageClassName="max-sm:hidden"
+            />
+            <div className="text-right text-[13px] whitespace-nowrap text-muted-foreground @max-[56rem]:col-span-2 @max-[56rem]:col-start-2 @max-[56rem]:row-start-2">
+              <span title={fmtDateTime(d.createdAt)}>{relTime(d.createdAt)}</span>
+              <span className="max-sm:hidden"> by {actorLabel(d.actor)}</span>
             </div>
-            <div className="relative z-10 flex justify-end max-md:col-start-2 max-md:row-start-1">
+            {d.commit && d.message && (
+              <p
+                className="col-span-3 row-start-3 truncate text-[13px] text-muted-foreground sm:hidden"
+                title={d.message}
+              >
+                {d.message.split('\n')[0]}
+              </p>
+            )}
+            <div className="relative z-10 flex justify-end @max-[56rem]:col-start-3 @max-[56rem]:row-start-1">
               <Menu
                 onAction={(value) => {
                   if (value === 'inspect')
@@ -261,7 +269,7 @@ function DeploymentList({
                       search: (prev) => ({ ...prev, f: { revs: [d.id] } }),
                     });
                   else if (value === 'visit' && d.url) window.open(d.url, '_blank', 'noreferrer');
-                  else if (value === 'rollback') void askRollback(d);
+                  else if (value === 'rollback') void ask(d);
                 }}
               >
                 <MenuTrigger
@@ -277,7 +285,7 @@ function DeploymentList({
                   </MenuItem>
                   <MenuItem value="logs">
                     <ScrollText />
-                    Its log lines
+                    View logs
                   </MenuItem>
                   {d.url && (
                     <MenuItem value="visit">
@@ -297,7 +305,6 @@ function DeploymentList({
                 </MenuContent>
               </Menu>
             </div>
-            <DeploymentState d={d} className={cn('md:hidden', 'text-[13px]')} />
           </li>
         );
       })}

@@ -6,8 +6,10 @@ import {
   type FlagState,
   type FlagSummary,
   FlagsDocument,
+  type ListedExperiment,
   type ResolvedManifest,
 } from '@ericminassian/platform-core';
+import { BadRequest } from '@ericminassian/platform-core/platform-api';
 import { captureTelemetry, resetPlatform, useTestBindings } from '@ericminassian/platform/testing';
 import { Effect, Schema } from 'effect';
 import { afterEach, beforeEach, describe, it } from 'vitest';
@@ -521,6 +523,14 @@ describe('flags API', () => {
           ],
         );
         assert.deepStrictEqual(counted, [['pricing', ['control', 'cheap'], Date.parse(x.startedAt)]]);
+        // While it runs, its results come with the list.
+        const running = yield* json<{ experiments: ListedExperiment[] }>(
+          yield* request('/v1/apps/shop/experiments', { headers: bob }),
+        );
+        assert.deepStrictEqual(
+          running.experiments.map((e) => [e.id, e.results?.control, e.results?.variants.map((v) => v.rate)]),
+          [[x.id, 'control', [0.1, 0.16]]],
+        );
 
         const stopped = yield* request(`/v1/apps/shop/experiments/${x.id}/stop`, {
           method: 'POST',
@@ -536,12 +546,13 @@ describe('flags API', () => {
           ],
           ['cheap', 'cheap', 100],
         );
-        const list = yield* json<{ experiments: Experiment[] }>(
+        const list = yield* json<{ experiments: ListedExperiment[] }>(
           yield* request('/v1/apps/shop/experiments', { headers: bob }),
         );
+        // A stopped one's results are read when it's opened.
         assert.deepStrictEqual(
-          list.experiments.map((e) => [e.id, e.status]),
-          [[x.id, 'stopped']],
+          list.experiments.map((e) => [e.id, e.status, 'results' in e]),
+          [[x.id, 'stopped', false]],
         );
         const twice = yield* request(`/v1/apps/shop/experiments/${x.id}/stop`, {
           method: 'POST',
@@ -550,6 +561,28 @@ describe('flags API', () => {
         });
         assert.strictEqual(twice.status, 409);
       }),
+  );
+
+  effect.effect('lists a running experiment whose results fail without them', () =>
+    Effect.gen(function* () {
+      const { request, bob } = yield* setup(
+        {},
+        { analytics: { experimentCounts: () => Effect.fail(BadRequest.of('the query took too long')) } },
+      );
+      const started = yield* request('/v1/apps/shop/flags/pricing/experiment', {
+        method: 'POST',
+        headers: bob,
+        json: { goal: { kind: 'event', name: 'signup' } },
+      });
+      const x = yield* json<Experiment>(started);
+      const res = yield* request('/v1/apps/shop/experiments', { headers: bob });
+      assert.strictEqual(res.status, 200);
+      const list = yield* json<{ experiments: ListedExperiment[] }>(res);
+      assert.deepStrictEqual(
+        list.experiments.map((e) => [e.id, e.status, 'results' in e]),
+        [[x.id, 'running', false]],
+      );
+    }),
   );
 
   effect.effect('refuses an experiment on a flag the live deployment doesn’t declare', () =>

@@ -14,6 +14,24 @@ import { VITALS } from './analytics.ts';
 import { ExperimentGoal, FlagState } from './flags.ts';
 import { BROWSER_DIMENSIONS, TelemetryEvent } from './telemetry.ts';
 
+/**
+ * Server-side, kept out of `analytics.ts` (which the browser agent bundles).
+ * A stage's first funnel, from its live deployment's declared events: the
+ * home page, then the first of them. None when it declares none (there's no
+ * telling which pages lead where without counting).
+ */
+export function defaultFunnelSteps(
+  declared: ReadonlyArray<string>,
+): Array<{ kind: 'page'; route: string } | { kind: 'event'; name: string }> | undefined {
+  const event = declared.find((e) => !e.startsWith('$'));
+  return event
+    ? [
+        { kind: 'page', route: '/' },
+        { kind: 'event', name: event },
+      ]
+    : undefined;
+}
+
 const optional = Schema.optional;
 const Count = Schema.Finite;
 const Source = Schema.Literals(['rollups', 'insights']);
@@ -164,6 +182,18 @@ export const EventPropsResponse = Schema.Struct({
 });
 export type EventPropsResponse = typeof EventPropsResponse.Type;
 
+/**
+ * The props an event's latest lines carry, most often first, each with how
+ * many of the `seen` lines had it: a prop to break the event down by.
+ */
+export const EventPropNamesResponse = Schema.Struct({
+  name: Schema.String,
+  props: Schema.Array(Schema.Struct({ prop: Schema.String, count: Count })),
+  /** The event's lines looked at: its latest in the window, up to a few hundred. */
+  seen: Count,
+});
+export type EventPropNamesResponse = typeof EventPropNamesResponse.Type;
+
 /** A funnel step or retention event: a `track()` event, or a view of a page (route). */
 export const AnalyticsStep = ExperimentGoal;
 export type AnalyticsStep = typeof AnalyticsStep.Type;
@@ -180,7 +210,11 @@ export const FunnelRequest = Schema.Struct({
   from: optional(Schema.String),
   to: optional(Schema.String),
   range: optional(Schema.String),
-  steps: Schema.Array(AnalyticsStep).check(Schema.isMinLength(2), Schema.isMaxLength(8)),
+  /**
+   * Without steps, the stage's first funnel (`defaultFunnelSteps`), whose
+   * steps the answer names: a console asks before it knows the stage's events.
+   */
+  steps: optional(Schema.Array(AnalyticsStep).check(Schema.isMinLength(2), Schema.isMaxLength(8))),
   within: FunnelWithin,
 });
 export type FunnelRequest = typeof FunnelRequest.Type;
@@ -339,9 +373,6 @@ export const Experiment = Schema.Struct({
 });
 export type Experiment = typeof Experiment.Type;
 
-export const ExperimentsResponse = Schema.Struct({ experiments: Schema.Array(Experiment) });
-export type ExperimentsResponse = typeof ExperimentsResponse.Type;
-
 /** Starts an experiment on a flag: a new salt, the flag on, units split by weight (equal by default). */
 export const StartExperimentRequest = Schema.Struct({
   goal: ExperimentGoal,
@@ -372,8 +403,8 @@ export const VariantResult = Schema.Struct({
 });
 export type VariantResult = typeof VariantResult.Type;
 
-export const ExperimentResults = Schema.Struct({
-  experiment: Experiment,
+/** What an experiment's exposures and conversions say so far. */
+export const ExperimentOutcome = Schema.Struct({
   /** The control: the flag's default (`false`, or its first variant). */
   control: Schema.String,
   variants: Schema.Array(VariantResult),
@@ -381,4 +412,20 @@ export const ExperimentResults = Schema.Struct({
   decided: Schema.Boolean,
   sampled: optional(Schema.Finite),
 });
+export type ExperimentOutcome = typeof ExperimentOutcome.Type;
+
+export const ExperimentResults = Schema.Struct({ experiment: Experiment, ...ExperimentOutcome.fields });
 export type ExperimentResults = typeof ExperimentResults.Type;
+
+export const ListedExperiment = Schema.Struct({
+  ...Experiment.fields,
+  /**
+   * A running experiment's results as of this read, so a flag's page shows them with the list
+   * (absent for a stopped one, whose results are read when it's opened, or when they couldn't be read).
+   */
+  results: optional(ExperimentOutcome),
+});
+export type ListedExperiment = typeof ListedExperiment.Type;
+
+export const ExperimentsResponse = Schema.Struct({ experiments: Schema.Array(ListedExperiment) });
+export type ExperimentsResponse = typeof ExperimentsResponse.Type;

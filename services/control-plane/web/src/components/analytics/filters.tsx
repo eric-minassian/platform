@@ -1,7 +1,7 @@
 /**
  * The filters narrowing an analytics page, as chips: each says what it keeps
- * and takes itself off; with them, how the answer was read (Logs Insights,
- * and the share of sessions when it sampled).
+ * and takes itself off; with them, how the answer was read (from the raw
+ * log lines, and the share of sessions when it sampled).
  */
 import type { AnalyticsDimension, AnalyticsFilters } from '@ericminassian/platform-core';
 import { Database, X } from 'lucide-react';

@@ -5,9 +5,14 @@ import {
   autoQueryResolution,
   checkSeriesQuery,
   describeQuery,
+  isSampled,
   MetricsView,
   nextAlertState,
+  QUERY_RESOLUTION_MS,
+  type QueryResolution,
+  sampledResolution,
   type SeriesQuery,
+  widerSampledNote,
 } from '../src/index.ts';
 
 const DAY = 86_400_000;
@@ -23,11 +28,68 @@ describe('autoQueryResolution', () => {
     expect(res(DAY)).toBe('10m');
     expect(res(2 * DAY)).toBe('15m');
     expect(res(7 * DAY)).toBe('1h');
-    expect(res(30 * DAY)).toBe('1d');
+    expect(res(30 * DAY)).toBe('6h');
   });
 
   it('uses hours for a range that starts before minute rollups expire', () => {
     expect(res(60 * 60_000, NOW - 5 * DAY)).toBe('1h');
+  });
+
+  it('takes coarser buckets when a chart has room for fewer', () => {
+    const fit = (spanMs: number, maxPoints: number) =>
+      autoQueryResolution(NOW - spanMs, NOW, NOW, minuteHorizon, maxPoints);
+    expect(fit(DAY, 80)).toBe('30m');
+    expect(fit(DAY, 100)).toBe('15m');
+    expect(fit(DAY, 24)).toBe('1h');
+    expect(fit(7 * DAY, 24)).toBe('1d');
+  });
+
+  it('sums hours into 3 and 6 hour buckets, so a week or two still charts as ~60', () => {
+    const fit = (spanMs: number) => autoQueryResolution(NOW - spanMs, NOW, NOW, minuteHorizon, 60);
+    expect(fit(DAY)).toBe('30m');
+    expect(fit(7 * DAY)).toBe('3h');
+    expect(fit(14 * DAY)).toBe('6h');
+    expect(fit(30 * DAY)).toBe('1d');
+  });
+});
+
+describe('isSampled', () => {
+  it('is true for estimates from requests: latency percentiles and shares of requests', () => {
+    expect(isSampled({ metric: 'latency', stat: 'p95' })).toBe(true);
+    expect(isSampled({ metric: 'requests', stat: 'percent' })).toBe(true);
+    expect(isSampled({ metric: 'cold_starts', stat: 'percent' })).toBe(true);
+    expect(isSampled({ metric: 'requests', stat: 'count' })).toBe(false);
+    expect(isSampled({ metric: 'latency', stat: 'histogram' })).toBe(false);
+    expect(isSampled({ metric: 'job_duration', stat: 'p95' })).toBe(false);
+  });
+});
+
+describe('sampledResolution', () => {
+  // A day at `perHour` requests an hour, evenly: each bucket's count at a resolution.
+  const steady = (perHour: number) => (res: QueryResolution) =>
+    Array.from(
+      { length: DAY / QUERY_RESOLUTION_MS[res] },
+      () => (perHour * QUERY_RESOLUTION_MS[res]) / 3_600_000,
+    );
+
+  it('keeps the asked buckets when they hold enough requests', () => {
+    expect(sampledResolution('10m', steady(600), 20)).toBe('10m');
+    expect(sampledResolution('1h', steady(1), 20)).toBe('1h');
+    expect(sampledResolution('3h', steady(1), 20)).toBe('3h');
+  });
+
+  it('widens the buckets of a quiet app until most hold enough, up to an hour', () => {
+    expect(sampledResolution('10m', steady(60), 20)).toBe('30m');
+    expect(sampledResolution('10m', steady(1), 20)).toBe('1h');
+  });
+
+  it('says why in a note that names what needs the requests', () => {
+    expect(widerSampledNote('1h')).toBe('1-hour buckets (low traffic)');
+    expect(widerSampledNote('30m')).toBe('30-minute buckets (low traffic)');
+  });
+
+  it('keeps the asked buckets when nothing was requested', () => {
+    expect(sampledResolution('5m', steady(0), 20)).toBe('5m');
   });
 });
 
@@ -96,12 +158,16 @@ describe('checkSeriesQuery', () => {
 
 describe('describeQuery', () => {
   it('reads like a chart title', () => {
-    expect(describeQuery(ok())).toBe('5xx % of requests');
+    expect(describeQuery(ok())).toBe('5xx rate');
     expect(describeQuery({ metric: 'latency', stat: 'p95', filter: { routes: ['GET /api/x'] } })).toBe(
       'p95 latency of GET /api/x',
     );
     expect(describeQuery({ metric: 'jobs', stat: 'percent', filter: { outcome: 'error' } })).toBe(
-      'failed % of job runs',
+      'job failure rate',
+    );
+    expect(describeQuery({ metric: 'rate_limit', stat: 'percent' })).toBe('rate limit denial rate');
+    expect(describeQuery({ metric: 'requests', stat: 'percent', groupBy: 'route' })).toBe(
+      'share of requests by route',
     );
     expect(describeQuery({ metric: 'requests', stat: 'count', groupBy: 'status' })).toBe(
       'requests by status',

@@ -103,7 +103,7 @@ const computeColumns = compute.columns([
     meta: { numeric: true },
     cell: ({ row }) => {
       const e = row.original.estimate;
-      if (!e) return <span className="text-muted-foreground">–</span>;
+      if (!e) return <span className="text-muted-foreground">—</span>;
       return (
         <Estimate
           usd={e.request.monthlyUsd}
@@ -120,7 +120,7 @@ const computeColumns = compute.columns([
     meta: { numeric: true },
     cell: ({ row }) => {
       const e = row.original.estimate;
-      if (!e) return <span className="text-muted-foreground">–</span>;
+      if (!e) return <span className="text-muted-foreground">—</span>;
       return (
         <Estimate
           usd={e.instance.monthlyUsd}
@@ -137,12 +137,13 @@ const computeColumns = compute.columns([
     meta: { numeric: true },
     cell: ({ row }) => {
       const e = row.original.estimate;
-      if (!e) return <span className="text-muted-foreground">–</span>;
+      if (!e) return <span className="text-muted-foreground">—</span>;
       return (
         <div>
           <div>{fmtNum(e.requestsPerMonth)}</div>
-          <div className="text-xs text-muted-foreground">
-            from {e.days} {e.days === 1 ? 'day' : 'days'}, {relTime(e.at)}
+          {/* When it was priced is the panel's "daily": the age stays in the title, off the figure. */}
+          <div className="text-xs text-muted-foreground" title={`Estimated ${relTime(e.at)}`}>
+            based on the last {e.days === 1 ? 'day' : `${e.days} days`}
           </div>
         </div>
       );
@@ -150,10 +151,14 @@ const computeColumns = compute.columns([
   }),
 ]);
 
+/** A mode's estimate; the cheaper of the two says so in a badge, not in a colored figure. */
 function Estimate({ usd, cheaper, detail }: { usd: number; cheaper: boolean; detail: string }) {
   return (
     <div>
-      <div className={cheaper ? 'text-ok' : undefined}>≈ {fmtUsdEstimate(usd)}</div>
+      <div className="flex items-center justify-end gap-2">
+        {cheaper && <Badge variant="outline">Cheaper</Badge>}
+        <span>≈ {fmtUsdEstimate(usd)}</span>
+      </div>
       <div className="text-xs text-muted-foreground">{detail}</div>
     </div>
   );

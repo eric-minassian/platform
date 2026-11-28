@@ -315,6 +315,8 @@ export const ObserveLive = HttpApiBuilder.group(
       logStats: ({ params, query }) =>
         Effect.gen(function* () {
           const { app, stage } = yield* scope(params.app, query.stage);
+          if (query.res !== undefined && !isQueryResolution(query.res))
+            return yield* BadRequest.of(`res is one of ${Object.keys(QUERY_RESOLUTION_MS).join(', ')}`);
           const range = yield* rangeOf(query);
           return yield* logs.stats({
             app,
@@ -324,6 +326,7 @@ export const ObserveLive = HttpApiBuilder.group(
             q: query.q,
             stream: query.stream,
             filters: query.f,
+            res: query.res,
           });
         }),
 
@@ -349,6 +352,8 @@ export const ObserveLive = HttpApiBuilder.group(
       errorOccurrences: ({ params, query }) =>
         Effect.gen(function* () {
           const { app, stage } = yield* scope(params.app, query.stage);
+          if (query.res !== undefined && !isQueryResolution(query.res))
+            return yield* BadRequest.of(`res is one of ${Object.keys(QUERY_RESOLUTION_MS).join(', ')}`);
           const range = yield* rangeOf(query, '7d');
           return yield* logs.errorOccurrences({
             app,
@@ -356,6 +361,7 @@ export const ObserveLive = HttpApiBuilder.group(
             fingerprint: params.fingerprint,
             from: range.from,
             to: range.to,
+            res: query.res,
           });
         }),
     });

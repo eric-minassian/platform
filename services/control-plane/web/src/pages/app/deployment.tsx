@@ -8,7 +8,7 @@ import type { DeploymentRecord, ResolvedManifest } from '@ericminassian/platform
 import { Link } from '@tanstack/react-router';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { ArrowLeft, ArrowUpRight, ScrollText } from 'lucide-react';
+import { ArrowUpRight, ScrollText } from 'lucide-react';
 import { type ReactElement, useEffect, useRef } from 'react';
 import {
   actorLabel,
@@ -22,12 +22,11 @@ import {
   useRollback,
 } from '../../components/deployments/shared.tsx';
 import {
+  BackLink,
   Detail,
   ErrorNotice,
-  Fact,
-  Facts,
   Loaded,
-  Loading,
+  PanelLoading,
   Mono,
   PageHeader,
   Panel,
@@ -37,6 +36,8 @@ import { Button } from '../../components/ui/button.tsx';
 import { deploymentAtom } from '../../data/atoms.ts';
 import { stageOf, useAppSummary } from '../../data/hooks.ts';
 import { fmtDateTime, shortId } from '../../format.ts';
+import { usePrefs } from '../../lib/prefs.tsx';
+import { timeFormat } from '../../lib/time.ts';
 import { deploymentRoute } from '../../router.tsx';
 
 export function DeploymentPage(): ReactElement {
@@ -51,15 +52,16 @@ export function DeploymentPage(): ReactElement {
   const { busy, rollBack } = useRollback(app);
   return (
     <>
-      <Link
+      <BackLink
         to="/apps/$app/deployments"
         params={{ app }}
-        search={(prev) => ({ ...prev, stage: d && d.stage !== 'prod' ? d.stage : undefined })}
-        className="-mb-2 inline-flex w-fit items-center gap-1.5 rounded-sm text-sm text-muted-foreground outline-hidden hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+        search={(prev: Record<string, unknown>) => ({
+          ...prev,
+          stage: d && d.stage !== 'prod' ? d.stage : undefined,
+        })}
       >
-        <ArrowLeft className="size-4" />
         Deployments
-      </Link>
+      </BackLink>
       <PageHeader
         title={
           <>
@@ -87,7 +89,7 @@ export function DeploymentPage(): ReactElement {
                 }
               >
                 <ScrollText />
-                Its log lines
+                View logs
               </Button>
               {d.id !== live && d.status === 'succeeded' && (
                 <RollbackButton
@@ -112,15 +114,13 @@ export function DeploymentPage(): ReactElement {
           )
         }
       />
-      <Loaded result={result} loading={<Loading className="h-64" />}>
+      <Loaded result={result} loading={<PanelLoading rows={4} />}>
         {(dep) => (
           <div className="flex flex-col gap-5">
             {dep.error && <ErrorNotice error={dep.error} />}
             <Details d={dep} repo={repo} />
-            <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[3fr_2fr]">
-              <EventLog d={dep} />
-              {dep.manifest && <ManifestSummary manifest={dep.manifest} />}
-            </div>
+            <EventLog d={dep} />
+            {dep.manifest && <ManifestSummary manifest={dep.manifest} />}
           </div>
         )}
       </Loaded>
@@ -132,24 +132,26 @@ function Details({ d, repo }: { d: DeploymentRecord; repo: string | undefined })
   const took = tookOf(d);
   return (
     <Panel>
-      <div className="grid grid-cols-1 gap-x-10 gap-y-5 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-1 gap-x-10 gap-y-5 sm:grid-cols-2 @min-[48rem]:grid-cols-4">
         <Detail label="Status">
-          <DeploymentState d={d} />
+          <DeploymentState d={d} buildTime={false} />
         </Detail>
         <Detail label="Stage">
           <Mono>{d.stage}</Mono>
         </Detail>
         <Detail label="Created">
-          <span title={fmtDateTime(d.createdAt)}>
-            {fmtDateTime(d.createdAt)} by {actorLabel(d.actor)}
+          {/* When, then who: two lines, as the pair won't fit a quarter-width cell on one. */}
+          <span className="block tabular">{fmtDateTime(d.createdAt)}</span>
+          <span className="block truncate text-[13px] font-normal text-muted-foreground">
+            by {actorLabel(d.actor)}
           </span>
         </Detail>
-        <Detail label="Build time">{took ?? 'still running'}</Detail>
+        <Detail label="Build time">{took ?? (inProgress.has(d.status) ? 'still running' : '—')}</Detail>
         <Detail label="Source" className="sm:col-span-2">
           <DeploymentSource d={d} repo={repo} />
         </Detail>
         <Detail label="Compute">
-          {d.compute ? COMPUTE_LABEL[d.compute] : '–'}
+          {d.compute ? COMPUTE_LABEL[d.compute] : '—'}
           {d.computeSwitchOf && (
             <span className="block text-xs text-muted-foreground">
               A switch by the platform: runs the build of{' '}
@@ -180,6 +182,8 @@ const LEVEL_CLASS = { info: 'text-foreground', warn: 'text-warn', error: 'text-b
 
 function EventLog({ d }: { d: DeploymentRecord }) {
   const end = useRef<HTMLDivElement>(null);
+  const { utc } = usePrefs();
+  const at = timeFormat(utc, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const running = inProgress.has(d.status);
   const lines = d.events.length;
   // Keeps the newest line in view while the log grows.
@@ -187,8 +191,14 @@ function EventLog({ d }: { d: DeploymentRecord }) {
     if (running && lines > 0) end.current?.scrollIntoView({ block: 'nearest' });
   }, [lines, running]);
   return (
-    <Panel flush title="Event log" description={running ? 'Following while it runs' : `${lines} events`}>
-      <div className="max-h-[28rem] overflow-y-auto border-t bg-muted px-5 py-3 font-mono text-xs leading-6">
+    <Panel
+      flush
+      title="Event log"
+      description={running ? 'Following while it runs' : `${lines} events`}
+      // The log's well reaches the card's edge: no rim under it.
+      bodyClassName="flex flex-col pb-0"
+    >
+      <div className="max-h-[28rem] overflow-y-auto rounded-b-xl border-t bg-muted px-5 py-3 font-mono text-xs leading-6">
         {lines === 0 ? (
           <span className="text-muted-foreground">
             {running ? 'Waiting for the first step…' : 'No events.'}
@@ -199,7 +209,7 @@ function EventLog({ d }: { d: DeploymentRecord }) {
               key={`${e.ts}:${e.level}:${e.msg}:${e.resource ?? ''}`}
               className="grid grid-cols-[5.5rem_1fr] gap-x-3 break-words"
             >
-              <span className="text-subtle tabular">{new Date(e.ts).toLocaleTimeString()}</span>
+              <span className="text-subtle tabular">{at(e.ts)}</span>
               <span className={LEVEL_CLASS[e.level]}>
                 {e.msg}
                 {e.resource && <span className="text-muted-foreground"> · {e.resource}</span>}
@@ -218,29 +228,39 @@ function ManifestSummary({ manifest: m }: { manifest: ResolvedManifest }) {
   const crons = Object.entries(m.crons);
   return (
     <Panel title="Manifest" description="What this deployment declared">
-      <Facts className="grid-cols-[6.5rem_1fr]">
-        <Fact label="Web">
-          {m.web
-            ? [
-                m.web.server && `server ${m.web.server}`,
-                m.web.static && `static ${m.web.static}${m.web.spa ? ' (SPA)' : ''}`,
-                `compute ${m.web.compute}`,
-                `${m.web.memoryMb} MB`,
-                `${m.web.timeoutSeconds}s timeout`,
-              ]
-                .filter(Boolean)
-                .join(' · ')
-            : 'none'}
-        </Fact>
-        <Fact label="Sign-in">{m.auth.enabled ? (m.auth.required ? 'required' : 'optional') : 'off'}</Fact>
-        <Fact label="Database">{m.db ? 'on' : 'off'}</Fact>
-        <Fact label="Queues">
+      <div className="grid grid-cols-1 gap-x-10 gap-y-5 sm:grid-cols-2 @min-[48rem]:grid-cols-4">
+        <Detail label="Web" className="sm:col-span-2">
+          {m.web ? (
+            // Paths in mono, like every name around them; the settings in words.
+            <>
+              {m.web.server && (
+                <>
+                  server <Mono>{m.web.server}</Mono> ·{' '}
+                </>
+              )}
+              {m.web.static && (
+                <>
+                  static <Mono>{m.web.static}</Mono>
+                  {m.web.spa ? ' (SPA)' : ''} ·{' '}
+                </>
+              )}
+              compute {m.web.compute} · {m.web.memoryMb} MB · {m.web.timeoutSeconds}s timeout
+            </>
+          ) : (
+            <Off>None</Off>
+          )}
+        </Detail>
+        <Detail label="Sign-in">
+          {m.auth.enabled ? m.auth.required ? 'Required' : 'Optional' : <Off />}
+        </Detail>
+        <Detail label="Database">{m.db ? 'On' : <Off />}</Detail>
+        <Detail label="Queues">
           <Names names={queues} />
-        </Fact>
-        <Fact label="Events">
+        </Detail>
+        <Detail label="Events">
           <Names names={m.events} />
-        </Fact>
-        <Fact label="Crons">
+        </Detail>
+        <Detail label="Crons">
           {crons.length ? (
             <span className="flex flex-col">
               {crons.map(([name, c]) => (
@@ -250,35 +270,35 @@ function ManifestSummary({ manifest: m }: { manifest: ResolvedManifest }) {
               ))}
             </span>
           ) : (
-            'none'
+            <Off>None</Off>
           )}
-        </Fact>
-        <Fact label="Storage">
+        </Detail>
+        <Detail label="Storage">
           <Names names={m.storage} />
-        </Fact>
-        <Fact label="Secrets">
+        </Detail>
+        <Detail label="Secrets">
           <Names names={m.secrets} />
-        </Fact>
-        <Fact label="Realtime">
+        </Detail>
+        <Detail label="Realtime">
           {m.realtime ? (
             <>
               <Names names={m.realtime.channels} /> ·{' '}
               {m.realtime.subscribe === 'signed-in' ? 'signed-in' : 'public'}
             </>
           ) : (
-            'off'
+            <Off />
           )}
-        </Fact>
-        <Fact label="Email">
-          {m.email ? `${m.email.name ?? 'on'} · ${m.email.dailyLimit} recipients a day` : 'off'}
-        </Fact>
-      </Facts>
+        </Detail>
+        <Detail label="Email">
+          {m.email ? `${m.email.name ?? 'On'} · ${m.email.dailyLimit} recipients a day` : <Off />}
+        </Detail>
+      </div>
     </Panel>
   );
 }
 
 function Names({ names }: { names: readonly string[] }) {
-  if (names.length === 0) return <>none</>;
+  if (names.length === 0) return <Off>None</Off>;
   return (
     <span className="font-mono text-[0.8125rem]">
       {names.map((n, i) => (
@@ -289,4 +309,9 @@ function Names({ names }: { names: readonly string[] }) {
       ))}
     </span>
   );
+}
+
+/** A part the deployment doesn't have: muted, so what it does have stands out. */
+function Off({ children = 'Off' }: { children?: string }) {
+  return <span className="font-normal text-muted-foreground">{children}</span>;
 }

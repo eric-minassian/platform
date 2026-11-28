@@ -95,7 +95,7 @@ function readRuleFile(path: string): Partial<AlertRuleInput> {
   return parsed;
 }
 
-/** What a rule watches: `5xx % of requests above 2 over 5 min`. */
+/** What a rule watches: `5xx rate above 2% over 5 min`. */
 export function describeRule(rule: Pick<AlertRuleInput, 'query' | 'condition'>): string {
   const { op, threshold, minutes } = rule.condition;
   return `${describeQuery(rule.query)} ${op} ${formatSeriesValue(threshold, seriesUnit(rule.query))} over ${minutes} min`;

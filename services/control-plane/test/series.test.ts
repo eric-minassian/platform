@@ -60,10 +60,15 @@ describe('series from rollups', () => {
     expect(counts.timestamps).toEqual([at(0), at(1), at(2)]);
     expect(counts.unit).toBe('count');
     expect(lines(counts)).toEqual({ '2xx': [7, 4, 0], '3xx': [1, 0, 0], '4xx': [1, 0, 0], '5xx': [1, 0, 0] });
-    // A share is null in a bucket with no requests behind it.
-    const shares = answer(stageRows, { metric: 'requests', stat: 'percent', filter: { status: ['5xx'] } });
+    // A share is null in a bucket with no requests behind it, and says each bucket's requests.
+    const busy = [
+      { sk: at(0), req: 40, s2xx: 28, s3xx: 4, s4xx: 4, s5xx: 4 },
+      { sk: at(1), req: 20, s2xx: 20 },
+    ];
+    const shares = answer(busy, { metric: 'requests', stat: 'percent', filter: { status: ['5xx'] } });
     expect(shares.unit).toBe('percent');
     expect(lines(shares)).toEqual({ all: [10, 0, null] });
+    expect(shares.series[0]!.samples).toEqual([40, 20, 0]);
     const rate = answer(stageRows, { metric: 'requests', stat: 'rate' });
     expect(rate.unit).toBe('per_second');
     expect(lines(rate)).toEqual({ all: [0.166667, 0.0666667, 0] });
@@ -75,7 +80,7 @@ describe('series from rollups', () => {
     const rows = [
       { sk: `${at(0)}#GET /a`, req: 5, s4xx: 1, s5xx: 1 },
       { sk: `${at(1)}#GET /a`, req: 2, s2xx: 1, s3xx: 1, cold: 1 },
-      { sk: `${at(0)}#POST /b`, req: 9, s5xx: 9, cold: 3 },
+      { sk: `${at(0)}#POST /b`, req: 30, s5xx: 30, cold: 10 },
     ];
     const q: SeriesQuery = {
       metric: 'requests',
@@ -96,8 +101,8 @@ describe('series from rollups', () => {
 
   it('sums minute rows into coarser buckets, histograms included, with null percentiles where empty', () => {
     const rows = [
-      { sk: `${at(0)}#GET /a`, req: 4, l2: 4 },
-      { sk: `${at(3)}#GET /a`, req: 1, l5: 1 },
+      { sk: `${at(0)}#GET /a`, req: 16, l2: 16 },
+      { sk: `${at(3)}#GET /a`, req: 4, l5: 4 },
     ];
     const range: SeriesRange = { from: T0, to: T0 + 9 * MIN, res: '5m' };
     const q: SeriesQuery = { metric: 'latency', stat: 'p95', filter: { routes: ['GET /a'] } };
@@ -106,15 +111,59 @@ describe('series from rollups', () => {
       res: '5m',
       timestamps: [at(0), at(5)],
       unit: 'ms',
-      series: [{ key: 'all', values: [250, null] }],
+      series: [{ key: 'all', values: [213, null], samples: [20, 0] }],
     });
-    expect(lines(answer(rows, { ...q, stat: 'p50' }, range))).toEqual({ all: [25, null] });
+    expect(lines(answer(rows, { ...q, stat: 'p50' }, range))).toEqual({ all: [19, null] });
     const hist = answer(rows, { ...q, stat: 'histogram' }, range);
-    expect(lines(hist)).toEqual({ all: [5, 0] });
+    expect(lines(hist)).toEqual({ all: [20, 0] });
     expect(hist.histogram).toEqual([
-      [0, 0, 4, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+      [0, 0, 16, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0],
       [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     ]);
+  });
+
+  it('leaves out a latency percentile of a bucket with too few requests to mean anything', () => {
+    const rows = [
+      { sk: `${at(0)}#GET /a`, req: 4, l2: 4 },
+      { sk: `${at(3)}#GET /a`, req: 1, l5: 1 },
+      ...Array.from({ length: 15 }, (_, i) => ({ sk: `${at(5 + i)}#GET /a`, req: 4, l3: 4 })),
+    ];
+    const range: SeriesRange = { from: T0, to: T0 + 19 * MIN, res: '5m' };
+    const q: SeriesQuery = { metric: 'latency', stat: 'p95', filter: { routes: ['GET /a'] } };
+    // Five requests, then MIN_BUCKET_REQUESTS (20) in each of the others.
+    expect(lines(answer(rows, q, range))).toEqual({ all: [null, 49, 49, 49] });
+    // A p99 of twenty is the slowest of them: it needs a hundred.
+    expect(lines(answer(rows, { ...q, stat: 'p99' }, range))).toEqual({ all: [null, null, null, null] });
+    // An alert's window keeps its percentile.
+    expect(windowValue(rows.slice(0, 2), q, seriesFamily(q)!, T0, T0 + 5 * MIN)).toBe(213);
+  });
+
+  it('answers the latency percentiles of a quiet app in buckets wide enough to hold the requests', () => {
+    // Four requests a minute: a 1-minute bucket can't carry a percentile, a 5-minute one can.
+    const rows = Array.from({ length: 10 }, (_, i) => ({ sk: `${at(i)}#GET /a`, req: 4, l3: 4 }));
+    const q: SeriesQuery = { metric: 'latency', stat: 'p95', filter: { routes: ['GET /a'] } };
+    const p95 = answer(rows, q, { from: T0, to: T0 + 9 * MIN, res: '1m' });
+    expect(p95.res).toBe('5m');
+    expect(p95.series[0]!.values).toEqual([49, 49]);
+    expect(p95.note).toBe('5-minute buckets (low traffic)');
+    // Counts aren't percentiles: their buckets stay as asked.
+    expect(answer(rows, { ...q, stat: 'count' }, { from: T0, to: T0 + 9 * MIN, res: '1m' }).res).toBe('1m');
+  });
+
+  it('answers the 5xx rate of a quiet app in buckets wide enough that one error is not a spike', () => {
+    // Four requests a minute and one error: a 1-minute bucket would read 25%.
+    const rows = Array.from({ length: 10 }, (_, i) => ({
+      sk: at(i),
+      req: 4,
+      s2xx: i === 2 ? 3 : 4,
+      s5xx: i === 2 ? 1 : 0,
+    }));
+    const q: SeriesQuery = { metric: 'requests', stat: 'percent', filter: { status: ['5xx'] } };
+    const rate = answer(rows, q, { from: T0, to: T0 + 9 * MIN, res: '1m' });
+    expect(rate.res).toBe('5m');
+    expect(lines(rate)).toEqual({ all: [5, 0] });
+    expect(rate.series[0]!.samples).toEqual([20, 20]);
+    expect(rate.note).toBe('5-minute buckets (low traffic)');
   });
 
   it('answers jobs by job and by outcome, leaving out rows of long-running services', () => {
@@ -142,6 +191,17 @@ describe('series from rollups', () => {
       ),
     ).toEqual({ all: [1, 0, 0] });
     expect(lines(answer(rows, { metric: 'job_duration', stat: 'count' }))).toEqual({ all: [0, 0, 0] });
+    // A bucket of one run reads its duration; of more, or of rows without `dur`, the histogram's estimate.
+    const timed = [
+      { sk: `${at(0)}#cron:digest`, kind: 'cron', name: 'digest', ok: 1, l7: 1, dur: 520 },
+      { sk: `${at(1)}#cron:digest`, kind: 'cron', name: 'digest', ok: 1, l7: 1, dur: 610 },
+      { sk: `${at(1)}#queue:emails`, kind: 'queue', name: 'emails', ok: 1, l7: 1 },
+    ];
+    expect(lines(answer(timed, { metric: 'job_duration', stat: 'p95', groupBy: 'job' }))).toEqual({
+      'cron:digest': [520, 610, null],
+      'queue:emails': [null, 975, null],
+    });
+    expect(lines(answer(timed, { metric: 'job_duration', stat: 'p95' }))).toEqual({ all: [520, 975, null] });
     expect(windowValue(rows, { metric: 'jobs', stat: 'count' }, 'job', T0, T0 + 3 * MIN)).toBe(7);
   });
 
@@ -267,7 +327,7 @@ describe('window values', () => {
     );
     expect(windowValue(rows, q({}), 'stage', from, to)).toBe(40);
     expect(windowValue(rows, q({ stat: 'rate' }), 'stage', from, to)).toBe(0.133333);
-    expect(windowValue(rows, { metric: 'latency', stat: 'p95' }, 'stage', from, to)).toBe(500);
+    expect(windowValue(rows, { metric: 'latency', stat: 'p95' }, 'stage', from, to)).toBe(483);
   });
 
   it('is 0 for counts with nothing in the window, and null for shares and percentiles', () => {

@@ -13,7 +13,7 @@ test('every control on the deployments page has a name', async () => {
   for (const entry of components)
     expect(entry.label, `${entry.component} ${entry.ref} has no name`).toBeTruthy();
   const labels = components.map((e) => e.label);
-  for (const label of ['Actions for c27d4b8', 'Actions for 4f2c1a9', 'Destroy'])
+  for (const label of ['Actions for 8c9jqmph', 'Actions for tasgq7dp', 'Destroy'])
     expect(labels).toContain(label);
 });
 
@@ -30,14 +30,14 @@ test('rolling back asks first, and sends the rollback only once confirmed', asyn
   await renderConsole('/apps/atlas/deployments', 'Deployments');
   await screen.findByRole('list', { name: 'Deployments to prod' });
   const asked = await agent.act({
-    steps: [{ ref: 'Actions for c27d4b8', action: 'press', args: ['Roll back to this'] }],
+    steps: [{ ref: 'Actions for 8c9jqmph', action: 'press', args: ['Roll back to this'] }],
   });
   expect(asked.ok, asked.error?.message).toBe(true);
-  const dialog = await screen.findByRole('alertdialog', { name: 'Roll prod back to c27d4b8?' });
+  const dialog = await screen.findByRole('alertdialog', { name: 'Roll prod back to 8c9jqmph?' });
   expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeTruthy();
   expect(screen.queryByText("The demo API doesn't roll back stages.")).toBeNull();
   const confirmed = await agent.act({
-    steps: [{ ref: 'Roll prod back to c27d4b8?', action: 'press', args: ['Roll back to c27d4b8'] }],
+    steps: [{ ref: 'Roll prod back to 8c9jqmph?', action: 'press', args: ['Roll back to 8c9jqmph'] }],
   });
   expect(confirmed.ok, confirmed.error?.message).toBe(true);
   // The demo API refuses changes, so the request's answer is its refusal.
@@ -48,10 +48,10 @@ test('an agent needs a person to roll back', async () => {
   approve = false;
   await renderConsole('/apps/atlas/deployments', 'Deployments');
   await screen.findByRole('list', { name: 'Deployments to prod' });
-  await agent.act({ steps: [{ ref: 'Actions for c27d4b8', action: 'press', args: ['Roll back to this'] }] });
-  await screen.findByRole('alertdialog', { name: 'Roll prod back to c27d4b8?' });
+  await agent.act({ steps: [{ ref: 'Actions for 8c9jqmph', action: 'press', args: ['Roll back to this'] }] });
+  await screen.findByRole('alertdialog', { name: 'Roll prod back to 8c9jqmph?' });
   const refused = await agent.act({
-    steps: [{ ref: 'Roll prod back to c27d4b8?', action: 'press', args: ['Roll back to c27d4b8'] }],
+    steps: [{ ref: 'Roll prod back to 8c9jqmph?', action: 'press', args: ['Roll back to 8c9jqmph'] }],
   });
   expect(refused.ok).toBe(false);
 });

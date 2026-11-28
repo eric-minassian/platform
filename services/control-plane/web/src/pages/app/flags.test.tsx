@@ -1,12 +1,14 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createAgent } from '@ui-sdk/react/agent';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { expectNamed } from '../../test/agent.ts';
 import { renderConsole } from '../../test/render.tsx';
 
 let approve = false;
 const agent = createAgent({ allow: (step) => !step.confirm || approve });
+// Watched from before the API client first reads `fetch`, which it keeps.
+const fetched = vi.spyOn(globalThis, 'fetch');
 
 test('flags: every flag with its switch, rules, exposures and experiment; a dropped one can be deleted', async () => {
   await renderConsole('/apps/atlas/flags', 'Flags');
@@ -14,10 +16,14 @@ test('flags: every flag with its switch, rules, exposures and experiment; a drop
     expect(await screen.findByRole('link', { name })).toBeTruthy();
   const dropped = screen.getByRole('link', { name: 'digest-preview' }).closest('tr')!;
   expect(within(dropped).getByText('Not declared')).toBeTruthy();
-  expect(
-    within(dropped).getByRole('switch', { name: 'digest-preview on' }).hasAttribute('data-disabled'),
-  ).toBe(true);
-  expect(screen.getByRole('link', { name: 'Running' })).toBeTruthy();
+  // A switch that can't be used says why, beside it.
+  const held = within(dropped).getByRole('switch', { name: 'digest-preview on' });
+  expect(held.hasAttribute('data-disabled')).toBe(true);
+  expect(held.getAttribute('aria-describedby')).toBeTruthy();
+  expect(within(dropped).getByText('Not served')).toBeTruthy();
+  const split = screen.getByRole('link', { name: 'search-layout' }).closest('tr')!;
+  expect(within(split).getByText('Held on by its experiment')).toBeTruthy();
+  expect(screen.getByRole('link', { name: 'Experiment running' })).toBeTruthy();
   const labels = expectNamed(agent);
   for (const label of ['new-ranking on', 'search-layout on', 'Delete digest-preview'])
     expect(labels).toContain(label);
@@ -64,8 +70,13 @@ test('flag: rules change after a confirmation that says what changes', async () 
 
 test('flag: a running experiment shows each variant against the control, and stopping it asks what ships', async () => {
   approve = false;
+  fetched.mockClear();
   await renderConsole('/apps/atlas/flags/search-layout', 'search-layout');
-  const experiments = await screen.findByRole('region', { name: 'Experiments' });
+  // The experiment sets who gets what: one line in place of the rollout's controls.
+  const rules = (await screen.findByRole('heading', { name: 'Rules' })).closest('section')!;
+  expect(within(rules).queryByRole('spinbutton', { name: 'Rollout' })).toBeNull();
+  expect(within(rules).getByText(/^Split by/).textContent).toBe('Split by x_layout: list 50 · cards 50');
+  const experiments = (await screen.findByRole('heading', { name: /^Experiments/ })).closest('section')!;
   const table = await within(experiments).findByRole('table');
   for (const header of [
     'Exposed',
@@ -77,15 +88,41 @@ test('flag: a running experiment shows each variant against the control, and sto
   ])
     expect(within(table).getByRole('columnheader', { name: header })).toBeTruthy();
   expect(within(table).getByText('Control')).toBeTruthy();
+  // Its results came with the list (read here, or by an earlier page of the stage): none of their own.
+  const urls = fetched.mock.calls.map(([input]) => String(input instanceof Request ? input.url : input));
+  expect(urls.filter((u) => u.includes('/experiments/x_layout'))).toEqual([]);
   // One runs at a time: no starting another.
   expect(within(experiments).queryByRole('button', { name: 'Start experiment' })).toBeNull();
   await agent.act({ steps: [{ ref: 'Stop experiment', action: 'press' }] });
   const dialog = await screen.findByRole('alertdialog', { name: 'Stop x_layout?' });
+  expect(within(dialog).getByText(/^Results stay on this page\. After stopping,/).textContent).toBe(
+    'Results stay on this page. After stopping, search-layout:',
+  );
   expect(within(dialog).getAllByRole('radio').length).toBe(3);
+  // Decided: stopping ships the winner unless told otherwise.
+  expect(
+    within(dialog)
+      .getByRole('radio', { name: /Ships cards/ })
+      .getAttribute('aria-checked'),
+  ).toBe('true');
   const refused = await agent.act({
-    steps: [{ ref: 'Stop x_layout?', action: 'press', args: ['Stop and turn off'] }],
+    steps: [{ ref: 'Stop x_layout?', action: 'press', args: ['Stop and ship cards'] }],
   });
   expect(refused.ok).toBe(false);
+});
+
+test('flag: one the live deployment dropped shows its kept rules without editing them, and can be deleted', async () => {
+  await renderConsole('/apps/atlas/flags/digest-preview', /^digest-preview/);
+  const rules = (await screen.findByRole('heading', { name: 'Rules' })).closest('section')!;
+  expect(within(rules).getByText('10% get true')).toBeTruthy();
+  expect(within(rules).getByText('ada@example.com')).toBeTruthy();
+  expect(within(rules).queryByRole('spinbutton')).toBeNull();
+  expect(within(rules).queryByRole('textbox')).toBeNull();
+  expect(within(rules).queryByRole('button')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Delete digest-preview' })).toBeTruthy();
+  // Nothing can run on it: one line in the Experiments panel says so.
+  const experiments = (await screen.findByRole('heading', { name: 'Experiments' })).closest('section')!;
+  expect(experiments.textContent).toBe('ExperimentsOnly a declared flag can run one.');
 });
 
 test('flag: starting an experiment takes a goal, a split and a rollout, and a person', async () => {

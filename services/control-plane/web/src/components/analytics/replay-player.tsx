@@ -1,7 +1,8 @@
 /**
  * A recorded session, played with rrweb's own replayer (loaded only when a
- * session has a recording), scaled to the panel, with the session's moments
- * marked on its scrubber.
+ * session has a recording), scaled to the panel or at its recorded size
+ * (scrolling), in place or full screen, with the session's moments marked on
+ * its scrubber.
  *
  * Chunks are JSON arrays of rrweb events. The replay bucket stores them with
  * `Content-Encoding: gzip`, so the browser hands them over decoded; a body
@@ -9,18 +10,36 @@
  * decompressed here. Chunks of a multi-page session sort by `seq`, and each
  * page's first chunk carries its full snapshot, which is all the replayer
  * needs to cross from one page to the next.
+ *
+ * The clock and scrubber read on the session's time when it's given: the
+ * recording starts with the first page view and stops at the last flush, a
+ * little inside the session, so the player's length is the header's and its
+ * time is the timeline's.
  */
 import type { ReplayResponse } from '@ericminassian/platform-core';
-import { Pause, Play, RotateCcw } from 'lucide-react';
+import { Ellipsis, Maximize, Minimize, Pause, Play, RotateCcw } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fmtOffset } from '../../lib/analytics.ts';
 import { cn, keyed } from '../../lib/utils.ts';
-import { ErrorNotice, type Tone } from '../page.tsx';
+import { LoadError, type Tone } from '../page.tsx';
 import { Button } from '../ui/button.tsx';
 import { Label } from '../ui/label.tsx';
+import {
+  Menu,
+  MenuCheckboxItem,
+  MenuContent,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuSeparator,
+  MenuTrigger,
+} from '../ui/menu.tsx';
+import { Segmented } from '../ui/segmented.tsx';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select.tsx';
 import { Spinner } from '../ui/spinner.tsx';
 import { Switch } from '../ui/switch.tsx';
+import { Tip } from '../ui/tooltip.tsx';
 
 type Replayer = import('@rrweb/replay').Replayer;
 type Chunk = ReplayResponse['chunks'][number];
@@ -48,6 +67,16 @@ const MARK_COLOR: Record<Tone, string> = {
 };
 
 const SPEEDS = [1, 2, 4, 8] as const;
+
+/** Scaled to fit the frame, or at the size it was recorded (the frame then scrolls). */
+type Zoom = 'fit' | 'actual';
+const ZOOMS = [
+  { value: 'fit', label: 'Fit', title: 'Scale the page to the frame' },
+  { value: 'actual', label: '100%', title: 'The page at the size it was recorded; scroll to see it all' },
+] as const satisfies ReadonlyArray<{ value: Zoom; label: string; title: string }>;
+
+/** Full screen, a recording may scale up to fill it, this far. */
+const MAX_FULL_SCALE = 2;
 
 /** Chunks fetched at once. */
 const PARALLEL = 4;
@@ -94,17 +123,21 @@ type Status =
 export function ReplayPlayer({
   chunks,
   markers,
+  span,
   seek,
   onTime,
   className,
 }: {
   chunks: readonly Chunk[];
   markers: readonly ReplayMarker[];
+  /** The session's first and last moments (epoch ms): the clock's start and end. */
+  span?: { readonly start: number; readonly end: number } | undefined;
   seek?: ReplaySeek | undefined;
   /** The moment on screen (epoch ms), as it plays. */
   onTime?: (ts: number) => void;
   className?: string;
 }) {
+  const player = useRef<HTMLElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const replayer = useRef<Replayer | null>(null);
@@ -113,7 +146,11 @@ export function ReplayPlayer({
   const [current, setCurrent] = useState(0);
   const [meta, setMeta] = useState({ start: 0, total: 0 });
   const [size, setSize] = useState({ width: 1280, height: 800 });
-  const [scale, setScale] = useState(0);
+  const [fitScale, setFitScale] = useState(0);
+  // How tall the frame may be in place (`frameRoom`).
+  const [room, setRoom] = useState(240);
+  const [zoom, setZoom] = useState<Zoom>('fit');
+  const [full, setFull] = useState(false);
   const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>(1);
   const [skipIdle, setSkipIdle] = useState(true);
   const onTimeRef = useRef(onTime);
@@ -147,8 +184,11 @@ export function ReplayPlayer({
           const dim = d as { width?: number; height?: number };
           if (dim.width && dim.height) setSize({ width: dim.width, height: dim.height });
         });
-        r.on('finish', () => setPlaying(false));
         const m = r.getMetaData();
+        r.on('finish', () => {
+          setPlaying(false);
+          setCurrent(m.totalTime);
+        });
         setMeta({ start: m.startTime, total: m.totalTime });
         // Draws the first frame without playing.
         r.pause(0);
@@ -165,19 +205,39 @@ export function ReplayPlayer({
     };
   }, [chunks]);
 
-  // Fit the recorded viewport into the panel's width, and at most most of the window's height.
+  // Fit the recorded viewport into the panel's width and the room below the frame's top, never
+  // enlarged; full screen, into the screen above the controls, enlarged to fill it.
   useEffect(() => {
     const el = viewport.current;
     if (!el) return undefined;
     const fit = () => {
-      const max = Math.max(240, window.innerHeight * 0.62);
-      setScale(Math.min(el.clientWidth / size.width, max / size.height, 1));
+      const inPlace = frameRoom(el, player.current);
+      const max = full ? el.clientHeight : inPlace;
+      const most = full ? MAX_FULL_SCALE : 1;
+      setRoom(inPlace);
+      setFitScale(Math.min(el.clientWidth / size.width, max / size.height, most));
     };
     fit();
     const observer = new ResizeObserver(fit);
     observer.observe(el);
-    return () => observer.disconnect();
-  }, [size]);
+    // A taller or shorter window changes the room, not the frame's width.
+    window.addEventListener('resize', fit);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', fit);
+    };
+  }, [size, full]);
+
+  // Full screen ends from the browser too (Escape): the player follows it.
+  useEffect(() => {
+    const change = () => setFull(player.current !== null && document.fullscreenElement === player.current);
+    document.addEventListener('fullscreenchange', change);
+    return () => document.removeEventListener('fullscreenchange', change);
+  }, []);
+  const toggleFull = () => {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void player.current?.requestFullscreen().catch(() => undefined);
+  };
 
   // While playing, follow the replayer's clock.
   useEffect(() => {
@@ -240,36 +300,67 @@ export function ReplayPlayer({
     if (!seek || status.kind !== 'ready' || handled.current === seek.nonce) return;
     handled.current = seek.nonce;
     seekTo(seek.ts - meta.start, true);
+    // With the timeline under the player, a pick there may be a screen below it: bring it back.
+    const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    player.current?.scrollIntoView?.({ block: 'nearest', behavior: still ? 'auto' : 'smooth' });
   }, [seek, status.kind, seekTo, meta.start]);
 
   const ready = status.kind === 'ready';
   const ended = ready && !playing && meta.total > 0 && current >= meta.total;
-  const height = scale ? size.height * scale : undefined;
+  // The clock, in ms from `origin`: the session's start, or the recording's without one (or should
+  // the recording start first). After the recording ends the page stays as it was, to the session's end.
+  const origin = Math.min(span?.start ?? meta.start, meta.start);
+  const lead = meta.start - origin;
+  const length = Math.max((span?.end ?? 0) - origin, lead + meta.total);
+  // Whole seconds, as the header rounds the session's duration; at the end the clock reads it too.
+  const lengthShown = Math.round(length / 1000) * 1000;
+  const clock = ended ? length : lead + current;
+  const scale = zoom === 'actual' ? 1 : fitScale;
+  // In place, the frame is as tall as the page it shows, up to its share of the window; full
+  // screen, the screen above the controls.
+  const height = full || !fitScale ? undefined : Math.min(size.height * scale, room);
+  // Element full screen isn't everywhere (an iPhone's Safari): there the control isn't offered.
+  const canFull = typeof document !== 'undefined' && document.fullscreenEnabled;
 
   return (
     <section
+      ref={player}
       id="replay"
       aria-label="Replay"
-      className={cn('flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card', className)}
+      className={cn(
+        '@container/replay flex min-w-0 flex-col overflow-hidden bg-card',
+        full ? 'h-full w-full' : 'rounded-xl border',
+        className,
+      )}
     >
       <div
         ref={viewport}
-        className="relative w-full overflow-hidden bg-muted"
+        className={cn(
+          // Grows when the timeline beside it makes the row taller, so the controls stay at the foot.
+          'relative flex w-full grow bg-muted',
+          zoom === 'actual' ? 'overflow-auto' : 'overflow-hidden',
+          full && 'min-h-0 flex-1',
+        )}
         style={{
-          height: height ?? undefined,
-          aspectRatio: height ? undefined : `${size.width} / ${size.height}`,
+          height,
+          aspectRatio: full || fitScale ? undefined : `${size.width} / ${size.height}`,
         }}
       >
+        {/* The page at its scale takes this much room, centered while it's smaller than the frame. */}
         <div
-          ref={root}
-          aria-hidden
-          className="absolute top-0 left-1/2 origin-top [&_iframe]:border-0 [&_iframe]:bg-white"
-          style={{
-            width: size.width,
-            height: size.height,
-            transform: `translateX(-50%) scale(${scale || 0.0001})`,
-          }}
-        />
+          className="relative m-auto shrink-0"
+          style={{ width: size.width * (scale || 0.0001), height: size.height * (scale || 0.0001) }}
+        >
+          {/* Inert: the recorded page is a picture to watch, so its frame (and any link in it) takes no
+              focus, which would land on nothing the keyboard can see or use. */}
+          <div
+            ref={root}
+            aria-hidden
+            inert
+            className="absolute top-0 left-0 origin-top-left [&_iframe]:border-0 [&_iframe]:bg-white"
+            style={{ width: size.width, height: size.height, transform: `scale(${scale || 0.0001})` }}
+          />
+        </div>
         {status.kind === 'loading' && (
           <div className="absolute inset-0 grid place-items-center bg-muted">
             <div className="flex items-center gap-2.5 text-[13px] text-muted-foreground" aria-live="polite">
@@ -279,8 +370,9 @@ export function ReplayPlayer({
           </div>
         )}
         {status.kind === 'failed' && (
-          <div className="absolute inset-0 grid place-items-center bg-muted p-6">
-            <ErrorNotice error={status.error} className="max-w-md" />
+          // A recording that can't be read is a failed read, not a failed action: quiet, in its place.
+          <div className="absolute inset-0 grid place-items-center bg-muted">
+            <LoadError error={status.error} />
           </div>
         )}
       </div>
@@ -295,17 +387,19 @@ export function ReplayPlayer({
           {playing ? <Pause /> : ended ? <RotateCcw /> : <Play />}
         </Button>
         <span className="w-[5.75rem] shrink-0 font-mono text-[12px] text-muted-foreground tabular">
-          {fmtOffset(current)} / {fmtOffset(meta.total)}
+          {fmtOffset(ended ? lengthShown : clock)} / {fmtOffset(lengthShown)}
         </span>
         <Scrubber
-          current={current}
-          total={meta.total}
-          start={meta.start}
+          current={clock}
+          total={length}
+          start={origin}
           markers={markers}
           disabled={!ready}
-          onSeek={(offset) => seekTo(offset, playing)}
+          onSeek={(offset) => seekTo(offset - lead, playing)}
         />
-        <div className="flex items-center gap-2">
+        {/* Speed, Skip idle and Zoom sit in the bar where it has room for them; in the "…" menu where
+            they'd wrap it to a second row (the player beside the timeline at 1024, a phone). */}
+        <div className="hidden items-center gap-2 @min-[42rem]/replay:flex">
           <Select
             items={SPEEDS.map((s) => ({ value: String(s), label: `${s}×` }))}
             value={String(speed)}
@@ -326,20 +420,97 @@ export function ReplayPlayer({
               ))}
             </SelectContent>
           </Select>
-          <Switch
-            id="replay-skip"
-            size="sm"
-            checked={skipIdle}
-            disabled={!ready}
-            onCheckedChange={changeSkip}
-          />
-          <Label htmlFor="replay-skip" className="font-normal whitespace-nowrap text-muted-foreground">
+          {/* The label wraps the switch: it names it, and a press on its words toggles it. */}
+          <Label className="font-normal whitespace-nowrap text-muted-foreground">
+            <Switch size="sm" checked={skipIdle} disabled={!ready} onCheckedChange={changeSkip} />
             Skip idle
           </Label>
+        </div>
+        <div className="ml-auto flex items-center gap-1.5">
+          <Menu>
+            <MenuTrigger
+              aria-label="Playback options"
+              disabled={!ready}
+              render={<Button variant="ghost" size="icon-sm" className="@min-[42rem]/replay:hidden" />}
+            >
+              <Ellipsis />
+            </MenuTrigger>
+            <MenuContent align="end" className="w-44">
+              <MenuGroup>
+                <MenuGroupLabel>Speed</MenuGroupLabel>
+                <MenuRadioGroup
+                  value={String(speed)}
+                  onValueChange={(v) => {
+                    const next = SPEEDS.find((x) => String(x) === v);
+                    if (next) changeSpeed(next);
+                  }}
+                >
+                  {SPEEDS.map((s) => (
+                    <MenuRadioItem key={s} value={String(s)}>
+                      {s}×
+                    </MenuRadioItem>
+                  ))}
+                </MenuRadioGroup>
+              </MenuGroup>
+              <MenuSeparator />
+              <MenuCheckboxItem value="skip-idle" checked={skipIdle} onCheckedChange={changeSkip}>
+                Skip idle
+              </MenuCheckboxItem>
+              <MenuSeparator />
+              <MenuGroup>
+                <MenuGroupLabel>Zoom</MenuGroupLabel>
+                <MenuRadioGroup
+                  value={zoom}
+                  onValueChange={(v) => {
+                    const next = ZOOMS.find((z) => z.value === v);
+                    if (next) setZoom(next.value);
+                  }}
+                >
+                  {ZOOMS.map((z) => (
+                    <MenuRadioItem key={z.value} value={z.value}>
+                      {z.label}
+                    </MenuRadioItem>
+                  ))}
+                </MenuRadioGroup>
+              </MenuGroup>
+            </MenuContent>
+          </Menu>
+          <span className="hidden @min-[42rem]/replay:contents">
+            <Segmented label="Zoom" value={zoom} onChange={setZoom} options={ZOOMS} />
+          </span>
+          {canFull && (
+            <Tip label={full ? 'Exit full screen' : 'Full screen'}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={full ? 'Exit full screen' : 'Full screen'}
+                onClick={toggleFull}
+              >
+                {full ? <Minimize /> : <Maximize />}
+              </Button>
+            </Tip>
+          )}
         </div>
       </div>
     </section>
   );
+}
+
+/** The most of the window's height the frame takes in place. */
+/**
+ * How tall the frame may be in place: what the main panel shows below the frame's top (at the top of
+ * the page), less the controls under it, so a session opens with the whole player in view, Play
+ * included; at least 240px, where little fits (a phone), and the page scrolls.
+ */
+function frameRoom(frame: HTMLElement, player: HTMLElement | null): number {
+  const scroller = frame.closest<HTMLElement>('#main-panel');
+  const view = scroller?.clientHeight ?? window.innerHeight;
+  const top =
+    frame.getBoundingClientRect().top -
+    (scroller?.getBoundingClientRect().top ?? 0) +
+    (scroller?.scrollTop ?? 0);
+  const controls = player ? player.offsetHeight - frame.offsetHeight : 56;
+  return Math.max(240, view - top - controls - 24);
 }
 
 /**
@@ -365,7 +536,7 @@ function Scrubber({
   const share = total ? Math.min(1, current / total) : 0;
   const marks = keyed(markers, (m) => `${m.ts}:${m.label}`);
   return (
-    <div className="group relative flex h-7 min-w-40 flex-1 items-center rounded-sm has-[input:disabled]:opacity-50 has-[input:focus-visible]:outline-2 has-[input:focus-visible]:outline-offset-2 has-[input:focus-visible]:outline-ring has-[input:focus-visible]:outline-solid">
+    <div className="group relative flex h-7 min-w-24 flex-1 items-center rounded-sm has-[input:disabled]:opacity-50 has-[input:focus-visible]:outline-2 has-[input:focus-visible]:outline-offset-2 has-[input:focus-visible]:outline-ring has-[input:focus-visible]:outline-solid">
       <div aria-hidden className="pointer-events-none relative h-1.5 w-full rounded-full bg-accent">
         <div
           className="absolute inset-y-0 left-0 rounded-full bg-foreground/80"
@@ -396,7 +567,8 @@ function Scrubber({
         aria-label="Position"
         aria-valuetext={`${fmtOffset(current)} of ${fmtOffset(total)}`}
         min={0}
-        max={Math.max(total, 1)}
+        // Whole steps to the end: a step that ends short of it would leave End a second before it.
+        max={Math.max(Math.ceil(total / 1000) * 1000, 1000)}
         step={1000}
         value={Math.min(current, total)}
         disabled={disabled}

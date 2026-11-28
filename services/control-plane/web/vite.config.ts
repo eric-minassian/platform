@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import { preferencesScript } from '@ui-sdk/core';
@@ -51,9 +53,46 @@ function colorSchemeScript(): Plugin {
   };
 }
 
+/** The UI fonts' latin faces: what nearly every page's text needs first. */
+const FONTS = [
+  '@fontsource-variable/geist/files/geist-latin-wght-normal.woff2',
+  '@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2',
+];
+
+/**
+ * Preloads the UI fonts with the page. Otherwise the browser finds them only once the stylesheet
+ * and the first render ask, and on a slow link text paints in a fallback face, then reflows.
+ * The links point where the stylesheet's `url()`s do: the hashed copies in a build, the files'
+ * real paths under `/@fs` in dev.
+ */
+function preloadFonts(): Plugin {
+  const require = createRequire(import.meta.url);
+  return {
+    name: 'preload-fonts',
+    transformIndexHtml: {
+      order: 'post',
+      handler: (_html, ctx) => {
+        const bundle = ctx.bundle;
+        const hrefs = bundle
+          ? FONTS.flatMap((font) => {
+              const stem = basename(font, '.woff2');
+              const file = Object.keys(bundle).find((f) => basename(f).startsWith(`${stem}-`));
+              return file ? [`/${file}`] : [];
+            })
+          : FONTS.map((font) => `/@fs${realpathSync(require.resolve(font))}`);
+        return hrefs.map((href) => ({
+          tag: 'link',
+          attrs: { rel: 'preload', href, as: 'font', type: 'font/woff2', crossorigin: true },
+          injectTo: 'head' as const,
+        }));
+      },
+    },
+  };
+}
+
 export default defineConfig({
   root: fileURLToPath(new URL('.', import.meta.url)),
-  plugins: [react(), tailwindcss(), agentGuide(), colorSchemeScript()],
+  plugins: [react(), tailwindcss(), agentGuide(), colorSchemeScript(), preloadFonts()],
   resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   build: {
     outDir: 'dist',

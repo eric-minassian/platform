@@ -7,7 +7,7 @@ export const popupSurface =
 
 /** One row in a menu, a select or a command list. */
 export const listItem =
-  "relative flex min-h-8 cursor-default items-center gap-2 rounded-md px-2 text-sm outline-hidden select-none data-disabled:opacity-50 data-highlighted:bg-accent data-highlighted:text-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 [&_svg:not([class*='text-'])]:text-muted-foreground";
+  "relative flex min-h-8 cursor-default items-center gap-2 rounded-md px-2 text-sm outline-hidden select-none data-disabled:opacity-50 data-highlighted:bg-accent data-disabled:data-highlighted:bg-transparent data-highlighted:text-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 [&_svg:not([class*='text-'])]:text-muted-foreground";
 
 export const listGroupLabel = 'px-2 pt-2 pb-1 text-xs font-medium text-subtle';
 

@@ -3,7 +3,8 @@
  * show in UTC, how often live pages refresh and whether the sidebar is
  * folded to icons. The color scheme is its own preference (`color-scheme.ts`).
  */
-import { createContext, type ReactNode, useCallback, useContext, useMemo, useState } from 'react';
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { onRetry } from './activity.ts';
 
 export const REFRESH_INTERVALS = [
   { value: 0, label: 'Off' },
@@ -17,11 +18,11 @@ interface Prefs {
   readonly utc: boolean;
   /** Milliseconds between refreshes of a relative range; 0 is off. */
   readonly refreshMs: number;
-  /** The sidebar shows icons only, giving wide pages room. */
-  readonly sidebarFolded: boolean;
+  /** The sidebar shows icons only (`folded`), labels (`open`), or whichever the window's width suits. */
+  readonly sidebar: 'auto' | 'folded' | 'open';
 }
 
-const DEFAULTS: Prefs = { utc: false, refreshMs: 30_000, sidebarFolded: false };
+const DEFAULTS: Prefs = { utc: false, refreshMs: 30_000, sidebar: 'auto' };
 const KEY = 'platform-console:prefs';
 
 function load(): Prefs {
@@ -36,14 +37,20 @@ function load(): Prefs {
       refreshMs: REFRESH_INTERVALS.some((r) => r.value === p.refreshMs)
         ? (p.refreshMs as number)
         : DEFAULTS.refreshMs,
-      sidebarFolded: typeof p.sidebarFolded === 'boolean' ? p.sidebarFolded : DEFAULTS.sidebarFolded,
+      sidebar:
+        p.sidebar === 'folded' || p.sidebar === 'open'
+          ? p.sidebar
+          : // Before the width decided, folding was a yes or no: a fold someone chose stays.
+            (p as { sidebarFolded?: unknown }).sidebarFolded === true
+            ? 'folded'
+            : DEFAULTS.sidebar,
     };
   } catch {
     return DEFAULTS;
   }
 }
 
-interface PrefsContext extends Prefs {
+interface PrefsContext extends Omit<Prefs, 'sidebar'> {
   readonly set: (patch: Partial<Prefs>) => void;
   /** Bumped by the top bar's refresh button: every live query refetches. */
   readonly refreshNonce: number;
@@ -51,11 +58,18 @@ interface PrefsContext extends Prefs {
 }
 
 const Context = createContext<PrefsContext>({
-  ...DEFAULTS,
+  utc: DEFAULTS.utc,
+  refreshMs: DEFAULTS.refreshMs,
   set: () => undefined,
   refreshNonce: 0,
   refreshNow: () => undefined,
 });
+
+/**
+ * The sidebar's fold, in a context of its own: charts read the other prefs
+ * (refresh, UTC), and folding mustn't re-render every one of them mid-animation.
+ */
+const SidebarContext = createContext<Prefs['sidebar']>(DEFAULTS.sidebar);
 
 export function PrefsProvider({ children }: { children: ReactNode }) {
   const [prefs, setPrefs] = useState(load);
@@ -72,11 +86,20 @@ export function PrefsProvider({ children }: { children: ReactNode }) {
   }, []);
   const [refreshNonce, setNonce] = useState(0);
   const refreshNow = useCallback(() => setNonce((n) => n + 1), []);
+  // Retry asks the auto-refreshed queries too, which the client's revalidation doesn't reach.
+  useEffect(() => onRetry(refreshNow), [refreshNow]);
+  const { utc, refreshMs, sidebar } = prefs;
   const value = useMemo(
-    () => ({ ...prefs, set, refreshNonce, refreshNow }),
-    [prefs, set, refreshNonce, refreshNow],
+    () => ({ utc, refreshMs, set, refreshNonce, refreshNow }),
+    [utc, refreshMs, set, refreshNonce, refreshNow],
   );
-  return <Context.Provider value={value}>{children}</Context.Provider>;
+  return (
+    <Context.Provider value={value}>
+      <SidebarContext.Provider value={sidebar}>{children}</SidebarContext.Provider>
+    </Context.Provider>
+  );
 }
 
 export const usePrefs = (): PrefsContext => useContext(Context);
+
+export const useSidebarPref = (): Prefs['sidebar'] => useContext(SidebarContext);

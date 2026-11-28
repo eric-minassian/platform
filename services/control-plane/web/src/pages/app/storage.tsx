@@ -144,6 +144,51 @@ function Objects({
     return objectColumns(app, prefix, (key) => void download(key));
   }, [prefix, app, stage, store, objectUrl]);
 
+  const controls = (
+    <>
+      {stores.length > 1 && (
+        <Select value={store} onValueChange={(v) => typeof v === 'string' && go({ store: v, prefix: '' })}>
+          <SelectTrigger className="min-w-36 font-mono text-[13px]" aria-label="Store">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {stores.map((s) => (
+              <SelectItem key={s} value={s} label={s}>
+                <span className="font-mono text-[13px]">{s}</span>
+                {served.includes(s) && <span className="ml-auto text-xs text-subtle">public</span>}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      )}
+      <form
+        className="w-64"
+        onSubmit={(e) => {
+          e.preventDefault();
+          go({ prefix: draft.trim() });
+        }}
+      >
+        <InputGroup>
+          <InputGroupAddon>
+            <Search />
+          </InputGroupAddon>
+          <InputGroupInput
+            aria-label="Key prefix"
+            className="font-mono text-[13px] placeholder:font-sans placeholder:text-sm"
+            placeholder="Key prefix, e.g. uploads/"
+            spellCheck={false}
+            value={draft}
+            onValueChange={(value, details) => {
+              setDraft(value);
+              if (details.reason === 'clear-press') go({ prefix: '' });
+            }}
+          />
+          <InputClear label="Clear prefix" />
+        </InputGroup>
+      </form>
+    </>
+  );
+
   return (
     <Panel
       flush
@@ -157,55 +202,10 @@ function Objects({
       description={
         AsyncResult.isInitial(result)
           ? undefined
-          : `${fmtNum(objects.length)} ${objects.length === 1 ? 'file' : 'files'} loaded, ${fmtBytes(bytes)}${more ? ', more to load' : ''}`
+          : `${more ? 'First ' : ''}${fmtNum(objects.length)} ${objects.length === 1 ? 'file' : 'files'}, ${fmtBytes(bytes)}`
       }
-      actions={
-        <>
-          {stores.length > 1 && (
-            <Select
-              value={store}
-              onValueChange={(v) => typeof v === 'string' && go({ store: v, prefix: '' })}
-            >
-              <SelectTrigger className="min-w-36 font-mono text-[13px]" aria-label="Store">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {stores.map((s) => (
-                  <SelectItem key={s} value={s} label={s}>
-                    <span className="font-mono text-[13px]">{s}</span>
-                    {served.includes(s) && <span className="ml-auto text-xs text-subtle">public</span>}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-          <form
-            className="w-64"
-            onSubmit={(e) => {
-              e.preventDefault();
-              go({ prefix: draft.trim() });
-            }}
-          >
-            <InputGroup>
-              <InputGroupAddon>
-                <Search />
-              </InputGroupAddon>
-              <InputGroupInput
-                aria-label="Key prefix"
-                className="font-mono text-[13px] placeholder:font-sans placeholder:text-sm"
-                placeholder="Key prefix, e.g. uploads/"
-                spellCheck={false}
-                value={draft}
-                onValueChange={(value, details) => {
-                  setDraft(value);
-                  if (details.reason === 'clear-press') go({ prefix: '' });
-                }}
-              />
-              <InputClear label="Clear prefix" />
-            </InputGroup>
-          </form>
-        </>
-      }
+      actions={controls}
+      actionsFill
     >
       {prefix && <PrefixPath app={app} prefix={prefix} />}
       {result._tag === 'Failure' && <ErrorNotice error={result.cause} className="mx-5 mb-3" />}
@@ -317,14 +317,28 @@ function objectColumns(app: string, prefix: string, onDownload: (key: string) =>
       id: 'modified',
       header: 'Modified',
       meta: { numeric: true },
-      cell: ({ row }) =>
-        row.original.lastModified ? (
-          <span className="whitespace-nowrap" title={fmtDateTime(row.original.lastModified)}>
-            {relTime(row.original.lastModified)}
-          </span>
-        ) : (
-          '–'
-        ),
+      cell: ({ row }) => {
+        const at = row.original.lastModified;
+        if (!at) return '—';
+        return (
+          <Tip
+            label={
+              <span className="flex flex-col">
+                {fmtDateTime(at)}
+                <span className="font-mono font-normal text-background/70">{at}</span>
+              </span>
+            }
+          >
+            {/* A button, so the exact time is a focus away for keyboard users too. */}
+            <button
+              type="button"
+              className="cursor-default rounded-sm whitespace-nowrap outline-hidden focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+            >
+              {relTime(at)}
+            </button>
+          </Tip>
+        );
+      },
     }),
     object.display({
       id: 'download',

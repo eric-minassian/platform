@@ -10,13 +10,16 @@ import { cursorHost } from '@tanstack/charts/cursor';
 import { Chart } from '@tanstack/charts/react';
 import { scaleLinear } from '@tanstack/charts/scales/linear';
 import { tooltip } from '@tanstack/charts/tooltip';
+import { portal } from '@tanstack/charts/tooltip/portal';
 import { scaleSequential, scaleTime, scaleUtc } from 'd3-scale';
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { fmtMs, fmtNum, fmtPct } from '../../format.ts';
-import { axisTimeFormat, bucketFormat } from '../../lib/time.ts';
+import { bucketFormat } from '../../lib/time.ts';
 import { useResolvedScheme } from '../../lib/use-scheme.ts';
+import { TICK_LABELS, timeAxis, timeDomain } from './axis.ts';
 import { useChartGroup } from './chart-group.tsx';
-import { ChartOverlay, usePlotGeometry, useZoomDrag } from './overlay.tsx';
+import { ChartOverlay, MARKER_STRIP_PX, markersWithin, usePlotGeometry, useZoomDrag } from './overlay.tsx';
+import { useElementWidth } from './use-width.ts';
 
 /** Bin labels: each bin's upper bound, then the overflow. */
 export const LATENCY_BIN_LABELS: readonly string[] = [
@@ -93,6 +96,8 @@ export function LatencyHeatmap({
 }) {
   const group = useChartGroup();
   const scheme = useResolvedScheme();
+  const wrapper = useRef<HTMLDivElement>(null);
+  const width = useElementWidth(wrapper);
   const [geometry, onRender] = usePlotGeometry();
   const zoom = useZoomDrag(geometry, group.onZoom);
 
@@ -127,6 +132,8 @@ export function LatencyHeatmap({
     const last = (timestamps.at(-1) ?? first) + stepMs;
     const span = last - first;
     const bucket = bucketFormat(span, group.utc);
+    const domain = timeDomain([first, last], stepMs, group.window);
+    const x = (group.utc ? scaleUtc() : scaleTime()).domain(domain.map((t) => new Date(t)));
     return defineChart({
       marks: [
         rect(cells, { x: 't', x1: 't0', x2: 't1', y: 'y', y1: 'y0', y2: 'y1', color: 'shade', inset: 0 }),
@@ -134,8 +141,15 @@ export function LatencyHeatmap({
       ],
       scales: {
         x: {
-          scale: (group.utc ? scaleUtc() : scaleTime()).domain([new Date(first), new Date(last)]),
-          axis: { ticks: { format: axisTimeFormat(span, group.utc) } },
+          scale: x,
+          axis: timeAxis({
+            domain,
+            stepMs,
+            window: group.window,
+            width,
+            utc: group.utc,
+            ticks: (count) => x.ticks(count),
+          }),
         },
         y: {
           scale: scaleLinear().domain([0, bins.length]),
@@ -147,9 +161,13 @@ export function LatencyHeatmap({
               ),
               format: (edge: number) => fmtMs(LATENCY_BUCKETS_MS[edge - 1] ?? 0),
             },
+            tickLabels: TICK_LABELS,
           },
         },
       },
+      ...(markersWithin(group.markers, domain[0], domain[1]).length > 0
+        ? { margin: { top: MARKER_STRIP_PX } }
+        : {}),
       color: { scale: () => scaleSequential((t: number) => rampColor(t, scheme)), domain: [0, 1] },
       theme: { grid: 'var(--chart-grid)', muted: 'var(--subtle)', foreground: 'var(--muted-foreground)' },
       ...(group.cursor
@@ -164,6 +182,7 @@ export function LatencyHeatmap({
         : {}),
       tooltip: {
         use: tooltip,
+        portal,
         content: (points) => {
           const c = points[0]?.datum;
           return {
@@ -178,10 +197,10 @@ export function LatencyHeatmap({
         },
       },
     });
-  }, [timestamps, stepMs, histogram, group.utc, group.cursor, scheme]);
+  }, [timestamps, stepMs, histogram, width, group.utc, group.window, group.cursor, group.markers, scheme]);
 
   return (
-    <div className="relative select-none" style={{ height }} {...zoom.handlers}>
+    <div ref={wrapper} className="relative min-w-0 select-none" style={{ height }} {...zoom.handlers}>
       <Chart definition={definition} height={height} ariaLabel={ariaLabel} onRender={onRender} />
       {geometry && (
         <ChartOverlay

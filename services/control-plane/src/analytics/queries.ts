@@ -412,6 +412,39 @@ export function eventPropsQuery(o: {
 export const eventPropsOf = (rows: ReadonlyArray<Row>) =>
   rows.filter((r) => r.value !== undefined).map((r) => ({ value: r.value!, count: n(r.hits) }));
 
+/** One event's lines looked at for the props they carry. */
+export const EVENT_LINES_SEEN = 500;
+
+/**
+ * One event's latest lines, whole: Insights can count a prop's values but
+ * not list a JSON object's keys, so the props are read off the lines.
+ */
+export function eventLinesQuery(o: {
+  readonly name: string;
+  readonly from: number;
+  readonly to: number;
+}): string {
+  return join([
+    `filter ${timeBounds(o.from, o.to)} and ${TELEMETRY} and t = "track" and name = ${str(o.name)}`,
+    'fields @message',
+    'sort @timestamp desc',
+    `limit ${EVENT_LINES_SEEN}`,
+  ]);
+}
+
+/** The props of an event's lines (`props` of each `track`), most often first, then by name. */
+export function eventPropNamesOf(
+  lines: ReadonlyArray<{ readonly props?: Readonly<Record<string, unknown>> | undefined }>,
+): Array<{ prop: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const line of lines)
+    for (const prop of Object.keys(line.props ?? {}))
+      if (PROP_PATTERN.test(prop)) counts.set(prop, (counts.get(prop) ?? 0) + 1);
+  return [...counts]
+    .map(([prop, count]) => ({ prop, count }))
+    .toSorted((a, b) => b.count - a.count || a.prop.localeCompare(b.prop));
+}
+
 // ---------------------------------------------------------------------------
 // Funnels
 // ---------------------------------------------------------------------------

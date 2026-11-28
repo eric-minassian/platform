@@ -6,7 +6,9 @@
 import {
   autoQueryResolution,
   type MetricsView,
+  MIN_BUCKET_REQUESTS,
   type NamedSeriesQuery,
+  percentileMinRequests,
   QUERY_RESOLUTION_MS,
   type QueryResolution,
   RESOLUTION_TTL_DAYS,
@@ -14,15 +16,32 @@ import {
   type SeriesResponse,
 } from '@ericminassian/platform-core';
 import { evalExpr, ExprError, exprRefs, parseExpr } from './expr.ts';
-import { colorSlots, linesOf, type ResolvedLine } from './series.ts';
+import { colorSlots, dotsOnly, linesOf, type ResolvedLine, STEADY_REQUESTS } from './series.ts';
 import { resolveWindow, type TimeSearch } from './time.ts';
 
 const MINUTE_HORIZON_MS = RESOLUTION_TTL_DAYS['1m'] * 86_400_000;
 
-/** The resolution every query of a view asks for, so their buckets line up for expressions. */
-export function viewResolution(time: TimeSearch, now = Date.now()): QueryResolution {
+/**
+ * Buckets a chart of the window draws at most. Every chart of a range takes
+ * the same ones, bars or lines, on the Overview or in Metrics, wide or
+ * narrow (30 minutes for 24 hours, 3 hours for a week): a series peaks at
+ * the same value wherever it's drawn, charts of one page share their reads,
+ * and the narrowest chart's bars are still about 5px wide.
+ */
+export const CHART_BUCKETS = 60;
+
+/**
+ * The resolution every query of a view asks for, so their buckets line up
+ * for expressions: `CHART_BUCKETS`, or `maxPoints` for a smaller chart (a
+ * table's sparklines).
+ */
+export function viewResolution(
+  time: TimeSearch,
+  now = Date.now(),
+  maxPoints = CHART_BUCKETS,
+): QueryResolution {
   const w = resolveWindow(time, now);
-  return autoQueryResolution(w.from, w.to, now, MINUTE_HORIZON_MS);
+  return autoQueryResolution(w.from, w.to, now, MINUTE_HORIZON_MS, maxPoints);
 }
 
 /** A query without the view-only fields, as the series endpoint takes it. */
@@ -45,8 +64,16 @@ export interface ResolvedView {
   readonly errors: readonly string[];
 }
 
-/** Lines for the view's visible queries and expressions, aligned on the first answer's buckets. */
-export function resolveView(view: MetricsView, responses: readonly SeriesResponse[]): ResolvedView {
+/**
+ * Lines for the view's visible queries and expressions, aligned on the first
+ * answer's buckets. `now` is the window's end: the bucket it falls in is
+ * still counting, so its few requests so far aren't worth a note.
+ */
+export function resolveView(
+  view: MetricsView,
+  responses: readonly SeriesResponse[],
+  now = Number.POSITIVE_INFINITY,
+): ResolvedView {
   const first = responses[0];
   const timestamps = first ? first.timestamps.map((t) => Date.parse(t)) : [];
   const stepMs = first ? QUERY_RESOLUTION_MS[first.res] : 60_000;
@@ -55,6 +82,7 @@ export function resolveView(view: MetricsView, responses: readonly SeriesRespons
   const byId = new Map<string, ResolvedLine[]>();
   const notes = new Set<string>();
   const errors: string[] = [];
+  const shown: Array<{ query: NamedSeriesQuery; lines: readonly ResolvedLine[] }> = [];
   let histogram: ResolvedView['histogram'];
   view.queries.forEach((q, i) => {
     const response = responses[i];
@@ -68,10 +96,28 @@ export function resolveView(view: MetricsView, responses: readonly SeriesRespons
         const j = index.get(t);
         return j === undefined ? null : (values[j] ?? null);
       });
-    const qLines = linesOf(q, response, nextSlot).map((l) => ({ ...l, values: aligned(l.values) }));
+    const qLines = linesOf(q, response, nextSlot).map((l) => ({
+      ...l,
+      values: aligned(l.values),
+      samples: l.samples && aligned(l.samples),
+    }));
     byId.set(q.id, qLines);
-    if (!q.hidden && q.stat !== 'histogram') lines.push(...qLines);
+    if (!q.hidden && q.stat !== 'histogram') {
+      lines.push(...qLines);
+      shown.push({ query: q, lines: qLines });
+    }
   });
+  // The bucket still counting is left out of what the notes say about the rest.
+  const over = timestamps.filter((t) => t + stepMs <= now).length;
+  const settled = shown.map(({ query, lines: ls }) => ({
+    query,
+    lines: ls.map((l) => ({
+      ...l,
+      values: l.values.slice(0, over),
+      samples: l.samples?.slice(0, over),
+    })),
+  }));
+  for (const note of sampledNotes(settled, view.chart === 'line' || view.chart === 'area')) notes.add(note);
   for (const e of view.expressions ?? []) {
     try {
       const expr = parseExpr(e.expr);
@@ -107,4 +153,45 @@ export function resolveView(view: MetricsView, responses: readonly SeriesRespons
     }
   }
   return { timestamps, stepMs, lines, histogram, notes: [...notes], errors };
+}
+
+/**
+ * What sampled queries' lines leave out or draw apart, for the chart's
+ * notes: buckets on too few requests for a steady line are dots
+ * (`STEADY_REQUESTS`), every bucket when most are (`dotsOnly`), and a p99 is
+ * drawn only where a bucket has the requests for one.
+ */
+function sampledNotes(
+  shown: ReadonlyArray<{ query: NamedSeriesQuery; lines: readonly ResolvedLine[] }>,
+  /** Whether the chart joins values (a line or an area), so that a lone one is a dot. */
+  joins: boolean,
+): string[] {
+  const few = (n: number | null | undefined, below: number) =>
+    n !== null && n !== undefined && n > 0 && n < below;
+  const sampled = shown.flatMap(({ lines }) =>
+    lines.filter((l) => l.samples && l.values.some((v) => v !== null)),
+  );
+  const allDots = joins && sampled.length > 0 && sampled.every((l) => dotsOnly(l.samples));
+  const someDots =
+    joins && sampled.some((l) => l.values.some((v, i) => v !== null && few(l.samples?.[i], STEADY_REQUESTS)));
+  // Percentiles that need more than any estimate (a p99), left out of buckets with fewer.
+  const dropped = shown.flatMap(({ query, lines }) => {
+    const p = /^p(\d+)$/.exec(query.stat)?.[1];
+    const needs = p === undefined ? 0 : percentileMinRequests(Number(p));
+    return needs > MIN_BUCKET_REQUESTS &&
+      lines.some((l) => l.values.some((v, i) => v === null && few(l.samples?.[i], needs)))
+      ? [{ name: `p${p}`, needs }]
+      : [];
+  });
+  const names = [...new Set(dropped.map((d) => d.name))].join(' and ');
+  return [
+    ...(allDots
+      ? ['too few requests for a line: each bucket is a dot']
+      : someDots
+        ? [`dots: buckets under ${STEADY_REQUESTS} requests`]
+        : []),
+    ...(dropped.length
+      ? [`${names} only in buckets with ${Math.max(...dropped.map((d) => d.needs))}+ requests`]
+      : []),
+  ];
 }

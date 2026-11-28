@@ -390,7 +390,8 @@ describe('query mapping', () => {
     );
     expect(points).toHaveLength(4);
     expect(points[0]).toMatchObject({ req: 0, p50: null });
-    expect(points[1]).toMatchObject({ req: 4, s2xx: 3, s5xx: 1, p50: 50, p99: 1000 });
+    // Percentiles land inside their bucket: p50 two thirds into 25–50ms, p99 near the top of 500ms–1s.
+    expect(points[1]).toMatchObject({ req: 4, s2xx: 3, s5xx: 1, p50: 42, p99: 980 });
   });
 
   it('sums route and job stats across buckets', () => {
@@ -399,7 +400,7 @@ describe('query mapping', () => {
       { sk: 'b#GET /x', method: 'GET', route: '/x', req: 3, s5xx: 1, l2: 3 },
       { sk: 'b#POST /y', method: 'POST', route: '/y', req: 1, l5: 1 },
     ]);
-    expect(routes[0]).toMatchObject({ route: '/x', req: 5, s5xx: 1, p95: 25 });
+    expect(routes[0]).toMatchObject({ route: '/x', req: 5, s5xx: 1, p95: 24 });
     expect(routes).toHaveLength(2);
     const jobs = toJobStats(
       [{ sk: 'a#cron:nightly', kind: 'cron', name: 'nightly', ok: 1, lastRun: T }],
@@ -412,6 +413,11 @@ describe('query mapping', () => {
       { kind: 'cron', name: 'nightly', ok: 1, error: 0, p95: null, lastRun: new Date(T).toISOString() },
       { kind: 'queue', name: 'emails', ok: 0, error: 0, p95: null },
     ]);
+    // One run's p95 is how long it took, as its chart's bucket says; rows without `dur` interpolate.
+    const timed = toJobStats([{ sk: 'a#cron:digest', kind: 'cron', name: 'digest', ok: 1, l7: 1, dur: 520 }]);
+    expect(timed[0]?.p95).toBe(520);
+    const untimed = toJobStats([{ sk: 'a#cron:digest', kind: 'cron', name: 'digest', ok: 1, l7: 1 }]);
+    expect(untimed[0]?.p95).toBe(975);
   });
 
   it('sums custom metrics per name, zero-filled, with their latest unit', () => {
@@ -492,7 +498,7 @@ describe('query mapping', () => {
     const range = { from: T - 120_000, to: T, res: '1m' as const };
     const items = [{ sk: new Date(T - 60_000 - (T % 60_000)).toISOString(), req: 10, s5xx: 1, l4: 10 }];
     const h = summarizeHealth(toMetricsPoints(items, range), items, true);
-    expect(h).toMatchObject({ up: true, errorRate: 0.1, p95: 100 });
+    expect(h).toMatchObject({ up: true, errorRate: 0.1, p95: 98 });
     expect(h.reqPerMin).toBeGreaterThan(0);
   });
 

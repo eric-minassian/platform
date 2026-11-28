@@ -61,6 +61,8 @@ function SelectContent({
   );
 }
 
+const itemText = 'flex min-w-0 flex-1 items-center gap-2 truncate';
+
 function SelectItem({
   className,
   children,
@@ -68,7 +70,13 @@ function SelectItem({
 }: Styled<Omit<ComponentProps<typeof SelectItemPart>, 'children'>> & { children?: ReactNode }) {
   return (
     <SelectItemPart className={cn(listItem, 'pr-8', className)} {...props}>
-      <SelectItemText className="flex min-w-0 flex-1 items-center gap-2 truncate">{children}</SelectItemText>
+      {/* `SelectItemText` only renders text (the item's label, or its value without one), so
+          composed content (a mono name, a muted prefix, a hint) renders as given. */}
+      {typeof children === 'string' ? (
+        <SelectItemText className={itemText}>{children}</SelectItemText>
+      ) : (
+        <span className={itemText}>{children}</span>
+      )}
       <SelectItemIndicator className="absolute right-2 flex items-center">
         <Check aria-hidden className="size-3.5 text-foreground" />
       </SelectItemIndicator>

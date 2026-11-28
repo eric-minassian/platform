@@ -26,11 +26,13 @@ test('overview: the live deployment leads, then the figures, charts, routes and 
   }
   const labels = expectNamed(agent);
   for (const label of [
-    'Runtime logs',
+    'View logs',
     'Instant rollback',
     'Deployments',
     'Visit atlas.example.com',
+    // Every chart has the same menu, even one an alert can't watch.
     'More for Requests',
+    'More for 5xx rate',
   ]) {
     expect(labels).toContain(label);
   }
@@ -78,6 +80,8 @@ test('traces: filters by outcome, and a trace opens as a waterfall', async () =>
   const filtered = await agent.act({ steps: [{ ref: 'Outcome', action: 'setValue', args: ['Failed'] }] });
   expect(filtered.ok, filtered.error?.message).toBe(true);
   await waitFor(() => expect(router.state.location.search).toMatchObject({ f: { outcome: 'error' } }));
+  // The failed ones, once drawn: the last filters' rows stand in, dimmed, until then.
+  await waitFor(() => expect(screen.getByRole('table').closest('[aria-busy]')).toBeNull());
 
   const [first] = await screen.findAllByRole('link', { name: /\/api\// });
   await userEvent.click(first!);

@@ -5,11 +5,12 @@
  * and change things through `ApiClient.mutation`, naming reactivity keys so
  * the queries showing what changed refetch.
  */
-import { CSRF_HEADER, PlatformApi } from '@ericminassian/platform-core/platform-api';
-import { Cause, Duration, Effect, Option, Schedule, Schema, SchemaIssue, Stream } from 'effect';
+import { CSRF_HEADER, NotFound, PlatformApi } from '@ericminassian/platform-core/platform-api';
+import { Cause, Duration, Effect, Exit, Option, Schedule, Schema, SchemaIssue, Stream } from 'effect';
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from 'effect/http';
 import { HttpApiClient } from 'effect/http-api';
 import { AsyncResult, Atom, AtomHttpApi } from 'effect/reactivity';
+import { onRetry, readSettled, readStarted } from './lib/activity.ts';
 
 /** The console is served by the control plane, so the API is same-origin and the session cookie rides along. */
 const baseUrl = window.location.origin;
@@ -54,13 +55,35 @@ const consoleClient = (client: HttpClient.HttpClient): HttpClient.HttpClient =>
             ),
       ),
     ),
-    // Reads retry a network failure or 5xx twice with backoff; writes never repeat.
+    // Every read retries a network failure or 5xx once, half a second on, to ride out a blip; past
+    // that it fails, so the page says so (with Retry) in about two round trips rather than sitting
+    // on skeletons through a backoff. Writes never repeat.
     HttpClient.transform((effect, request) =>
       request.method === 'GET'
         ? Effect.retry(effect, {
             while: HttpClient.isTransientError,
-            schedule: Schedule.exponential('1 second'),
-            times: 2,
+            schedule: Schedule.spaced('500 millis'),
+            times: 1,
+          })
+        : effect,
+    ),
+    // Each read counts once, retries included, for the top bar (`lib/activity.ts`).
+    HttpClient.transform((effect, request) =>
+      request.method === 'GET'
+        ? Effect.suspend(() => {
+            readStarted();
+            return Effect.onExit(effect, (exit) =>
+              Effect.sync(() =>
+                readSettled(
+                  Exit.isSuccess(exit)
+                    ? 'ok'
+                    : Cause.hasInterruptsOnly(exit.cause)
+                      ? 'cancelled'
+                      : failureKind(Cause.squash(exit.cause)),
+                  request.url,
+                ),
+              ),
+            );
           })
         : effect,
     ),
@@ -72,6 +95,14 @@ export class ApiClient extends AtomHttpApi.Service<ApiClient>()('platform-consol
   transformClient: consoleClient,
   baseUrl,
 }) {}
+
+/** How a read failed, for the top bar: nothing answered, the API failed, or it refused this request. */
+function failureKind(error: unknown): 'offline' | 'server' | 'refused' {
+  if (!HttpClient.isTransientError(error)) return 'refused';
+  return HttpClientError.isHttpClientError(error) && error.reason._tag === 'StatusCodeError'
+    ? 'server'
+    : 'offline';
+}
 
 /** URLs of endpoints the browser calls itself, such as the live tail's `EventSource`. */
 export const apiUrl = HttpApiClient.urlBuilder(PlatformApi, { baseUrl });
@@ -93,8 +124,17 @@ const onlineSignal = Atom.readable((get) => {
   return count;
 });
 
-/** Changes whenever the tab becomes visible again or the browser reconnects. */
-const revalidateSignal = Atom.readable((get) => get(Atom.windowFocusSignal) + get(onlineSignal));
+/** Counts the times someone pressed Retry (`retryAll`). */
+const retrySignal = Atom.readable((get) => {
+  let count = 0;
+  get.addFinalizer(onRetry(() => get.setSelf(++count)));
+  return count;
+});
+
+/** Changes whenever the tab becomes visible again, the browser reconnects or someone retries. */
+const revalidateSignal = Atom.readable(
+  (get) => get(Atom.windowFocusSignal) + get(onlineSignal) + get(retrySignal),
+);
 
 /**
  * Keeps a query fresh while it's on screen: cached data older than
@@ -193,8 +233,32 @@ export function errorMessage(error: unknown): string {
   }
   if (HttpClientError.isHttpClientError(error)) {
     const { reason } = error;
-    if (reason._tag === 'StatusCodeError') return reason.description ?? `HTTP ${reason.response.status}`;
-    if (reason._tag === 'TransportError' && reason.cause instanceof Error) return reason.cause.message;
+    if (reason._tag === 'StatusCodeError') {
+      const status = reason.response.status;
+      if (reason.description) return reason.description;
+      return status >= 500
+        ? `The platform's API failed to answer (${status}).`
+        : `The platform's API refused the request (${status}).`;
+    }
+    // The browser says only "Failed to fetch" (or its own wording) when nothing answered.
+    if (reason._tag === 'TransportError') return "Couldn't reach the platform's API. Check your connection.";
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Whether nothing answered at all (offline, DNS, the server down), as opposed to an error reply. */
+export function isUnreachable(error: unknown): boolean {
+  if (Cause.isCause(error)) return isUnreachable(Cause.squash(error));
+  return HttpClientError.isHttpClientError(error) && error.reason._tag === 'TransportError';
+}
+
+/** Whether a failure is the API saying the thing asked for doesn't exist. */
+export function isNotFound(error: unknown): boolean {
+  if (Cause.isCause(error)) return isNotFound(Cause.squash(error));
+  return (
+    error instanceof NotFound ||
+    (HttpClientError.isHttpClientError(error) &&
+      error.reason._tag === 'StatusCodeError' &&
+      error.reason.response.status === 404)
+  );
 }

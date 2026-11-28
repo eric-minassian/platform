@@ -6,30 +6,40 @@
  * stage's suppression list.
  */
 import { useAtom, useAtomSet, useAtomValue } from '@effect/atom-react';
-import type { EmailSending, EmailStatsResponse, SuppressedAddress } from '@ericminassian/platform-core';
+import type {
+  EmailPoint,
+  EmailSending,
+  EmailStatsResponse,
+  SuppressedAddress,
+} from '@ericminassian/platform-core';
 import { AsyncResult, Atom } from 'effect/reactivity';
 import { CirclePause } from 'lucide-react';
 import { type ReactElement, useCallback, useMemo } from 'react';
 import { ApiClient, fresh, loadedPages, pages, timeToLive } from '../../client.ts';
 import { ConfirmAction } from '../../components/actions/confirm-action.tsx';
 import { report } from '../../components/actions/report.ts';
+import { ChartSkeleton, LEGEND_SLOT_PX } from '../../components/charts/frame.tsx';
 import { columns, DataTable } from '../../components/data-table.tsx';
 import {
   EmptyState,
   ErrorNotice,
   Loaded,
   Loading,
+  LoadError,
   Mono,
   PageHeader,
   Panel,
+  PanelLoading,
   Stat,
   Stats,
+  StatsLoading,
   StatusDot,
   StatusPill,
   type Tone,
 } from '../../components/page.tsx';
 import { type PointSeries, PointsChart } from '../../components/points/points-chart.tsx';
 import { Button } from '../../components/ui/button.tsx';
+import { Skeleton } from '../../components/ui/skeleton.tsx';
 import { family } from '../../data/atoms.ts';
 import { fmtDateTime, fmtNum, fmtPct, relTime } from '../../format.ts';
 import { useAutoRefresh, useStage, useSticky, useTime } from '../../lib/hooks.ts';
@@ -78,12 +88,39 @@ const count = (n: number, one: string, many: string) => `${fmtNum(n)} ${n === 1 
 const rateTone = (rate: number | null, review: number, pause: number): Tone | undefined =>
   rate === null ? undefined : rate >= pause ? 'bad' : rate >= review ? 'warn' : undefined;
 
-const DELIVERY: readonly PointSeries<'sends' | 'deliveries' | 'bounces' | 'complaints'>[] = [
-  { key: 'sends', label: 'Sent', color: 'var(--chart-1)' },
-  { key: 'deliveries', label: 'Delivered', color: 'var(--chart-3)' },
-  { key: 'bounces', label: 'Bounced', color: 'var(--s4xx)' },
-  { key: 'complaints', label: 'Complaints', color: 'var(--s5xx)' },
+type Outcome = 'delivered' | 'bounced' | 'complained' | 'pending';
+
+/** What became of the mail, bottom of a bar first; together the parts are what was sent. */
+const OUTCOMES: readonly PointSeries<Outcome>[] = [
+  { key: 'delivered', label: 'Delivered', color: 'var(--chart-1)' },
+  { key: 'bounced', label: 'Bounced', color: 'var(--s4xx)' },
+  { key: 'complained', label: 'Complained', color: 'var(--s5xx)' },
+  { key: 'pending', label: 'No outcome yet', color: 'var(--chart-neutral)' },
 ];
+
+/**
+ * Each bucket's mail by what became of it, in parts that add up to what was
+ * sent: delivered, bounced, delivered and then reported as spam (SES counts
+ * a complaint against mail it delivered, so complaints come out of
+ * deliveries), and neither delivered nor bounced yet.
+ */
+function outcomes(points: readonly EmailPoint[]): Array<{ ts: string } & Record<Outcome, number>> {
+  return points.map((p) => {
+    const complained = Math.min(p.complaints, p.deliveries);
+    return {
+      ts: p.ts,
+      delivered: p.deliveries - complained,
+      bounced: p.bounces,
+      complained,
+      pending: Math.max(0, p.sends - p.deliveries - p.bounces),
+    };
+  });
+}
+
+/** The chart's height; the loading page keeps its frame at this size. */
+const DELIVERY_HEIGHT = 200;
+const DELIVERY_TITLE = 'Delivery';
+const DELIVERY_DESCRIPTION = 'Mail sent, by what SES did with it';
 
 export function EmailPage(): ReactElement {
   const { app } = appRoute.useParams();
@@ -95,11 +132,33 @@ export function EmailPage(): ReactElement {
   return (
     <Loaded
       result={result}
-      loading={
-        <>
+      // The page keeps its header; the failure is a framed card where the figures would be.
+      renderFailure={(error) => (
+        <div className="flex flex-col gap-5">
           <PageHeader title="Email" />
-          <Loading />
-        </>
+          <div className="rounded-xl border bg-card">
+            <LoadError error={error} />
+          </div>
+        </div>
+      )}
+      loading={
+        // The loaded page's shape: the sender line, the figures, the chart's frame and the list.
+        <div className="flex flex-col gap-5">
+          <PageHeader
+            title="Email"
+            description={
+              // Padding, not margins: they'd collapse, and the line would come out shorter than the text's.
+              <div className="py-0.5">
+                <Skeleton className="h-4 w-72 max-w-full" />
+              </div>
+            }
+          />
+          <StatsLoading count={5} />
+          <Panel title={DELIVERY_TITLE} description={DELIVERY_DESCRIPTION}>
+            <ChartSkeleton height={DELIVERY_HEIGHT + LEGEND_SLOT_PX} />
+          </Panel>
+          <PanelLoading rows={3} />
+        </div>
       }
     >
       {(s) =>
@@ -110,7 +169,7 @@ export function EmailPage(): ReactElement {
             <PageHeader title="Email" />
             <Panel>
               <EmptyState title={`No email on ${stage}`}>
-                Declare <Mono>email</Mono> in <Mono>plat.config.ts</Mono> to send from this app.
+                Set <Mono>email</Mono> in <Mono>plat.config.ts</Mono> and deploy.
               </EmptyState>
             </Panel>
           </div>
@@ -126,6 +185,12 @@ function EmailStage({ app, stage, stats: s }: { app: string; stage: string; stat
   const complaintRate = sends ? complaints / sends : null;
   const today = s.today;
   const paused = s.sending?.status === 'paused';
+  const delivery = useMemo(() => outcomes(s.points), [s.points]);
+  // "No outcome yet" only when some mail has none: otherwise every bar is settled.
+  const series = useMemo(
+    () => OUTCOMES.filter((o) => o.key !== 'pending' || delivery.some((p) => p.pending > 0)),
+    [delivery],
+  );
   return (
     <div className="flex flex-col gap-5">
       <PageHeader
@@ -133,7 +198,7 @@ function EmailStage({ app, stage, stats: s }: { app: string; stage: string; stat
         description={
           s.from ? (
             <>
-              Sends from <Mono className="text-foreground">{s.from}</Mono>
+              Sends from <span className="text-foreground">{s.from}</span>
             </>
           ) : undefined
         }
@@ -149,7 +214,7 @@ function EmailStage({ app, stage, stats: s }: { app: string; stage: string; stat
                 {paused ? 'Paused' : 'Enabled'}
               </span>
             ) : (
-              '–'
+              '—'
             )
           }
           tone={paused ? 'bad' : undefined}
@@ -163,7 +228,7 @@ function EmailStage({ app, stage, stats: s }: { app: string; stage: string; stat
         />
         <Stat
           label="Today"
-          value={today ? `${fmtNum(today.sent)} of ${fmtNum(today.limit)}` : '–'}
+          value={today ? `${fmtNum(today.sent)} of ${fmtNum(today.limit)}` : '—'}
           tone={
             !today
               ? undefined
@@ -175,7 +240,8 @@ function EmailStage({ app, stage, stats: s }: { app: string; stage: string; stat
           }
           note="recipients this UTC day"
         />
-        <Stat label="Sent" value={fmtNum(sends)} note={`${fmtNum(deliveries)} delivered`} />
+        {/* Messages, not recipients: "Today" counts recipients, as the daily limit does. */}
+        <Stat label="Messages sent" value={fmtNum(sends)} note={`${fmtNum(deliveries)} delivered`} />
         <Stat
           label="Bounce rate"
           value={fmtPct(bounceRate)}
@@ -184,19 +250,23 @@ function EmailStage({ app, stage, stats: s }: { app: string; stage: string; stat
         />
         <Stat
           label="Complaint rate"
-          value={fmtPct(complaintRate, 2)}
+          value={fmtPct(complaintRate)}
           tone={rateTone(complaintRate, 0.001, 0.005)}
           note={`${count(complaints, 'complaint', 'complaints')}, review at 0.1%`}
         />
       </Stats>
-      <Panel title="Delivery" description="What SES did with this stage's mail">
+      <Panel title={DELIVERY_TITLE} description={DELIVERY_DESCRIPTION}>
+        {/* One bar per bucket, as tall as what was sent, stacked by outcome. */}
         <PointsChart
-          points={s.points}
+          points={delivery}
           res={s.res}
-          series={DELIVERY}
-          kind="line"
+          series={series}
+          kind="bar"
           format={fmtNum}
-          ariaLabel="Emails sent, delivered, bounced and complained about"
+          height={DELIVERY_HEIGHT}
+          totalLabel="Sent"
+          empty="No mail sent in this range"
+          ariaLabel="Emails sent, by whether they were delivered, bounced or reported as spam"
         />
       </Panel>
       {/* Without a tenant there's no list to read yet. */}
@@ -304,7 +374,12 @@ function SuppressionList({ app, stage }: { app: string; stage: string }) {
 const suppressed = columns<SuppressedAddress>();
 function suppressedColumns(stage: string, busy: boolean, remove: (address: string) => Promise<boolean>) {
   return suppressed.columns([
-    suppressed.accessor('address', { header: 'Address', cell: ({ getValue }) => <Mono>{getValue()}</Mono> }),
+    suppressed.accessor('address', {
+      header: 'Address',
+      // Takes the room the other columns leave, and truncates there rather than widening the table.
+      meta: { className: 'w-full max-w-0' },
+      cell: ({ getValue }) => <Mono className="block truncate">{getValue()}</Mono>,
+    }),
     suppressed.accessor('reason', {
       header: 'Reason',
       cell: ({ getValue }) => (
@@ -315,6 +390,7 @@ function suppressedColumns(stage: string, busy: boolean, remove: (address: strin
     }),
     suppressed.accessor('since', {
       header: 'Since',
+      meta: { className: 'max-sm:hidden', headerClassName: 'max-sm:hidden' },
       cell: ({ getValue }) => <span title={fmtDateTime(getValue())}>{relTime(getValue())}</span>,
     }),
     suppressed.display({

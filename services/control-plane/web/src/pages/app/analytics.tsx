@@ -10,14 +10,29 @@ import type { AnalyticsDimension, AnalyticsResponse } from '@ericminassian/platf
 import { useNavigate } from '@tanstack/react-router';
 import { AsyncResult } from 'effect/reactivity';
 import { useMemo } from 'react';
-import { BreakdownCard } from '../../components/analytics/breakdown.tsx';
+import { BreakdownCard, DeviceSplit } from '../../components/analytics/breakdown.tsx';
 import { FilterBar } from '../../components/analytics/filters.tsx';
-import { RequiresAnalytics } from '../../components/analytics/gate.tsx';
-import { Sparkline } from '../../components/charts/sparkline.tsx';
+import { ChartLegend, ChartSkeleton, LEGEND_SLOT_PX } from '../../components/charts/frame.tsx';
 import { TimeChart } from '../../components/charts/time-chart.tsx';
 import { Delta } from '../../components/delta.tsx';
-import { EmptyState, ErrorNotice, PageHeader, Panel, Stat, Stats } from '../../components/page.tsx';
+import {
+  Loaded,
+  LoadError,
+  PageHeader,
+  Panel,
+  Stat,
+  Stats,
+  StatsError,
+  StatsLoading,
+} from '../../components/page.tsx';
 import { Segmented } from '../../components/ui/segmented.tsx';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '../../components/ui/select.tsx';
 import { Skeleton } from '../../components/ui/skeleton.tsx';
 import { summaryAtom } from '../../data/analytics.ts';
 import { fmtNum, fmtPct } from '../../format.ts';
@@ -34,6 +49,7 @@ import {
 } from '../../lib/analytics.ts';
 import { useAutoRefresh, useStage, useSticky, useTime } from '../../lib/hooks.ts';
 import { cn } from '../../lib/utils.ts';
+import { viewResolution } from '../../lib/view.ts';
 import { analyticsRoute } from '../../router.tsx';
 
 type ChartFigure = 'visitors' | 'views' | 'sessions';
@@ -45,6 +61,7 @@ const FIGURES: ReadonlyArray<{ value: ChartFigure; label: string }> = [
 ];
 
 type Sources = 'channel' | 'referrer' | 'utm_source' | 'utm_medium' | 'utm_campaign';
+type Tech = 'browser' | 'os';
 type SourceTab = 'channel' | 'referrer' | 'utm';
 type UtmTag = 'utm_source' | 'utm_medium' | 'utm_campaign';
 
@@ -57,11 +74,7 @@ const UTM_TAGS: ReadonlyArray<{ value: UtmTag; label: string }> = [
 export function AnalyticsPage() {
   const { app } = analyticsRoute.useParams();
   const stage = useStage();
-  return (
-    <RequiresAnalytics app={app} stage={stage} title="Analytics">
-      <Analytics app={app} stage={stage} />
-    </RequiresAnalytics>
-  );
+  return <Analytics app={app} stage={stage} />;
 }
 
 function Analytics({ app, stage }: { app: string; stage: string }) {
@@ -76,13 +89,19 @@ function Analytics({ app, stage }: { app: string; stage: string }) {
       search: (prev) => ({ ...prev, f: filterSearch(toggleFilter(filters, { dim, value })) }),
     });
 
-  const atom = summaryAtom({ app, stage, time: time.search, f: filters });
+  // The page's buckets, as every chart of the range draws them (30 minutes for a day); the
+  // Overview's visitors read the same, so the two share one request.
+  const res = viewResolution(time.search, time.window.to);
+  const atom = summaryAtom({ app, stage, time: time.search, res, f: filters });
   useAutoRefresh(atom, time.search.from === undefined);
   const result = useSticky(useAtomValue(atom));
   const summary = AsyncResult.isSuccess(result) ? result.value : undefined;
 
+  const figure = search.chart ?? 'visitors';
   const sources: Sources = search.sources ?? 'channel';
   const sourceTab: SourceTab = sources.startsWith('utm_') ? 'utm' : (sources as 'channel' | 'referrer');
+  // Devices have a card of their own; a link from before still opens Browsers.
+  const tech: Tech = search.tech === 'os' ? 'os' : 'browser';
   const scope = { app, stage, time: time.search, filters, onFilter };
 
   return (
@@ -90,7 +109,14 @@ function Analytics({ app, stage }: { app: string; stage: string }) {
       <PageHeader
         title="Analytics"
         description="Visitors and page views, measured in the browsers that load this stage’s pages."
-        actions={summary && <Live count={summary.live} />}
+        actions={
+          summary ? (
+            <Live count={summary.live} />
+          ) : (
+            // Its place, while the count loads: on a phone the actions sit under the title.
+            AsyncResult.isInitial(result) && <Skeleton aria-busy className="h-7 w-36 rounded-md" />
+          )
+        }
       />
       <FilterBar
         filters={filters}
@@ -99,23 +125,41 @@ function Analytics({ app, stage }: { app: string; stage: string }) {
         source={summary?.source}
         sampled={summary?.sampled}
       />
-      {result._tag === 'Failure' && <ErrorNotice error={result.cause} />}
-      <Figures summary={summary} waiting={result.waiting} />
+      <Loaded
+        result={result}
+        loading={<StatsLoading count={5} />}
+        renderFailure={(error) => <StatsError error={error} />}
+      >
+        {(s) => <Figures summary={s} />}
+      </Loaded>
       <Panel
-        title={FIGURES.find((f) => f.value === (search.chart ?? 'visitors'))?.label}
-        description={summary ? `Per ${bucketWord(summary.res)}` : '\u00a0'}
+        title={FIGURES.find((f) => f.value === figure)?.label}
+        // The buckets of the answer on screen (a held one keeps its own until the new one arrives).
+        description={`Per ${bucketWord(summary?.res ?? res)}`}
         actions={
           <Segmented<ChartFigure>
             label="Chart"
-            value={search.chart ?? 'visitors'}
+            value={figure}
             onChange={(chart) => set({ chart: chart === 'visitors' ? undefined : chart })}
             options={FIGURES}
           />
         }
       >
-        <Chart summary={summary} figure={search.chart ?? 'visitors'} waiting={result.waiting} />
+        <Loaded
+          result={result}
+          loading={<ChartSkeleton height={CHART_HEIGHT + LEGEND_SLOT_PX} />}
+          renderFailure={(error) => (
+            <div className="grid place-items-center" style={{ height: CHART_HEIGHT + LEGEND_SLOT_PX }}>
+              <LoadError error={error} />
+            </div>
+          )}
+        >
+          {(s) => <Chart summary={s} figure={figure} />}
+        </Loaded>
       </Panel>
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+      {/* Side by side, a pair is as tall as the longer card's rows (up to eight, then "Show all"); the
+          devices' few values take a split bar, so Countries' list sits beside two short cards. */}
+      <div className="grid grid-cols-1 gap-4 @min-[52rem]:grid-cols-2">
         <BreakdownCard
           title="Pages"
           tabs={[
@@ -141,13 +185,22 @@ function Analytics({ app, stage }: { app: string; stage: string }) {
           by={sources}
           actions={
             sourceTab === 'utm' && (
-              <Segmented<UtmTag>
-                label="UTM tag"
-                size="xs"
-                value={sources as UtmTag}
-                onChange={(tag) => set({ sources: tag })}
-                options={UTM_TAGS}
-              />
+              <Select
+                items={[...UTM_TAGS]}
+                value={sources}
+                onValueChange={(tag) => tag && set({ sources: tag })}
+              >
+                <SelectTrigger size="sm" aria-label="UTM tag">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {UTM_TAGS.map((t) => (
+                    <SelectItem key={t.value} value={t.value}>
+                      {t.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             )
           }
           {...scope}
@@ -160,18 +213,23 @@ function Analytics({ app, stage }: { app: string; stage: string }) {
           by="country"
           {...scope}
         />
-        <BreakdownCard
-          title="Devices"
-          tabs={[
-            { value: 'device', label: 'Devices' },
-            { value: 'browser', label: 'Browsers' },
-            { value: 'os', label: 'OS' },
-          ]}
-          tab={search.tech ?? 'device'}
-          onTab={(tech) => set({ tech: tech === 'device' ? undefined : tech })}
-          by={search.tech ?? 'device'}
-          {...scope}
-        />
+        <div className="flex min-w-0 flex-col gap-4">
+          <DeviceSplit {...scope} />
+          <BreakdownCard<Tech>
+            title="Browsers and OS"
+            tabs={[
+              { value: 'browser', label: 'Browsers' },
+              { value: 'os', label: 'OS' },
+            ]}
+            tab={tech}
+            onTab={(next) => set({ tech: next === 'browser' ? undefined : next })}
+            by={tech}
+            // Five, so the two cards together stand as tall as Countries' eight.
+            shown={5}
+            className="flex-1"
+            {...scope}
+          />
+        </div>
       </div>
     </>
   );
@@ -182,7 +240,7 @@ function Live({ count }: { count: number }) {
   return (
     <span
       title="Visitors with a page view in the last 5 minutes"
-      className="inline-flex h-7 items-center gap-2 rounded-md border border-border-strong bg-background px-2.5 text-[13px] tabular"
+      className="inline-flex h-7 animate-fade-in items-center gap-2 rounded-md border border-border-strong bg-background px-2.5 text-[13px] whitespace-nowrap tabular"
     >
       <span aria-hidden className="relative flex size-2">
         {count > 0 && (
@@ -197,21 +255,19 @@ function Live({ count }: { count: number }) {
   );
 }
 
-function Figures({ summary, waiting }: { summary: AnalyticsResponse | undefined; waiting: boolean }) {
-  if (!summary) return <Skeleton aria-busy className="h-[106px] rounded-xl" />;
-  const { totals: t, previous: p, series } = summary;
+/** No sparklines: the chart under them draws these over time, at a size that reads. */
+function Figures({ summary }: { summary: AnalyticsResponse }) {
+  const { totals: t, previous: p } = summary;
   return (
-    <Stats className={cn('transition-opacity', waiting && 'opacity-70')}>
+    <Stats>
       <Stat
         label="Visitors"
         value={fmtNum(t.visitors)}
-        trend={<Sparkline values={series.map((s) => s.visitors)} width={72} height={26} />}
         note={<Delta now={t.visitors} before={p.visitors} better="up" />}
       />
       <Stat
         label="Page views"
         value={fmtNum(t.views)}
-        trend={<Sparkline values={series.map((s) => s.views)} width={72} height={26} />}
         note={<Delta now={t.views} before={p.views} better="up" />}
       />
       <Stat
@@ -221,8 +277,8 @@ function Figures({ summary, waiting }: { summary: AnalyticsResponse | undefined;
       />
       <Stat
         label="Bounce rate"
-        value={fmtPct(bounceRate(t), 0)}
-        note={<Delta now={bounceRate(t)} before={bounceRate(p)} better="down" />}
+        value={fmtPct(bounceRate(t))}
+        note={<Delta points now={bounceRate(t)} before={bounceRate(p)} better="down" />}
       />
       <Stat
         label="Time per session"
@@ -235,39 +291,31 @@ function Figures({ summary, waiting }: { summary: AnalyticsResponse | undefined;
 
 const CHART_HEIGHT = 240;
 
-function Chart({
-  summary,
-  figure,
-  waiting,
-}: {
-  summary: AnalyticsResponse | undefined;
-  figure: ChartFigure;
-  waiting: boolean;
-}) {
+const EMPTY: Record<ChartFigure, string> = {
+  visitors: 'No visitors in this range',
+  views: 'No page views in this range',
+  sessions: 'No sessions in this range',
+};
+
+function Chart({ summary, figure }: { summary: AnalyticsResponse; figure: ChartFigure }) {
   const data = useMemo(
-    () =>
-      summary && {
-        timestamps: summary.series.map((s) => Date.parse(s.t)),
-        series: [
-          {
-            key: figure,
-            label: FIGURES.find((f) => f.value === figure)!.label,
-            color: 'var(--chart-1)',
-            values: summary.series.map((s) => s[figure]),
-          },
-        ],
-      },
+    () => ({
+      timestamps: summary.series.map((s) => Date.parse(s.t)),
+      series: [
+        {
+          key: figure,
+          label: FIGURES.find((f) => f.value === figure)!.label,
+          color: 'var(--chart-1)',
+          values: summary.series.map((s) => s[figure]),
+        },
+      ],
+    }),
     [summary, figure],
   );
-  if (!summary || !data) return <Skeleton aria-busy style={{ height: CHART_HEIGHT }} />;
-  if (summary.series.length === 0)
-    return (
-      <div style={{ height: CHART_HEIGHT }} className="grid place-items-center">
-        <EmptyState title="No page views in this range" />
-      </div>
-    );
   return (
-    <div className={cn('transition-opacity', waiting && 'opacity-70')}>
+    <div className="min-w-0">
+      {/* One series, named by the title: the legend's line is kept, as every chart keeps it. */}
+      <ChartLegend items={[]} line={false} />
       <TimeChart
         timestamps={data.timestamps}
         stepMs={resMs(summary.res)}
@@ -276,6 +324,7 @@ function Chart({
         format={fmtNum}
         height={CHART_HEIGHT}
         minTop={4}
+        empty={EMPTY[figure]}
         ariaLabel={`${data.series[0]!.label} over time`}
       />
     </div>

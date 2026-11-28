@@ -14,7 +14,7 @@ import {
 } from '@ui-sdk/react/dialog';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Boxes, ChartGantt, Clock, Monitor, MonitorPlay, Moon, Shield, Sun } from 'lucide-react';
+import { Boxes, ChartGantt, Clock, Flag, Monitor, MonitorPlay, Moon, Shield, Sun } from 'lucide-react';
 import { useState } from 'react';
 import { appsAtom } from '../../data/atoms.ts';
 import { useLiveManifest } from '../../data/hooks.ts';
@@ -33,7 +33,8 @@ import {
   CommandShortcut,
 } from '../ui/command.tsx';
 import { backdrop } from '../ui/dialog.tsx';
-import { APP_NAV } from './nav.ts';
+import { Kbd } from '../ui/kbd.tsx';
+import { APP_NAV, useStagePages } from './nav.ts';
 import { AppMark } from './sidebar.tsx';
 
 const TRACE_ID = /^[0-9a-f]{16,64}$/i;
@@ -50,22 +51,31 @@ export function CommandMenu({
   const stage = useStage();
   const time = useTime();
   const manifest = useLiveManifest(app, stage);
-  const apps = Option.getOrElse(AsyncResult.value(useAtomValue(appsAtom)), () => []);
+  const apps = Option.getOrElse(AsyncResult.value(useAtomValue(appsAtom)), () => []).toSorted((a, b) =>
+    a.app.name.localeCompare(b.app.name, undefined, { numeric: true }),
+  );
+  // The stage's declared flags, by name: a flag is a place to go, like a page.
+  const flags = Object.keys(manifest?.flags ?? {}).toSorted();
   const [query, setQuery] = useState('');
   const trace = query.trim();
+  const shown = useStagePages(app ?? '', stage);
   const pages = app
-    ? APP_NAV.flatMap((g) => g.items).filter((item) => !item.when || !manifest || item.when(manifest))
+    ? APP_NAV.flatMap((g) => g.items).filter((item) => !item.feature || shown?.includes(item.page))
     : [];
 
   const run = (value: string) => {
     controller.close();
-    setQuery('');
     const [kind, rest] = [value.slice(0, value.indexOf(':')), value.slice(value.indexOf(':') + 1)];
     if (kind === 'trace' && app)
       void navigate({ to: '/apps/$app/traces/$trace', params: { app, trace: rest } });
     else if (kind === 'session' && app)
       void navigate({ to: '/apps/$app/sessions/$sid', params: { app, sid: rest } });
     else if (kind === 'page' && app) void navigate({ to: rest as never, params: { app } as never });
+    else if (kind === 'view' && app) {
+      const [page, tab] = rest.split('?tab=');
+      void navigate({ to: page as never, params: { app } as never, search: { tab } as never });
+    } else if (kind === 'flag' && app)
+      void navigate({ to: '/apps/$app/flags/$flag', params: { app, flag: rest } });
     else if (kind === 'app') void navigate({ to: '/apps/$app', params: { app: rest } });
     else if (kind === 'go') void navigate({ to: rest as '/' | '/platform' });
     else if (kind === 'time') time.set({ range: rest });
@@ -73,7 +83,9 @@ export function CommandMenu({
   };
 
   return (
-    <Dialog controller={controller} onOpenChange={(open) => !open && setQuery('')}>
+    // The query is cleared as the palette opens, not as it closes: cleared on the way out, the whole
+    // list would fill the palette while it fades.
+    <Dialog controller={controller} onOpenChange={(open) => open && setQuery('')}>
       <DialogBackdrop className={backdrop} />
       <DialogContent
         className={cn(
@@ -113,15 +125,40 @@ export function CommandMenu({
             {app && (
               <CommandGroup>
                 <CommandGroupLabel>{app}</CommandGroupLabel>
-                {pages.map((item) => (
+                {pages.flatMap((item) => [
                   <CommandItem
                     key={item.page}
                     value={`page:${item.page}`}
                     label={item.label}
-                    keywords={[app]}
+                    keywords={[app, ...(item.keywords ?? [])]}
                   >
                     <item.icon />
                     {item.label}
+                  </CommandItem>,
+                  ...(item.views ?? []).map((view) => (
+                    <CommandItem
+                      key={`${item.page}?tab=${view.tab}`}
+                      value={`view:${item.page}?tab=${view.tab}`}
+                      label={view.label}
+                      keywords={[app, item.label, ...(view.keywords ?? [])]}
+                    >
+                      <item.icon />
+                      {view.label}
+                      <span aria-hidden className="ml-auto text-xs text-subtle">
+                        {item.label}
+                      </span>
+                    </CommandItem>
+                  )),
+                ])}
+              </CommandGroup>
+            )}
+            {app && flags.length > 0 && (
+              <CommandGroup>
+                <CommandGroupLabel>Flags</CommandGroupLabel>
+                {flags.map((name) => (
+                  <CommandItem key={name} value={`flag:${name}`} label={name} keywords={['flag']}>
+                    <Flag />
+                    <span className="font-mono text-[13px]">{name}</span>
                   </CommandItem>
                 ))}
               </CommandGroup>
@@ -129,12 +166,8 @@ export function CommandMenu({
             <CommandGroup>
               <CommandGroupLabel>Apps</CommandGroupLabel>
               {apps.map((a) => (
-                <CommandItem
-                  key={a.app.name}
-                  value={`app:${a.app.name}`}
-                  label={a.app.name}
-                  keywords={a.app.description ? [a.app.description] : []}
-                >
+                // Matched by name only: a description matched letter by letter makes noise ("dep" → atlas).
+                <CommandItem key={a.app.name} value={`app:${a.app.name}`} label={a.app.name}>
                   <AppMark name={a.app.name} className="size-4 text-[9px]" />
                   {a.app.name}
                   {a.app.description && (
@@ -175,21 +208,51 @@ export function CommandMenu({
             )}
             <CommandGroup>
               <CommandGroupLabel>Theme</CommandGroupLabel>
-              <CommandItem value="theme:system" label="Use system theme" keywords={['theme', 'appearance']}>
+              <CommandItem
+                value="theme:system"
+                label="Use system theme"
+                keywords={['theme', 'appearance', 'mode']}
+              >
                 <Monitor />
                 Use system theme
               </CommandItem>
-              <CommandItem value="theme:light" label="Light theme" keywords={['theme', 'appearance']}>
+              <CommandItem
+                value="theme:light"
+                label="Light theme"
+                keywords={['theme', 'appearance', 'light mode']}
+              >
                 <Sun />
                 Light theme
               </CommandItem>
-              <CommandItem value="theme:dark" label="Dark theme" keywords={['theme', 'appearance']}>
+              <CommandItem
+                value="theme:dark"
+                label="Dark theme"
+                keywords={['theme', 'appearance', 'dark mode']}
+              >
                 <Moon />
                 Dark theme
               </CommandItem>
             </CommandGroup>
           </CommandList>
         </Command>
+        <footer
+          aria-hidden
+          className="flex shrink-0 items-center gap-4 border-t bg-muted px-4 py-2 text-xs text-muted-foreground pointer-coarse:hidden"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Kbd>↑</Kbd>
+            <Kbd>↓</Kbd>
+            to move
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <Kbd>↵</Kbd>
+            to open
+          </span>
+          <span className="ml-auto inline-flex items-center gap-1.5">
+            <Kbd>esc</Kbd>
+            to close
+          </span>
+        </footer>
       </DialogContent>
     </Dialog>
   );

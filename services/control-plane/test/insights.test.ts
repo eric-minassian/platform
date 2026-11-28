@@ -391,6 +391,26 @@ describe('stats', () => {
     assert.match(q.streams, /stats count\(\*\) as n by @log$/);
   });
 
+  it('counts each facet without its own filter, so picked values keep their siblings', () => {
+    const q = statsQueries({
+      filters: { levels: ['error'], routes: ['/a'], status: ['5xx'], revs: ['d1'] },
+      terms: [],
+      from: 0,
+      to: 60_000,
+      res: '5m',
+    });
+    const level = LEVEL_CONDITIONS.error;
+    const route = 'route in ["/a"]';
+    const status = '(status >= 500 and status < 600)';
+    const rev = 'rev in ["d1"]';
+    const has = (query: string, conds: string[]) => conds.map((c) => query.split('\n')[0]!.includes(c));
+    assert.deepStrictEqual(has(q.levels, [level, route, status, rev]), [false, true, true, true]);
+    assert.deepStrictEqual(has(q.routes, [level, route, status, rev]), [true, false, true, true]);
+    assert.deepStrictEqual(has(q.status, [level, route, status, rev]), [true, true, false, true]);
+    assert.deepStrictEqual(has(q.revs, [level, route, status, rev]), [true, true, true, false]);
+    assert.deepStrictEqual(has(q.streams, [level, route, status, rev]), [true, true, true, true]);
+  });
+
   it('counts lines per bucket by level and the commonest values', () => {
     const t0 = Date.parse('2026-11-16T10:00:00Z');
     const level = (bucket: string, n: number, over: Record<string, string>) => ({
@@ -454,6 +474,38 @@ describe('stats', () => {
     assert.deepStrictEqual(stats.facets.status, [
       { value: '2xx', count: 3 },
       { value: '5xx', count: 2 },
+    ]);
+  });
+
+  it('keeps the volume to the picked levels and lists every level', () => {
+    const t0 = Date.parse('2026-11-16T10:00:00Z');
+    const row = (n: number, sclass: string) => ({
+      bucket: '2026-11-16 10:00:00.000',
+      n: String(n),
+      tele: '1',
+      tkind: 'req',
+      tlevel: '',
+      sclass,
+      rtype: '',
+    });
+    const stats = logStatsOf({
+      res: '5m',
+      from: t0,
+      to: t0 + 5 * 60_000,
+      picked: ['error'],
+      levels: [row(3, '2'), row(2, '5'), { ...row(4, '0'), tele: '0', tkind: '' }],
+      streams: [],
+      routes: [],
+      status: [],
+      revs: [],
+      streamOf: streamOfLogGroup,
+    });
+    assert.deepStrictEqual(stats.levels.error, [2, 0]);
+    assert.deepStrictEqual(stats.levels.info, [0, 0]);
+    assert.strictEqual(stats.total, 2);
+    assert.deepStrictEqual(stats.facets.level, [
+      { value: 'info', count: 3 },
+      { value: 'error', count: 2 },
     ]);
   });
 });

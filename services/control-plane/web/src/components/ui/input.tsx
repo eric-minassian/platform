@@ -92,7 +92,7 @@ function InputClear({
     <InputClearPart
       aria-label={label}
       className={cn(
-        'grid size-5 shrink-0 place-items-center rounded text-subtle hover:bg-accent hover:text-foreground',
+        'grid size-5 shrink-0 place-items-center rounded text-subtle hover:bg-accent hover:text-foreground active:bg-active',
         className,
       )}
       {...props}

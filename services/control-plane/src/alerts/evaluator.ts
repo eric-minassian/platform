@@ -64,10 +64,11 @@ const UNIT_SUFFIX: Record<string, string> = { percent: '%', ms: ' ms', per_secon
 export const formatAlertValue = (v: number): string =>
   Number.isInteger(v) ? String(v) : String(Math.round(v * 100) / 100);
 
-/** What a rule watches, as a subject line ends: `5xx % of requests above 2 over 5 min`. */
+/** What a rule watches, as a subject line ends: `5xx rate above 2% over 5 min`. */
 export function describeRule(rule: Pick<AlertRule, 'query' | 'condition'>): string {
   const { op, threshold, minutes } = rule.condition;
-  return `${describeQuery(rule.query)} ${op} ${formatAlertValue(threshold)} over ${minutes} min`;
+  const unit = UNIT_SUFFIX[seriesUnit(rule.query)] ?? '';
+  return `${describeQuery(rule.query)} ${op} ${formatAlertValue(threshold)}${unit} over ${minutes} min`;
 }
 
 /** The email for a rule's change from `from` to `to` (pure). */

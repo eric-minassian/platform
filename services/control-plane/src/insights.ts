@@ -291,10 +291,20 @@ export function searchQuery(o: {
 /** Logs Insights `bin()` periods use the same units as the explorer's resolutions. */
 export const insightsBin = (res: QueryResolution) => `bin(${res})`;
 
+/** The filters without one facet's own: what that facet counts over (`statsQueries`). */
+export function filtersBut(f: LogFilters | undefined, key: keyof LogFilters): LogFilters | undefined {
+  if (!f?.[key]) return f;
+  const { [key]: _own, ...rest } = f;
+  return rest;
+}
+
 /**
  * The stats queries of a search: lines per bucket grouped by what decides
  * their level (`levelOfRow`), and counts by log group, route, status class
- * and deployment.
+ * and deployment. Each facet counts lines that pass every filter but its own,
+ * so a picked value's siblings stay listed with what picking them would add;
+ * the levels query leaves out the level filter for the same reason and
+ * `logStatsOf` applies it to the volume. (Streams pick log groups, not lines.)
  */
 export function statsQueries(o: {
   readonly filters?: LogFilters | undefined;
@@ -309,30 +319,35 @@ export function statsQueries(o: {
   readonly status: string;
   readonly revs: string;
 } {
-  const where = `filter ${searchFilter(o)}`;
+  const where = (but?: keyof LogFilters) =>
+    `filter ${searchFilter({ ...o, filters: but ? filtersBut(o.filters, but) : o.filters })}`;
   return {
     levels: [
-      where,
+      where('levels'),
       'fields coalesce(`_p`, 0) as tele, coalesce(t, "") as tkind, coalesce(level, "") as tlevel, coalesce(floor(status / 100), 0) as sclass, coalesce(substr(type, 0, 9), "") as rtype',
       `stats count(*) as n by ${insightsBin(o.res)} as bucket, tele, tkind, tlevel, sclass, rtype`,
     ].join('\n| '),
-    streams: [where, 'stats count(*) as n by @log'].join('\n| '),
+    streams: [where(), 'stats count(*) as n by @log'].join('\n| '),
     routes: [
-      where,
+      where('routes'),
       'filter ispresent(route)',
       'stats count(*) as n by route',
       'sort n desc',
       'limit 10',
     ].join('\n| '),
     status: [
-      where,
+      where('status'),
       'filter status >= 200 and status < 600',
       'fields floor(status / 100) as sclass',
       'stats count(*) as n by sclass',
     ].join('\n| '),
-    revs: [where, 'filter ispresent(rev)', 'stats count(*) as n by rev', 'sort n desc', 'limit 10'].join(
-      '\n| ',
-    ),
+    revs: [
+      where('revs'),
+      'filter ispresent(rev)',
+      'stats count(*) as n by rev',
+      'sort n desc',
+      'limit 10',
+    ].join('\n| '),
   };
 }
 
@@ -383,11 +398,16 @@ const tally = (rows: ReadonlyArray<Row>, key: (r: Row) => string | undefined) =>
   return counts;
 };
 
-/** A search's stats from the rows of its `statsQueries`; `streamOf` names a log group's stream. */
+/**
+ * A search's stats from the rows of its `statsQueries`; `streamOf` names a log
+ * group's stream. The levels rows count every level: `picked` (the level
+ * filter) keeps the volume and total to the search's lines.
+ */
 export function logStatsOf(o: {
   readonly res: QueryResolution;
   readonly from: number;
   readonly to: number;
+  readonly picked?: ReadonlyArray<LogLevelName> | undefined;
   readonly levels: ReadonlyArray<Row>;
   readonly streams: ReadonlyArray<Row>;
   readonly routes: ReadonlyArray<Row>;
@@ -405,10 +425,10 @@ export function logStatsOf(o: {
     system: times.map(() => 0),
   };
   const perLevel = new Map<string, number>();
+  const picked = o.picked?.length ? new Set(o.picked) : undefined;
   let total = 0;
   for (const r of o.levels) {
     const n = count(r);
-    total += n;
     const level = levelOfRow({
       tele: r.tele ?? '',
       tkind: r.tkind ?? '',
@@ -416,8 +436,10 @@ export function logStatsOf(o: {
       sclass: r.sclass ?? '',
       rtype: r.rtype ?? '',
     });
+    if (level) perLevel.set(level, (perLevel.get(level) ?? 0) + n);
+    if (picked && !(level && picked.has(level))) continue;
+    total += n;
     if (!level) continue;
-    perLevel.set(level, (perLevel.get(level) ?? 0) + n);
     const i = indexOf(r.bucket);
     if (i !== undefined) levels[level][i]! += n;
   }

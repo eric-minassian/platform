@@ -2,7 +2,7 @@
 import { useAtomRefresh } from '@effect/atom-react';
 import { useNavigate, useParams, useSearch } from '@tanstack/react-router';
 import { AsyncResult, type Atom } from 'effect/reactivity';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { usePrefs } from './prefs.tsx';
 import {
   apiTime,
@@ -99,12 +99,53 @@ export function useAutoRefresh(atom: Atom.Atom<unknown>, relative: boolean): voi
 
 /**
  * A query's result that keeps showing the last value while a new key loads
- * (a window that moved), instead of flashing back to loading.
+ * (a window that moved, other filters), instead of flashing back to loading.
+ * Only within one app and stage: another app's figures must never stand in
+ * for this one's.
  */
 export function useSticky<A, E>(result: AsyncResult.AsyncResult<A, E>): AsyncResult.AsyncResult<A, E> {
-  const [last, setLast] = useState(result);
+  const scope = `${useAppName() ?? ''}/${useStage()}`;
+  const [last, setLast] = useState({ scope, result });
   // Remembering the latest success is derived state, updated while rendering.
-  if (AsyncResult.isSuccess(result) && result !== last) setLast(result);
-  if (AsyncResult.isInitial(result) && AsyncResult.isSuccess(last)) return AsyncResult.waiting(last);
+  if (AsyncResult.isSuccess(result) && (result !== last.result || scope !== last.scope)) {
+    setLast({ scope, result });
+  }
+  if (AsyncResult.isInitial(result) && last.scope === scope && AsyncResult.isSuccess(last.result)) {
+    const held = AsyncResult.waiting(last.result);
+    standIns.add(held);
+    return held;
+  }
   return result;
+}
+
+const standIns = new WeakSet<object>();
+
+/**
+ * Whether `useSticky` returned the previous key's value standing in for this
+ * one's: show it dimmed. A refresh of the same key isn't one.
+ */
+export const isStandIn = (result: AsyncResult.AsyncResult<unknown, unknown>): boolean => standIns.has(result);
+
+/** Whether a media query matches, following it as the window changes. */
+export function useMediaQuery(query: string): boolean {
+  const list = useMemo(() => window.matchMedia(query), [query]);
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      list.addEventListener('change', onChange);
+      return () => list.removeEventListener('change', onChange);
+    },
+    [list],
+  );
+  return useSyncExternalStore(subscribe, () => list.matches);
+}
+
+/**
+ * `value`, frozen at what it was while `hold` is true: two reads shown
+ * together (a count and its rows) change together, not one ahead.
+ */
+export function useHeld<T>(value: T, hold: boolean): T {
+  const [kept, setKept] = useState(value);
+  // Remembering the latest value is derived state, updated while rendering.
+  if (!hold && kept !== value) setKept(value);
+  return hold ? kept : value;
 }

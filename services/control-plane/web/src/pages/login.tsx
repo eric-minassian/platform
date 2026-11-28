@@ -1,4 +1,4 @@
-import type { ReactElement } from 'react';
+import { type ReactElement, useEffect } from 'react';
 import { Mono } from '../components/page.tsx';
 /**
  * Signed out: GitHub sign-in for people, and a pointer to the CLI for agents
@@ -23,6 +23,9 @@ export function LoginPage(): ReactElement {
   // The server keeps only a path on this site (`safeRedirect`).
   const redirect = search.redirect ?? '/';
   const denied = search.denied === undefined ? undefined : String(search.denied);
+  useEffect(() => {
+    document.title = 'Sign in · Platform';
+  }, []);
   return (
     <main className="grid min-h-dvh place-items-center bg-canvas px-4 py-10">
       <div className="flex w-full max-w-sm flex-col gap-6">

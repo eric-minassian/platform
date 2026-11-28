@@ -10,7 +10,7 @@ import { Minus, Plus } from 'lucide-react';
 import type { ComponentProps } from 'react';
 
 const stepButton =
-  'grid h-full w-7 shrink-0 cursor-default place-items-center text-subtle outline-hidden hover:bg-accent hover:text-foreground data-disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring';
+  'grid h-full w-7 shrink-0 cursor-default place-items-center text-subtle outline-hidden hover:bg-accent hover:text-foreground active:bg-active data-disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring';
 
 /** A number with step buttons, formatted for the page's language. */
 function NumberInput({
