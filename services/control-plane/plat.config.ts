@@ -22,6 +22,10 @@ const app = defineApp({
     // together and CI polling deploys.
     compute: 'request',
     reservedConcurrency: 50,
+    // A cold start is CPU-bound (Node's boot and the bundle's module code; nothing waits on the
+    // network), and Lambda's CPU grows with memory: 1,024 MB took 690 ms (p50 of 8, November 2026).
+    // The console's few thousand requests a day stay inside Lambda's free tier either way.
+    memoryMb: 2048,
   },
   // The telemetry processor, crons and rollbacks: mostly waiting on DynamoDB and HTTP, so little
   // memory (Lambda bills GB-seconds). Below 512 MB this bundle's cold start, CPU-bound, drags.
