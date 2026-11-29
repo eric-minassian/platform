@@ -249,6 +249,9 @@ export class FoundationStack extends Stack {
       timeToLiveAttribute: 'ttl',
       removalPolicy: RemovalPolicy.RETAIN,
     });
+    // CDK leaves BillingMode out for PROVISIONED (the default), and CloudFormation reads a missing
+    // BillingMode as "unchanged", so a table that was PAY_PER_REQUEST refuses the throughput.
+    (telemetry.node.defaultChild as dynamodb.CfnTable).billingMode = 'PROVISIONED';
     tag(telemetry, 'telemetry');
 
     // ---------------------------------------------------------- edge router
