@@ -748,9 +748,7 @@ function statValue(
   // Latency and durations: exact for a lone run whose duration was kept (`cnt` counts the timed
   // ones), else interpolated inside the histogram bucket.
   const pct = (p: number) =>
-    vital
-      ? vitalPct(vital, a.vhist, p)
-      : durationPercentile(a.hist, p, a.cnt === a.num ? a.sum : undefined);
+    vital ? vitalPct(vital, a.vhist, p) : durationPercentile(a.hist, p, a.cnt === a.num ? a.sum : undefined);
   switch (stat) {
     case 'count':
     case 'histogram':
