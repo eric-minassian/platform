@@ -4,6 +4,7 @@
  */
 import { resolve } from 'node:path';
 import { cleanup } from '@testing-library/react';
+import { overlays } from '@ui-sdk/core/overlays';
 import { afterEach, beforeEach } from 'vitest';
 
 declare global {
@@ -45,6 +46,12 @@ const { demoFetch } = (await import(/* @vite-ignore */ demoModule)) as {
 };
 globalThis.fetch = (input, init) =>
   demoFetch(input instanceof Request ? input : new Request(new URL(String(input), location.origin), init));
+
+// ui-sdk checks, a second after an overlay opens, that a host renders it, and strict mode makes a
+// failed check throw. A toast opened in a test's last second is checked after `cleanup` has unmounted
+// the console's host: in the next test, or in the worker's teardown. So one host counts for the whole
+// run; a console that stopped mounting its own still fails the tests, which look for toasts' text.
+overlays.attachHost();
 
 beforeEach(() => {
   localStorage.clear();
