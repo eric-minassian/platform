@@ -75,6 +75,84 @@ describe('buildApp', () => {
     expect(await mod.handler({ ping: 1 })).toEqual({ handled: ['queues', 'crons'], event: { ping: 1 } });
   });
 
+  it('splits dynamic imports into chunks beside index.mjs, each with its map, which the zip carries', async () => {
+    const root = copyFixture('basic-app');
+    writeFileSync(
+      join(root, 'src/report.ts'),
+      'export const report = (path: string) => `report for ${path}`;\n',
+    );
+    writeFileSync(
+      join(root, 'src/server.ts'),
+      [
+        'export default {',
+        '  fetch: async (req: Request): Promise<Response> => {',
+        "    const { report } = await import('./report.ts');",
+        '    return new Response(report(new URL(req.url).pathname));',
+        '  },',
+        '};',
+        '',
+      ].join('\n'),
+    );
+    const { files } = await buildApp({
+      cwd: root,
+      resolveOverrides: SDK_STUBS,
+      quiet: true,
+      only: ['server'],
+    });
+    const names = zipFileNames(readFileSync(files['server.zip']!));
+    const chunk = names.find((n) => /^report-[A-Z0-9]+\.mjs$/.test(n))!;
+    expect(chunk).toBeDefined();
+    expect(names).toEqual(
+      ['index.mjs', 'index.mjs.map', chunk, `${chunk}.map`].toSorted((a, b) => a.localeCompare(b)),
+    );
+    expect(readFileSync(join(root, '.plat/build/server/index.mjs'), 'utf8')).not.toContain('report for');
+
+    // Lambda's `index.handler` loads the entry, and the chunk when the request needs it.
+    const endpoint = process.env.AWS_LAMBDA_HTTP_ENDPOINT;
+    try {
+      delete process.env.AWS_LAMBDA_HTTP_ENDPOINT;
+      const bundle = pathToFileURL(join(root, '.plat/build/server/index.mjs')).href;
+      const mod = (await import(`${bundle}?split`)) as {
+        handler: { requestMode: { fetch: (req: Request) => Promise<Response> } };
+      };
+      const res = await mod.handler.requestMode.fetch(new Request('https://app.example.com/june'));
+      expect(await res.text()).toBe('report for /june');
+    } finally {
+      if (endpoint !== undefined) process.env.AWS_LAMBDA_HTTP_ENDPOINT = endpoint;
+    }
+
+    // A rebuild leaves no chunk of the last one behind.
+    writeFileSync(
+      join(root, 'src/report.ts'),
+      'export const report = (path: string) => `summary of ${path}`;\n',
+    );
+    const again = await buildApp({ cwd: root, resolveOverrides: SDK_STUBS, quiet: true, only: ['server'] });
+    expect(
+      zipFileNames(readFileSync(again.files['server.zip']!)).filter((n) => n.endsWith('.mjs')),
+    ).toHaveLength(2);
+  });
+
+  it('fails when any part fails, once the others are done', async () => {
+    const root = copyFixture('basic-app');
+    writeFileSync(
+      join(root, 'plat.config.ts'),
+      [
+        'export default {',
+        "  name: 'basic-app',",
+        "  web: { server: 'src/server.ts', static: 'public', build: 'exit 3' },",
+        '  queues: { jobs: {} },',
+        '};',
+        '',
+      ].join('\n'),
+    );
+    await expect(buildApp({ cwd: root, resolveOverrides: SDK_STUBS, quiet: true })).rejects.toThrow(
+      /`exit 3` exited with code 3/,
+    );
+    // The bundles ran meanwhile and finished.
+    expect(zipFileNames(readFileSync(join(root, '.plat/build/server.zip')))).toContain('index.mjs');
+    expect(zipFileNames(readFileSync(join(root, '.plat/build/worker.zip')))).toContain('index.mjs');
+  });
+
   it('is deterministic for the same inputs', async () => {
     const root = copyFixture('basic-app');
     const a = await buildApp({ cwd: root, resolveOverrides: SDK_STUBS, quiet: true });

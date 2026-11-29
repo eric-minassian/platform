@@ -5,16 +5,7 @@
  * suppression list, reports its metrics, and pauses it on its own when the
  * tenant's reputation policy finds its bounces or complaints too high.
  */
-import {
-  DeleteSuppressedDestinationCommand,
-  GetReputationEntityCommand,
-  GetTenantCommand,
-  ListSuppressedDestinationsCommand,
-  type ReputationEntity,
-  type StatusRecord,
-  type SuppressedDestinationSummary,
-  UpdateReputationEntityCustomerManagedStatusCommand,
-} from '@aws-sdk/client-sesv2';
+import type { ReputationEntity, StatusRecord, SuppressedDestinationSummary } from '@aws-sdk/client-sesv2';
 import { GetCommand } from '@aws-sdk/lib-dynamodb';
 import {
   type EmailPoint,
@@ -33,10 +24,12 @@ import {
 } from '@ericminassian/platform-core';
 import { BadRequest, Conflict, NotFound } from '@ericminassian/platform-core/platform-api';
 import { Clock, Context, Effect, Layer, Option } from 'effect';
-import { Aws, AwsError, tryAws } from './aws.ts';
+import { Aws, AwsError, sdk, tryAws, tryAwsWith } from './aws.ts';
 import { cloudWatchRange, denseSeries, readMetrics, sumQueries } from './cloudwatch.ts';
 import { Settings } from './config.ts';
 import type { TimeRange } from './telemetry/query.ts';
+
+const ses = sdk(() => import('@aws-sdk/client-sesv2'));
 
 /** A stage's sender, SES tenant and daily limit. */
 export interface StageEmail {
@@ -179,7 +172,7 @@ export class AppEmail extends Context.Service<
        * stage gets a new tenant id.
        */
       const tenant = (name: string) =>
-        tryAws(() => aws.sesv2().send(new GetTenantCommand({ TenantName: name }))).pipe(
+        tryAwsWith(ses, (m) => aws.sesv2().send(new m.GetTenantCommand({ TenantName: name }))).pipe(
           Effect.map(({ Tenant: t }) =>
             t?.TenantArn && t.TenantId
               ? Option.some({ name, arn: t.TenantArn, id: t.TenantId })
@@ -189,9 +182,9 @@ export class AppEmail extends Context.Service<
         );
 
       const reputation = (arn: string) =>
-        tryAws(() =>
+        tryAwsWith(ses, (m) =>
           aws.sesv2().send(
-            new GetReputationEntityCommand({
+            new m.GetReputationEntityCommand({
               ReputationEntityType: 'RESOURCE',
               ReputationEntityReference: arn,
             }),
@@ -271,9 +264,9 @@ export class AppEmail extends Context.Service<
         next: string | undefined,
       ) {
         const name = names.emailTenant(app, stage);
-        const res = yield* tryAws(() =>
+        const res = yield* tryAwsWith(ses, (m) =>
           aws.sesv2().send(
-            new ListSuppressedDestinationsCommand({
+            new m.ListSuppressedDestinationsCommand({
               TenantName: name,
               PageSize: SUPPRESSED_PAGE_SIZE,
               ...(next ? { NextToken: next } : {}),
@@ -299,9 +292,9 @@ export class AppEmail extends Context.Service<
         stage: string,
         address: string,
       ) {
-        yield* tryAws(() =>
+        yield* tryAwsWith(ses, (m) =>
           aws.sesv2().send(
-            new DeleteSuppressedDestinationCommand({
+            new m.DeleteSuppressedDestinationCommand({
               EmailAddress: address,
               TenantName: names.emailTenant(app, stage),
             }),
@@ -334,9 +327,9 @@ export class AppEmail extends Context.Service<
           });
         }
         // REINSTATED rather than ENABLED: the policy would pause it again while its findings are open.
-        yield* tryAws(() =>
+        yield* tryAwsWith(ses, (m) =>
           aws.sesv2().send(
-            new UpdateReputationEntityCustomerManagedStatusCommand({
+            new m.UpdateReputationEntityCustomerManagedStatusCommand({
               ReputationEntityType: 'RESOURCE',
               ReputationEntityReference: found.value.arn,
               SendingStatus: 'REINSTATED',

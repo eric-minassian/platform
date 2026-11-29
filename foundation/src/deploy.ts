@@ -46,6 +46,7 @@ import {
   getParameter,
   putKey,
   removePermission,
+  syncPlatformEntry,
 } from '@ericminassian/platform-engine';
 import config from '../../platform.config.ts';
 import { deployControlPlane } from './control-plane.ts';
@@ -116,7 +117,8 @@ async function runtimeConfig(ctx: EngineContext): Promise<PlatformRuntimeConfig>
 /**
  * The router's entry for the analytics ingest (`ANALYTICS_KVS_KEY`): its
  * function URL's domain and the secret it answers to, created once. Beacons
- * reach the ingest only once both exist.
+ * reach the ingest only once both exist. The store is read only when the
+ * entry changed since the last deploy wrote it, or a week on.
  */
 async function ensureAnalyticsEntry(ctx: EngineContext, runtime: PlatformRuntimeConfig): Promise<void> {
   const secret = await ensureParameterOnce(ctx, {
@@ -125,12 +127,16 @@ async function ensureAnalyticsEntry(ctx: EngineContext, runtime: PlatformRuntime
     description: 'The secret the router sends the browser analytics ingest',
     generate: () => randomBytes(32).toString('base64url'),
   });
-  if (!runtime.kvsArn) return;
+  const kvsArn = runtime.kvsArn;
+  if (!kvsArn) return;
   const entry: AnalyticsKvsEntry = { o: new URL(await stackOutput(ANALYTICS_URL_OUTPUT)).host, k: secret };
   const value = JSON.stringify(entry);
-  if ((await getKey(ctx, runtime.kvsArn, ANALYTICS_KVS_KEY)) === value) return;
-  await putKey(ctx, runtime.kvsArn, ANALYTICS_KVS_KEY, value);
-  console.log(`    analytics: the router sends beacons to ${entry.o}`);
+  // Reading the store is billed: skipped while the entry is what the last deploy wrote.
+  await syncPlatformEntry(ctx, { kvsArn, entry: 'analytics', content: value }, async () => {
+    if ((await getKey(ctx, kvsArn, ANALYTICS_KVS_KEY)) === value) return;
+    await putKey(ctx, kvsArn, ANALYTICS_KVS_KEY, value);
+    console.log(`    analytics: the router sends beacons to ${entry.o}`);
+  });
 }
 
 async function main(): Promise<void> {

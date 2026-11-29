@@ -100,13 +100,23 @@ export default defineWorker({
   crons: {
     pinger: () => Pinger.use((p) => p.run),
     // Stuck deployments, and the edge floor where its alarm says (a missed alarm event, a
-    // foundation deploy that took it off, an hour back under). Each runs whether or not the
-    // other fails, and either failing fails the run.
+    // foundation deploy that took it off, an hour back under). Also moves deployments recorded
+    // before their manifests and logs were items of their own (a read, once none is left). Each
+    // runs whether or not the others fail, and any failing fails the run.
     watchdog: () =>
       Effect.gen(function* () {
         const deployments = yield* Effect.exit(Watchdog.use((w) => w.run));
         const floor = yield* Effect.exit(EdgeFloor.use((f) => f.reconcile()));
-        return yield* Exit.asVoidAll([deployments, floor]);
+        const layout = yield* Effect.exit(
+          Store.use((s) => s.migrateDeployments).pipe(
+            Effect.tap((r) =>
+              r.moved || r.waiting
+                ? Effect.logInfo('moved deployments to their own layout').pipe(Effect.annotateLogs(r))
+                : Effect.void,
+            ),
+          ),
+        );
+        return yield* Exit.asVoidAll([deployments, floor, layout]);
       }),
     cost: () => CostCollector.use((c) => c.run()),
     compute: () =>

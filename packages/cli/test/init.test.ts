@@ -1,10 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { APP_CONFIG_FILE } from '@ericminassian/platform-core';
 import { describe, expect, it } from 'vitest';
 import { initApp, replaceAppName, rewritePackageJson, TEMPLATE_APP_NAME, templateDir } from '../src/init.ts';
 import { cliVersion, loadProject } from '../src/project.ts';
 import { tempDir } from './helpers.ts';
+
+const WORKSPACE_TEMPLATE = fileURLToPath(new URL('../../../templates/app/', import.meta.url));
 
 describe('plat init', () => {
   it('copies the template with the app name everywhere', async () => {
@@ -13,8 +16,9 @@ describe('plat init', () => {
     expect(r.name).toBe('my-notes');
 
     // Evaluate the new app's plat.config.ts the way `plat` does, against the
-    // template's installed packages.
-    symlinkSync(join(templateDir(), 'node_modules'), join(dir, 'node_modules'));
+    // template's installed packages: the workspace's templates/app, the only
+    // copy with any (a build's copy in the CLI package has none).
+    symlinkSync(join(WORKSPACE_TEMPLATE, 'node_modules'), join(dir, 'node_modules'));
     const { manifest } = await loadProject(dir);
     expect(manifest.name).toBe('my-notes');
     expect(Object.keys(manifest.queues)).toEqual(['emails']);
@@ -93,5 +97,20 @@ describe('plat init', () => {
 
   it('finds the template in the repo', () => {
     expect(existsSync(join(templateDir(), APP_CONFIG_FILE))).toBe(true);
+  });
+
+  it('takes the repo’s template over a build’s copy in a checkout, and the copy in an install', () => {
+    const write = (dir: string, marker: string) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, APP_CONFIG_FILE), `// ${marker}\n`);
+    };
+    const checkout = tempDir();
+    write(join(checkout, 'templates', 'app'), 'repo');
+    write(join(checkout, 'packages', 'cli', 'template'), 'stale build');
+    expect(templateDir(join(checkout, 'packages', 'cli'))).toBe(join(checkout, 'templates', 'app'));
+
+    const install = join(tempDir(), 'node_modules', '@ericminassian', 'plat');
+    write(join(install, 'template'), 'packaged');
+    expect(templateDir(install)).toBe(join(install, 'template'));
   });
 });

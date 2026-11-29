@@ -9,18 +9,29 @@ import {
   PutCommand,
   QueryCommand,
   type QueryCommandInput,
+  ScanCommand,
+  TransactWriteCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
-import { AppRecord, type DeploymentEventEntry, type DeploymentStatus } from '@ericminassian/platform-core';
-import { Context, DateTime, Effect, Layer, Option, Schema } from 'effect';
+import { AppRecord, DeploymentEventEntry, type DeploymentStatus } from '@ericminassian/platform-core';
+import { Clock, Context, DateTime, Duration, Effect, Exit, Layer, Option, Predicate, Schema } from 'effect';
 import { Aws, AwsError, tryAws } from './aws.ts';
 import { Settings } from './config.ts';
 import {
   appItem,
   appKey,
+  DEPLOYMENT_LOG_MAX,
+  DEPLOYMENT_LOG_PREFIX,
+  DEPLOYMENTS_LAYOUT,
   DeploymentItem,
-  deploymentItem,
+  deploymentItems,
   deploymentKey,
+  deploymentLogCountKey,
+  deploymentLogKey,
+  deploymentManifestItem,
+  deploymentManifestKey,
+  DeploymentSummary,
+  type DeploymentWithManifest,
   EdgeFloorItem,
   edgeFloorKey,
   ExperimentItem,
@@ -31,12 +42,22 @@ import {
   flagItem,
   flagKey,
   flagPrefix,
+  layoutKey,
   StageItem,
+  stageDeploymentsKey,
   stageItem,
   stageKey,
 } from './records.ts';
 
-export { DeploymentItem, EdgeFloorItem, ExperimentItem, FlagItem, StageItem } from './records.ts';
+export {
+  DeploymentItem,
+  DeploymentSummary,
+  type DeploymentWithManifest,
+  EdgeFloorItem,
+  ExperimentItem,
+  FlagItem,
+  StageItem,
+} from './records.ts';
 
 /** `createApp` found an app with that name. */
 export class AlreadyExists extends Schema.TaggedError<AlreadyExists, { readonly brand: unique symbol }>()(
@@ -47,7 +68,24 @@ export class AlreadyExists extends Schema.TaggedError<AlreadyExists, { readonly 
 /** Fields to change; an `undefined` value removes the attribute. */
 export type Patch<T> = { readonly [K in keyof T]?: T[K] | undefined };
 
-const MAX_EVENTS = 500;
+/**
+ * A deployment a deploy job may still be writing: one runs at most 15
+ * minutes, so a `queued` or `running` one older than this never finishes.
+ */
+const DEPLOYER_WRITES_FOR_MS = 60 * 60_000;
+const inFlight = (item: Record<string, unknown>, now: number): boolean => {
+  if (item.status !== 'queued' && item.status !== 'running') return false;
+  const at = item.startedAt ?? item.createdAt;
+  const since = Predicate.isString(at) ? Date.parse(at) : Number.NaN;
+  return !(since < now - DEPLOYER_WRITES_FOR_MS);
+};
+
+/** Orders the log batches one process writes within a millisecond; the suffix keeps two processes apart. */
+let logSeq = 0;
+const nextLogSeq = () =>
+  `${String(logSeq++ % 1_000_000).padStart(6, '0')}${Math.floor(Math.random() * 0x10000)
+    .toString(16)
+    .padStart(4, '0')}`;
 
 export class Store extends Context.Service<
   Store,
@@ -66,9 +104,16 @@ export class Store extends Context.Service<
     updateStage(app: string, stage: string, patch: Patch<StageItem>): Effect.Effect<StageItem>;
 
     createDeployment(deployment: DeploymentItem): Effect.Effect<void>;
+    /** A deployment with its manifest and event log (`plat deploy` follows the log here), read consistently. */
     getDeployment(id: string): Effect.Effect<Option.Option<DeploymentItem>>;
-    /** Newest first. */
-    listDeployments(app: string, limit?: number): Effect.Effect<ReadonlyArray<DeploymentItem>>;
+    /** A deployment of a known app and its manifest, without the event log: one round of reads. */
+    getAppDeployment(app: string, id: string): Effect.Effect<Option.Option<DeploymentWithManifest>>;
+    /** Newest first, without manifests or event logs; with `stage`, that stage's alone. */
+    listDeployments(
+      app: string,
+      limit?: number,
+      stage?: string,
+    ): Effect.Effect<ReadonlyArray<DeploymentSummary>>;
     /**
      * With `ifStatus`, applies only when the current status matches and
      * answers false otherwise, so the deploy job is idempotent under retries.
@@ -79,7 +124,7 @@ export class Store extends Context.Service<
       patch: Patch<DeploymentItem>,
       ifStatus?: DeploymentStatus,
     ): Effect.Effect<boolean>;
-    /** Appends to the event log, up to 500 entries. */
+    /** Appends to the event log (an item of its own), which keeps its first 500 entries and drops the rest. */
     appendDeploymentEvents(
       app: string,
       id: string,
@@ -87,6 +132,14 @@ export class Store extends Context.Service<
     ): Effect.Effect<void>;
 
     /** None until the edge floor first turns on. */
+    /**
+     * Moves deployments recorded with their manifest and log on their own item
+     * into today's layout (records.ts), and records `LAYOUT` once none is left.
+     * Idempotent, and safe beside the deployer: one still in flight waits for a
+     * later run. One read once done.
+     */
+    readonly migrateDeployments: Effect.Effect<{ readonly moved: number; readonly waiting: number }>;
+
     readonly getEdgeFloor: Effect.Effect<Option.Option<EdgeFloorItem>>;
     /**
      * Records the floor turning on or off. Applies only when `on` differs from
@@ -121,7 +174,6 @@ export class Store extends Context.Service<
 
       const decodeApp = Schema.decodeUnknownEffect(AppRecord);
       const decodeStage = Schema.decodeUnknownEffect(StageItem);
-      const decodeDeployment = Schema.decodeUnknownEffect(DeploymentItem);
       const decodeEdgeFloor = Schema.decodeUnknownEffect(EdgeFloorItem);
       const decodeFlag = Schema.decodeUnknownEffect(FlagItem);
       const decodeExperiment = Schema.decodeUnknownEffect(ExperimentItem);
@@ -257,20 +309,69 @@ export class Store extends Context.Service<
         return yield* decodeStage(res.Attributes);
       }, Effect.orDie);
 
+      const decodeSummary = Schema.decodeUnknownEffect(DeploymentSummary);
+      const decodeEvents = Schema.decodeUnknownEffect(Schema.Array(DeploymentEventEntry));
+      const decodeManifestOf = Schema.decodeUnknownEffect(
+        Schema.Struct({ manifest: DeploymentItem.fields.manifest }),
+      );
+
+      /** Whether every deployment is in today's layout: read (a minute apart) until it is, then known. */
+      let laidOut = false;
+      const readLayout = yield* Effect.cachedWithTTL(
+        Effect.map(getItem(layoutKey), (item) =>
+          Option.exists(item, (i) => i.deployments === DEPLOYMENTS_LAYOUT),
+        ).pipe(Effect.orDie),
+        (exit) => (Exit.isSuccess(exit) && exit.value ? Duration.infinity : '1 minute'),
+      );
+      const layoutDone = Effect.suspend(() =>
+        laidOut
+          ? Effect.succeed(true)
+          : Effect.tap(readLayout, (done) =>
+              Effect.sync(() => {
+                laidOut ||= done;
+              }),
+            ),
+      );
+
+      /**
+       * A deployment from its own item (inline: an item from before the
+       * manifest and log moved out) and the items in its own partition.
+       */
+      const assemble = Effect.fnUntraced(function* (
+        own: Record<string, unknown>,
+        manifestItem: Option.Option<Record<string, unknown>>,
+        logItems: ReadonlyArray<Record<string, unknown>> | undefined,
+      ) {
+        const summary = yield* decodeSummary(own);
+        // An item from before keeps its manifest on itself until it moves.
+        const { manifest } = yield* decodeManifestOf(Option.getOrElse(manifestItem, () => own));
+        const withManifest: DeploymentWithManifest = { ...summary, ...(manifest ? { manifest } : {}) };
+        if (!logItems) return { ...withManifest, events: [] };
+        const inline = Array.isArray(own.events) ? yield* decodeEvents(own.events) : [];
+        const batches = yield* Effect.forEach(logItems, (item) => decodeEvents(item.events));
+        // Stable: batches are in the order they were written, entries in theirs.
+        // Deployments from before kept up to the same many on their own item.
+        const events = [...inline, ...batches.flat()]
+          .toSorted((a, b) => a.ts - b.ts)
+          .slice(0, DEPLOYMENT_LOG_MAX);
+        return { ...withManifest, events };
+      });
+
       const createDeployment = Effect.fn('Store.createDeployment')(function* (deployment: DeploymentItem) {
         const TableName = yield* table;
         yield* tryAws(() =>
           aws.ddb().send(
-            new PutCommand({
-              TableName,
-              Item: deploymentItem(deployment),
-              ConditionExpression: 'attribute_not_exists(pk)',
+            new TransactWriteCommand({
+              TransactItems: deploymentItems(deployment).map((Item) => ({
+                Put: { TableName, Item, ConditionExpression: 'attribute_not_exists(pk)' },
+              })),
             }),
           ),
         );
       }, Effect.orDie);
 
-      const getDeployment = Effect.fn('Store.getDeployment')(function* (id: string) {
+      /** The deployment's own item (pk, sk) by id, for one from before its app was on its manifest item. */
+      const legacyKeyOf = Effect.fnUntraced(function* (id: string) {
         const [found] = yield* queryAll(
           {
             IndexName: 'gsi1',
@@ -279,23 +380,79 @@ export class Store extends Context.Service<
           },
           1,
         );
-        if (!found) return Option.none();
-        // GSI reads are eventually consistent; re-read from the base table for the latest status.
-        const item = yield* getItem({ pk: String(found.pk), sk: String(found.sk) }, true);
-        return Option.isSome(item) ? Option.some(yield* decodeDeployment(item.value)) : Option.none();
+        return Option.map(Option.fromNullishOr(found), (f) => ({ pk: String(f.pk), sk: String(f.sk) }));
+      });
+
+      const getDeployment = Effect.fn('Store.getDeployment')(function* (id: string) {
+        // Its manifest item names the app; the log batches sort after it in the same partition.
+        const own = yield* queryAll({
+          KeyConditionExpression: 'pk = :p',
+          ExpressionAttributeValues: { ':p': deploymentManifestKey(id).pk },
+          ConsistentRead: true,
+        });
+        const manifestItem = Option.fromNullishOr(own.find((i) => i.sk === 'MANIFEST'));
+        const logs = own.filter((i) => String(i.sk).startsWith(DEPLOYMENT_LOG_PREFIX));
+        const key = Option.isSome(manifestItem)
+          ? Option.some(deploymentKey(String(manifestItem.value.app), id))
+          : yield* legacyKeyOf(id);
+        if (Option.isNone(key)) return Option.none();
+        const item = yield* getItem(key.value, true);
+        if (Option.isNone(item)) return Option.none();
+        const deployment: DeploymentItem = yield* assemble(item.value, manifestItem, logs);
+        return Option.some(deployment);
       }, Effect.orDie);
 
-      const listDeployments = Effect.fn('Store.listDeployments')(function* (app: string, limit: number = 50) {
-        const items = yield* queryAll(
-          {
-            KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
-            ExpressionAttributeValues: { ':p': `APP#${app}`, ':s': 'DEP#' },
-            ScanIndexForward: false,
-            Limit: limit,
-          },
-          limit,
+      const getAppDeployment = Effect.fn('Store.getAppDeployment')(function* (app: string, id: string) {
+        const [item, manifestItem] = yield* Effect.all(
+          [getItem(deploymentKey(app, id), true), getItem(deploymentManifestKey(id), true)],
+          { concurrency: 'unbounded' },
         );
-        return yield* Effect.forEach(items, (item) => decodeDeployment(item));
+        if (Option.isNone(item)) return Option.none();
+        const deployment: DeploymentWithManifest = yield* assemble(item.value, manifestItem, undefined).pipe(
+          Effect.map(({ events: _events, ...rest }) => rest),
+        );
+        return Option.some(deployment);
+      }, Effect.orDie);
+
+      const listDeployments = Effect.fn('Store.listDeployments')(function* (
+        app: string,
+        limit: number = 50,
+        stage?: string,
+      ) {
+        const items =
+          stage === undefined
+            ? yield* queryAll(
+                {
+                  KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+                  ExpressionAttributeValues: { ':p': `APP#${app}`, ':s': 'DEP#' },
+                  ScanIndexForward: false,
+                  Limit: limit,
+                },
+                limit,
+              )
+            : (yield* layoutDone)
+              ? yield* queryAll(
+                  {
+                    IndexName: 'gsi1',
+                    KeyConditionExpression: 'gsi1pk = :p',
+                    ExpressionAttributeValues: { ':p': stageDeploymentsKey(app, stage) },
+                    ScanIndexForward: false,
+                    Limit: limit,
+                  },
+                  limit,
+                )
+              : // Items from before aren't in the stage's index yet.
+                yield* queryAll(
+                  {
+                    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+                    FilterExpression: '#stage = :stage',
+                    ExpressionAttributeNames: { '#stage': 'stage' },
+                    ExpressionAttributeValues: { ':p': `APP#${app}`, ':s': 'DEP#', ':stage': stage },
+                    ScanIndexForward: false,
+                  },
+                  limit,
+                );
+        return yield* Effect.forEach(items, (item) => decodeSummary(item));
       }, Effect.orDie);
 
       const updateDeployment = Effect.fn('Store.updateDeployment')(function* (
@@ -305,47 +462,192 @@ export class Store extends Context.Service<
         ifStatus?: DeploymentStatus,
       ) {
         const TableName = yield* table;
-        const { expr, names, values } = setExpression(patch);
+        const { manifest, events, ...own } = patch;
+        if (events !== undefined)
+          return yield* Effect.die(new Error('a deployment’s events are appended, not patched'));
+        const Key = deploymentKey(app, id);
+        const { expr, names, values } = setExpression(own);
+        const ConditionExpression = ifStatus ? '#status = :ifStatus' : 'attribute_exists(pk)';
+        const statusNames = ifStatus ? { '#status': 'status' } : undefined;
+        const statusValues = ifStatus ? { ':ifStatus': ifStatus } : undefined;
+        const allNames = { ...names, ...statusNames };
+        const allValues = { ...values, ...statusValues };
+        const ownUpdate = {
+          TableName,
+          Key,
+          UpdateExpression: expr,
+          ConditionExpression,
+          ...(Object.keys(allNames).length ? { ExpressionAttributeNames: allNames } : {}),
+          ...(Object.keys(allValues).length ? { ExpressionAttributeValues: allValues } : {}),
+        };
+        if (!('manifest' in patch)) {
+          return yield* tryAws(() => aws.ddb().send(new UpdateCommand(ownUpdate))).pipe(
+            Effect.as(true),
+            Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.succeed(false)),
+          );
+        }
+        // The manifest is an item of its own: both change, or (the status moved on) neither.
+        const ownWrite = expr
+          ? { Update: ownUpdate }
+          : {
+              ConditionCheck: {
+                TableName,
+                Key,
+                ConditionExpression,
+                ...(statusNames ? { ExpressionAttributeNames: statusNames } : {}),
+                ...(statusValues ? { ExpressionAttributeValues: statusValues } : {}),
+              },
+            };
+        return yield* tryAws(() =>
+          aws.ddb().send(
+            new TransactWriteCommand({
+              TransactItems: [
+                ownWrite,
+                { Put: { TableName, Item: deploymentManifestItem(app, id, manifest) } },
+              ],
+            }),
+          ),
+        ).pipe(
+          Effect.as(true),
+          Effect.catchIf(
+            (e) => e.code === 'TransactionCanceledException' && cancelledByCondition(e.cause),
+            () => Effect.succeed(false),
+          ),
+        );
+      }, Effect.orDie);
+
+      const appendDeploymentEvents = Effect.fn('Store.appendDeploymentEvents')(function* (
+        _app: string,
+        id: string,
+        events: ReadonlyArray<DeploymentEventEntry>,
+      ) {
+        if (events.length === 0) return;
+        const TableName = yield* table;
+        // Counted first, and only while there's room: a full log takes no more writes.
+        const counted = yield* tryAws(() =>
+          aws.ddb().send(
+            new UpdateCommand({
+              TableName,
+              Key: deploymentLogCountKey(id),
+              UpdateExpression: 'ADD entries :n',
+              ConditionExpression: 'attribute_not_exists(entries) OR entries < :max',
+              ExpressionAttributeValues: { ':n': events.length, ':max': DEPLOYMENT_LOG_MAX },
+              ReturnValues: 'UPDATED_NEW',
+            }),
+          ),
+        ).pipe(
+          Effect.map((res) => Option.some(Number(res.Attributes?.entries ?? events.length))),
+          Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.succeedNone),
+        );
+        if (Option.isNone(counted)) return;
+        const before = counted.value - events.length;
+        const kept = events.slice(0, Math.max(0, DEPLOYMENT_LOG_MAX - before));
+        const first = kept[0];
+        if (!first) return;
+        yield* tryAws(() =>
+          aws.ddb().send(
+            new PutCommand({
+              TableName,
+              Item: { ...deploymentLogKey(id, first.ts, nextLogSeq()), events: kept },
+              ConditionExpression: 'attribute_not_exists(pk)',
+            }),
+          ),
+        );
+      }, Effect.orDie);
+
+      /** One deployment from before into today's layout; false when it changed meanwhile (next run). */
+      const migrateDeployment = Effect.fnUntraced(function* (item: Record<string, unknown>) {
+        const TableName = yield* table;
+        const summary = yield* decodeSummary(item);
+        const inline = Array.isArray(item.events) ? yield* decodeEvents(item.events) : [];
+        const { manifest } = yield* decodeManifestOf(item);
+        // A manifest the deployer wrote since (to its own item) is newer than this one.
+        yield* tryAws(() =>
+          aws.ddb().send(
+            new PutCommand({
+              TableName,
+              Item: deploymentManifestItem(summary.app, summary.id, manifest),
+              ConditionExpression: 'attribute_not_exists(pk)',
+            }),
+          ),
+        ).pipe(Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.void));
+        const first = inline[0];
+        if (first) {
+          yield* tryAws(() =>
+            aws.ddb().send(
+              new PutCommand({
+                TableName,
+                Item: { ...deploymentLogKey(summary.id, first.ts, '0'), events: inline },
+              }),
+            ),
+          );
+        }
+        // Only as read: an older control plane still running may have changed it.
         return yield* tryAws(() =>
           aws.ddb().send(
             new UpdateCommand({
               TableName,
-              Key: deploymentKey(app, id),
-              UpdateExpression: expr,
-              ExpressionAttributeNames: { ...names, ...(ifStatus ? { '#status': 'status' } : {}) },
-              ExpressionAttributeValues: { ...values, ...(ifStatus ? { ':ifStatus': ifStatus } : {}) },
-              ConditionExpression: ifStatus ? '#status = :ifStatus' : 'attribute_exists(pk)',
+              Key: deploymentKey(summary.app, summary.id),
+              UpdateExpression: 'SET gsi1pk = :g, gsi1sk = :id REMOVE events, manifest',
+              ConditionExpression:
+                '#status = :status AND (attribute_not_exists(events) OR size(events) = :n)',
+              ExpressionAttributeNames: { '#status': 'status' },
+              ExpressionAttributeValues: {
+                ':g': stageDeploymentsKey(summary.app, summary.stage),
+                ':id': summary.id,
+                ':status': summary.status,
+                ':n': inline.length,
+              },
             }),
           ),
         ).pipe(
           Effect.as(true),
           Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.succeed(false)),
         );
-      }, Effect.orDie);
+      });
 
-      const appendDeploymentEvents = Effect.fn('Store.appendDeploymentEvents')(function* (
-        app: string,
-        id: string,
-        events: ReadonlyArray<DeploymentEventEntry>,
-      ) {
-        if (events.length === 0) return;
+      const migrateDeployments = Effect.gen(function* () {
+        if (yield* layoutDone) return { moved: 0, waiting: 0 };
         const TableName = yield* table;
-        yield* tryAws(() =>
-          aws.ddb().send(
-            new UpdateCommand({
-              TableName,
-              Key: deploymentKey(app, id),
-              UpdateExpression: 'SET #e = list_append(if_not_exists(#e, :empty), :events)',
-              ConditionExpression: 'size(#e) < :max OR attribute_not_exists(#e)',
-              ExpressionAttributeNames: { '#e': 'events' },
-              ExpressionAttributeValues: { ':empty': [], ':events': events, ':max': MAX_EVENTS },
-            }),
-          ),
-        ).pipe(
-          // A full log keeps its first 500 entries.
-          Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.void),
-        );
-      }, Effect.orDie);
+        const now = yield* Clock.currentTimeMillis;
+        let moved = 0;
+        let waiting = 0;
+        let ExclusiveStartKey: Record<string, unknown> | undefined;
+        do {
+          const res = yield* tryAws(() =>
+            aws.ddb().send(
+              new ScanCommand({
+                TableName,
+                FilterExpression:
+                  'begins_with(sk, :dep) AND (attribute_exists(events) OR attribute_exists(manifest) OR gsi1sk = :legacy)',
+                ExpressionAttributeValues: { ':dep': 'DEP#', ':legacy': 'DEP' },
+                ExclusiveStartKey,
+              }),
+            ),
+          );
+          for (const item of res.Items ?? []) {
+            if (inFlight(item, now)) {
+              waiting++;
+              continue;
+            }
+            if (yield* migrateDeployment(item)) moved++;
+            else waiting++;
+          }
+          ExclusiveStartKey = res.LastEvaluatedKey;
+        } while (ExclusiveStartKey);
+        if (waiting === 0) {
+          const at = DateTime.formatIso(yield* DateTime.now);
+          yield* tryAws(() =>
+            aws
+              .ddb()
+              .send(
+                new PutCommand({ TableName, Item: { ...layoutKey, deployments: DEPLOYMENTS_LAYOUT, at } }),
+              ),
+          );
+          laidOut = true;
+        }
+        return { moved, waiting };
+      }).pipe(Effect.orDie, Effect.withSpan('Store.migrateDeployments'));
 
       const getEdgeFloor = Effect.gen(function* () {
         // Consistent: the reconcile reads it to decide what to change.
@@ -460,9 +762,11 @@ export class Store extends Context.Service<
         updateStage,
         createDeployment,
         getDeployment,
+        getAppDeployment,
         listDeployments,
         updateDeployment,
         appendDeploymentEvents,
+        migrateDeployments,
         getEdgeFloor,
         setEdgeFloor,
         listFlags,
@@ -475,6 +779,15 @@ export class Store extends Context.Service<
         deleteExperiment,
       });
     }),
+  );
+}
+
+/** Whether a transaction was cancelled because one of its conditions failed. */
+function cancelledByCondition(cause: unknown): boolean {
+  const reasons = Predicate.hasProperty(cause, 'CancellationReasons') ? cause.CancellationReasons : undefined;
+  return (
+    Array.isArray(reasons) &&
+    reasons.some((r: unknown) => Predicate.hasProperty(r, 'Code') && r.Code === 'ConditionalCheckFailed')
   );
 }
 

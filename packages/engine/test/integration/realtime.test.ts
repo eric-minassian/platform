@@ -10,16 +10,9 @@ import {
   parseManifest,
   realtimeEndpoints,
 } from '@ericminassian/platform-core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import {
-  createEngine,
-  type EmulatorConnection,
-  type Engine,
-  engineContext,
-  ensureLocalPlatform,
-  findEmulatorBinary,
-  startEmulator,
-} from '../../src/index.ts';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { type Engine, engineContext, ensureLocalPlatform } from '../../src/index.ts';
+import { hasEmulator, type SharedEmulator, useEmulator } from './emulator.ts';
 
 const app = 'rtest';
 const stage = 'rt1';
@@ -108,115 +101,103 @@ function firstEvent(websocketUrl: string, host: string, apiKey: string, channel:
   return { subscribed, event };
 }
 
-describe.skipIf(!findEmulatorBinary() && !process.env.PLAT_EMULATOR_ENDPOINT)(
-  'realtime stages on the AWS Emulator',
-  () => {
-    let conn: EmulatorConnection;
-    let engine: Engine;
-    let platform: PlatformRuntimeConfig;
+describe.skipIf(!hasEmulator)('realtime stages on the AWS Emulator', () => {
+  let conn: SharedEmulator['conn'];
+  let engine: Engine;
+  let platform: PlatformRuntimeConfig;
 
-    beforeAll(async () => {
-      conn = await startEmulator({ idleTimeoutSeconds: 600 });
-      engine = createEngine({
-        region: conn.region,
-        emulator: { endpoint: conn.endpoint, caFile: conn.caFile, credentials: conn.credentials },
-      });
-      platform = await ensureLocalPlatform(engine, { port: 3000, jwksBaseUrl: conn.endpoint });
+  beforeAll(() => {
+    ({ conn, engine, platform } = useEmulator());
+  });
+
+  const deploy = (manifest = publicManifest) =>
+    engine.deployStage({
+      manifest,
+      stage,
+      deploymentId: newDeploymentId(),
+      platform,
+      artifacts: {},
+      webMode: 'external',
     });
 
-    afterAll(async () => {
-      await conn?.stop();
+  const namespace = () =>
+    engineContext(engine)
+      .clients.appsync.send(
+        new GetChannelNamespaceCommand({
+          apiId: platform.realtime!.apiId,
+          name: names.realtimeNamespace(app, stage),
+        }),
+      )
+      .then((r) => r.channelNamespace);
+
+  it('creates the platform Event API once', async () => {
+    expect(platform.realtime?.httpDomain).toMatch(/^127\.0\.0\.1:\d+$/);
+    const again = await ensureLocalPlatform(engine, { port: 3000, jwksBaseUrl: conn.endpoint });
+    expect(again.realtime).toEqual(platform.realtime);
+  });
+
+  it('keeps one public key and reports the router entry', async () => {
+    const entry = await engine.ensureRealtimePlatform(platform);
+    expect(entry).toEqual({
+      v: 1,
+      o: platform.realtime!.realtimeDomain,
+      h: platform.realtime!.httpDomain,
+      k: expect.stringMatching(/^da2-/) as unknown,
     });
+    expect((await engine.ensureRealtimePlatform(platform))?.k).toBe(entry?.k);
+  });
 
-    const deploy = (manifest = publicManifest) =>
-      engine.deployStage({
-        manifest,
-        stage,
-        deploymentId: newDeploymentId(),
-        platform,
-        artifacts: {},
-        webMode: 'external',
-      });
-
-    const namespace = () =>
-      engineContext(engine)
-        .clients.appsync.send(
-          new GetChannelNamespaceCommand({
-            apiId: platform.realtime!.apiId,
-            name: names.realtimeNamespace(app, stage),
-          }),
-        )
-        .then((r) => r.channelNamespace);
-
-    it('creates the platform Event API once', async () => {
-      expect(platform.realtime?.httpDomain).toMatch(/^127\.0\.0\.1:\d+$/);
-      const again = await ensureLocalPlatform(engine, { port: 3000, jwksBaseUrl: conn.endpoint });
-      expect(again.realtime).toEqual(platform.realtime);
+  it('gives a stage a namespace its role can publish to, and delivers to API-key subscribers', async () => {
+    const result = await deploy();
+    const { publishUrl, websocketUrl } = realtimeEndpoints(platform, platform.realtime!);
+    expect(result.bindings.realtime).toEqual({
+      namespace: 'rtest--rt1',
+      publishUrl,
+      subscribe: 'public',
+      channels: ['board', 'boards/*'],
     });
+    const ns = await namespace();
+    expect(ns?.subscribeAuthModes).toEqual([{ authType: 'API_KEY' }]);
+    expect(ns?.publishAuthModes).toEqual([{ authType: 'AWS_IAM' }]);
 
-    it('keeps one public key and reports the router entry', async () => {
-      const entry = await engine.ensureRealtimePlatform(platform);
-      expect(entry).toEqual({
-        v: 1,
-        o: platform.realtime!.realtimeDomain,
-        h: platform.realtime!.httpDomain,
-        k: expect.stringMatching(/^da2-/) as unknown,
-      });
-      expect((await engine.ensureRealtimePlatform(platform))?.k).toBe(entry?.k);
+    const policy = await engineContext(engine).clients.iam.send(
+      new GetRolePolicyCommand({ RoleName: names.role(app, stage), PolicyName: 'runtime' }),
+    );
+    expect(decodeURIComponent(policy.PolicyDocument!)).toContain(
+      `apis/${platform.realtime!.apiId}/channelNamespace/rtest--rt1`,
+    );
+
+    const entry = await engine.ensureRealtimePlatform(platform);
+    const sub = firstEvent(websocketUrl, entry!.h, entry!.k, channelPath('rtest--rt1', 'boards/*'));
+    await sub.subscribed;
+    const body = JSON.stringify({
+      channel: channelPath('rtest--rt1', 'boards/b1'),
+      events: [JSON.stringify({ stroke: 1 })],
     });
+    const res = await fetch(publishUrl, signedPublish(publishUrl, body, conn.credentials, conn.region));
+    expect(res.status).toBe(200);
+    expect(await sub.event).toEqual({ stroke: 1 });
 
-    it('gives a stage a namespace its role can publish to, and delivers to API-key subscribers', async () => {
-      const result = await deploy();
-      const { publishUrl, websocketUrl } = realtimeEndpoints(platform, platform.realtime!);
-      expect(result.bindings.realtime).toEqual({
-        namespace: 'rtest--rt1',
-        publishUrl,
-        subscribe: 'public',
-        channels: ['board', 'boards/*'],
-      });
-      const ns = await namespace();
-      expect(ns?.subscribeAuthModes).toEqual([{ authType: 'API_KEY' }]);
-      expect(ns?.publishAuthModes).toEqual([{ authType: 'AWS_IAM' }]);
+    expect((await engine.listStageResources(app, stage)).map((r) => `${r.type}:${r.name}`)).toContain(
+      'channel-namespace:rtest--rt1',
+    );
+  });
 
-      const policy = await engineContext(engine).clients.iam.send(
-        new GetRolePolicyCommand({ RoleName: names.role(app, stage), PolicyName: 'runtime' }),
-      );
-      expect(decodeURIComponent(policy.PolicyDocument!)).toContain(
-        `apis/${platform.realtime!.apiId}/channelNamespace/rtest--rt1`,
-      );
+  it('switches subscribers to tokens when the stage turns signed-in', async () => {
+    const result = await deploy(signedInManifest);
+    expect(result.bindings.realtime?.subscribe).toBe('signed-in');
+    expect((await namespace())?.subscribeAuthModes).toEqual([{ authType: 'AWS_LAMBDA' }]);
+  });
 
-      const entry = await engine.ensureRealtimePlatform(platform);
-      const sub = firstEvent(websocketUrl, entry!.h, entry!.k, channelPath('rtest--rt1', 'boards/*'));
-      await sub.subscribed;
-      const body = JSON.stringify({
-        channel: channelPath('rtest--rt1', 'boards/b1'),
-        events: [JSON.stringify({ stroke: 1 })],
-      });
-      const res = await fetch(publishUrl, signedPublish(publishUrl, body, conn.credentials, conn.region));
-      expect(res.status).toBe(200);
-      expect(await sub.event).toEqual({ stroke: 1 });
+  it('deletes the namespace when realtime leaves the config', async () => {
+    const result = await deploy(parseManifest({ name: app, web }));
+    expect(result.bindings.realtime).toBeUndefined();
+    expect(await namespace().catch((e: Error) => e.name)).toBe('NotFoundException');
+  });
 
-      expect((await engine.listStageResources(app, stage)).map((r) => `${r.type}:${r.name}`)).toContain(
-        'channel-namespace:rtest--rt1',
-      );
-    });
-
-    it('switches subscribers to tokens when the stage turns signed-in', async () => {
-      const result = await deploy(signedInManifest);
-      expect(result.bindings.realtime?.subscribe).toBe('signed-in');
-      expect((await namespace())?.subscribeAuthModes).toEqual([{ authType: 'AWS_LAMBDA' }]);
-    });
-
-    it('deletes the namespace when realtime leaves the config', async () => {
-      const result = await deploy(parseManifest({ name: app, web }));
-      expect(result.bindings.realtime).toBeUndefined();
-      expect(await namespace().catch((e: Error) => e.name)).toBe('NotFoundException');
-    });
-
-    it('deletes it with the stage', async () => {
-      await deploy();
-      await engine.destroyStage({ app, stage, platform });
-      expect(await engine.listStageResources(app, stage)).toEqual([]);
-    });
-  },
-);
+  it('deletes it with the stage', async () => {
+    await deploy();
+    await engine.destroyStage({ app, stage, platform });
+    expect(await engine.listStageResources(app, stage)).toEqual([]);
+  });
+});

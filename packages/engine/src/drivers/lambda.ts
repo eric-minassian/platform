@@ -5,6 +5,7 @@ import {
   DeleteEventSourceMappingCommand,
   DeleteFunctionCommand,
   DeleteFunctionConcurrencyCommand,
+  type FunctionConfiguration,
   GetFunctionConcurrencyCommand,
   GetFunctionConfigurationCommand,
   GetPolicyCommand,
@@ -13,13 +14,24 @@ import {
   PutFunctionConcurrencyCommand,
   PutFunctionEventInvokeConfigCommand,
   RemovePermissionCommand,
+  type Runtime,
   TagResourceCommand,
   UpdateEventSourceMappingCommand,
   UpdateFunctionCodeCommand,
   UpdateFunctionConfigurationCommand,
 } from '@aws-sdk/client-lambda';
+import { GetResourcesCommand } from '@aws-sdk/client-resource-groups-tagging-api';
 import type { S3Location } from '../index.ts';
-import { type EngineContext, errorMessage, errorName, ignoreNotFound, retry, waitFor } from '../util.ts';
+import {
+  type EngineContext,
+  errorMessage,
+  errorName,
+  ignoreNotFound,
+  isNotImplemented,
+  ROLE_PROPAGATION,
+  retry,
+  waitFor,
+} from '../util.ts';
 
 export interface FunctionSpec {
   name: string;
@@ -34,6 +46,12 @@ export interface FunctionSpec {
   logGroup?: string;
   description?: string;
   tags?: Record<string, string>;
+  /**
+   * The zip's SHA-256, base64 (`objectSha256`), as Lambda reports a
+   * function's: one already running it keeps its code. Unknown, the code is
+   * updated.
+   */
+  codeSha256?: string | undefined;
 }
 
 export interface FunctionState {
@@ -43,10 +61,72 @@ export interface FunctionState {
 }
 
 /** IAM is eventually consistent: a new role can take seconds to be assumable by Lambda. */
-const isRolePropagation = (e: unknown) =>
+export const isRolePropagation = (e: unknown) =>
   errorName(e) === 'InvalidParameterValueException' && /role|assume/i.test(errorMessage(e));
-const isUpdateInProgress = (e: unknown) => errorName(e) === 'ResourceConflictException';
+export const isUpdateInProgress = (e: unknown) => errorName(e) === 'ResourceConflictException';
 
+/** Whether a function read back is ready for its next change (Lambda refuses one while another runs). */
+export const isReady = (c: { State?: string; LastUpdateStatus?: string }) =>
+  c.State === 'Active' && c.LastUpdateStatus !== 'InProgress';
+
+/** What the engine sets with UpdateFunctionConfiguration. */
+export interface FunctionSettings {
+  Role: string;
+  Runtime: string;
+  Handler: string;
+  MemorySize: number;
+  Timeout: number;
+  Description?: string | undefined;
+  Environment: { Variables: Record<string, string> };
+  LoggingConfig?: { LogFormat: 'JSON'; LogGroup: string; SystemLogLevel: 'WARN' } | undefined;
+}
+
+/**
+ * Whether a function (as GetFunctionConfiguration reads it) already has
+ * every setting in `wanted`: then updating them would only cost a round of
+ * Lambda's updates, seconds each. Settings `wanted` leaves out aren't
+ * compared, as an update wouldn't change them either.
+ */
+export function hasSettings(current: FunctionConfiguration, wanted: FunctionSettings): boolean {
+  const vars = (v: Record<string, string> | undefined) =>
+    JSON.stringify(Object.entries(v ?? {}).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  const log = wanted.LoggingConfig;
+  return (
+    current.Role === wanted.Role &&
+    current.Runtime === wanted.Runtime &&
+    current.Handler === wanted.Handler &&
+    current.MemorySize === wanted.MemorySize &&
+    current.Timeout === wanted.Timeout &&
+    (wanted.Description === undefined || (current.Description ?? '') === wanted.Description) &&
+    vars(current.Environment?.Variables) === vars(wanted.Environment.Variables) &&
+    (!log ||
+      (current.LoggingConfig?.LogFormat === log.LogFormat &&
+        current.LoggingConfig.LogGroup === log.LogGroup &&
+        current.LoggingConfig.SystemLogLevel === log.SystemLogLevel))
+  );
+}
+
+/** Whether a function already runs the zip whose SHA-256 is `codeSha256`, on `architecture`. */
+export function hasCode(
+  current: FunctionConfiguration,
+  codeSha256: string | undefined,
+  architecture: string,
+): boolean {
+  return (
+    codeSha256 !== undefined &&
+    current.CodeSha256 === codeSha256 &&
+    (current.Architectures ?? ['x86_64']).join() === architecture
+  );
+}
+
+/**
+ * Create the function, or bring it to `spec`: its configuration, then its
+ * code (each update has to finish before the next starts), skipping either
+ * when it already matches. Configuration goes first: between the two,
+ * whatever invokes the function meanwhile runs the old code with the new
+ * bindings, which only add to what it knows, rather than new code with
+ * bindings it may not find its resources in.
+ */
 export async function ensureFunction(ctx: EngineContext, spec: FunctionSpec): Promise<FunctionState> {
   const lambda = ctx.clients.lambda;
   const existing = await ignoreNotFound(
@@ -54,7 +134,7 @@ export async function ensureFunction(ctx: EngineContext, spec: FunctionSpec): Pr
   );
   const config = {
     Role: spec.roleArn,
-    Runtime: spec.runtime as never,
+    Runtime: spec.runtime,
     Handler: spec.handler,
     MemorySize: spec.memoryMb,
     Timeout: spec.timeoutSeconds,
@@ -65,7 +145,7 @@ export async function ensureFunction(ctx: EngineContext, spec: FunctionSpec): Pr
     LoggingConfig: spec.logGroup
       ? { LogFormat: 'JSON' as const, LogGroup: spec.logGroup, SystemLogLevel: 'WARN' as const }
       : undefined,
-  };
+  } satisfies FunctionSettings;
 
   if (!existing) {
     const res = await retry(
@@ -74,59 +154,80 @@ export async function ensureFunction(ctx: EngineContext, spec: FunctionSpec): Pr
           new CreateFunctionCommand({
             FunctionName: spec.name,
             ...config,
+            Runtime: config.Runtime as Runtime,
             Architectures: [spec.architecture],
             Code: { S3Bucket: spec.code.bucket, S3Key: spec.code.key, S3ObjectVersion: spec.code.versionId },
             Tags: spec.tags,
           }),
         ),
-      { when: isRolePropagation, attempts: 15, delayMs: 2_000 },
+      { when: isRolePropagation, ...ROLE_PROPAGATION },
     );
     ctx.log('info', 'created function', `function ${spec.name}`);
     await waitReady(ctx, spec.name);
     return { name: spec.name, arn: res.FunctionArn!, created: true };
   }
 
-  await waitReady(ctx, spec.name);
-  await retry(
-    () =>
-      lambda.send(
-        new UpdateFunctionCodeCommand({
-          FunctionName: spec.name,
-          S3Bucket: spec.code.bucket,
-          S3Key: spec.code.key,
-          S3ObjectVersion: spec.code.versionId,
-          Architectures: [spec.architecture],
-        }),
-      ),
-    { when: isUpdateInProgress },
-  );
-  await waitReady(ctx, spec.name);
-  await retry(
-    () => lambda.send(new UpdateFunctionConfigurationCommand({ FunctionName: spec.name, ...config })),
-    {
-      when: (e) => isUpdateInProgress(e) || isRolePropagation(e),
-    },
-  );
-  await waitReady(ctx, spec.name);
+  const current = isReady(existing) ? existing : await waitReady(ctx, spec.name);
+  const settings = !hasSettings(current, config);
+  const code = !hasCode(current, spec.codeSha256, spec.architecture);
+  if (settings) {
+    await retry(
+      () =>
+        lambda.send(
+          new UpdateFunctionConfigurationCommand({
+            FunctionName: spec.name,
+            ...config,
+            Runtime: config.Runtime as Runtime,
+          }),
+        ),
+      { when: (e) => isUpdateInProgress(e) || isRolePropagation(e), ...ROLE_PROPAGATION },
+    );
+    await waitReady(ctx, spec.name);
+  }
+  if (code) {
+    await retry(
+      () =>
+        lambda.send(
+          new UpdateFunctionCodeCommand({
+            FunctionName: spec.name,
+            S3Bucket: spec.code.bucket,
+            S3Key: spec.code.key,
+            S3ObjectVersion: spec.code.versionId,
+            Architectures: [spec.architecture],
+          }),
+        ),
+      { when: isUpdateInProgress },
+    );
+    await waitReady(ctx, spec.name);
+  }
   if (spec.tags)
     await lambda.send(new TagResourceCommand({ Resource: existing.FunctionArn, Tags: spec.tags }));
-  ctx.log('info', 'updated function', `function ${spec.name}`);
+  const what = settings && code ? 'settings and code' : settings ? 'settings' : code ? 'code' : undefined;
+  ctx.log('info', what ? `updated function ${what}` : 'function unchanged', `function ${spec.name}`);
   return { name: spec.name, arn: existing.FunctionArn!, created: false };
 }
 
-/** Wait until the function is Active and no update is in progress. */
-export async function waitReady(ctx: EngineContext, name: string): Promise<void> {
-  await waitFor(
+/** Wait until the function is Active and no update is in progress; answers its configuration then. */
+export async function waitReady(ctx: EngineContext, name: string): Promise<FunctionConfiguration> {
+  return waitFor(
     `function ${name} ready`,
     async () => {
       const c = await ctx.clients.lambda.send(new GetFunctionConfigurationCommand({ FunctionName: name }));
       if (c.State === 'Failed') throw new Error(`function ${name} failed: ${c.StateReason}`);
       if (c.LastUpdateStatus === 'Failed')
         throw new Error(`function ${name} update failed: ${c.LastUpdateStatusReason}`);
-      return c.State === 'Active' && c.LastUpdateStatus !== 'InProgress';
+      return isReady(c) ? c : undefined;
     },
     { timeoutMs: 300_000 },
   );
+}
+
+/** Whether a function exists (read consistently, unlike the tagging API's listing). */
+export async function functionExists(ctx: EngineContext, name: string): Promise<boolean> {
+  const fn = await ignoreNotFound(
+    ctx.clients.lambda.send(new GetFunctionConfigurationCommand({ FunctionName: name })),
+  );
+  return fn !== undefined;
 }
 
 export async function deleteFunction(ctx: EngineContext, name: string): Promise<boolean> {
@@ -152,6 +253,46 @@ export async function listFunctions(
     }
     Marker = res.NextMarker;
   } while (Marker);
+  return out;
+}
+
+/**
+ * Functions carrying all of `tags` whose names start with `prefix`, from the
+ * tagging API: one call for a stage's functions (the engine tags each with
+ * its app and stage), where `listFunctions` pages through every function in
+ * the account. Tags show up eventually, so a function made moments ago can be
+ * missing: fit for finding what to clean up, which the next deploy finishes.
+ * Where the tagging API isn't served (the emulator's may not be), this lists.
+ */
+export async function listTaggedFunctions(
+  ctx: EngineContext,
+  tags: Record<string, string>,
+  prefix: string,
+): Promise<Array<{ name: string; arn: string }>> {
+  const out: Array<{ name: string; arn: string }> = [];
+  let PaginationToken: string | undefined;
+  try {
+    do {
+      const res = await ctx.clients.tagging.send(
+        new GetResourcesCommand({
+          TagFilters: Object.entries(tags).map(([Key, value]) => ({ Key, Values: [value] })),
+          ResourceTypeFilters: ['lambda:function'],
+          ...(PaginationToken ? { PaginationToken } : {}),
+        }),
+      );
+      for (const r of res.ResourceTagMappingList ?? []) {
+        const arn = r.ResourceARN;
+        // arn:aws:lambda:<region>:<account>:function:<name>
+        const name = arn?.split(':')[6];
+        if (arn && name?.startsWith(prefix)) out.push({ name, arn });
+      }
+      PaginationToken = res.PaginationToken || undefined;
+    } while (PaginationToken);
+  } catch (e) {
+    if (isNotImplemented(e) || errorName(e) === 'UnknownOperationException')
+      return listFunctions(ctx, prefix);
+    throw e;
+  }
   return out;
 }
 
@@ -184,21 +325,23 @@ export async function ensureAsyncConfig(
         isUpdateInProgress(e) ||
         (errorName(e) === 'InvalidParameterValueException' &&
           /permission|role|destination/i.test(errorMessage(e))),
-      attempts: 15,
-      delayMs: 2_000,
+      ...ROLE_PROPAGATION,
     },
   );
 }
 
 /**
- * Cap a function's concurrent runs (`undefined` removes the cap). Reserved
- * concurrency comes out of the account's pool, which must keep 100 (or, on a
- * new account, all of its 10) unreserved, so Lambda may refuse it.
+ * Cap a function's concurrent runs, which also keeps that many for it alone
+ * (`undefined` removes the cap). Reserved concurrency comes out of the
+ * account's pool, which must keep 100 (or, on a new account, all of its 10)
+ * unreserved, so Lambda may refuse it. `setting` names what asked for it in
+ * plat.config.ts, for that refusal.
  */
 export async function ensureReservedConcurrency(
   ctx: EngineContext,
   functionName: string,
   concurrency: number | undefined,
+  setting = "a queue's `concurrency`",
 ): Promise<void> {
   const lambda = ctx.clients.lambda;
   const current = (await lambda.send(new GetFunctionConcurrencyCommand({ FunctionName: functionName })))
@@ -206,6 +349,7 @@ export async function ensureReservedConcurrency(
   if (current === concurrency) return;
   if (concurrency === undefined) {
     await lambda.send(new DeleteFunctionConcurrencyCommand({ FunctionName: functionName }));
+    ctx.log('info', 'removed reserved concurrency', `function ${functionName}`);
     return;
   }
   try {
@@ -218,13 +362,14 @@ export async function ensureReservedConcurrency(
   } catch (e) {
     if (errorName(e) === 'InvalidParameterValueException' && /unreserved/i.test(errorMessage(e)))
       throw new Error(
-        `a queue's concurrency (${concurrency}) needs that much of the account's Lambda concurrency reserved, ` +
+        `${setting} (${concurrency}) needs that much of the account's Lambda concurrency reserved, ` +
           `and the account doesn't have it to spare (${errorMessage(e)}). Raise the account's ` +
-          '"Concurrent executions" quota, or lower or remove `concurrency`.',
+          '"Concurrent executions" quota, or lower or remove it.',
         { cause: e },
       );
     throw e;
   }
+  ctx.log('info', `reserved concurrency ${concurrency}`, `function ${functionName}`);
 }
 
 // ------------------------------------------------------------------ event source mappings
@@ -270,8 +415,7 @@ export async function ensureEventSourceMapping(
     {
       when: (e) =>
         errorName(e) === 'InvalidParameterValueException' && /permission|role/i.test(errorMessage(e)),
-      attempts: 15,
-      delayMs: 2_000,
+      ...ROLE_PROPAGATION,
     },
   );
   ctx.log('info', 'created event source mapping', `esm ${spec.sourceArn.split(':').pop()}`);

@@ -28,6 +28,7 @@ import {
   VIEWER_COUNTRY_HEADER,
 } from '@ericminassian/platform-core';
 import { authGate, handleAuthRoute } from './auth/index.ts';
+import { prefetchSigningKeys } from './auth/tokens.ts';
 import { getBindings, tryBindings } from './bindings.ts';
 import { parseTraceparent, runWithContext, startRoot } from './context.ts';
 import { createNodeServer, parseEndpoint } from './http.ts';
@@ -206,6 +207,7 @@ export function requestModeHandler(
   installConsoleCapture();
   installFetchInstrumentation();
   reportUnhandledRejections();
+  prefetchSigningKeys(tryBindings()?.auth);
   const result = createRequestModeHandler(createPlatformFetch(handler), streaming);
   // INIT ends with the module loaded; the first request is the one marked cold.
   emit('env', { event: 'start', runtime: 'web', compute: 'request', initMs: Math.round(performance.now()) });
@@ -216,6 +218,7 @@ export function requestModeHandler(
 export async function startServer(handler: FetchHandlerLike): Promise<{ close(): Promise<void> }> {
   installConsoleCapture();
   installFetchInstrumentation();
+  prefetchSigningKeys(tryBindings()?.auth);
   const endpoint =
     process.env.AWS_LAMBDA_HTTP_ENDPOINT ??
     (process.env.PORT ? `127.0.0.1:${process.env.PORT}` : '127.0.0.1:8080');

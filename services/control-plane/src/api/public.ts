@@ -20,7 +20,7 @@ import { Clock, Effect, Option } from 'effect';
 import { HttpEffect, HttpServerResponse } from 'effect/http';
 import { HttpApiBuilder } from 'effect/http-api';
 import { Settings } from '../config.ts';
-import type { DeploymentItem, StageItem } from '../records.ts';
+import type { DeploymentWithManifest, StageItem } from '../records.ts';
 import { Store } from '../store.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
 
@@ -52,8 +52,8 @@ export const prodUrl = (platform: Pick<PlatformConfig, 'hosts'>, prod: StageItem
 export function publicApp(
   app: AppRecord,
   prod: StageItem,
-  live: DeploymentItem,
-  built: DeploymentItem,
+  live: DeploymentWithManifest,
+  built: DeploymentWithManifest,
   traffic: { readonly pageViews: readonly number[]; readonly requests: readonly number[] },
   url = prod.url,
 ): PublicApp {
@@ -80,10 +80,13 @@ export const PublicLive = HttpApiBuilder.group(
     const settings = yield* Settings;
 
     const entry = Effect.fn('directoryEntry')(function* (app: AppRecord, prod: StageItem, days: number[]) {
-      const live = yield* store.getDeployment(prod.currentDeployment!);
+      const live = yield* store.getAppDeployment(app.name, prod.currentDeployment!);
       if (Option.isNone(live) || live.value.manifest?.listed === false) return Option.none<PublicApp>();
       const built = live.value.computeSwitchOf
-        ? Option.getOrElse(yield* store.getDeployment(live.value.computeSwitchOf), () => live.value)
+        ? Option.getOrElse(
+            yield* store.getAppDeployment(app.name, live.value.computeSwitchOf),
+            () => live.value,
+          )
         : live.value;
       const traffic = yield* telemetry.edgeDays(app.name, PROD_STAGE, days);
       return Option.some(publicApp(app, prod, live.value, built, traffic, prodUrl(settings.platform, prod)));

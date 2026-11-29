@@ -9,7 +9,6 @@
  * recorded again only every `RECORD_EVERY_MS`, so a quiet app's rules cost
  * reads, not writes.
  */
-import { PublishCommand } from '@aws-sdk/client-sns';
 import {
   ALERT_LAG_MINUTES,
   type AlertEvent,
@@ -20,7 +19,7 @@ import {
   seriesUnit,
 } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Exit, Layer } from 'effect';
-import { Aws, tryAws } from '../aws.ts';
+import { Aws, sdk, tryAwsWith } from '../aws.ts';
 import { Settings } from '../config.ts';
 import { type Patch, Store } from '../store.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
@@ -179,10 +178,14 @@ export class AlertEvaluator extends Context.Service<
       const publish = Effect.fnUntraced(function* (n: AlertNotification) {
         const { alertsTopicArn } = yield* settings.runtime;
         if (!alertsTopicArn) return;
-        yield* tryAws(() =>
-          aws
-            .sns()
-            .send(new PublishCommand({ TopicArn: alertsTopicArn, Subject: n.subject, Message: n.message })),
+        yield* tryAwsWith(
+          sdk(() => import('@aws-sdk/client-sns')),
+          (m) =>
+            aws
+              .sns()
+              .send(
+                new m.PublishCommand({ TopicArn: alertsTopicArn, Subject: n.subject, Message: n.message }),
+              ),
         ).pipe(Effect.orDie);
       });
 

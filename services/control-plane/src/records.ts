@@ -3,14 +3,28 @@
  * foundation can register the control plane's own deployment with the same
  * keys the store reads.
  *
- *   pk              sk                gsi1pk        gsi1sk           what
- *   APP#<name>      META              APPS          <name>           AppRecord
- *   APP#<name>      STAGE#<stage>     STAGES        <name>#<stage>   StageItem
- *   APP#<name>      DEP#<id>          DEP#<id>      DEP              DeploymentItem
- *   APP#<name>      ALERT#<id>        ALERTS        <name>#<id>      AlertRule (alerts/rules.ts)
- *   APP#<name>      FLAG#<stage>#<f>  -             -                FlagItem (a flag's rules on a stage)
- *   APP#<name>      EXP#<stage>#<id>  -             -                ExperimentItem
- *   PLATFORM        EDGE_FLOOR        -             -                EdgeFloorItem
+ *   pk              sk                gsi1pk                gsi1sk           what
+ *   APP#<name>      META              APPS                  <name>           AppRecord
+ *   APP#<name>      STAGE#<stage>     STAGES                <name>#<stage>   StageItem
+ *   APP#<name>      DEP#<id>          DEPS#<name>#<stage>   <id>             DeploymentSummary
+ *   DEP#<id>        MANIFEST          -                     -                its manifest, and its app
+ *   DEP#<id>        LOG#<ts>#<n>      -                     -                a batch of its event log
+ *   DEP#<id>        LOG               -                     -                how many entries the log holds
+ *   APP#<name>      ALERT#<id>        ALERTS                <name>#<id>      AlertRule (alerts/rules.ts)
+ *   APP#<name>      FLAG#<stage>#<f>  -                     -                FlagItem (a flag's rules on a stage)
+ *   APP#<name>      EXP#<stage>#<id>  -                     -                ExperimentItem
+ *   PLATFORM        EDGE_FLOOR        -                     -                EdgeFloorItem
+ *   PLATFORM        LAYOUT            -                     -                which layout every item is in
+ *
+ * A deployment's own item is small (pages list up to 200 of them, newest
+ * first, by app or through `gsi1` by stage); its manifest and event log are
+ * items of their own, so appending to the log never rewrites it, and a
+ * deployment's id finds its app (`MANIFEST`) with a consistent read. The log
+ * keeps its first `DEPLOYMENT_LOG_MAX` entries: an append counts its entries
+ * on `LOG` first, and writes only those that fit.
+ * Deployments recorded before that kept both on their own item, with `gsi1`
+ * `DEP#<id>`/`DEP`; the store reads them as they are until
+ * `migrateDeployments` has moved them, which `LAYOUT` records.
  *
  * Required table schema (created by the foundation): string keys `pk`/`sk`,
  * GSI `gsi1` on `gsi1pk`/`gsi1sk` projecting ALL.
@@ -25,7 +39,7 @@ import {
   StageRecord,
   type WebCompute,
 } from '@ericminassian/platform-core';
-import { Schema } from 'effect';
+import { Schema, Struct } from 'effect';
 
 /**
  * A route record as the store keeps it, for rollbacks: all of it, since a
@@ -39,6 +53,13 @@ export const StageItem = Schema.Struct({
   ...StageRecord.fields,
   route: Schema.optional(StoredRoute),
   previousRoute: Schema.optional(StoredRoute),
+  /**
+   * Set (to the deployment going live) before a deploy or rollback can write
+   * the stage's route, and cleared when `route` records what it wrote: while
+   * set, `route` may not be what the edge serves (the job died, or recording
+   * failed, in between), so the next one reads the route store instead.
+   */
+  routePending: Schema.optional(Schema.String),
   /** Last uptime check result (prod), used for up/down transition alerts. */
   up: Schema.optional(Schema.Boolean),
   upChangedAt: Schema.optional(Schema.String),
@@ -60,6 +81,13 @@ export const DeploymentItem = Schema.Struct({
   version: Schema.optional(Schema.String),
 });
 export type DeploymentItem = typeof DeploymentItem.Type;
+
+/** A deployment without its manifest and event log: what its own item holds, and lists show. */
+export const DeploymentSummary = DeploymentItem.mapFields(Struct.omit(['manifest', 'events']));
+export type DeploymentSummary = typeof DeploymentSummary.Type;
+
+/** A deployment and its manifest, without its event log: what reading the live one needs. */
+export type DeploymentWithManifest = Omit<DeploymentItem, 'events'>;
 
 /**
  * The edge floor as the control plane last set it (edge-floor.ts): on or
@@ -106,6 +134,26 @@ export function stageCompute(stage: Pick<StageItem, 'compute' | 'route'>): WebCo
 export const appKey = (name: string) => ({ pk: `APP#${name}`, sk: 'META' });
 export const stageKey = (app: string, stage: string) => ({ pk: `APP#${app}`, sk: `STAGE#${stage}` });
 export const deploymentKey = (app: string, id: string) => ({ pk: `APP#${app}`, sk: `DEP#${id}` });
+/** A stage's deployments in `gsi1`, sorted by id (time-sortable). */
+export const stageDeploymentsKey = (app: string, stage: string) => `DEPS#${app}#${stage}`;
+export const deploymentManifestKey = (id: string) => ({ pk: `DEP#${id}`, sk: 'MANIFEST' });
+export const DEPLOYMENT_LOG_PREFIX = 'LOG#';
+/** The item counting a deployment's log entries (`entries`), which the batches' prefix doesn't match. */
+export const deploymentLogCountKey = (id: string) => ({ pk: `DEP#${id}`, sk: 'LOG' });
+/** Entries a deployment's log keeps; later ones aren't written. */
+export const DEPLOYMENT_LOG_MAX = 500;
+/**
+ * A batch of a deployment's event log, after the batches before it: by the
+ * time of its first entry, then `seq` (zero-padded or otherwise sortable)
+ * among batches of one millisecond.
+ */
+export const deploymentLogKey = (id: string, firstTs: number, seq: string) => ({
+  pk: `DEP#${id}`,
+  sk: `${DEPLOYMENT_LOG_PREFIX}${String(Math.max(0, Math.floor(firstTs))).padStart(13, '0')}#${seq}`,
+});
+export const layoutKey = { pk: 'PLATFORM', sk: 'LAYOUT' } as const;
+/** `LAYOUT`'s `deployments` once every deployment is in the layout above. */
+export const DEPLOYMENTS_LAYOUT = 2;
 export const alertRuleKey = (app: string, id: string) => ({ pk: `APP#${app}`, sk: `ALERT#${id}` });
 export const flagKey = (app: string, stage: string, name: string) => ({
   pk: `APP#${app}`,
@@ -132,8 +180,39 @@ export function stageItem(stage: StageItem) {
   };
 }
 
-export function deploymentItem(dep: DeploymentItem) {
-  return { ...deploymentKey(dep.app, dep.id), gsi1pk: `DEP#${dep.id}`, gsi1sk: 'DEP', ...dep };
+/** A deployment's own item: everything but its manifest and event log. */
+export function deploymentSummaryItem(dep: DeploymentSummary) {
+  return {
+    ...deploymentKey(dep.app, dep.id),
+    gsi1pk: stageDeploymentsKey(dep.app, dep.stage),
+    gsi1sk: dep.id,
+    ...dep,
+  };
+}
+
+/** The item with a deployment's manifest; it names the app, so the deployment's id finds it. */
+export function deploymentManifestItem(app: string, id: string, manifest: DeploymentItem['manifest']) {
+  return { ...deploymentManifestKey(id), app, ...(manifest ? { manifest } : {}) };
+}
+
+/**
+ * The items a new deployment is written as (its own, its manifest's, and its
+ * log so far), to be written together.
+ */
+export function deploymentItems(dep: DeploymentItem): ReadonlyArray<Record<string, unknown>> {
+  const { manifest, events, ...summary } = dep;
+  const kept = events.slice(0, DEPLOYMENT_LOG_MAX);
+  const first = kept[0];
+  return [
+    deploymentSummaryItem(summary),
+    deploymentManifestItem(dep.app, dep.id, manifest),
+    ...(first
+      ? [
+          { ...deploymentLogKey(dep.id, first.ts, '0'), events: kept },
+          { ...deploymentLogCountKey(dep.id), entries: kept.length },
+        ]
+      : []),
+  ];
 }
 
 export function alertRuleItem(rule: AlertRule) {

@@ -1,4 +1,4 @@
-import type { PublishCommandInput, SNSClient } from '@aws-sdk/client-sns';
+import type { PublishCommandInput } from '@aws-sdk/client-sns';
 import { assert, it as effect } from '@effect/vitest';
 import type {
   AlertEvent,
@@ -232,13 +232,12 @@ describe('alert evaluator', () => {
         Layer.mergeAll(
           options.alerts,
           awsLayer({
-            sns: () =>
-              ({
-                send: async (command: { input: PublishCommandInput }) => {
-                  options.published.push(command.input);
-                  return {};
-                },
-              }) as unknown as SNSClient,
+            sns: () => ({
+              send: async (command: { input: PublishCommandInput }) => {
+                options.published.push(command.input);
+                return {};
+              },
+            }),
           }),
           settingsLayer({ runtime: Effect.succeed({ ...runtime, alertsTopicArn: 'arn:alerts' }) }),
           memoryStore({ stages: options.stages ?? [] }),

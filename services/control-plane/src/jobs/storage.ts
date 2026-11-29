@@ -34,7 +34,7 @@ export class StorageExpiry extends Context.Service<
         const deleted: Record<string, number> = {};
         const failures: DeployFailed[] = [];
         for (const stage of liveStages(yield* store.listAllStages)) {
-          const deployment = yield* store.getDeployment(stage.currentDeployment!);
+          const deployment = yield* store.getAppDeployment(stage.app, stage.currentDeployment!);
           const manifest = Option.getOrUndefined(Option.flatMapNullishOr(deployment, (d) => d.manifest));
           if (!manifest?.storage.some((s) => manifest.storageOptions[s]?.expireAfterDays)) continue;
           const result = yield* engine

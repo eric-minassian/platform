@@ -37,7 +37,6 @@ import {
   Undo2,
 } from 'lucide-react';
 import type { ReactElement, ReactNode } from 'react';
-import { ApiClient, fresh, timeToLive } from '../../client.ts';
 import { SPARKLINE_POINTS, Sparkline, settled } from '../../components/charts/sparkline.tsx';
 import { columns, DataTable } from '../../components/data-table.tsx';
 import { Delta } from '../../components/delta.tsx';
@@ -79,13 +78,23 @@ import { Button } from '../../components/ui/button.tsx';
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '../../components/ui/menu.tsx';
 import { Skeleton } from '../../components/ui/skeleton.tsx';
 import { summaryAtom, vitalsAtom } from '../../data/analytics.ts';
-import { alertRulesAtom, deploymentAtom, deploymentsAtom, family, seriesAtom } from '../../data/atoms.ts';
+import { alertRulesAtom, deploymentAtom, deploymentsAtom, seriesAtom } from '../../data/atoms.ts';
 import { stageOf, useAppSummary, useFiringAlerts, visitOf } from '../../data/hooks.ts';
+import {
+  alertHistoryAtom,
+  customMetricsAtom,
+  figuresAtom,
+  limitsAtom,
+  openErrorsAtom,
+  previousWindow,
+  routesAtom,
+  uptimeAtom,
+} from '../../data/overview.ts';
 import { fmtMs, fmtNum, fmtPct, fmtUsd, pctDigits, relTime, shortId } from '../../format.ts';
 import { fmtVital, RATING_TONE, ratingOf, VITAL_LABELS } from '../../lib/analytics.ts';
 import { isStandIn, useAutoRefresh, useMediaQuery, useStage, useSticky, useTime } from '../../lib/hooks.ts';
 import { formatterFor } from '../../lib/series.ts';
-import { resolveWindow, type TimeSearch } from '../../lib/time.ts';
+import type { TimeSearch } from '../../lib/time.ts';
 import { cn } from '../../lib/utils.ts';
 import { viewResolution } from '../../lib/view.ts';
 import { overviewRoute } from '../../router.tsx';
@@ -121,82 +130,7 @@ const JOB_RUNS: MetricsView = {
   chart: 'bar',
 };
 
-const STATUS_QUERY: SeriesQuery = { metric: 'requests', stat: 'count', groupBy: 'status' };
-const HISTOGRAM_QUERY: SeriesQuery = { metric: 'latency', stat: 'histogram' };
 const ROUTES_QUERY: SeriesQuery = { metric: 'requests', stat: 'count', groupBy: 'route' };
-
-const uptimeAtom = family((k: { app: string; stage: string; time: TimeSearch }) =>
-  fresh(
-    ApiClient.query('observe', 'uptime', {
-      params: { app: k.app },
-      query: { stage: k.stage, ...apiParams(k.time) },
-      timeToLive,
-    }),
-  ),
-);
-const routesAtom = family((k: { app: string; stage: string; time: TimeSearch }) =>
-  fresh(
-    ApiClient.query('observe', 'routes', {
-      params: { app: k.app },
-      query: { stage: k.stage, ...apiParams(k.time) },
-      timeToLive,
-    }),
-  ),
-);
-const customMetricsAtom = family((k: { app: string; stage: string; time: TimeSearch }) =>
-  fresh(
-    ApiClient.query('observe', 'customMetrics', {
-      params: { app: k.app },
-      query: { stage: k.stage, ...apiParams(k.time) },
-      timeToLive,
-    }),
-  ),
-);
-const limitsAtom = family((k: { app: string; stage: string; time: TimeSearch }) =>
-  fresh(
-    ApiClient.query('observe', 'limits', {
-      params: { app: k.app },
-      query: { stage: k.stage, ...apiParams(k.time) },
-      timeToLive,
-    }),
-  ),
-);
-const openErrorsAtom = family((k: { app: string; stage: string }) =>
-  fresh(
-    ApiClient.query('observe', 'errors', {
-      params: { app: k.app },
-      query: { stage: k.stage, status: 'open' },
-      timeToLive,
-    }),
-  ),
-);
-const alertHistoryAtom = family((k: { app: string; stage: string; time: TimeSearch }) =>
-  fresh(
-    ApiClient.query('alerts', 'history', {
-      params: { app: k.app },
-      query: { stage: k.stage, ...apiParams(k.time) },
-      timeToLive,
-    }),
-  ),
-);
-
-function apiParams(t: TimeSearch): { range?: string; from?: string; to?: string } {
-  return t.from !== undefined && t.to !== undefined
-    ? { from: String(t.from), to: String(t.to) }
-    : { range: t.range ?? '24h' };
-}
-
-/**
- * The window just before this one, of the same length. A moving window's is
- * pinned to the start of the current bucket, so it changes once a bucket
- * rather than on every refresh.
- */
-function previousWindow(time: TimeSearch, now: number, res: QueryResolution): TimeSearch {
-  const step = QUERY_RESOLUTION_MS[res];
-  const w = resolveWindow(time, Math.floor(now / step) * step);
-  const span = w.to - w.from;
-  return { from: w.from - span, to: w.from };
-}
 
 interface Figures {
   readonly requests: number;
@@ -213,26 +147,6 @@ function figures(status: SeriesResponse, histogram: SeriesResponse): Figures {
   for (const counts of histogram.histogram ?? []) counts.forEach((c, i) => (hist[i] = (hist[i] ?? 0) + c));
   return { requests: sum(), errors: sum('5xx'), p95: percentile(hist, 95) };
 }
-
-/** The current and previous windows' figures, answered together. */
-/** The figures' four reads; refreshing it refreshes them (a derived atom alone would reread their cache). */
-/**
- * One window's figures: its status counts and latency histogram. The page reads
- * it for the window and, separately, for the period before, so the figures
- * show as soon as theirs arrive and the comparison fills in after.
- */
-const figuresAtom = family((k: { app: string; stage: string; time: TimeSearch; res: QueryResolution }) => {
-  const reads = [
-    seriesAtom({ app: k.app, stage: k.stage, time: k.time, res: k.res, query: STATUS_QUERY }),
-    seriesAtom({ app: k.app, stage: k.stage, time: k.time, res: k.res, query: HISTOGRAM_QUERY }),
-  ] as const;
-  return Atom.readable(
-    (get) => AsyncResult.all([get(reads[0]), get(reads[1])]),
-    (refresh) => {
-      for (const r of reads) refresh(r);
-    },
-  );
-});
 
 export function OverviewPage(): ReactElement {
   const { app } = overviewRoute.useParams();

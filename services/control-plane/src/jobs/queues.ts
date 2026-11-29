@@ -4,15 +4,7 @@
  * dead-letter queue, which nothing polls). Redrive runs dead letters again from
  * their first attempt; discard deletes them. Also "run cron now".
  */
-import { InvokeCommand } from '@aws-sdk/client-lambda';
-import { ListSchedulesCommand } from '@aws-sdk/client-scheduler';
-import {
-  ChangeMessageVisibilityCommand,
-  DeleteMessageCommand,
-  GetQueueAttributesCommand,
-  type Message,
-  ReceiveMessageCommand,
-} from '@aws-sdk/client-sqs';
+import type { Message } from '@aws-sdk/client-sqs';
 import {
   DEAD_LETTERS_READ,
   type DeadLetterItem,
@@ -26,8 +18,12 @@ import {
   type ResolvedManifest,
 } from '@ericminassian/platform-core';
 import { Context, Effect, Layer, Option } from 'effect';
-import { Aws, type AwsError, tryAws } from '../aws.ts';
+import { Aws, type AwsError, sdk, tryAwsWith } from '../aws.ts';
 import { Settings } from '../config.ts';
+
+const sqs = sdk(() => import('@aws-sdk/client-sqs'));
+const scheduler = sdk(() => import('@aws-sdk/client-scheduler'));
+const lambda = sdk(() => import('@aws-sdk/client-lambda'));
 
 /** How much of a dead letter's payload the list shows. */
 const PREVIEW_CHARS = 300;
@@ -85,9 +81,9 @@ export class AppQueues extends Context.Service<
 
       /** Messages in the queue; 0 when it doesn't exist (no worker, or not deployed yet). */
       const total = (url: string) =>
-        tryAws(() =>
+        tryAwsWith(sqs, (m) =>
           aws.sqs().send(
-            new GetQueueAttributesCommand({
+            new m.GetQueueAttributesCommand({
               QueueUrl: url,
               AttributeNames: ['ApproximateNumberOfMessages'],
             }),
@@ -98,9 +94,9 @@ export class AppQueues extends Context.Service<
         );
 
       const receive = (url: string, visibility: number) =>
-        tryAws(() =>
+        tryAwsWith(sqs, (m) =>
           aws.sqs().send(
-            new ReceiveMessageCommand({
+            new m.ReceiveMessageCommand({
               QueueUrl: url,
               MaxNumberOfMessages: 10,
               VisibilityTimeout: visibility,
@@ -152,16 +148,16 @@ export class AppQueues extends Context.Service<
             const mine = !wanted || wanted.has(m.MessageId!);
             const finished = mine ? yield* act(letter(m)) : false;
             if (finished) {
-              yield* tryAws(() =>
-                aws.sqs().send(new DeleteMessageCommand({ QueueUrl: url, ReceiptHandle: m.ReceiptHandle })),
+              yield* tryAwsWith(sqs, (q) =>
+                aws.sqs().send(new q.DeleteMessageCommand({ QueueUrl: url, ReceiptHandle: m.ReceiptHandle })),
               );
               done++;
               wanted?.delete(m.MessageId!);
             } else {
               // Back to the queue at once, for the next look or another redrive.
-              yield* tryAws(() =>
+              yield* tryAwsWith(sqs, (q) =>
                 aws.sqs().send(
-                  new ChangeMessageVisibilityCommand({
+                  new q.ChangeMessageVisibilityCommand({
                     QueueUrl: url,
                     ReceiptHandle: m.ReceiptHandle,
                     VisibilityTimeout: 0,
@@ -179,10 +175,10 @@ export class AppQueues extends Context.Service<
         let count = 0;
         let NextToken: string | undefined;
         do {
-          const page = yield* tryAws(() =>
+          const page = yield* tryAwsWith(scheduler, (m) =>
             aws
               .scheduler()
-              .send(new ListSchedulesCommand({ GroupName: group, NamePrefix: prefix, NextToken })),
+              .send(new m.ListSchedulesCommand({ GroupName: group, NamePrefix: prefix, NextToken })),
           ).pipe(Effect.option);
           if (Option.isNone(page)) return count;
           count += page.value.Schedules?.length ?? 0;
@@ -242,9 +238,9 @@ export class AppQueues extends Context.Service<
               if (!declared[v.kind].includes(v.name)) return false;
               fn = handlerFunctionName(app, stage, manifest, v.kind, v.name);
             }
-            yield* tryAws(() =>
+            yield* tryAwsWith(lambda, (m) =>
               aws.lambda().send(
-                new InvokeCommand({
+                new m.InvokeCommand({
                   FunctionName: fn,
                   InvocationType: 'Event',
                   Payload: new TextEncoder().encode(JSON.stringify(v.redrive)),
@@ -270,9 +266,9 @@ export class AppQueues extends Context.Service<
         manifest: ResolvedManifest,
         cron: string,
       ) {
-        yield* tryAws(() =>
+        yield* tryAwsWith(lambda, (m) =>
           aws.lambda().send(
-            new InvokeCommand({
+            new m.InvokeCommand({
               FunctionName: handlerFunctionName(app, stage, manifest, 'cron', cron),
               InvocationType: 'Event',
               Payload: new TextEncoder().encode(JSON.stringify({ __platform: 'cron', name: cron })),

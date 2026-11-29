@@ -46,6 +46,7 @@ import {
   stageHost,
   toSchedulerExpression,
   validateStageName,
+  type WebCompute,
   workerHandlers,
   webMaxEnvironments,
 } from '@ericminassian/platform-core';
@@ -69,9 +70,11 @@ import {
   ensureEventSourceMapping,
   ensureFunction,
   ensurePermission,
+  functionExists,
   type FunctionState,
   listEventSourceMappings,
   listFunctions,
+  listTaggedFunctions,
   ensureReservedConcurrency,
   listPermissionIds,
   removePermission,
@@ -89,6 +92,7 @@ import {
   hasObjects,
   listChildPrefixes,
   objectExists,
+  objectSha256,
   publishStaticZip,
   putObject,
 } from './drivers/s3.ts';
@@ -132,11 +136,12 @@ import type {
   ExpireStorageInput,
   ResourceRef,
   RollbackStageInput,
+  S3Location,
 } from './index.ts';
 import { loginBranding } from './login-branding.ts';
 import { configurationSetArn, stageRolePolicy, stageTrustPolicy } from './policy.ts';
 import { IMMUTABLE } from './static.ts';
-import { type EngineContext, ignoreNotFound, stageTags } from './util.ts';
+import { type EngineContext, errorMessage, ignoreNotFound, mapLimit, settleAll, stageTags } from './util.ts';
 
 /**
  * Deployments whose static files and server revision are kept per stage (the
@@ -158,9 +163,15 @@ function statementId(prefix: string, name: string): string {
 }
 
 /**
- * Reconcile one stage with its manifest, then flip the route. Ordering keeps
- * the old deployment serving until everything for the new one is ready:
- * data/messaging → role → worker → static → server build → route (last) → GC.
+ * Reconcile one stage with its manifest, then flip the route. Steps start as
+ * soon as what they need exists, so a deploy takes about as long as its
+ * longest chain; the old deployment keeps serving until every chain is done,
+ * and nothing after the route write can fail the deploy:
+ *
+ *   static files ─────────────────────────────────────────────────┐
+ *   table (until ACTIVE), schedule group ───────── triggers ──────┤
+ *   log groups, queue, bus, role, auth,  ─┬─ worker functions ─┘  ├─ route ─ cleanup
+ *   stage key, realtime, email            └─ server build ────────┘
  */
 export async function deployStage(ctx: EngineContext, input: DeployStageInput): Promise<DeployStageResult> {
   const { manifest: m, stage, platform, deploymentId } = input;
@@ -182,7 +193,6 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
   const retention = input.logRetentionDays ?? (prod ? 30 : 7);
   const hasWeb = Boolean(m.web?.server) && webMode === 'function';
   const hasWorker = Boolean(m.worker);
-  const resources: ResourceRef[] = [];
   const workerName = names.workerFunction(app, stage);
   const servedStores = publicStores(m);
 
@@ -205,405 +215,254 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
 
   ctx.log('info', `deploying ${app}/${stage} (${deploymentId})`);
 
-  // The route the edge serves now. The new revision goes on the endpoint it doesn't use, GC keeps
+  // The route the edge serves now. The new server build goes where it doesn't point, cleanup keeps
   // its static files (edges keep serving it until they pick up the new route), and its public
-  // stores are the ones whose files live under the public prefix.
+  // stores are the ones whose files live under the public prefix. The control plane passes the
+  // one it recorded, sparing a billed read of the route store.
   const liveRoute =
-    webMode === 'function' && platform.kvsArn ? await getRoute(ctx, platform.kvsArn, host) : undefined;
+    input.liveRoute !== undefined
+      ? (input.liveRoute ?? undefined)
+      : webMode === 'function' && platform.kvsArn
+        ? await getRoute(ctx, platform.kvsArn, host)
+        : undefined;
 
   // 0. Checked before anything changes.
   await assertStoreVisibility(ctx, { app, stage, manifest: m, platform, liveRoute });
 
-  // 1. Log groups (retention set before anything writes to them). These are all of them: the stage
-  // role can't create log groups (see stageRolePolicy).
   const webLogGroup = names.logGroup(app, stage, 'web');
   const workerLogGroup = names.logGroup(app, stage, 'worker');
-  if (hasWeb) {
-    await ensureLogGroup(ctx, { name: webLogGroup, retentionDays: retention, tags });
-    await ensureLogGroup(ctx, {
-      name: names.logGroup(app, stage, 'web.local'),
-      retentionDays: retention,
-      tags,
-    });
-  }
-  if (hasWorker) await ensureLogGroup(ctx, { name: workerLogGroup, retentionDays: retention, tags });
-  // Browser analytics' raw lines (the ingest writes them), kept longer than server logs for funnels
-  // and retention. When analytics goes the group stays, as the table does without `db`.
-  const browserLogGroup = names.logGroup(app, stage, 'browser');
-  if (m.analytics) {
-    await ensureLogGroup(ctx, {
-      name: browserLogGroup,
-      retentionDays: input.analyticsRetentionDays ?? ANALYTICS_RETENTION_DAYS[prod ? 'prod' : 'other'],
-      tags,
-    });
-  } else if (platform.analytics && (await listLogGroups(ctx, browserLogGroup)).includes(browserLogGroup)) {
-    ctx.log(
-      'warn',
-      'analytics is off in plat.config.ts but the browser log group still exists; keeping it (data)',
-      `log-group ${browserLogGroup}`,
-    );
-  }
-
-  // 2. Data.
-  let table: string | undefined;
-  if (m.db) {
-    const t = await ensureTable(ctx, stageTableSpec(names.table(app, stage), { prod, tags }));
-    table = t.name;
-    resources.push({ type: 'table', name: t.name, arn: t.arn });
-  } else if (await describeTable(ctx, names.table(app, stage))) {
-    ctx.log(
-      'warn',
-      'db is off in plat.config.ts but the table still exists; keeping it (data)',
-      `table ${names.table(app, stage)}`,
-    );
-  }
-
-  // 3. Jobs: the stage's dead-letter queue. Queues have no SQS queue of their own (they're async
-  // invokes, core jobs.ts); queues from before that drain first (step 9).
-  let deadLetters: { url: string; arn: string } | undefined;
-  if (hasWorker) {
-    const dead = await ensureDeadLetterQueue(ctx, { app, stage, region, accountId: acct, tags });
-    deadLetters = { url: dead.url, arn: dead.arn };
-    resources.push({ type: 'queue', name: dead.name, arn: dead.arn });
-  }
-
-  // 4. Event bus (always: anything may be published, subscriptions are optional).
+  const tableName = names.table(app, stage);
   const busName = names.eventBus(app, stage);
-  const busArn = await ensureEventBus(ctx, { name: busName, tags });
-  resources.push({ type: 'bus', name: busName, arn: busArn });
-
-  // 5. Runtime role.
-  let roleArn = input.roleArn;
-  if (!roleArn) {
-    const role = await ensureRole(ctx, {
-      name: names.role(app, stage),
-      path: IAM_APP_PATH,
-      description: `Runtime role for ${app}/${stage}`,
-      trust: stageTrustPolicy(),
-      inlinePolicies: {
-        runtime: stageRolePolicy({ app, stage, region, accountId: acct, manifest: m, platform }),
-      },
-      ...(platform.boundaryPolicyArn ? { boundaryArn: platform.boundaryPolicyArn } : {}),
-      tags,
-    });
-    roleArn = role.arn;
-    resources.push({ type: 'role', name: role.name, arn: role.arn });
-  }
-
-  // 6. Auth client.
-  let auth: Bindings['auth'];
-  if (m.auth.enabled) {
-    if (!platform.userPoolId) throw new Error('auth is enabled but the platform has no user pool');
-    const clientId = await ensureUserPoolClient(ctx, {
-      userPoolId: platform.userPoolId,
-      name: names.userPoolClient(app, stage),
-      callbackUrls: [`${ownUrl}${AUTH_ROUTES.callback}`],
-      logoutUrls: [`${ownUrl}/`],
-    });
-    if (ctx.target === 'aws')
-      await ensureLoginBranding(ctx, {
-        userPoolId: platform.userPoolId,
-        clientId,
-        name: names.userPoolClient(app, stage),
-        branding: loginBranding({ app, domain: platform.domain }),
-      });
-    auth = {
-      mode: platform.target === 'emulator' ? 'local' : 'cognito',
-      userPoolId: platform.userPoolId,
-      clientId,
-      issuer: cognitoIssuer(region, platform.userPoolId),
-      jwksUri: cognitoJwksUri(platform, platform.userPoolId),
-      loginUrl: platform.loginUrl ?? url,
-      required: m.auth.required,
-    };
-    resources.push({ type: 'user-pool-client', name: names.userPoolClient(app, stage) });
-  } else if (platform.userPoolId) {
-    await deleteUserPoolClient(ctx, platform.userPoolId, names.userPoolClient(app, stage));
-  }
-
-  // 7. Stage key. Created once and kept for the stage's life, so db cursors
-  // survive redeploys. It goes in the bindings instead of being read from SSM
-  // at runtime (no extra call or IAM grant) because it only guards SDK-issued
-  // tokens: a leaked key lets someone read or forge cursors, not read data.
-  const stageKey = await ensureParameterOnce(ctx, {
-    name: names.stageKeyParameter(app, stage),
-    secure: true,
-    description: `Stage key for ${app}/${stage} (SDK-sealed tokens such as db cursors)`,
-    generate: () => randomBytes(32).toString('base64url'),
-  });
-
-  // 7b. Realtime: the stage's channel namespace, ready before any code that
-  // publishes to it (worker, web revision) and before the route advertises it.
-  let realtime: Bindings['realtime'];
-  if (m.realtime && platform.realtime) {
-    const namespace = names.realtimeNamespace(app, stage);
-    const ns = await ensureChannelNamespace(ctx, {
-      apiId: platform.realtime.apiId,
-      name: namespace,
-      subscribe: m.realtime.subscribe,
-      tags,
-    });
-    // The key and the router's entry normally exist (foundation deploy, nightly job); this makes
-    // a first realtime deploy work regardless.
-    await ensureRealtimePlatform(ctx, platform);
-    realtime = {
-      namespace,
-      publishUrl: realtimeEndpoints(platform, platform.realtime).publishUrl,
-      subscribe: m.realtime.subscribe,
-      channels: m.realtime.channels,
-    };
-    resources.push({ type: 'channel-namespace', name: namespace, ...(ns.arn ? { arn: ns.arn } : {}) });
-  }
-
-  // 7c. Email: the stage's SES tenant, ready before any code that sends with it.
-  const email = await reconcileStageEmail(ctx, { app, stage, manifest: m, platform, tags, resources });
-
-  // 7d. Analytics: the agent every page loads, by content hash. The deployment's pages name this
+  const scheduleGroup = names.scheduleGroup(app, stage);
+  // Analytics: the agent every page loads, by content hash. The deployment's pages name this
   // version, so they and their agent roll back together.
   const agent = m.analytics ? agentPath(agentBundle.agent.hash) : undefined;
   // Flags' defaults go in static pages' tags only, never the bindings: Lambda caps a function's
   // whole environment at 4 KB, which a hundred flags' defaults would pass.
   const declaredFlags = Object.keys(m.flags).length ? flagDefaults(m.flags) : undefined;
-  if (m.analytics) await uploadAgent(ctx, platform.sitesBucket);
+  const staticPrefix = input.artifacts.static ? names.sitePrefix(app, stage, deploymentId) : undefined;
 
-  // 8. Bindings.
-  const jobs: Bindings['jobs'] = deadLetters
-    ? {
-        queues: Object.keys(m.queues),
-        fns: Object.fromEntries(
-          ownFunctionHandlers(m).map((h) => [
-            handlerKey(h.kind, h.name),
-            names.handlerFunction(app, stage, h.kind, h.name),
-          ]),
-        ),
-        attempts: Object.fromEntries(
-          workerHandlers(m)
-            .filter((h) => h.maxAttempts !== DEFAULT_ATTEMPTS[h.kind])
-            .map((h) => [handlerKey(h.kind, h.name), h.maxAttempts]),
-        ),
-        dead: deadLetters.url,
-        group: names.scheduleGroup(app, stage),
-        role: roleArn,
-      }
-    : undefined;
-  const bindings: Bindings = {
-    v: 2,
-    app,
-    stage,
-    host: ownHost,
-    url: ownUrl,
-    revision: deploymentId,
-    region,
-    account: acct,
-    ...(table ? { table } : {}),
-    ...(jobs ? { jobs } : {}),
-    bus: { name: busName, arn: busArn },
-    ...(m.storage.length
-      ? {
-          storage: {
-            bucket: platform.storageBucket,
-            prefix: names.storagePrefix(app, stage),
-            stores: m.storage,
-            ...(servedStores.length
-              ? { public: servedStores, publicPrefix: names.publicStoragePrefix(app, stage) }
-              : {}),
-          },
-        }
-      : {}),
-    secrets: {
-      path: names.secretsPath(app, stage),
-      sharedPath: names.sharedSecretsPath(app),
-      names: m.secrets,
-    },
-    ...(auth ? { auth } : {}),
-    ...(realtime ? { realtime } : {}),
-    ...(email ? { email } : {}),
-    ...(m.analytics && agent
-      ? {
-          analytics: {
-            agent,
-            ...(m.analytics.replay > 0 ? { replay: m.analytics.replay } : {}),
-          },
-        }
-      : {}),
-    ...(declaredFlags ? { flags: { table: platform.telemetryTable } } : {}),
-    ...(hasWorker ? { worker: workerName } : {}),
-    stageKey,
-  };
-  const env = {
-    [BINDINGS_ENV]: encodeBindings(bindings),
-    NODE_OPTIONS: '--enable-source-maps',
-    ...m.env,
-    ...input.extraEnv,
-  };
-
-  // 9. Worker + its triggers. A handler that sets its own memory, timeout or concurrency runs in a
-  // function of its own: same bundle, environment and log group, other settings (Lambda sets them
-  // per function).
-  let workerFunction: DeployStageResult['workerFunction'];
-  // Queues from before jobs were pushed: the ones that still hold messages drain through their
-  // event source mappings (the SDK still reads SQS batches); the rest go after the triggers move.
-  const legacy = await listLegacyQueues(ctx, { app, stage, manifest: m, region, accountId: acct });
-  if (hasWorker && m.worker && input.artifacts.worker && deadLetters) {
-    const code = input.artifacts.worker;
-    const deployFunction = (
-      name: string,
-      settings: { memoryMb: number; timeoutSeconds: number },
-      of: string,
-    ) =>
-      ensureFunction(ctx, {
-        name,
-        roleArn,
-        runtime: NODE_RUNTIME,
-        handler: 'index.handler',
-        architecture: 'arm64',
-        memoryMb: settings.memoryMb,
-        timeoutSeconds: settings.timeoutSeconds,
-        code,
-        env,
-        logGroup: workerLogGroup,
-        description: `${app}/${stage} ${of} (${deploymentId})`,
-        tags,
+  // Started at once and awaited where they're needed. Every one is in the settleAll below, so none
+  // runs on, or fails unheard, after another fails.
+  //
+  // The table: a new one takes ~20 s to become ACTIVE, which only what can reach it waits for (the
+  // worker's triggers and, through the route, the server). Without `db` an existing table stays.
+  const tableReady: Promise<{ name: string; arn: string } | undefined> = m.db
+    ? ensureTable(ctx, stageTableSpec(tableName, { prod, tags }))
+    : describeTable(ctx, tableName).then((t) => {
+        if (t)
+          ctx.log(
+            'warn',
+            'db is off in plat.config.ts but the table still exists; keeping it (data)',
+            `table ${tableName}`,
+          );
+        return undefined;
       });
-    // Each takes seconds of updates and waits, and none depends on another.
-    const functions = await settleAll([
-      deployFunction(workerName, m.worker, 'worker'),
-      ...ownFunctionHandlers(m).map((h) =>
-        deployFunction(names.handlerFunction(app, stage, h.kind, h.name), h, `worker, ${h.kind} ${h.name}`),
-      ),
-    ]);
-    const fn = functions[0]!;
-    workerFunction = { name: fn.name, arn: fn.arn };
-    for (const f of functions) resources.push({ type: 'function', name: f.name, arn: f.arn });
-    // Crashes and timeouts (Lambda's retries) end in the dead-letter queue too; a queue's
-    // concurrency is its own function's reserved concurrency, and a cap no longer declared goes.
-    const concurrency = new Map(
-      ownFunctionHandlers(m).map((h) => [names.handlerFunction(app, stage, h.kind, h.name), h.concurrency]),
-    );
-    await settleAll(
-      functions.map(async (f) => {
-        await ensureAsyncConfig(ctx, { functionName: f.name, deadLetterArn: deadLetters.arn });
-        await ensureReservedConcurrency(ctx, f.name, concurrency.get(f.name));
-      }),
-    );
-    await reconcileWorkerTriggers(ctx, {
+  // Static files: a new prefix per deployment, which nothing serves until the route flips. With
+  // analytics every page gets the agent's tag, and source maps stay private: the ingest maps
+  // browser stacks with them.
+  const staticPublished = staticPrefix
+    ? publishStaticZip(ctx, {
+        source: input.artifacts.static!,
+        bucket: platform.sitesBucket,
+        prefix: staticPrefix,
+        ...(agent
+          ? {
+              html: (html: string) =>
+                injectAgentTag(
+                  html,
+                  agentScriptTag({
+                    path: agent,
+                    rev: deploymentId,
+                    ...(declaredFlags ? { flags: declaredFlags } : {}),
+                  }),
+                ),
+              maps: {
+                bucket: platform.artifactsBucket,
+                key: (path: string) => names.sourceMapKey(app, stage, deploymentId, path),
+              },
+            }
+          : {}),
+      })
+    : Promise.resolve(0);
+  const agentUploaded = m.analytics ? uploadAgent(ctx, platform.sitesBucket) : Promise.resolve();
+  // The schedule group holds crons, jobs' retries and delayed sends, so it exists whenever there's a
+  // worker. Creating one takes seconds.
+  const scheduleGroupReady = hasWorker
+    ? ensureScheduleGroup(ctx, { name: scheduleGroup, tags })
+    : Promise.resolve();
+  // What's there to clean up: the stage's worker functions, and queues from before jobs were pushed
+  // (the ones that still hold messages drain through their event source mappings).
+  const existingFunctions = listWorkerFunctions(ctx, app, stage, 'tagged');
+  const legacyQueues = listLegacyQueues(ctx, { app, stage, manifest: m, region, accountId: acct });
+  // The bundles' hashes, to leave alone a function that already runs one: a redeploy that changed
+  // only the server, or only the files, skips the worker's code update (seconds per function). Only
+  // a cache: unreadable, the code is updated.
+  const codeSha = (loc: S3Location | undefined) =>
+    loc ? objectSha256(ctx, loc).catch(() => undefined) : Promise.resolve(undefined);
+  const workerCode = codeSha(hasWorker ? input.artifacts.worker : undefined);
+  const serverCode = codeSha(hasWeb && input.webCompute === 'request' ? input.artifacts.server : undefined);
+
+  const built = (async () => {
+    const s = await setUpStage(ctx, {
       app,
       stage,
       manifest: m,
-      functions,
-      roleArn,
-      busName,
-      deadLetterArn: deadLetters.arn,
-      draining: legacy.draining,
+      platform,
+      accountId: acct,
+      ownUrl,
+      url,
       tags,
-      resources,
+      retention,
+      hasWeb,
+      hasWorker,
+      ...(input.roleArn ? { roleArn: input.roleArn } : {}),
+      ...(input.analyticsRetentionDays !== undefined
+        ? { analyticsRetentionDays: input.analyticsRetentionDays }
+        : {}),
     });
-  } else {
-    await removeWorker(ctx, app, stage);
-  }
-  await retireLegacyQueues(ctx, { app, stage, legacy, deadLetters });
 
-  // 10. Static files (new prefix per deployment; the old one keeps serving until the route flips).
-  // With analytics every page gets the agent's tag, and source maps stay private: the ingest maps
-  // browser stacks with them.
-  let staticPrefix: string | undefined;
-  if (input.artifacts.static) {
-    staticPrefix = names.sitePrefix(app, stage, deploymentId);
-    const tag = agent
-      ? agentScriptTag({ path: agent, rev: deploymentId, ...(declaredFlags ? { flags: declaredFlags } : {}) })
+    // Bindings.
+    const jobs: Bindings['jobs'] = s.deadLetters
+      ? {
+          queues: Object.keys(m.queues),
+          fns: Object.fromEntries(
+            ownFunctionHandlers(m).map((h) => [
+              handlerKey(h.kind, h.name),
+              names.handlerFunction(app, stage, h.kind, h.name),
+            ]),
+          ),
+          attempts: Object.fromEntries(
+            workerHandlers(m)
+              .filter((h) => h.maxAttempts !== DEFAULT_ATTEMPTS[h.kind])
+              .map((h) => [handlerKey(h.kind, h.name), h.maxAttempts]),
+          ),
+          dead: s.deadLetters.url,
+          group: scheduleGroup,
+          role: s.roleArn,
+        }
       : undefined;
-    await publishStaticZip(ctx, {
-      source: input.artifacts.static,
-      bucket: platform.sitesBucket,
-      prefix: staticPrefix,
-      ...(tag
+    const bindings: Bindings = {
+      v: 2,
+      app,
+      stage,
+      host: ownHost,
+      url: ownUrl,
+      revision: deploymentId,
+      region,
+      account: acct,
+      ...(m.db ? { table: tableName } : {}),
+      ...(jobs ? { jobs } : {}),
+      bus: { name: busName, arn: s.busArn },
+      ...(m.storage.length
         ? {
-            html: (html: string) => injectAgentTag(html, tag),
-            maps: {
-              bucket: platform.artifactsBucket,
-              key: (path: string) => names.sourceMapKey(app, stage, deploymentId, path),
+            storage: {
+              bucket: platform.storageBucket,
+              prefix: names.storagePrefix(app, stage),
+              stores: m.storage,
+              ...(servedStores.length
+                ? { public: servedStores, publicPrefix: names.publicStoragePrefix(app, stage) }
+                : {}),
             },
           }
         : {}),
-    });
-    resources.push({ type: 'static', name: staticPrefix });
-  }
-
-  // 11. The server, in its compute mode, on the endpoint or function URL the live route doesn't
-  // use. The other mode's server stays as it is (both cost nothing idle), so switching back or
-  // rolling back to a deployment in the other mode finds it.
-  const compute = input.webCompute ?? 'instance';
-  let webFunction: DeployStageResult['webFunction'];
-  let requestFunction: DeployStageResult['requestFunction'];
-  if (hasWeb && m.web && input.artifacts.server && compute === 'request') {
-    const fnName = names.requestFunction(app, stage);
-    const fn = await publishRequestFunction(ctx, {
-      name: fnName,
-      roleArn,
-      code: input.artifacts.server,
-      env,
-      memoryMb: m.web.memoryMb,
-      timeoutSeconds: m.web.timeoutSeconds,
-      logGroup: webLogGroup,
-      deploymentId,
-      description: `${app}/${stage} server (${deploymentId})`,
-      tags,
-    });
-    const alias = await aliasForVersion(ctx, {
-      functionName: fnName,
-      aliasNames: names.webEndpoints(),
-      version: fn.version,
-      ...(liveRoute?.c === 'r' && liveRoute.o ? { liveDomain: liveRoute.o } : {}),
-    });
-    await pruneVersions(ctx, fnName, { keepNewest: DEPLOYMENTS_KEPT, keep: alias.pinned });
-    requestFunction = { name: fnName, urlDomain: alias.domainName, version: fn.version };
-    resources.push({ type: 'function', name: fnName, arn: fn.arn });
-  } else if (hasWeb && m.web && input.artifacts.server) {
-    const fnName = names.webFunction(app, stage);
-    const revision = {
-      functionName: fnName,
-      code: input.artifacts.server,
-      runtime: NODE_RUNTIME,
-      roleArn,
-      env: { ...env, AWS_LAMBDA_NODEJS_ENTRYPOINT: 'index.mjs' },
-      timeoutSeconds: m.web.timeoutSeconds,
-      maxConcurrency: m.web.concurrency,
-      logGroup: webLogGroup,
-      description: deploymentId,
+      secrets: {
+        path: names.secretsPath(app, stage),
+        sharedPath: names.sharedSecretsPath(app),
+        names: m.secrets,
+      },
+      ...(s.auth ? { auth: s.auth } : {}),
+      ...(s.realtime ? { realtime: s.realtime } : {}),
+      ...(s.email ? { email: s.email } : {}),
+      ...(m.analytics && agent
+        ? {
+            analytics: {
+              agent,
+              ...(m.analytics.replay > 0 ? { replay: m.analytics.replay } : {}),
+            },
+          }
+        : {}),
+      ...(declaredFlags ? { flags: { table: platform.telemetryTable } } : {}),
+      ...(hasWorker ? { worker: workerName } : {}),
+      stageKey: s.stageKey,
     };
-    const maxEnvironments = webMaxEnvironments(m.web, stage);
-    const fn = await ensureWebFunction(ctx, {
-      name: fnName,
-      tags,
-      initial: { revision, endpointName: names.webEndpoints()[0], maxEnvironments },
-    });
-    const fnArn = fn.arn;
-    const revisionId = fn.initialRevisionId ?? (await createRevision(ctx, revision));
-    const endpoint = await endpointForRevision(ctx, {
-      functionName: fnName,
-      functionArn: fnArn,
-      endpointNames: names.webEndpoints(),
-      revisionId,
-      maxEnvironments,
-      ...(liveRoute?.o && liveRoute.c !== 'r' ? { liveDomain: liveRoute.o } : {}),
-      ...(platform.distributionArn ? { distributionArn: platform.distributionArn } : {}),
-    });
-    await pruneRevisions(ctx, fnName, { keepNewest: DEPLOYMENTS_KEPT, keep: endpoint.pinned });
-    webFunction = { name: fnName, endpointDomain: endpoint.domainName, revisionId };
-    resources.push({ type: 'web-function', name: fnName, arn: fnArn });
-  } else if (webMode === 'function') {
-    await deleteWebFunction(ctx, names.webFunction(app, stage));
-    await deleteFunction(ctx, names.requestFunction(app, stage));
-  }
+    const env = {
+      [BINDINGS_ENV]: encodeBindings(bindings),
+      NODE_OPTIONS: '--enable-source-maps',
+      ...m.env,
+      ...input.extraEnv,
+    };
+
+    const [worker, server] = await settleAll([
+      deployWorker(ctx, {
+        app,
+        stage,
+        manifest: m,
+        deploymentId,
+        code: input.artifacts.worker,
+        codeSha256: workerCode,
+        roleArn: s.roleArn,
+        env,
+        logGroup: workerLogGroup,
+        busName,
+        deadLetters: s.deadLetters,
+        tags,
+        live: liveRoute !== undefined,
+        tableReady,
+        triggersAfter: Promise.all([tableReady, scheduleGroupReady]).then(() => undefined),
+        existing: existingFunctions,
+        legacy: legacyQueues,
+      }),
+      deployServer(ctx, {
+        app,
+        stage,
+        manifest: m,
+        deploymentId,
+        compute: input.webCompute ?? 'instance',
+        code: hasWeb ? input.artifacts.server : undefined,
+        codeSha256: serverCode,
+        roleArn: s.roleArn,
+        env,
+        logGroup: webLogGroup,
+        tags,
+        liveRoute,
+        ...(platform.distributionArn ? { distributionArn: platform.distributionArn } : {}),
+      }),
+    ]);
+    return { ...s, bindings, worker, server };
+  })();
+
+  const [table, , , , , , , , b] = await settleAll([
+    tableReady,
+    staticPublished,
+    agentUploaded,
+    scheduleGroupReady,
+    existingFunctions,
+    legacyQueues,
+    workerCode,
+    serverCode,
+    built,
+  ]);
+
+  const resources: ResourceRef[] = [
+    ...(table ? [{ type: 'table', name: table.name, arn: table.arn }] : []),
+    ...b.resources,
+    ...b.worker.resources,
+    ...(staticPrefix ? [{ type: 'static', name: staticPrefix }] : []),
+    ...b.server.resources,
+  ];
+  const { webFunction, requestFunction } = b.server;
+  const compute = input.webCompute ?? 'instance';
   const server = webFunction
     ? { o: webFunction.endpointDomain }
     : requestFunction
-      ? { o: requestFunction.urlDomain, c: 'r' as const, k: await originSecret(stageKey) }
+      ? { o: requestFunction.urlDomain, c: 'r' as const, k: await originSecret(b.stageKey) }
       : undefined;
 
-  // 12. Route flip — the only step that changes what users see. A stage with public stores is
-  // routed even without web, so its files have a host.
+  // The route flip, the only step that changes what users see. A stage with public stores is routed
+  // even without web, so its files have a host.
   let route: RouteRecord | undefined;
+  let routeWritten = false;
   if (webMode === 'function' && (server || staticPrefix || servedStores.length)) {
     route = {
       v: 1,
@@ -614,11 +473,11 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
       ...(staticPrefix ? { s: staticPrefix } : {}),
       ...(server && staticPrefix ? { r: m.web?.serverRoutes ?? ['/api/'] } : {}),
       ...(staticPrefix ? { spa: m.web?.spa === false ? (0 as const) : (1 as const) } : {}),
-      ...(realtime
+      ...(b.realtime
         ? {
             rt: {
-              n: realtime.namespace,
-              m: realtime.subscribe === 'signed-in' ? ('s' as const) : ('p' as const),
+              n: b.realtime.namespace,
+              m: b.realtime.subscribe === 'signed-in' ? ('s' as const) : ('p' as const),
             },
           }
         : {}),
@@ -627,6 +486,7 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
     };
     if (platform.kvsArn) {
       await putRoute(ctx, platform.kvsArn, host, route);
+      routeWritten = true;
       resources.push({ type: 'route', name: host });
     } else {
       ctx.log('warn', 'platform has no route store; skipping route flip', `route ${host}`);
@@ -637,31 +497,492 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
     ctx.log('info', 'nothing to serve; removed the route', `route ${host}`);
   }
 
-  // 13. Garbage-collect old static deployments.
-  if (staticPrefix) {
-    const prefixes = await listChildPrefixes(ctx, platform.sitesBucket, `${app}/${stage}/`);
-    for (const p of staleStaticPrefixes(prefixes, [staticPrefix, liveRoute?.s])) {
-      await deletePrefix(ctx, platform.sitesBucket, p);
-    }
-  }
-
-  // 14. Realtime removed from the manifest: the route no longer advertises it, so the namespace
-  // can go (open connections to it are dropped by AppSync).
-  if (!m.realtime && platform.realtime) {
-    await deleteChannelNamespace(ctx, platform.realtime.apiId, names.realtimeNamespace(app, stage));
-  }
-
-  ctx.log('info', `deployed ${app}/${stage} → ${url}`);
-  return {
-    bindings,
+  const result: DeployStageResult = {
+    bindings: b.bindings,
     host,
     url,
     ...(route ? { route } : {}),
     ...(server ? { compute } : {}),
     ...(webFunction ? { webFunction } : {}),
     ...(requestFunction ? { requestFunction } : {}),
-    ...(workerFunction ? { workerFunction } : {}),
+    ...(b.worker.function ? { workerFunction: b.worker.function } : {}),
     resources,
+  };
+  if (routeWritten && input.onRouteWritten) {
+    try {
+      input.onRouteWritten(result);
+    } catch (e) {
+      ctx.log('warn', `the route-written callback failed: ${errorMessage(e)}`);
+    }
+  }
+
+  // Cleanup, now that the new route is live: old builds and files (rollback keeps reaching the
+  // newest few, and edges that haven't picked up the route keep the live one's), and what the
+  // manifest dropped. A failure here leaves something to clean up, which the next deploy does.
+  await cleanUp(ctx, [
+    ['old server builds', b.server.prune],
+    [
+      'old static files',
+      async () => {
+        if (!staticPrefix) return;
+        const prefixes = await listChildPrefixes(ctx, platform.sitesBucket, `${app}/${stage}/`);
+        await mapLimit(staleStaticPrefixes(prefixes, [staticPrefix, liveRoute?.s]), 4, (p) =>
+          deletePrefix(ctx, platform.sitesBucket, p),
+        );
+      },
+    ],
+    // Nothing triggers these any more, and the new deployment's jobs don't name them.
+    [
+      'worker functions no longer declared',
+      () => mapLimit(b.worker.stale, 4, (name) => deleteWorkerFunction(ctx, name)),
+    ],
+    [
+      "the request-mode server's reserved concurrency",
+      async () => {
+        // In instance mode the request-mode function sits idle, kept for a switch back or a
+        // rollback: a reservation would hold that much of the account's concurrency for nothing.
+        // (rollbackStage puts it back with the function.)
+        if (webFunction)
+          await ignoreNotFound(ensureReservedConcurrency(ctx, names.requestFunction(app, stage), undefined));
+      },
+    ],
+    [
+      'the server',
+      async () => {
+        // Dropping `web.server`: neither mode's server is named by the route any more.
+        if (webMode !== 'function' || m.web?.server) return;
+        await deleteWebFunction(ctx, names.webFunction(app, stage));
+        await deleteFunction(ctx, names.requestFunction(app, stage));
+      },
+    ],
+    [
+      'the channel namespace',
+      async () => {
+        // Realtime removed from the manifest: the route no longer advertises it, so the namespace can
+        // go (open connections to it are dropped by AppSync).
+        if (!m.realtime && platform.realtime)
+          await deleteChannelNamespace(ctx, platform.realtime.apiId, names.realtimeNamespace(app, stage));
+      },
+    ],
+  ]);
+
+  ctx.log('info', `deployed ${app}/${stage} → ${url}`);
+  return result;
+}
+
+/** Runs each cleanup step at once; a failed one is a warning, never the deploy's failure. */
+async function cleanUp(ctx: EngineContext, steps: ReadonlyArray<readonly [string, () => Promise<unknown>]>) {
+  await Promise.all(
+    steps.map(async ([what, step]) => {
+      try {
+        await step();
+      } catch (e) {
+        ctx.log('warn', `could not clean up ${what} (the next deploy tries again): ${errorMessage(e)}`);
+      }
+    }),
+  );
+}
+
+interface StageSetup {
+  roleArn: string;
+  deadLetters: { url: string; arn: string } | undefined;
+  busArn: string;
+  auth: Bindings['auth'];
+  stageKey: string;
+  realtime: Bindings['realtime'];
+  email: EmailBindings | undefined;
+  /** In the order a deploy reports them. */
+  resources: ResourceRef[];
+}
+
+/**
+ * What the bindings name, all at once: log groups (retention set before
+ * anything writes to them; the stage role can't create them, see
+ * stageRolePolicy), the dead-letter queue, the event bus, the runtime role
+ * (created first thing, so IAM's ~10 s until Lambda can assume it passes
+ * meanwhile), the auth client, the stage key, the channel namespace and the
+ * SES tenant.
+ */
+async function setUpStage(
+  ctx: EngineContext,
+  p: {
+    app: string;
+    stage: string;
+    manifest: ResolvedManifest;
+    platform: PlatformRuntimeConfig;
+    accountId: string;
+    ownUrl: string;
+    tags: Record<string, string>;
+    retention: number;
+    hasWeb: boolean;
+    hasWorker: boolean;
+    /** The stage's public URL: sign-in's when the platform has no login host. */
+    url: string;
+    roleArn?: string;
+    analyticsRetentionDays?: number;
+  },
+): Promise<StageSetup> {
+  const { app, stage, manifest: m, platform, tags, retention } = p;
+  const region = platform.region;
+  const prod = stage === PROD_STAGE;
+
+  const logGroups = async () => {
+    const groups = [
+      ...(p.hasWeb ? [names.logGroup(app, stage, 'web'), names.logGroup(app, stage, 'web.local')] : []),
+      ...(p.hasWorker ? [names.logGroup(app, stage, 'worker')] : []),
+    ];
+    await settleAll(groups.map((name) => ensureLogGroup(ctx, { name, retentionDays: retention, tags })));
+    // Browser analytics' raw lines (the ingest writes them), kept longer than server logs for funnels
+    // and retention. When analytics goes the group stays, as the table does without `db`.
+    const browserLogGroup = names.logGroup(app, stage, 'browser');
+    if (m.analytics) {
+      await ensureLogGroup(ctx, {
+        name: browserLogGroup,
+        retentionDays: p.analyticsRetentionDays ?? ANALYTICS_RETENTION_DAYS[prod ? 'prod' : 'other'],
+        tags,
+      });
+    } else if (platform.analytics && (await listLogGroups(ctx, browserLogGroup)).includes(browserLogGroup)) {
+      ctx.log(
+        'warn',
+        'analytics is off in plat.config.ts but the browser log group still exists; keeping it (data)',
+        `log-group ${browserLogGroup}`,
+      );
+    }
+  };
+
+  // Jobs: the stage's dead-letter queue. Queues have no SQS queue of their own (they're async
+  // invokes, core jobs.ts); queues from before that drain first (deployWorker).
+  const deadLetters = async () => {
+    if (!p.hasWorker) return undefined;
+    const dead = await ensureDeadLetterQueue(ctx, { app, stage, region, accountId: p.accountId, tags });
+    return { url: dead.url, arn: dead.arn, name: dead.name };
+  };
+
+  // The event bus, always: anything may be published, subscriptions are optional.
+  const bus = () => ensureEventBus(ctx, { name: names.eventBus(app, stage), tags });
+
+  const role = async () => {
+    if (p.roleArn) return { arn: p.roleArn, created: undefined };
+    const r = await ensureRole(ctx, {
+      name: names.role(app, stage),
+      path: IAM_APP_PATH,
+      description: `Runtime role for ${app}/${stage}`,
+      trust: stageTrustPolicy(),
+      inlinePolicies: {
+        runtime: stageRolePolicy({ app, stage, region, accountId: p.accountId, manifest: m, platform }),
+      },
+      ...(platform.boundaryPolicyArn ? { boundaryArn: platform.boundaryPolicyArn } : {}),
+      tags,
+    });
+    return { arn: r.arn, created: { type: 'role', name: r.name, arn: r.arn } };
+  };
+
+  const authClient = async (): Promise<Bindings['auth']> => {
+    if (!m.auth.enabled) {
+      if (platform.userPoolId)
+        await deleteUserPoolClient(ctx, platform.userPoolId, names.userPoolClient(app, stage));
+      return undefined;
+    }
+    if (!platform.userPoolId) throw new Error('auth is enabled but the platform has no user pool');
+    const clientId = await ensureUserPoolClient(ctx, {
+      userPoolId: platform.userPoolId,
+      name: names.userPoolClient(app, stage),
+      callbackUrls: [`${p.ownUrl}${AUTH_ROUTES.callback}`],
+      logoutUrls: [`${p.ownUrl}/`],
+    });
+    if (ctx.target === 'aws')
+      await ensureLoginBranding(ctx, {
+        userPoolId: platform.userPoolId,
+        clientId,
+        name: names.userPoolClient(app, stage),
+        branding: loginBranding({ app, domain: platform.domain }),
+      });
+    return {
+      mode: platform.target === 'emulator' ? 'local' : 'cognito',
+      userPoolId: platform.userPoolId,
+      clientId,
+      issuer: cognitoIssuer(region, platform.userPoolId),
+      jwksUri: cognitoJwksUri(platform, platform.userPoolId),
+      loginUrl: platform.loginUrl ?? p.url,
+      required: m.auth.required,
+    };
+  };
+
+  // Stage key. Created once and kept for the stage's life, so db cursors survive redeploys. It goes
+  // in the bindings instead of being read from SSM at runtime (no extra call or IAM grant) because
+  // it only guards SDK-issued tokens: a leaked key lets someone read or forge cursors, not read data.
+  const stageKey = () =>
+    ensureParameterOnce(ctx, {
+      name: names.stageKeyParameter(app, stage),
+      secure: true,
+      description: `Stage key for ${app}/${stage} (SDK-sealed tokens such as db cursors)`,
+      generate: () => randomBytes(32).toString('base64url'),
+    });
+
+  // Realtime: the stage's channel namespace, ready before any code that publishes to it (worker,
+  // server) and before the route advertises it.
+  const realtime = async () => {
+    if (!m.realtime || !platform.realtime) return undefined;
+    const namespace = names.realtimeNamespace(app, stage);
+    const [ns] = await settleAll([
+      ensureChannelNamespace(ctx, {
+        apiId: platform.realtime.apiId,
+        name: namespace,
+        subscribe: m.realtime.subscribe,
+        tags,
+      }),
+      // The key and the router's entry normally exist (foundation deploy, nightly job); this makes
+      // a first realtime deploy work regardless.
+      ensureRealtimePlatform(ctx, platform),
+    ]);
+    const bindings: NonNullable<Bindings['realtime']> = {
+      namespace,
+      publishUrl: realtimeEndpoints(platform, platform.realtime).publishUrl,
+      subscribe: m.realtime.subscribe,
+      channels: m.realtime.channels,
+    };
+    return {
+      bindings,
+      resource: { type: 'channel-namespace', name: namespace, ...(ns.arn ? { arn: ns.arn } : {}) },
+    };
+  };
+
+  // Email: the stage's SES tenant, ready before any code that sends with it.
+  const emailResources: ResourceRef[] = [];
+  const email = () =>
+    reconcileStageEmail(ctx, { app, stage, manifest: m, platform, tags, resources: emailResources });
+
+  const [, dead, busArn, r, auth, key, rt, mail] = await settleAll([
+    logGroups(),
+    deadLetters(),
+    bus(),
+    role(),
+    authClient(),
+    stageKey(),
+    realtime(),
+    email(),
+  ]);
+  return {
+    roleArn: r.arn,
+    deadLetters: dead ? { url: dead.url, arn: dead.arn } : undefined,
+    busArn,
+    auth,
+    stageKey: key,
+    realtime: rt?.bindings,
+    email: mail,
+    resources: [
+      ...(dead ? [{ type: 'queue', name: dead.name, arn: dead.arn }] : []),
+      { type: 'bus', name: names.eventBus(app, stage), arn: busArn },
+      ...(r.created ? [r.created] : []),
+      ...(auth ? [{ type: 'user-pool-client', name: names.userPoolClient(app, stage) }] : []),
+      ...(rt ? [rt.resource] : []),
+      ...emailResources,
+    ],
+  };
+}
+
+/**
+ * The worker and its triggers. A handler that sets its own memory, timeout or
+ * concurrency runs in a function of its own: same bundle, environment and log
+ * group, other settings (Lambda sets them per function). Without a worker in
+ * the manifest its functions, triggers and waiting jobs go. Pre-0.4.0 queues
+ * retire once the triggers moved.
+ */
+async function deployWorker(
+  ctx: EngineContext,
+  p: {
+    app: string;
+    stage: string;
+    manifest: ResolvedManifest;
+    deploymentId: string;
+    code: S3Location | undefined;
+    codeSha256: Promise<string | undefined>;
+    roleArn: string;
+    env: Record<string, string>;
+    logGroup: string;
+    busName: string;
+    deadLetters: { url: string; arn: string } | undefined;
+    tags: Record<string, string>;
+    /** The stage serves now: the live deployment's jobs reach its worker. */
+    live: boolean;
+    /** Resolves when the table is ACTIVE (or the stage has none). */
+    tableReady: Promise<unknown>;
+    /** Resolves when the triggers may point at them: the table is ACTIVE, the schedule group exists. */
+    triggersAfter: Promise<void>;
+    existing: Promise<Array<{ name: string; arn: string }>>;
+    legacy: Promise<LegacyQueues>;
+  },
+): Promise<{ function?: { name: string; arn: string }; stale: string[]; resources: ResourceRef[] }> {
+  const { app, stage, manifest: m, deadLetters } = p;
+  if (!m.worker || !p.code || !deadLetters) {
+    await removeWorker(ctx, app, stage, await p.existing);
+    await retireLegacyQueues(ctx, { app, stage, legacy: await p.legacy, deadLetters });
+    return { stale: [], resources: [] };
+  }
+  const code = p.code;
+  const codeSha256 = await p.codeSha256;
+  const deployFunction = (name: string, settings: { memoryMb: number; timeoutSeconds: number }, of: string) =>
+    ensureFunction(ctx, {
+      name,
+      roleArn: p.roleArn,
+      runtime: NODE_RUNTIME,
+      handler: 'index.handler',
+      architecture: 'arm64',
+      memoryMb: settings.memoryMb,
+      timeoutSeconds: settings.timeoutSeconds,
+      code,
+      codeSha256,
+      env: p.env,
+      logGroup: p.logGroup,
+      description: `${app}/${stage} ${of} (${p.deploymentId})`,
+      tags: p.tags,
+    });
+  // A worker something can reach (the live deployment's jobs, or its own schedules and rules, which
+  // keep invoking it) gets bindings naming the table only once the table is ACTIVE: until then every
+  // call it made would fail. That's a stage turning `db` on; one with a table has it at once. A new
+  // stage's worker can't be reached until its triggers exist, so it doesn't wait.
+  const reachable =
+    p.live || (await p.existing).length > 0 || (await functionExists(ctx, names.workerFunction(app, stage)));
+  if (reachable) await p.tableReady;
+  // Crashes and timeouts (Lambda's retries) end in the dead-letter queue too; a queue's concurrency
+  // is its own function's reserved concurrency, and a cap no longer declared goes. Each function
+  // takes seconds of updates and waits, and none depends on another.
+  const concurrency = new Map(
+    ownFunctionHandlers(m).map((h) => [names.handlerFunction(app, stage, h.kind, h.name), h.concurrency]),
+  );
+  const functions = await settleAll(
+    [
+      [names.workerFunction(app, stage), m.worker, 'worker'] as const,
+      ...ownFunctionHandlers(m).map(
+        (h) => [names.handlerFunction(app, stage, h.kind, h.name), h, `worker, ${h.kind} ${h.name}`] as const,
+      ),
+    ].map(async ([name, settings, of]) => {
+      const f = await deployFunction(name, settings, of);
+      await ensureAsyncConfig(ctx, { functionName: f.name, deadLetterArn: deadLetters.arn });
+      await ensureReservedConcurrency(ctx, f.name, concurrency.get(f.name));
+      return f;
+    }),
+  );
+  const resources: ResourceRef[] = functions.map((f) => ({ type: 'function', name: f.name, arn: f.arn }));
+  await p.triggersAfter;
+  const legacy = await p.legacy;
+  const stale = await reconcileWorkerTriggers(ctx, {
+    app,
+    stage,
+    manifest: m,
+    functions,
+    existing: await p.existing,
+    roleArn: p.roleArn,
+    busName: p.busName,
+    deadLetterArn: deadLetters.arn,
+    draining: legacy.draining,
+    tags: p.tags,
+    resources,
+  });
+  await retireLegacyQueues(ctx, { app, stage, legacy, deadLetters });
+  const fn = functions[0]!;
+  return { function: { name: fn.name, arn: fn.arn }, stale, resources };
+}
+
+/**
+ * The server, in its compute mode, on the endpoint or function URL the live
+ * route doesn't use. The other mode's server stays as it is (both cost
+ * nothing idle), so switching back or rolling back to a deployment in the
+ * other mode finds it. `prune` deletes builds beyond the newest few, for
+ * after the route flip.
+ */
+async function deployServer(
+  ctx: EngineContext,
+  p: {
+    app: string;
+    stage: string;
+    manifest: ResolvedManifest;
+    deploymentId: string;
+    compute: WebCompute;
+    /** None: the stage has no server (or `plat dev` runs it). */
+    code: S3Location | undefined;
+    codeSha256: Promise<string | undefined>;
+    roleArn: string;
+    env: Record<string, string>;
+    logGroup: string;
+    tags: Record<string, string>;
+    liveRoute: RouteRecord | undefined;
+    distributionArn?: string;
+  },
+): Promise<{
+  webFunction?: NonNullable<DeployStageResult['webFunction']>;
+  requestFunction?: NonNullable<DeployStageResult['requestFunction']>;
+  resources: ResourceRef[];
+  prune: () => Promise<void>;
+}> {
+  const { app, stage, manifest: m, liveRoute } = p;
+  const web = m.web;
+  if (!web || !p.code) return { resources: [], prune: async () => {} };
+  if (p.compute === 'request') {
+    const fnName = names.requestFunction(app, stage);
+    const fn = await publishRequestFunction(ctx, {
+      name: fnName,
+      roleArn: p.roleArn,
+      code: p.code,
+      env: p.env,
+      memoryMb: web.memoryMb,
+      timeoutSeconds: web.timeoutSeconds,
+      logGroup: p.logGroup,
+      deploymentId: p.deploymentId,
+      description: `${app}/${stage} server (${p.deploymentId})`,
+      tags: p.tags,
+      codeSha256: await p.codeSha256,
+    });
+    const [alias] = await settleAll([
+      aliasForVersion(ctx, {
+        functionName: fnName,
+        aliasNames: names.webEndpoints(),
+        version: fn.version,
+        ...(liveRoute?.c === 'r' && liveRoute.o ? { liveDomain: liveRoute.o } : {}),
+      }),
+      // Every request in this mode is an invocation of its own, counted against the account's
+      // concurrency; reserving some keeps the server answering while workers or other apps use the
+      // rest. Unset, any reservation goes.
+      ensureReservedConcurrency(ctx, fnName, web.reservedConcurrency, '`web.reservedConcurrency`'),
+    ]);
+    return {
+      requestFunction: { name: fnName, urlDomain: alias.domainName, version: fn.version },
+      resources: [{ type: 'function', name: fnName, arn: fn.arn }],
+      prune: () => pruneVersions(ctx, fnName, { keepNewest: DEPLOYMENTS_KEPT, keep: alias.pinned }),
+    };
+  }
+  const fnName = names.webFunction(app, stage);
+  const revision = {
+    functionName: fnName,
+    code: p.code,
+    runtime: NODE_RUNTIME,
+    roleArn: p.roleArn,
+    env: { ...p.env, AWS_LAMBDA_NODEJS_ENTRYPOINT: 'index.mjs' },
+    timeoutSeconds: web.timeoutSeconds,
+    maxConcurrency: web.concurrency,
+    logGroup: p.logGroup,
+    description: p.deploymentId,
+  };
+  const maxEnvironments = webMaxEnvironments(web, stage);
+  const fn = await ensureWebFunction(ctx, {
+    name: fnName,
+    tags: p.tags,
+    initial: { revision, endpointName: names.webEndpoints()[0], maxEnvironments },
+  });
+  const revisionId = fn.initialRevisionId ?? (await createRevision(ctx, revision));
+  const endpoint = await endpointForRevision(ctx, {
+    functionName: fnName,
+    functionArn: fn.arn,
+    endpointNames: names.webEndpoints(),
+    revisionId,
+    maxEnvironments,
+    ...(liveRoute?.o && liveRoute.c !== 'r' ? { liveDomain: liveRoute.o } : {}),
+    ...(p.distributionArn ? { distributionArn: p.distributionArn } : {}),
+  });
+  return {
+    webFunction: { name: fnName, endpointDomain: endpoint.domainName, revisionId },
+    resources: [{ type: 'web-function', name: fnName, arn: fn.arn }],
+    prune: () => pruneRevisions(ctx, fnName, { keepNewest: DEPLOYMENTS_KEPT, keep: endpoint.pinned }),
   };
 }
 
@@ -801,20 +1122,13 @@ export async function expireStorage(
   return deleted;
 }
 
-/** Waits for every promise, then fails with the first failure, so nothing runs on after a deploy fails. */
-async function settleAll<T>(promises: Array<Promise<T>>): Promise<T[]> {
-  const results = await Promise.allSettled(promises);
-  const failed = results.find((r) => r.status === 'rejected');
-  if (failed) throw failed.reason;
-  return results.map((r) => (r as PromiseFulfilledResult<T>).value);
-}
-
 /**
  * Points each event subscription and cron at the function its handler runs
- * in, keeps draining pre-0.4.0 queues that still hold messages, then removes
- * handler functions no longer declared. A trigger reaches its new function
- * before it leaves the old one. Queue messages need no trigger: the SDK
- * invokes the function directly.
+ * in and keeps draining pre-0.4.0 queues that still hold messages. A trigger
+ * reaches its new function before it leaves the old one. Queue messages need
+ * no trigger: the SDK invokes the function directly. Answers the handler
+ * functions no longer declared, now untriggered, which go once the new route
+ * is live (the live deployment's jobs may still name them until then).
  */
 async function reconcileWorkerTriggers(
   ctx: EngineContext,
@@ -824,6 +1138,8 @@ async function reconcileWorkerTriggers(
     manifest: ResolvedManifest;
     /** The worker's function, then each handler's own. */
     functions: FunctionState[];
+    /** The stage's worker functions as listed before this deploy. */
+    existing: ReadonlyArray<{ name: string }>;
     roleArn: string;
     busName: string;
     /** The stage's dead-letter queue: where triggers send what they couldn't deliver. */
@@ -833,7 +1149,7 @@ async function reconcileWorkerTriggers(
     tags: Record<string, string>;
     resources: ResourceRef[];
   },
-): Promise<void> {
+): Promise<string[]> {
   const { app, stage, manifest: m } = p;
   const base = names.base(app, stage);
   const arns = new Map(p.functions.map((f) => [f.name, f.arn]));
@@ -841,7 +1157,7 @@ async function reconcileWorkerTriggers(
     const fn = handlerFunctionName(app, stage, m, kind, name);
     return { name: fn, arn: arns.get(fn)! };
   };
-  const stale = (await listWorkerFunctions(ctx, app, stage)).filter((f) => !arns.has(f.name));
+  const stale = p.existing.filter((f) => !arns.has(f.name));
 
   // Pre-0.4.0 queue → function mappings, while their queues drain.
   const wantedMappings = new Set<string>();
@@ -898,11 +1214,10 @@ async function reconcileWorkerTriggers(
     }
   }
 
-  // Crons → schedules (EventBridge Scheduler invokes the function with the stage role).
-  // The group also holds jobs' retries and delayed sends, so it exists whenever there's a worker.
+  // Crons → schedules (EventBridge Scheduler invokes the function with the stage role), in the
+  // group deployStage made.
   const group = names.scheduleGroup(app, stage);
   const cronKeys = Object.keys(m.crons);
-  await ensureScheduleGroup(ctx, { name: group, tags: p.tags });
   for (const [key, cron] of Object.entries(m.crons)) {
     await ensureSchedule(ctx, {
       group,
@@ -921,29 +1236,47 @@ async function reconcileWorkerTriggers(
   for (const s of await listSchedules(ctx, group))
     if (!isJobSchedule(s) && !cronKeys.includes(s)) await deleteSchedule(ctx, group, s);
 
-  // Nothing triggers these any more.
-  for (const fn of stale) await deleteWorkerFunction(ctx, fn.name);
+  return stale.map((f) => f.name);
 }
 
 /**
- * The manifest no longer has a worker: remove its functions, everything that
- * targets them, and jobs waiting for them.
+ * The manifest no longer has a worker: remove its functions (`functions`,
+ * from listWorkerFunctions), everything that targets them, and jobs waiting
+ * for them.
  */
-async function removeWorker(ctx: EngineContext, app: string, stage: string): Promise<void> {
+async function removeWorker(
+  ctx: EngineContext,
+  app: string,
+  stage: string,
+  functions: ReadonlyArray<{ name: string }>,
+): Promise<void> {
   await deleteScheduleGroup(ctx, names.scheduleGroup(app, stage));
   const bus = names.eventBus(app, stage);
   for (const rule of await listRules(ctx, bus, `${names.base(app, stage)}--`))
     await deleteRule(ctx, bus, rule);
-  for (const fn of await listWorkerFunctions(ctx, app, stage)) await deleteWorkerFunction(ctx, fn.name);
+  await mapLimit(functions, 4, (fn) => deleteWorkerFunction(ctx, fn.name));
 }
 
 /**
  * The worker's function and its handlers' own: every function under the
- * stage's base but the request-mode server (`names.requestFunction`).
+ * stage's base but the request-mode server (`names.requestFunction`). A
+ * deploy finds them by tag (`listTaggedFunctions`, one call); destroying a
+ * stage lists every function in the account, so one made moments ago
+ * doesn't stay behind.
  */
-async function listWorkerFunctions(ctx: EngineContext, app: string, stage: string) {
+async function listWorkerFunctions(
+  ctx: EngineContext,
+  app: string,
+  stage: string,
+  list: 'tagged' | 'all',
+): Promise<Array<{ name: string; arn: string }>> {
   const server = names.requestFunction(app, stage);
-  return (await listFunctions(ctx, `${names.base(app, stage)}--`)).filter((f) => f.name !== server);
+  const prefix = `${names.base(app, stage)}--`;
+  const found =
+    list === 'tagged'
+      ? await listTaggedFunctions(ctx, stageTags(app, stage), prefix)
+      : await listFunctions(ctx, prefix);
+  return found.filter((f) => f.name !== server);
 }
 
 /**
@@ -1138,7 +1471,12 @@ export async function rollbackStage(ctx: EngineContext, input: RollbackStageInpu
   await assertCanRollBack(ctx, input);
   const host = hostFor(platform, app, stage);
   let route = input.route;
-  const live = route.o && platform.kvsArn ? await getRoute(ctx, platform.kvsArn, host) : undefined;
+  const live =
+    input.liveRoute !== undefined
+      ? (input.liveRoute ?? undefined)
+      : route.o && platform.kvsArn
+        ? await getRoute(ctx, platform.kvsArn, host)
+        : undefined;
   if (route.o && route.c === 'r' && input.version) {
     const url = await aliasForVersion(ctx, {
       functionName: names.requestFunction(app, stage),
@@ -1160,7 +1498,23 @@ export async function rollbackStage(ctx: EngineContext, input: RollbackStageInpu
     });
     route = { ...route, o: endpoint.domainName };
   }
+  // Request mode's reserved concurrency follows the mode a deploy leaves the stage in (deployStage's
+  // cleanup releases it in instance mode), so a rollback across modes moves it too. A rollback undoes
+  // a bad deploy, so a reservation the account can't make is a warning, not a refusal.
+  const requestFunction = names.requestFunction(app, stage);
+  const reserve = async (concurrency: number | undefined) => {
+    try {
+      await ignoreNotFound(
+        ensureReservedConcurrency(ctx, requestFunction, concurrency, '`web.reservedConcurrency`'),
+      );
+    } catch (e) {
+      ctx.log('warn', `could not set the server's reserved concurrency: ${errorMessage(e)}`);
+    }
+  };
+  if (route.o && route.c === 'r' && input.reservedConcurrency !== undefined)
+    await reserve(input.reservedConcurrency ?? undefined);
   if (platform.kvsArn) await putRoute(ctx, platform.kvsArn, host, route);
+  if (route.o && route.c !== 'r') await reserve(undefined);
   ctx.log('info', `rolled back ${app}/${stage} to ${route.d}`);
   return route;
 }
@@ -1172,7 +1526,7 @@ export async function destroyStage(ctx: EngineContext, input: DestroyStageInput)
   ctx.log('info', `destroying ${app}/${stage}${input.keepData ? ' (keeping data)' : ''}`);
 
   if (platform.kvsArn) await ignoreNotFound(deleteRoute(ctx, platform.kvsArn, host));
-  await removeWorker(ctx, app, stage);
+  await removeWorker(ctx, app, stage, await listWorkerFunctions(ctx, app, stage, 'all'));
   await deleteWebFunction(ctx, names.webFunction(app, stage));
   // Its versions, aliases and function URLs go with it.
   await deleteFunction(ctx, names.requestFunction(app, stage));

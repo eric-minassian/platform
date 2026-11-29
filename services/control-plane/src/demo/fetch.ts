@@ -4,7 +4,8 @@
  */
 import { toFetchHandler } from '@ericminassian/platform';
 import { BINDINGS_ENV, type Bindings, names } from '@ericminassian/platform-core';
-import { DemoLive } from './server.ts';
+import { resetFlags } from './analytics.ts';
+import { DemoLive, resetServerState } from './server.ts';
 
 process.env[BINDINGS_ENV] ??= JSON.stringify({
   v: 2,
@@ -23,3 +24,12 @@ process.env[BINDINGS_ENV] ??= JSON.stringify({
 } satisfies Bindings);
 
 export const demoFetch: (request: Request) => Promise<Response> = toFetchHandler(DemoLive).fetch;
+
+/**
+ * The demo as it starts: what its writes changed (rules, triage, flags, experiments, runs) put
+ * back. Tests that share one demo call it so each file starts from the same state.
+ */
+export function resetDemo(): void {
+  resetServerState();
+  resetFlags();
+}

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   type CORSRule,
   CreateBucketCommand,
@@ -123,6 +124,16 @@ export async function getObjectBytes(ctx: EngineContext, loc: S3Location): Promi
   return res.Body!.transformToByteArray();
 }
 
+/**
+ * An object's SHA-256, base64: how Lambda reports a function's code
+ * (`CodeSha256`), so a deploy can tell an artifact a function already runs.
+ */
+export async function objectSha256(ctx: EngineContext, loc: S3Location): Promise<string> {
+  return createHash('sha256')
+    .update(await getObjectBytes(ctx, loc))
+    .digest('base64');
+}
+
 /** Whether `key` exists in `bucket`. */
 export async function objectExists(ctx: EngineContext, bucket: string, key: string): Promise<boolean> {
   try {
@@ -154,7 +165,8 @@ export async function publishStaticZip(ctx: EngineContext, spec: PublishStaticOp
   const files = Object.entries(unzipSync(zip)).filter(([path]) => !path.endsWith('/'));
   const { maps, html } = spec;
   let moved = 0;
-  await mapLimit(files, 16, async ([path, body]) => {
+  // Each PUT is a round trip of its own; S3 takes thousands a second per prefix.
+  await mapLimit(files, 64, async ([path, body]) => {
     const rel = path.replace(/^\/+/, '');
     if (maps && rel.endsWith('.map')) {
       moved++;

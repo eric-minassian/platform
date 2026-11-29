@@ -16,20 +16,21 @@ import {
   type RouteRecord,
   webComputeFor,
 } from '@ericminassian/platform-core';
-import {
+import type {
   createEngine,
-  type DeployStageInput,
-  type DeployStageResult,
-  type DestroyStageInput,
-  type ExpireStorageInput,
-  type EngineLogEntry,
-  type RollbackStageInput,
+  DeployStageInput,
+  DeployStageResult,
+  DestroyStageInput,
+  ExpireStorageInput,
+  EngineLogEntry,
+  RollbackStageInput,
 } from '@ericminassian/platform-engine';
 import {
   Cause,
   Clock,
   Context,
   DateTime,
+  Deferred,
   Effect,
   Exit,
   Fiber,
@@ -47,7 +48,7 @@ import { analyticsRetentionDays, logRetentionDays, Settings } from './config.ts'
 import { EDGE_TIMEOUT_SECONDS, waitForEdge } from './edge.ts';
 import { type DeclaredFlags, Flags, flagsDuring } from './flags.ts';
 import { stageCompute } from './records.ts';
-import { type DeploymentItem, type StageItem, Store } from './store.ts';
+import { type DeploymentItem, type Patch, type StageItem, Store } from './store.ts';
 
 /** A deployment step that can't go on; `message` lands in the deployment's record. */
 export class DeployFailed extends Schema.TaggedError<DeployFailed, { readonly brand: unique symbol }>()(
@@ -63,6 +64,20 @@ export class RollbackRefused extends Schema.TaggedError<RollbackRefused, { reado
 
 const engineFailed = (cause: unknown) =>
   new DeployFailed({ message: cause instanceof Error ? cause.message : String(cause), cause });
+
+/**
+ * Runs `use` on an engine for `region`. The engine is imported on first use: it and the AWS
+ * clients it brings are ~2.4 MB, which the console's server (this file is in its imports, through
+ * the realtime job) would otherwise load on every cold start, and only the worker's jobs run it.
+ */
+const withEngine = <A>(
+  options: Parameters<typeof createEngine>[0],
+  use: (engine: ReturnType<typeof createEngine>) => Promise<A>,
+): Effect.Effect<A, DeployFailed> =>
+  Effect.tryPromise({
+    try: async () => use((await import('@ericminassian/platform-engine')).createEngine(options)),
+    catch: engineFailed,
+  });
 
 /** The engine (promise-based, shared with the CLI and the foundation). */
 export class StageEngine extends Context.Service<
@@ -93,30 +108,17 @@ export class StageEngine extends Context.Service<
   static readonly layer: Layer.Layer<StageEngine> = Layer.sync(StageEngine, () =>
     StageEngine.of({
       deploy: (input, log) =>
-        Effect.tryPromise({
-          try: () => createEngine({ region: input.platform.region, log }).deployStage(input),
-          catch: engineFailed,
-        }),
+        withEngine({ region: input.platform.region, log }, (engine) => engine.deployStage(input)),
       rollback: (input) =>
-        Effect.tryPromise({
-          try: () => createEngine({ region: input.platform.region }).rollbackStage(input),
-          catch: engineFailed,
-        }),
+        withEngine({ region: input.platform.region }, (engine) => engine.rollbackStage(input)),
       destroy: (input, log) =>
-        Effect.tryPromise({
-          try: () => createEngine({ region: input.platform.region, log }).destroyStage(input),
-          catch: engineFailed,
-        }),
+        withEngine({ region: input.platform.region, log }, (engine) => engine.destroyStage(input)),
       ensureRealtime: (platform, log) =>
-        Effect.tryPromise({
-          try: () => createEngine({ region: platform.region, log }).ensureRealtimePlatform(platform),
-          catch: engineFailed,
-        }).pipe(Effect.map(Option.fromUndefinedOr)),
+        withEngine({ region: platform.region, log }, (engine) =>
+          engine.ensureRealtimePlatform(platform),
+        ).pipe(Effect.map(Option.fromUndefinedOr)),
       expireStorage: (input) =>
-        Effect.tryPromise({
-          try: () => createEngine({ region: input.platform.region }).expireStorage(input),
-          catch: engineFailed,
-        }),
+        withEngine({ region: input.platform.region }, (engine) => engine.expireStorage(input)),
     }),
   );
 }
@@ -124,6 +126,21 @@ export class StageEngine extends Context.Service<
 type Push = (entry: Omit<DeploymentEventEntry, 'ts'>) => void;
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
+
+/** How long a deployment waits for an earlier one of its stage to finish (one takes a minute or two). */
+const TURN_TIMEOUT_MS = 5 * 60_000;
+const TURN_POLL = '2 seconds';
+
+/**
+ * What a deploy or rollback tells the engine the stage serves: the route its record names, `null`
+ * for none, or nothing while a route write is pending (`routePending`), when the record may not be
+ * what the edge serves, so the engine reads the route store.
+ */
+const liveRouteOf = (stage: StageItem | undefined): { liveRoute?: RouteRecord | null } =>
+  stage?.routePending ? {} : { liveRoute: stage?.route ?? null };
+
+const supersededMessage = (newer: string) =>
+  `superseded by ${newer}, a newer deployment of the stage; this one changed nothing`;
 
 /** The server build a deploy put up: a Web Function revision or a request-mode function version. */
 const serverBuild = (result: DeployStageResult) =>
@@ -168,7 +185,7 @@ export class Deployer extends Context.Service<
       /**
        * Progress, which the engine reports through a synchronous callback. Each
        * entry is logged, and with `deployment` also appended to its event log
-       * in batches (20 entries or 1.5 s), which `plat deploy` streams. Closing
+       * in batches (20 entries or 0.5 s), which `plat deploy` streams. Closing
        * the scope writes what is left.
        */
       const progress = Effect.fnUntraced(function* (deployment?: {
@@ -183,7 +200,7 @@ export class Deployer extends Context.Service<
               e.msg,
             ).pipe(Effect.annotateLogs(e.resource ? { resource: e.resource } : {})),
           ),
-          Stream.groupedWithin(20, '1.5 seconds'),
+          Stream.groupedWithin(20, '0.5 seconds'),
           Stream.runForEach((batch) =>
             deployment
               ? store
@@ -275,6 +292,19 @@ export class Deployer extends Context.Service<
         return located;
       }, Effect.orDie);
 
+      /**
+       * A change to the stage's record that has to land, so throttling is ridden out: what it
+       * records about its route is what the next deploy or rollback goes by.
+       */
+      const recordStage = (app: string, stage: string, patch: Patch<StageItem>) =>
+        store
+          .updateStage(app, stage, patch)
+          .pipe(
+            Effect.catchDefect(Effect.fail),
+            Effect.retry({ schedule: Schedule.exponential('200 millis'), times: 6 }),
+            Effect.orDie,
+          );
+
       /** Everything up to the route flip and the edge check; the caller records the outcome. */
       const deployStage = Effect.fnUntraced(function* (
         dep: DeploymentItem,
@@ -343,6 +373,56 @@ export class Deployer extends Context.Service<
         if (created.length)
           push({ level: 'info', msg: `new flags, off until they're turned on: ${created.join(', ')}` });
 
+        // Before the engine can write the route, the stage is marked as having one pending: until it
+        // records what it wrote, its `route` may not be what the edge serves.
+        yield* recordStage(app, stage, { routePending: id });
+
+        // Once the route is written: the stage records it at once (not after the engine's cleanup),
+        // and the edge check starts. The deployment's URL goes on its record then too: `plat deploy`
+        // starts checking from where it runs once it sees it. A stage without a server gets its
+        // health answered by the edge router, from the route.
+        const routed = yield* Deferred.make<DeployStageResult>();
+        const recorded = yield* Deferred.await(routed).pipe(
+          Effect.flatMap((r) =>
+            recordStage(app, stage, {
+              status: 'active',
+              host: r.host,
+              url: r.url,
+              currentDeployment: id,
+              previousDeployment: previous?.currentDeployment,
+              currentRevision: serverBuild(r),
+              previousRevision: previous?.currentRevision,
+              compute: r.compute,
+              // The count toward a switch starts over in a new mode.
+              ...(r.compute !== previousCompute ? { computeStreak: undefined } : {}),
+              route: r.route,
+              previousRoute: previous?.route,
+              routePending: undefined,
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        const edgeCheck = yield* Deferred.await(routed).pipe(
+          Effect.flatMap((r) =>
+            r.route
+              ? Effect.gen(function* () {
+                  push({ level: 'info', msg: 'waiting for the edge to serve this deployment' });
+                  yield* store
+                    .updateDeployment(app, id, { url: r.url })
+                    .pipe(
+                      Effect.catchCause((cause) =>
+                        Effect.logWarning("could not record the deployment's URL", cause),
+                      ),
+                    );
+                  return yield* waitForEdge(r.url, id).pipe(
+                    Effect.provideService(HttpClient.HttpClient, http),
+                  );
+                })
+              : Effect.succeed(true),
+          ),
+          Effect.forkScoped,
+        );
+
         const result = yield* engine.deploy(
           {
             manifest,
@@ -354,31 +434,24 @@ export class Deployer extends Context.Service<
             webCompute: choice.compute,
             logRetentionDays: logRetentionDays(settings.platform, stage),
             analyticsRetentionDays: analyticsRetentionDays(settings.platform, stage),
+            // What the stage serves now, as its last deploy or rollback recorded it: the engine
+            // needn't read it from the route store, which bills every read. Unless that one never
+            // finished recording it.
+            ...liveRouteOf(previous),
+            onRouteWritten: (r) => {
+              Deferred.doneUnsafe(routed, Effect.succeed(r));
+            },
           },
           push,
         );
 
-        yield* store.updateStage(app, stage, {
-          status: 'active',
-          host: result.host,
-          url: result.url,
-          currentDeployment: id,
-          previousDeployment: previous?.currentDeployment,
-          currentRevision: serverBuild(result),
-          previousRevision: previous?.currentRevision,
-          compute: result.compute,
-          // The count toward a switch starts over in a new mode.
-          ...(result.compute !== previousCompute ? { computeStreak: undefined } : {}),
-          route: result.route,
-          previousRoute: previous?.route,
-        });
+        // Already done unless the engine wrote no route (a platform without a route store, or a
+        // stage left with nothing to serve).
+        Deferred.doneUnsafe(routed, Effect.succeed(result));
+        yield* Fiber.join(recorded);
         yield* syncFlags(app, stage, manifest, dep.actor, push);
-        // A stage without a server gets its health answered by the edge router, from the route.
-        if (result.route) {
-          push({ level: 'info', msg: 'waiting for the edge to serve this deployment' });
-          const served = yield* waitForEdge(result.url, id).pipe(
-            Effect.provideService(HttpClient.HttpClient, http),
-          );
+        const served = yield* Fiber.join(edgeCheck);
+        if (result.route)
           push(
             served
               ? { level: 'info', msg: 'edge is serving this deployment' }
@@ -387,9 +460,50 @@ export class Deployer extends Context.Service<
                   msg: `the edge was not serving this deployment after ${EDGE_TIMEOUT_SECONDS}s; it should catch up shortly`,
                 },
           );
-        }
         push({ level: 'info', msg: `live at ${result.url}` });
         return { result, manifest } satisfies { result: DeployStageResult; manifest: ResolvedManifest };
+      });
+
+      /**
+       * One deployment of a stage at a time, the newest last. A new push can cancel the CI run
+       * that started a deployment (previews' runs do) while the deployment goes on here, so the
+       * next can arrive while it still runs, and two engines at once would race for the same
+       * alias and route. So a deployment waits while an earlier one of its stage is in flight
+       * (queued or running), and gives way to a newer one in flight: answers that one's id when it
+       * does. Ids are totally ordered, so of two deployments one waits and the other gives way;
+       * none waits on itself or on a newer one, so they can't wait on each other.
+       *
+       * The list comes from an index that lags writes: a deployment that has just claimed its run
+       * can still read `queued` there, which is why a queued one counts as in flight. A stale read
+       * only ever shows an earlier status, so it can make a deployment wait longer, never start
+       * while another runs.
+       */
+      const awaitTurn = Effect.fnUntraced(function* (dep: DeploymentItem, push: Push) {
+        const deadline = (yield* Clock.currentTimeMillis) + TURN_TIMEOUT_MS;
+        let waitingFor: string | undefined;
+        for (;;) {
+          const inFlight = (yield* store.listDeployments(dep.app, 20, dep.stage)).filter(
+            (d) => d.id !== dep.id && (d.status === 'queued' || d.status === 'running'),
+          );
+          // Deployment ids sort by creation time.
+          const newer = inFlight.find((d) => d.id > dep.id);
+          if (newer) return newer.id;
+          // A queued one gives way to this one once it runs, or runs first if it already is.
+          const earlier = inFlight.find((d) => d.id < dep.id);
+          if (!earlier) return undefined;
+          if ((yield* Clock.currentTimeMillis) > deadline)
+            return yield* new DeployFailed({
+              message: `${earlier.id}, an earlier deployment of ${dep.stage}, is still ${earlier.status}; deploy again once it finishes`,
+            });
+          if (earlier.id !== waitingFor) {
+            waitingFor = earlier.id;
+            push({
+              level: 'info',
+              msg: `waiting for ${earlier.id}, an earlier deployment of ${dep.stage}, to finish`,
+            });
+          }
+          yield* Effect.sleep(TURN_POLL);
+        }
       });
 
       const run = Effect.fn('Deployer.run')(
@@ -411,21 +525,38 @@ export class Deployer extends Context.Service<
             yield* Effect.logInfo('deployment already handled').pipe(Effect.annotateLogs({ status }));
             return;
           }
-          const before = yield* store.getStage(app, stage);
-
           // The event log is complete before the status is final: the CLI stops
           // reading events once the deployment succeeded or failed.
           const outcome = yield* Effect.scoped(
             Effect.gen(function* () {
               const push = yield* progress({ app, id });
-              const exit = yield* Effect.exit(deployStage(found.value, before, push));
+              const exit = yield* Effect.exit(
+                Effect.gen(function* () {
+                  const newer = yield* awaitTurn(found.value, push);
+                  if (newer) return { superseded: newer };
+                  // Read once its turn came: an earlier deployment may have just changed it.
+                  return yield* deployStage(found.value, yield* store.getStage(app, stage), push);
+                }),
+              );
               if (Exit.isFailure(exit)) push({ level: 'error', msg: failureMessage(exit.cause) });
+              else if ('superseded' in exit.value)
+                push({ level: 'warn', msg: supersededMessage(exit.value.superseded) });
               return exit;
             }),
           );
 
           if (Exit.isSuccess(outcome)) {
-            const { result, manifest } = outcome.value;
+            const done = outcome.value;
+            if ('superseded' in done) {
+              // The newer deployment owns the stage now; this one changed nothing.
+              yield* store.updateDeployment(app, id, {
+                status: 'failed',
+                finishedAt: yield* nowIso,
+                error: supersededMessage(done.superseded),
+              });
+              return;
+            }
+            const { result, manifest } = done;
             // The stage already serves this deployment. If this write failed, the job's
             // retry would find it `running` and stop, leaving a live deployment that
             // never succeeds; so ride out throttling here.
@@ -454,7 +585,8 @@ export class Deployer extends Context.Service<
             error: failureMessage(outcome.cause),
           });
           // The previous deployment (if any) is still live: failures never flip the route.
-          const live = Option.isSome(before) && before.value.currentDeployment !== undefined;
+          const now = yield* store.getStage(app, stage);
+          const live = Option.isSome(now) && now.value.currentDeployment !== undefined;
           yield* store.updateStage(app, stage, { status: live ? 'active' : 'failed' });
         },
         (effect, id) => Effect.annotateLogs(effect, { deployment: id }),
@@ -528,19 +660,26 @@ export class Deployer extends Context.Service<
         );
 
         const platform = yield* settings.runtime;
+        // As a deploy does: marked before the route can change, recorded (and unmarked) once it did.
+        yield* recordStage(app, stage, { routePending: targetId });
         const route = yield* engine
           .rollback({
             app,
             stage,
             platform,
             route: target.route,
+            ...liveRouteOf(current),
+            // Its server's reservation in request mode, as its manifest declared it.
+            ...(target.manifest
+              ? { reservedConcurrency: target.manifest.web?.reservedConcurrency ?? null }
+              : {}),
             ...(target.revisionId ? { revisionId: target.revisionId } : {}),
             ...(target.version ? { version: target.version } : {}),
           })
           .pipe(Effect.catchTag('DeployFailed', (e) => refuse(e.message)));
         // Rolling back restores the target's mode too.
         const compute = stageCompute(target);
-        yield* store.updateStage(app, stage, {
+        yield* recordStage(app, stage, {
           status: 'active',
           currentDeployment: targetId,
           previousDeployment: current.currentDeployment,
@@ -550,6 +689,7 @@ export class Deployer extends Context.Service<
           ...(compute !== stageCompute(current) ? { computeStreak: undefined } : {}),
           route,
           previousRoute: current.route,
+          routePending: undefined,
           ...(target.url ? { url: target.url } : {}),
         });
         yield* store.updateDeployment(app, current.currentDeployment, { status: 'rolled_back' });

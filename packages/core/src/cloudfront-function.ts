@@ -11,6 +11,9 @@ import { HOST_HEADER, NOT_FOUND_ORIGIN_ID, ORIGIN_HEADER, SITES_ORIGIN_ID } from
 import { APPSYNC_REALTIME_PATH, REALTIME_KVS_KEY } from './realtime.ts';
 import { PUBLIC_STORAGE_ROOT, STORAGE_CACHE_HOST, STORAGE_PATH } from './storage.ts';
 
+/** How long CloudFront keeps an idle connection to a server or the analytics ingest open. */
+export const ORIGIN_KEEPALIVE_SECONDS = 60;
+
 /**
  * Builds the CloudFront Function (JavaScript runtime 2.0) that routes every
  * request on `*.<domain>`: look up the host in the KeyValueStore, then either
@@ -33,6 +36,10 @@ export function buildRouterFunctionCode(opts: { kvsId: string; originReadTimeout
     .replace(/^export function decide/m, 'function decide')
     .trim();
   const readTimeout = opts.originReadTimeoutSeconds ?? 60;
+  // CloudFront keeps an idle origin connection 5 s unless told otherwise, so a server or beacon
+  // request after a pause paid a new TCP and TLS handshake (70–140 ms). 60 s covers the gaps of
+  // someone reading a page; function URLs keep connections open longer than that.
+  const timeouts = `{ readTimeout: ${readTimeout}, keepAliveTimeout: ${ORIGIN_KEEPALIVE_SECONDS} }`;
   return `import cf from 'cloudfront';
 const kvs = cf.kvs(${JSON.stringify(opts.kvsId)});
 
@@ -92,7 +99,7 @@ async function beacon(req, rec) {
     originAccessControlConfig: { enabled: false },
     customOriginConfig: { port: 443, protocol: 'https', sslProtocols: ['TLSv1.2'] },
     customHeaders: headers,
-    timeouts: { readTimeout: 10 }
+    timeouts: { readTimeout: 10, keepAliveTimeout: ${ORIGIN_KEEPALIVE_SECONDS} }
   });
   return req;
 }
@@ -147,8 +154,11 @@ async function handler(event) {
   }
   // A server sees the host the viewer asked for; an alias's files share the own host's cache entries.
   req.headers[${JSON.stringify(HOST_HEADER)}] = { value: d.t === 'static' ? own : host };
+  // The cache policy keys on the query, which a file doesn't depend on: one entry per file (the
+  // console's links carry ?range=), and no S3 response-* overrides on the signed request.
   if (d.t === 'static') {
     req.uri = d.key;
+    req.querystring = {};
     req.cookies = {};
     delete req.headers['authorization'];
     // A file the build doesn't have (S3 answers 403 without ListBucket) goes to the not-found
@@ -179,7 +189,7 @@ async function handler(event) {
       originAccessControlConfig: { enabled: false },
       customOriginConfig: { port: 443, protocol: 'https', sslProtocols: ['TLSv1.2'] },
       customHeaders: { ${JSON.stringify(ORIGIN_HEADER)}: rec.k },
-      timeouts: { readTimeout: ${readTimeout} }
+      timeouts: ${timeouts}
     });
     return req;
   }
@@ -187,7 +197,7 @@ async function handler(event) {
     domainName: rec.o,
     originAccessControlConfig: { enabled: true, signingBehavior: 'always-amz-auth', signingProtocol: 'sigv4', originType: 'lambda' },
     customOriginConfig: { port: 443, protocol: 'https', sslProtocols: ['TLSv1.2'] },
-    timeouts: { readTimeout: ${readTimeout} }
+    timeouts: ${timeouts}
   });
   return req;
 }

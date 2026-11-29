@@ -30,6 +30,7 @@ import {
 import { useChartGroup } from './chart-group.tsx';
 import { useDrawn } from './defer.ts';
 import { ChartEmpty } from './frame.tsx';
+import { groupCursor } from './group-cursor.ts';
 import {
   ChartOverlay,
   MARKER_STRIP_PX,
@@ -201,6 +202,7 @@ export function TimeChart({
   ariaLabel,
 }: TimeChartProps) {
   const group = useChartGroup();
+  const cursor = groupCursor(group.cursor);
   const wrapper = useRef<HTMLDivElement>(null);
   const width = useElementWidth(wrapper);
   // The plot waits for its page's first frame (`useDrawn`); without layout (jsdom) it draws at once.
@@ -489,11 +491,11 @@ export function TimeChart({
       theme: { grid: 'var(--chart-grid)', muted: 'var(--subtle)', foreground: 'var(--muted-foreground)' },
       focus: 'group-x',
       maxFocusDistance: Number.POSITIVE_INFINITY,
-      ...(group.cursor
+      ...(cursor
         ? {
             cursor: {
               use: cursorHost,
-              controller: group.cursor,
+              controller: cursor,
               mode: 'focus' as const,
               match: 'x' as const,
             },
@@ -552,7 +554,7 @@ export function TimeChart({
     highlight,
     group.utc,
     group.window,
-    group.cursor,
+    cursor,
     group.markers,
   ]);
 

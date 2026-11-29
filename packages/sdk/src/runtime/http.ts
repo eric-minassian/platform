@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
+import { compressResponse } from './compress.ts';
 
 /**
  * Minimal Node `http` ⇄ web `fetch` adapter (no framework dependency).
@@ -59,6 +60,8 @@ export function createNodeServer(fetchFn: FetchFn): Server {
       if (!res.writableFinished) controller.abort();
     });
     fetchFn(toRequest(req, controller.signal))
+      // CloudFront compresses what has a Content-Length; the rest (streams, tagged pages) is ours.
+      .then((response) => compressResponse(req.headers['accept-encoding'], response, { unsizedOnly: true }))
       .then((response) => writeResponse(res, response))
       .catch((e) => {
         if (!res.headersSent) {

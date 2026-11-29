@@ -1,5 +1,5 @@
 import { createMemoryHistory } from '@tanstack/react-router';
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import { expect, test } from 'vitest';
 import { App } from '../app.tsx';
 import { createConsoleRouter } from '../router.tsx';
@@ -20,5 +20,8 @@ test('signing in goes through GitHub and comes back to the page asked for', asyn
 
 test('someone the server turned away is told why', async () => {
   await renderLogin('?denied=octocat');
-  expect(screen.getByRole('alert').textContent).toContain("@octocat isn't a member");
+  // The page's own: ui-sdk's live regions (an alert too) sit outside it once a toast has shown.
+  expect(within(screen.getByRole('main')).getByRole('alert').textContent).toContain(
+    "@octocat isn't a member",
+  );
 });

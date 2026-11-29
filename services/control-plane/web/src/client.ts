@@ -11,6 +11,7 @@ import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from 
 import { HttpApiClient } from 'effect/http-api';
 import { AsyncResult, Atom, AtomHttpApi } from 'effect/reactivity';
 import { onRetry, readSettled, readStarted } from './lib/activity.ts';
+import { isAway, onReturn } from './lib/presence.ts';
 
 /** The console is served by the control plane, so the API is same-origin and the session cookie rides along. */
 const baseUrl = window.location.origin;
@@ -131,17 +132,27 @@ const retrySignal = Atom.readable((get) => {
   return count;
 });
 
-/** Changes whenever the tab becomes visible again, the browser reconnects or someone retries. */
+/** Counts the times someone came back to the page after leaving it idle (`presence.ts`). */
+const returnSignal = Atom.readable((get) => {
+  let count = 0;
+  get.addFinalizer(onReturn(() => get.setSelf(++count)));
+  return count;
+});
+
+/**
+ * Changes whenever the tab becomes visible again, someone comes back to an
+ * idle page, the browser reconnects or someone retries.
+ */
 const revalidateSignal = Atom.readable(
-  (get) => get(Atom.windowFocusSignal) + get(onlineSignal) + get(retrySignal),
+  (get) => get(Atom.windowFocusSignal) + get(returnSignal) + get(onlineSignal) + get(retrySignal),
 );
 
 /**
  * Keeps a query fresh while it's on screen: cached data older than
  * `staleTime` (default 15s) is refetched in the background when the page
  * mounts, the tab regains focus or the browser reconnects, and `every` polls
- * (paused while the tab is hidden). `every` can depend on the data, to poll
- * only while it's changing.
+ * (paused while nobody is looking, `isAway`). `every` can depend on the
+ * data, to poll only while it's changing.
  */
 export function fresh<A, E>(
   self: Atom.Atom<AsyncResult.AsyncResult<A, E>>,
@@ -173,7 +184,8 @@ export function fresh<A, E>(
       if (next !== undefined) {
         const timer = setTimeout(
           () => {
-            if (document.visibilityState === 'visible') get.refresh(revalidated);
+            // Nobody looking: the signal re-arms the timer once someone is.
+            if (!isAway()) get.refresh(revalidated);
           },
           Duration.toMillis(Duration.fromInputUnsafe(next)),
         );

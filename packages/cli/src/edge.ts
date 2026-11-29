@@ -70,6 +70,55 @@ export interface EdgeWaitResult {
   pending: string[];
 }
 
+/** A check, started early, that the edge nearest this machine serves a deployment. */
+export interface EdgeCheck {
+  /**
+   * Waits until this machine is served the deployment, at most `timeoutMs`
+   * (default `EDGE_TIMEOUT_MS`) from now, and throws if it isn't.
+   */
+  confirm(timeoutMs?: number): Promise<void>;
+  /** Stops checking: the deployment won't be served. */
+  stop(): void;
+}
+
+/**
+ * Starts checking that the edge nearest this machine serves `deploymentId`.
+ * `plat deploy` starts it once the deployment's route is written, while the
+ * control plane checks the edge nearest it, and confirms it once the
+ * platform reports the deployment live: the two waits overlap instead of
+ * adding up.
+ */
+export function startEdgeCheck(
+  url: string,
+  deploymentId: string,
+  checks: EdgeChecks,
+  opts: { fetch?: typeof fetch; intervalMs?: number } = {},
+): EdgeCheck {
+  if (!hasEdgeChecks(checks)) return { confirm: async () => {}, stop: () => {} };
+  step(`waiting for ${url} to serve ${deploymentId} to this machine`);
+  const stop = new AbortController();
+  // `confirm` sets the deadline; this one only bounds a check nobody confirms or stops.
+  const result = waitForEdge(url, deploymentId, checks, {
+    ...opts,
+    timeoutMs: 60 * 60_000,
+    signal: stop.signal,
+  });
+  return {
+    async confirm(timeoutMs = EDGE_TIMEOUT_MS) {
+      const timer = setTimeout(() => stop.abort(), timeoutMs);
+      const r = await result.finally(() => clearTimeout(timer));
+      if (!r.ok) {
+        throw new CliError(
+          `the platform reports ${deploymentId} live, but ${url} did not serve it to this machine within ${Math.round(r.ms / 1000)}s`,
+          { hint: `last seen: ${r.pending.join('; ')}`, exitCode: EXIT.deployFailed },
+        );
+      }
+      info(`  ${pc.dim(`served to this machine after ${(r.ms / 1000).toFixed(1)}s`)}`);
+    },
+    stop: () => stop.abort(),
+  };
+}
+
 /**
  * The platform reports a deployment live once the edge nearest the control
  * plane serves it; return only once the edge nearest this machine does too.
@@ -81,32 +130,29 @@ export async function confirmServedHere(
   checks: EdgeChecks,
   opts: { timeoutMs?: number; fetch?: typeof fetch } = {},
 ): Promise<void> {
-  if (!hasEdgeChecks(checks)) return;
-  step(`waiting for ${url} to serve ${deploymentId} to this machine`);
-  const r = await waitForEdge(url, deploymentId, checks, opts);
-  if (!r.ok) {
-    throw new CliError(
-      `the platform reports ${deploymentId} live, but ${url} did not serve it to this machine within ${Math.round(r.ms / 1000)}s`,
-      { hint: `last seen: ${r.pending.join('; ')}`, exitCode: EXIT.deployFailed },
-    );
-  }
-  info(`  ${pc.dim(`served to this machine after ${(r.ms / 1000).toFixed(1)}s`)}`);
+  await startEdgeCheck(url, deploymentId, checks, opts.fetch ? { fetch: opts.fetch } : {}).confirm(
+    opts.timeoutMs,
+  );
 }
 
-/** Polls `url` until every check sees `deploymentId`, or `timeoutMs` passes. */
+/** Polls `url` until every check sees `deploymentId`, or `timeoutMs` passes, or `signal` aborts. */
 export async function waitForEdge(
   url: string,
   deploymentId: string,
   checks: EdgeChecks,
-  opts: { timeoutMs?: number; intervalMs?: number; fetch?: typeof fetch } = {},
+  opts: { timeoutMs?: number; intervalMs?: number; fetch?: typeof fetch; signal?: AbortSignal } = {},
 ): Promise<EdgeWaitResult> {
   const doFetch = opts.fetch ?? fetch;
   const start = performance.now();
   const deadline = start + (opts.timeoutMs ?? EDGE_TIMEOUT_MS);
+  const signal = opts.signal;
   const get = (path: string) =>
     doFetch(new URL(path, url), {
       headers: { 'cache-control': 'no-cache' },
-      signal: AbortSignal.timeout(Math.max(1_000, Math.min(10_000, deadline - performance.now()))),
+      signal: AbortSignal.any([
+        AbortSignal.timeout(Math.max(1_000, Math.min(10_000, deadline - performance.now()))),
+        ...(signal ? [signal] : []),
+      ]),
     });
 
   // Each probe returns undefined once it sees this deployment, else what it saw instead.
@@ -133,7 +179,13 @@ export async function waitForEdge(
   const last = new Map<string, string>();
   for (;;) {
     const seen = await Promise.all(
-      [...probes].map(async ([path, probe]) => [path, await probe().catch(describeFetchError)] as const),
+      [...probes].map(async ([path, probe]) => {
+        // A request cut short by `signal` saw nothing new.
+        const saw = await probe().catch((e: unknown) =>
+          signal?.aborted ? (last.get(path) ?? 'no answer yet') : describeFetchError(e),
+        );
+        return [path, saw] as const;
+      }),
     );
     for (const [path, saw] of seen) {
       if (saw === undefined) probes.delete(path);
@@ -141,10 +193,18 @@ export async function waitForEdge(
     }
     const now = performance.now();
     if (probes.size === 0) return { ok: true, ms: now - start, pending: [] };
-    if (now >= deadline) {
+    if (now >= deadline || signal?.aborted) {
       return { ok: false, ms: now - start, pending: [...probes.keys()].map((p) => `${p} → ${last.get(p)}`) };
     }
-    await new Promise((r) => setTimeout(r, Math.min(opts.intervalMs ?? 1_000, deadline - now)));
+    await new Promise<void>((r) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        r();
+      };
+      const timer = setTimeout(done, Math.min(opts.intervalMs ?? 1_000, deadline - now));
+      signal?.addEventListener('abort', done, { once: true });
+    });
   }
 }
 

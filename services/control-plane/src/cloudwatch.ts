@@ -4,12 +4,7 @@
  * range at, one `Sum` query per metric, every page of the answer, and the
  * dense series the console charts.
  */
-import {
-  type Dimension,
-  GetMetricDataCommand,
-  type MetricDataQuery,
-  type MetricDataResult,
-} from '@aws-sdk/client-cloudwatch';
+import type { Dimension, MetricDataQuery, MetricDataResult } from '@aws-sdk/client-cloudwatch';
 import {
   bucketStart,
   QUERY_RESOLUTION_MS,
@@ -18,7 +13,7 @@ import {
   telemetryKeys,
 } from '@ericminassian/platform-core';
 import { Effect } from 'effect';
-import { type Aws, tryAws } from './aws.ts';
+import { type Aws, sdk, tryAws } from './aws.ts';
 import type { TimeRange } from './telemetry/query.ts';
 
 /**
@@ -63,6 +58,7 @@ export const readMetricsBetween = Effect.fnUntraced(function* (
   start: number,
   end: number,
 ) {
+  const { GetMetricDataCommand } = yield* sdk(() => import('@aws-sdk/client-cloudwatch'));
   // Usually one page: a few metrics × at most 2,000 points stays under the 100,800 per call.
   const results: MetricDataResult[] = [];
   let NextToken: string | undefined;

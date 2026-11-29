@@ -296,10 +296,17 @@ the edge floor, which answers a client sending one host more than
 [Rate limits](#rate-limits).
 
 The cache key includes the rewritten URI (static keys contain the deployment
-id) plus `x-platform-host`, so apps never share cache entries. The origin
-request policy is `AllViewerExceptHostHeader` (Web Functions 404 on a foreign
-Host, and function URLs need their own). Hashed assets are immutable;
-`index.html` revalidates.
+id) plus `x-platform-host`, so apps never share cache entries. Static
+requests drop the query string, so a page's `?range=…` links share one entry.
+The origin request policy is `AllViewerExceptHostHeader` (Web Functions 404 on
+a foreign Host, and function URLs need their own). Hashed assets are
+immutable. `index.html` and the other unhashed files revalidate in browsers
+(`max-age=0`) but stay a year at the edge (`s-maxage`): a deploy writes a new
+prefix and never changes one, so an edge copy can't go stale, and a page load
+is answered at the edge instead of from S3 in us-east-1 (100–250 ms from the
+West Coast, measured November 2026). Server and beacon origins keep their
+connections 60 s (`keepAliveTimeout`) instead of CloudFront's 5 s, so a
+request after a pause doesn't pay a new TLS handshake to the origin.
 
 A new app or preview is a single KVS entry: no DNS, certificate or
 distribution change. Rollback is pointing the entry back.
@@ -337,9 +344,10 @@ daily chooser   prod servers: simulateWebCompute(last days of minute rollups) �
   has two aliases (`live`, `live-b`), each with a function URL (auth `NONE`,
   invoke mode `RESPONSE_STREAM`) and the two grants such URLs need: invoking
   the URL, and invoking the function only through a URL. A deploy publishes a
-  version and points the alias the live route doesn't use at it, so the route
-  flip switches files and server together; the newest three versions and the
-  aliases' are kept.
+  version with its code update and points the alias the live route doesn't
+  use at it, so the route flip switches files and server together; the newest
+  three versions and the aliases' are kept. `web.reservedConcurrency`
+  reserves (and so caps) the function's concurrency.
 - **The origin secret.** A function URL takes requests from anyone, so the
   SDK answers 403 to a request without `x-platform-origin`, compared in
   constant time, before any app code runs, and strips the header from what
@@ -351,7 +359,9 @@ daily chooser   prod servers: simulateWebCompute(last days of minute rollups) �
   (cookies rejoined, base64 bodies decoded), runs the same platform fetch as
   a Web Function (platform routes, auth, telemetry), and streams the
   `Response` back: status, headers (repeated ones comma-joined), each
-  Set-Cookie, and the body as the app produces it. Lambda sends the status
+  Set-Cookie, and the body as the app produces it, compressed when it is
+  text-like (`src/runtime/compress.ts`): CloudFront only compresses responses
+  with a `Content-Length`, which a streamed one lacks. Lambda sends the status
   and headers only with the first write, so a bodiless response writes an
   empty chunk. A request's event is at most 6 MiB, so a request body is at
   most ~6 MB, or ~4.7 MB of binary (sent base64-encoded); a response streams
@@ -403,9 +413,12 @@ daily chooser   prod servers: simulateWebCompute(last days of minute rollups) �
 - **Rollback** restores the target deployment's mode, pointing that mode's
   alias or endpoint at its version or revision first if neither has it, and
   refuses one whose build was cleaned up.
-- **The control plane** runs its own server in instance mode: a Web Function
-  scales on its own vCPU quota, so the console keeps answering when apps'
-  request-mode servers and workers use up the account's Lambda concurrency.
+- **The control plane** runs its own server in request mode with 50 reserved
+  (`web.reservedConcurrency`). The reservation keeps the console answering
+  when apps' request-mode servers and workers use up the account's Lambda
+  concurrency, which is why it ran in instance mode until the account's limit
+  reached 1,000, and it covers a console page's ~15 parallel API calls, each
+  its own environment in this mode. Idle, it costs nothing.
 
 ## Storage
 
@@ -781,19 +794,38 @@ telemetry       a `limit` line per check (name, ok) → l#<app>#<stage>#<res> ro
 ## Deploy flow
 
 ```
-app CI ── plat build ──► server.zip, worker.zip, static.zip, manifest.json
+app CI ── plat build ──► server.zip, worker.zip, static.zip, manifest.json  (bundled at once, code-split)
        ── plat deploy ─► POST /v1/apps/:app/deployments   (GitHub Actions OIDC token)
-                         ◄─ presigned POSTs → upload → POST /v1/deployments/:id/start
-control plane ─ `stages` queue job "deploy" ─ engine.deployStage():
-   role → log groups → table → dead-letter queue → bus/rules → Cognito client → channel namespace
-   → SES tenant → worker Lambdas (async config, reserved concurrency) → rule targets/schedules
-   → old queues retired → static files → server build in its compute mode (Web Function revision,
-   or function version) → the endpoint or alias the live route doesn't use → its access grants
-   → KVS route (last step)
-   → old builds cleaned up
-CI polls, streams events, waits until its nearest edge serves the deployment,
-comments the URL on the PR.
+                         ◄─ presigned POSTs → uploads in parallel → POST /v1/deployments/:id/start
+control plane ─ `stages` queue job "deploy" ─ after any earlier deploy of the stage ─ engine.deployStage():
+   static files ──────────────────────────────────────────────────────┐
+   table (until ACTIVE), schedule group ─────────── triggers ─────────┤
+   role (first), log groups, queue, bus,  ─┬─ worker Lambdas ─┘       ├─ KVS route ─ cleanup
+   auth, stage key, realtime, email        └─ server build in its     │
+                                              compute mode ───────────┘
+the deployer polls its nearest edge every 1 s from the route write; `plat deploy`
+probes its own edge from the same moment and returns when both serve the
+deployment; CI comments the URL on the PR.
 ```
+
+- Each step starts as soon as what it needs exists, so a deploy takes as long
+  as its longest chain. Every step before the route write is awaited with the
+  others, so any failure leaves the live route as it was; cleanup (old
+  versions, revisions and static builds, dropped handlers, servers and
+  namespaces) runs after it and only warns, leaving the rest to the next
+  deploy.
+- One deployment of a stage runs at a time: a deploy waits (up to 5 minutes)
+  for an earlier running one and gives way to a newer one, since cancelling a
+  CI run doesn't stop its deployment on the platform.
+- The route write is one billed KeyValueStore call ($1 per 1,000): the
+  control plane passes the route it recorded instead of the engine reading the
+  store, and the store's last ETag is kept in SSM (a stale one costs a
+  describe and a retry, so concurrent writers still all land). The platform's
+  own entries (realtime, analytics, hosts) are hashed and the store read only
+  when they change, or weekly.
+- The edge wait (route changes take ~20–60 s to reach an edge, median 33 s
+  measured November 2026) is most of a redeploy: switching outside the edge
+  would give up switching static files and server together.
 
 - The API accepts a deploy from CI only if the token's `repository` matches
   the registered app's repo and its owner is a member, and only of bundles
@@ -826,6 +858,9 @@ comments the URL on the PR.
   A nightly reaper removes previews idle for `previewTtlDays`.
 - App repos hold no AWS credentials. They call a reusable workflow in this
   repo (`.github/workflows/app.yml`), so pipeline changes reach every app.
+  A preview deploys while the checks run (a failing PR still gets one); its
+  browser check, and prod's deploy, wait for them. A new push cancels a PR's
+  run in progress, never main's.
 - An app with a `test:e2e` script (Playwright) gets a browser check against
   each preview, and the same suite runs as a smoke check after each prod
   deploy, with the stage's URL in `BASE_URL`. Unit and emulator tests can't
@@ -1397,6 +1432,8 @@ The root zone `ericminassian.com` stays in Eric's management account
 | Item                                                | Monthly                                                                                                                                                                                                |
 | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Hosted zone (delegated)                             | $0.50                                                                                                                                                                                                  |
+| KVS management calls                                | $1 per 1,000: one per deploy, rollback or destroy (the platform's own entries only when they change); ~$1 a month at 30 deploys a day                                                                  |
+| Telemetry table                                     | provisioned at the always-free 25 write and 25 read units: $0; rollups were most of the on-demand write bill                                                                                           |
 | CloudFront, CloudFront Functions, KVS               | free tier: 1 TB, 10M requests, 2M function and KVS reads; then cents                                                                                                                                   |
 | Idle app (table, bus, schedules, functions at zero) | ~$0                                                                                                                                                                                                    |
 | Queues, events, crons (jobs)                        | $0 at rest; $0.20 per million messages (async invokes), retries and delays $1/M schedules after 14M free; dead letters ~$0                                                                             |
@@ -1470,11 +1507,9 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
   tier, which the account's workers share. The 25% margin and three-day
   streak keep a stage from flapping on these errors.
 - **Lambda concurrency.** Request-mode servers and workers share the
-  account's concurrent executions, still the new-account default of 10:
-  one request in flight uses one. Raise "Concurrent executions" in Service
-  Quotas before several apps run request mode, since Lambda refuses
-  requests past it. The control plane runs instance mode so it isn't
-  throttled with them.
+  account's concurrent executions (1,000 since November 2026): one request in
+  flight uses one, and Lambda refuses requests past it. The control plane
+  reserves 50 of them so it isn't throttled with the apps.
 - **Function URLs are public.** Anyone who learns a URL (it appears only in
   the route store and control plane records) can invoke it: each such
   request is answered 403 by the SDK in a few milliseconds, billed like any
@@ -1669,7 +1704,7 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
 | A mode switch is a platform deployment, after three days at 25% cheaper               | It goes through the deployer, so it is logged, shows in the history and rolls back like any deploy. The margin and the streak absorb the estimate's error and keep a stage from flapping.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Request mode defaults to 1024 MB                                                      | Measured on the template app: INIT doesn't speed up with memory, requests do. Warm requests took 5–11 ms at 1024 MB against 12–148 at 512, so 1024 also costs less per request; 1769 MB was no faster.                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Web Function endpoints capped, runtime logs at WARN                                   | Spare environments are billed, and the cap bounds them (previews 2, prod 10 unless `web.maxEnvironments`). The runtime's own log records repeat the SDK's `env` and `req` lines and cost ingest.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| The control plane's server runs in instance mode                                      | It must keep answering when apps' request-mode servers and workers use up the account's shared Lambda concurrency; Web Functions scale on their own quota.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| The control plane's server runs in request mode, with 50 reserved                     | Eric's call (2026-11-29), reversing instance mode, which it ran for its own quota while the account's Lambda limit was 10. At 1,000 a reservation isolates it as well, covers a console page's ~15 parallel calls (each its own environment), and costs nothing idle; the Web Function kept ~$0.5–2 a month of environments alive for the console.                                                                                                                                                                                                                                                                                                                            |
 | `auto` waits for the account to have Lambda concurrency to spare                      | A new account can run 10 Lambda invocations at once, shared by request-mode servers and every worker; past that, function URLs answer errors. Web Functions scale on their own quota, so on such an account `auto` keeps servers there, with a warning that names the fix (raise "Concurrent executions" to at least 100).                                                                                                                                                                                                                                                                                                                                                    |
 | The console: dark only, one sidebar, TanStack Router, Charts and Table                | Eric's call (2026-11-16): CloudWatch's depth with a simpler face. Typed search params put the window, filters and queries of every view in its URL, so a link reproduces what someone saw.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Alert rules are evaluated by the control plane from the rollups                       | CloudWatch alarms would need a custom metric per series ($0.30 a month) and $0.10 per alarm, per app and stage. The rollups already hold every series the explorer charts, so one cron a minute serves every rule for cents, and a rule can watch anything a chart shows.                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -1690,3 +1725,7 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
 | The agent is injected at deploy, versioned with the deployment                        | Static sites (Astro, Vite) need no build plugin, and an app's code doesn't change. A deployment's pages and agent roll back together; a fixed agent reaches an app on its next deploy, as login styles do.                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Raw browser lines kept 90 days in prod                                                | Eric's call (2026-11-28): quarter-long funnels and 12-week retention, for a cent or two per million page views of storage.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Feature flags: declared in code, rules per stage at runtime, evaluated where read     | Eric asked for flags and experiments with analytics (2026-11-28). Typed names like queues; rules change without a deploy; deterministic buckets let the server, worker and ingest agree without a call between them. Anonymous visitors are bucketed per session because nothing is stored on their device.                                                                                                                                                                                                                                                                                                                                                                   |
+| Previews deploy without waiting for the checks                                        | Eric's call (2026-11-29): a preview is up 16–70 s sooner per push. A failing PR still gets one; its browser check, and prod's deploy, wait for the checks.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| The telemetry table runs on provisioned capacity in the free tier                     | Eric's call (2026-11-29): rollup writes, ~113k units a day and ~87% of the account's DynamoDB writes, cost nothing at 25 units (the busiest minute averaged 14 a second; the burst bucket and writers' retries take spikes). Revisit near a million page views a month.                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Routes still switch in the KeyValueStore, edge wait included                          | Eric's call (2026-11-29): its propagation (median 33 s) is the floor of a redeploy, and the only way past it, switching at the origin, gives up switching static files and server together. Everything around it runs concurrently instead.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Unhashed static files stay a year at the edge                                         | Static keys name the deployment and a deploy never rewrites a prefix, so an edge copy can't go stale; page loads stop going to S3 (100–250 ms). Browsers still revalidate, so they see a new deployment once the route has.                                                                                                                                                                                                                                                                                                                                                                                                                                                   |

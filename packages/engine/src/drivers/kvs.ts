@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   DeleteKeyCommand,
   DescribeKeyValueStoreCommand,
@@ -9,15 +10,29 @@ import {
   encodeRouteRecord,
   type HostRecord,
   isHostRecord,
+  platformNames,
   type RouteRecord,
 } from '@ericminassian/platform-core';
-import { type EngineContext, errorName, ignoreNotFound, retry } from '../util.ts';
+import { type EngineContext, errorName, ignoreNotFound, sleep } from '../util.ts';
+import { getParameter, putParameter } from './ssm.ts';
 
 /**
  * Host → route records in the CloudFront KeyValueStore read by the router
- * function. Writes are optimistic (ETag); concurrent deploys retry.
+ * function. Every management call is billed ($1 per 1,000, reads and
+ * DescribeKeyValueStore included), the platform's biggest line, so a write
+ * is one PutKey or DeleteKey wherever it can be.
+ *
+ * Writes are optimistic: each names the store's ETag, which changes with
+ * every write to any key, and fails if another write came first. The ETag
+ * comes from the engine's own last write (`routeStoreETagParameter`), so a
+ * write needs no DescribeKeyValueStore; when it's out of date (someone else
+ * wrote since), the write reads the store's and tries again, so concurrent
+ * deploys still each land.
  */
 const isConflict = (e: unknown) => /Conflict|PreconditionFailed|ValidationException/.test(errorName(e));
+
+/** Tries a write gets; the first may name a cached ETag, each later one a freshly read ETag. */
+const WRITE_ATTEMPTS = 8;
 
 export async function putRoute(
   ctx: EngineContext,
@@ -45,15 +60,107 @@ export async function getKey(ctx: EngineContext, kvsArn: string, key: string): P
 }
 
 export async function putKey(ctx: EngineContext, kvsArn: string, key: string, value: string): Promise<void> {
-  await retry(
-    async () => {
-      const d = await ctx.clients.kvs.send(new DescribeKeyValueStoreCommand({ KvsARN: kvsArn }));
-      await ctx.clients.kvs.send(
-        new PutKeyCommand({ KvsARN: kvsArn, Key: key, Value: value, IfMatch: d.ETag }),
-      );
-    },
-    { when: isConflict, attempts: 8, delayMs: 300 },
+  await write(ctx, kvsArn, (IfMatch) =>
+    ctx.clients.kvs.send(new PutKeyCommand({ KvsARN: kvsArn, Key: key, Value: value, IfMatch })),
   );
+}
+
+/** Delete a key; one that isn't there is left as it is. */
+export async function deleteKey(ctx: EngineContext, kvsArn: string, key: string): Promise<void> {
+  await write(
+    ctx,
+    kvsArn,
+    async (IfMatch) =>
+      // Nothing was deleted: the store, and so its ETag, didn't change.
+      (await ignoreNotFound(
+        ctx.clients.kvs.send(new DeleteKeyCommand({ KvsARN: kvsArn, Key: key, IfMatch })),
+      )) ?? { ETag: IfMatch },
+  );
+}
+
+async function write(
+  ctx: EngineContext,
+  kvsArn: string,
+  send: (etag: string) => Promise<{ ETag?: string | undefined }>,
+): Promise<void> {
+  let etag = await rememberedETag(ctx, kvsArn);
+  let delay = 300;
+  for (let attempt = 1; ; attempt++) {
+    const cached = etag !== undefined;
+    etag ??= (await ctx.clients.kvs.send(new DescribeKeyValueStoreCommand({ KvsARN: kvsArn }))).ETag!;
+    try {
+      const res = await send(etag);
+      if (res.ETag && res.ETag !== etag) await rememberETag(ctx, kvsArn, res.ETag);
+      return;
+    } catch (e) {
+      if (!isConflict(e) || attempt >= WRITE_ATTEMPTS) throw e;
+      etag = undefined;
+      // A remembered ETag is simply old; a fresh one lost to a concurrent write, which backs off.
+      if (!cached) {
+        await sleep(delay);
+        delay = Math.min(delay * 1.5, 3_000);
+      }
+    }
+  }
+}
+
+/**
+ * The ETag the engine's last write left, if it is for this store. A cache:
+ * missing or unreadable, the write reads the store's instead.
+ */
+async function rememberedETag(ctx: EngineContext, kvsArn: string): Promise<string | undefined> {
+  const raw = await getParameter(ctx, platformNames.routeStoreETagParameter, false).catch(() => undefined);
+  const parsed = raw ? (safeParse(raw) as { arn?: unknown; etag?: unknown } | undefined) : undefined;
+  return parsed?.arn === kvsArn && typeof parsed.etag === 'string' ? parsed.etag : undefined;
+}
+
+async function rememberETag(ctx: EngineContext, kvsArn: string, etag: string): Promise<void> {
+  // Losing it only costs the next write a DescribeKeyValueStore, which isn't worth failing over.
+  await putParameter(ctx, {
+    name: platformNames.routeStoreETagParameter,
+    value: JSON.stringify({ arn: kvsArn, etag }),
+    description: "The route store's ETag as of the engine's last write",
+  }).catch(() => undefined);
+}
+
+const safeParse = (value: string): unknown => {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+};
+
+/** How long a platform entry's record of what was written vouches for the store. */
+const ENTRY_RECHECK_MS = 7 * 86_400_000;
+
+/**
+ * Keeps one of the platform's own entries in the route store (realtime's,
+ * analytics', the `hosts`) as `content` says, without a billed read of the
+ * store each time: what was last written is kept as a hash
+ * (`routeStoreEntryParameter`), and while `content` hashes the same, `sync`
+ * (which reads the store and writes what differs) is skipped. A week on,
+ * `sync` runs anyway, so an entry changed or removed outside the engine comes
+ * back. Returns whether `sync` ran.
+ */
+export async function syncPlatformEntry(
+  ctx: EngineContext,
+  p: { kvsArn: string; entry: string; content: string; now?: number },
+  sync: () => Promise<void>,
+): Promise<boolean> {
+  const name = platformNames.routeStoreEntryParameter(p.entry);
+  const hash = createHash('sha256').update(p.kvsArn).update('\n').update(p.content).digest('base64url');
+  const now = p.now ?? Date.now();
+  const raw = await getParameter(ctx, name, false).catch(() => undefined);
+  const last = raw ? (safeParse(raw) as { h?: unknown; at?: unknown } | undefined) : undefined;
+  if (last?.h === hash && typeof last.at === 'number' && now - last.at < ENTRY_RECHECK_MS) return false;
+  await sync();
+  await putParameter(ctx, {
+    name,
+    value: JSON.stringify({ h: hash, at: now }),
+    description: `What the engine last wrote for the route store's ${p.entry} entry`,
+  }).catch(() => undefined);
+  return true;
 }
 
 /** Every key and value in the store. */
@@ -71,14 +178,6 @@ export async function listKeys(
   return out;
 }
 
-const parsed = (value: string): unknown => {
-  try {
-    return JSON.parse(value);
-  } catch {
-    return undefined;
-  }
-};
-
 /**
  * Make the store's host entries (`hosts` in platform.config.ts) exactly
  * `records`: write the missing and changed ones, and delete host entries
@@ -91,7 +190,7 @@ export async function ensureHostRecords(
   kvsArn: string,
   records: Readonly<Record<string, HostRecord>>,
 ): Promise<string[]> {
-  const existing = new Map((await listKeys(ctx, kvsArn)).map(({ key, value }) => [key, parsed(value)]));
+  const existing = new Map((await listKeys(ctx, kvsArn)).map(({ key, value }) => [key, safeParse(value)]));
   const clash = Object.keys(records).filter((h) => existing.has(h) && !isHostRecord(existing.get(h)));
   if (clash.length)
     throw new Error(`hosts in platform.config.ts already route somewhere else: ${clash.join(', ')}`);
@@ -116,14 +215,6 @@ export async function ensureHostRecords(
 }
 
 export async function deleteRoute(ctx: EngineContext, kvsArn: string, host: string): Promise<void> {
-  await retry(
-    async () => {
-      const d = await ctx.clients.kvs.send(new DescribeKeyValueStoreCommand({ KvsARN: kvsArn }));
-      await ignoreNotFound(
-        ctx.clients.kvs.send(new DeleteKeyCommand({ KvsARN: kvsArn, Key: host, IfMatch: d.ETag })),
-      );
-    },
-    { when: isConflict, attempts: 8, delayMs: 300 },
-  );
+  await deleteKey(ctx, kvsArn, host);
   ctx.log('info', 'deleted route', `route ${host}`);
 }

@@ -1,10 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  TransactWriteCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb';
 import {
   appItem,
   appKey,
-  deploymentItem,
+  deploymentItems,
   type StageItem,
   stageCompute,
   stageItem,
@@ -106,6 +112,18 @@ export async function deployControlPlane(opts: {
     sdk,
   });
   if ('error' in choice) throw new Error(choice.error);
+  // As the control plane's deployer does: the stage is marked before the route can change, and the
+  // record written after the deploy clears it. A deploy that died in between leaves the mark, and the
+  // next one reads the route store instead of the record.
+  if (prev)
+    await documentClient(opts.ctx).send(
+      new UpdateCommand({
+        TableName: runtime.stateTable,
+        Key: stageKey(build.manifest.name, PROD_STAGE),
+        UpdateExpression: 'SET routePending = :d',
+        ExpressionAttributeValues: { ':d': deploymentId },
+      }),
+    );
   const result = await engine.deployStage({
     manifest: build.manifest,
     stage: PROD_STAGE,
@@ -120,6 +138,10 @@ export async function deployControlPlane(opts: {
     webMode: 'function',
     webCompute: choice.compute,
     logRetentionDays: 30,
+    // The route the platform's last deploy or a rollback recorded, which spares the engine a billed
+    // read of the route store; with no record yet, or one marked as possibly out of date, the
+    // engine reads it.
+    ...(prev && !prev.routePending ? { liveRoute: prev.route ?? null } : {}),
   });
   await registerControlPlane(opts.ctx, opts.config, runtime, build.manifest, deploymentId, result, {
     sdk,
@@ -193,10 +215,10 @@ async function registerControlPlane(
   const version = result.requestFunction?.version;
   // The chooser's estimate stays; its count toward a switch starts over in a new mode.
   const sameMode = prev !== undefined && stageCompute(prev) === result.compute;
+  // A deployment is several items (its own, its manifest's, its log), written together.
   await ddb.send(
-    new PutCommand({
-      TableName,
-      Item: deploymentItem({
+    new TransactWriteCommand({
+      TransactItems: deploymentItems({
         id: deploymentId,
         app,
         stage: PROD_STAGE,
@@ -213,7 +235,7 @@ async function registerControlPlane(
         ...(result.route ? { route: result.route } : {}),
         ...(revisionId ? { revisionId } : {}),
         ...(version ? { version } : {}),
-      }),
+      }).map((Item) => ({ Put: { TableName, Item } })),
     }),
   );
   await ddb.send(

@@ -20,6 +20,18 @@ function jwks(uri: string) {
 }
 
 /**
+ * Starts reading the stage's signing keys while the server starts, so the
+ * first signed-in request of a cold start doesn't wait 50–150 ms for Cognito.
+ * The request's own read joins this one; a failed one is retried by it.
+ */
+export function prefetchSigningKeys(auth: Pick<AuthBindings, 'jwksUri'> | undefined): void {
+  if (!auth) return;
+  jwks(auth.jwksUri)
+    .reload()
+    .catch(() => {});
+}
+
+/**
  * The issuers a token may name. Cognito's keys live at
  * `<issuer>/.well-known/jwks.json`, so in AWS the two agree. Locally the keys
  * are the emulator's, which has named the issuer three ways: Cognito's

@@ -9,23 +9,23 @@
  */
 import type { DeploymentStatus } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Layer } from 'effect';
-import { type DeploymentItem, type StageItem, Store } from '../store.ts';
+import { type DeploymentSummary, type StageItem, Store } from '../store.ts';
 
 /** Worker timeout (15 min) plus slack for queueing and clock skew. */
 export const STUCK_AFTER_MS = 20 * 60_000;
 
 const IN_FLIGHT: ReadonlySet<DeploymentStatus> = new Set(['queued', 'running']);
 
-function startedAt(d: DeploymentItem): number {
+function startedAt(d: DeploymentSummary): number {
   return Date.parse(d.startedAt ?? d.createdAt);
 }
 
 /** In-flight deployments of `stage` that started before the cutoff (pure). */
 export function stuckDeployments(
-  deployments: ReadonlyArray<DeploymentItem>,
+  deployments: ReadonlyArray<DeploymentSummary>,
   stage: string,
   now: number,
-): DeploymentItem[] {
+): DeploymentSummary[] {
   const cutoff = now - STUCK_AFTER_MS;
   return deployments.filter((d) => d.stage === stage && IN_FLIGHT.has(d.status) && startedAt(d) < cutoff);
 }
@@ -52,7 +52,7 @@ export class Watchdog extends Context.Service<
         const now = yield* Clock.currentTimeMillis;
         const failed: string[] = [];
         for (const stage of suspectStages(yield* store.listAllStages, now)) {
-          const deployments = yield* store.listDeployments(stage.app);
+          const deployments = yield* store.listDeployments(stage.app, 50, stage.stage);
           // A newer deployment that is still within its time budget owns the stage.
           const fresh = deployments.some(
             (d) => d.stage === stage.stage && IN_FLIGHT.has(d.status) && startedAt(d) >= now - STUCK_AFTER_MS,

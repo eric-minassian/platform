@@ -3,6 +3,7 @@ import {
   type MinuteTraffic,
   nextComputeStreak,
   originSecret,
+  parseManifest,
   simulateWebCompute,
   supportsRequestMode,
   requestModeBlocked,
@@ -189,5 +190,27 @@ describe('origin secret', () => {
     expect(secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(await originSecret(key)).toBe(secret);
     expect(await originSecret('b3RoZXIta2V5LW9mLXRoZS1zYW1lLWxlbmd0aC4uLg')).not.toBe(secret);
+  });
+});
+
+describe('web.reservedConcurrency', () => {
+  it('reserves concurrency for a server that may run in request mode, and none by default', () => {
+    const web = (w: Record<string, unknown>) =>
+      parseManifest({ name: 'console', web: { server: 'src/server.ts', ...w } }).web;
+    expect(web({})?.reservedConcurrency).toBeUndefined();
+    expect(web({ compute: 'request', reservedConcurrency: 50 })?.reservedConcurrency).toBe(50);
+    // `auto` may run it in request mode.
+    expect(web({ reservedConcurrency: 1 })?.reservedConcurrency).toBe(1);
+  });
+
+  it('refuses one out of range, without a server, or for a server that only runs instance mode', () => {
+    const parse = (web: Record<string, unknown>) => () => parseManifest({ name: 'console', web });
+    expect(parse({ server: 's.ts', reservedConcurrency: 0 })).toThrow(/web\.reservedConcurrency/);
+    expect(parse({ server: 's.ts', reservedConcurrency: 1001 })).toThrow(/web\.reservedConcurrency/);
+    expect(parse({ server: 's.ts', reservedConcurrency: 2.5 })).toThrow(/web\.reservedConcurrency/);
+    expect(parse({ static: 'dist', reservedConcurrency: 5 })).toThrow(/web\.server, which is not set/);
+    expect(parse({ server: 's.ts', compute: 'instance', reservedConcurrency: 5 })).toThrow(
+      /applies to request mode, and web\.compute is 'instance'/,
+    );
   });
 });

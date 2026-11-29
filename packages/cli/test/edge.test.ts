@@ -8,7 +8,14 @@ import {
   parseManifest,
 } from '@ericminassian/platform-core';
 import { describe, expect, it } from 'vitest';
-import { confirmServedHere, edgeChecksFor, hasEdgeChecks, servesBuild, waitForEdge } from '../src/edge.ts';
+import {
+  confirmServedHere,
+  edgeChecksFor,
+  hasEdgeChecks,
+  servesBuild,
+  startEdgeCheck,
+  waitForEdge,
+} from '../src/edge.ts';
 import { CliError, EXIT } from '../src/util/output.ts';
 import { tempDir } from './helpers.ts';
 
@@ -177,5 +184,59 @@ describe('confirmServedHere', () => {
       /^the platform reports d-new live, but https:\/\/shop\.example\.com did not/,
     );
     expect((err as CliError).hint).toBe('last seen: /__platform/health → revision d-old');
+  });
+});
+
+describe('startEdgeCheck', () => {
+  it('checks from when it starts, so confirming later returns as soon as the edge served it', async () => {
+    const calls: string[] = [];
+    const fetch = edge({ '/__platform/health': [health('d-old'), health('d-new')] }, calls);
+    const check = startEdgeCheck(
+      'https://shop.example.com',
+      'd-new',
+      { health: true },
+      { fetch, intervalMs: 1 },
+    );
+    // The platform reports the deployment live later; this machine was served it meanwhile.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls).toEqual(['/__platform/health', '/__platform/health']);
+    await check.confirm(5);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('gives the edge `timeoutMs` from the confirm, then fails with what it saw', async () => {
+    const fetch = edge({ '/__platform/health': [health('d-old')] });
+    const check = startEdgeCheck(
+      'https://shop.example.com',
+      'd-new',
+      { health: true },
+      { fetch, intervalMs: 1 },
+    );
+    const started = performance.now();
+    const err = await check.confirm(30).catch((e: unknown) => e);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(25);
+    expect(err).toBeInstanceOf(CliError);
+    expect((err as CliError).hint).toBe('last seen: /__platform/health → revision d-old');
+  });
+
+  it('stops asking once stopped', async () => {
+    const calls: string[] = [];
+    const fetch = edge({ '/__platform/health': [health('d-old')] }, calls);
+    const check = startEdgeCheck(
+      'https://shop.example.com',
+      'd-new',
+      { health: true },
+      { fetch, intervalMs: 5 },
+    );
+    await new Promise((r) => setTimeout(r, 12));
+    check.stop();
+    const asked = calls.length;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(calls.length).toBeLessThanOrEqual(asked + 1);
+  });
+
+  it('has nothing to wait for without a check', async () => {
+    const check = startEdgeCheck('https://shop.example.com', 'd-new', { health: false });
+    await expect(check.confirm(1)).resolves.toBeUndefined();
   });
 });

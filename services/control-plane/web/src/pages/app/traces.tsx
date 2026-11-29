@@ -125,6 +125,7 @@ function traceColumns(app: string, utc: boolean, longest: number) {
         <Link
           to="/apps/$app/traces/$trace"
           params={{ app, trace: row.original.trace }}
+          search={(prev) => ({ ...prev, at: Date.parse(row.original.ts) })}
           onClick={(e) => e.stopPropagation()}
           className="inline-flex max-w-full rounded-sm outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
         >
@@ -201,8 +202,13 @@ export function TracesPage() {
     ) as TraceFilters;
     void navigate({ search: (prev) => ({ ...prev, f: Object.keys(clean).length ? clean : undefined }) });
   };
-  const openTrace = (trace: string) =>
-    void navigate({ to: '/apps/$app/traces/$trace', params: { app, trace } });
+  // The trace's moment narrows the read of its lines to the half hour around it.
+  const openTrace = (trace: string, at: number) =>
+    void navigate({
+      to: '/apps/$app/traces/$trace',
+      params: { app, trace },
+      search: (prev) => ({ ...prev, at }),
+    });
   // Each part reads its own answers, so one arriving redraws that part, not the page.
   return (
     <>
@@ -341,7 +347,7 @@ function Durations({
   app: string;
   stage: string;
   f: TraceFilters;
-  onOpen: (trace: string) => void;
+  onOpen: (trace: string, at: number) => void;
 }) {
   const time = useTime();
   const atom = tracesAtom({ app, stage, time: time.search, f: { ...f, recorded: true }, limit: 1000 });
@@ -408,7 +414,7 @@ function TraceList({
   app: string;
   stage: string;
   f: TraceFilters;
-  onOpen: (trace: string) => void;
+  onOpen: (trace: string, at: number) => void;
 }) {
   const time = useTime();
   const { utc } = usePrefs();
@@ -460,7 +466,7 @@ function TraceList({
           columns={tableColumns}
           data={rows}
           getRowId={(t) => t.trace}
-          onRowClick={(t) => onOpen(t.trace)}
+          onRowClick={(t) => onOpen(t.trace, Date.parse(t.ts))}
           dense
           empty={
             result._tag === 'Failure' ? (

@@ -36,43 +36,47 @@ export async function ensureLocal(
   const replayBucket = platformNames.replayBucket(accountId, region);
   const domain = opts.domain ?? 'localhost';
 
-  await ensureBucket(ctx, { name: artifactsBucket, versioned: true, tags });
-  await ensureBucket(ctx, { name: sitesBucket, tags });
-  await ensureBucket(ctx, {
-    name: storageBucket,
-    tags,
-    cors: [
-      {
-        AllowedOrigins: [`http://*.${domain}:${opts.port}`, `http://localhost:${opts.port}`],
-        AllowedMethods: ['GET', 'PUT', 'POST', 'HEAD'],
-        AllowedHeaders: ['*'],
-        ExposeHeaders: ['ETag'],
-        MaxAgeSeconds: 3600,
-      },
-    ],
-  });
-  // Session replay chunks (`plat dev`'s ingest writes them, as the platform's does).
-  await ensureBucket(ctx, { name: replayBucket, tags });
-  await ensureTable(ctx, {
-    name: platformNames.stateTable,
-    pk: 'pk',
-    sk: 'sk',
-    gsis: [['gsi1', 'gsi1pk', 'gsi1sk']],
-    tags,
-  });
-  await ensureTable(ctx, {
-    name: platformNames.telemetryTable,
-    pk: 'pk',
-    sk: 'sk',
-    ttlAttribute: 'ttl',
-    tags,
-  });
-  const userPoolId = await ensureUserPool(ctx, { name: platformNames.userPool, tags });
-  const realtime = await ensureLocalRealtime(ctx, tags);
-  // Stages get real tenants and configuration sets in the emulator, so the domain they're
-  // associated with must exist. It never verifies and nothing is sent: local stages hand
-  // their mail to the CLI (`email.mode: 'local'`).
-  const mail = await ensureEmailIdentity(ctx, { domain: emailDomain(domain), tags });
+  // Nothing here depends on anything else, and the tables spend seconds becoming ACTIVE, so
+  // everything is created at once: this is most of `plat dev`'s and every emulator test's startup.
+  const [userPoolId, realtime, mail] = await Promise.all([
+    ensureUserPool(ctx, { name: platformNames.userPool, tags }),
+    ensureLocalRealtime(ctx, tags),
+    // Stages get real tenants and configuration sets in the emulator, so the domain they're
+    // associated with must exist. It never verifies and nothing is sent: local stages hand
+    // their mail to the CLI (`email.mode: 'local'`).
+    ensureEmailIdentity(ctx, { domain: emailDomain(domain), tags }),
+    ensureBucket(ctx, { name: artifactsBucket, versioned: true, tags }),
+    ensureBucket(ctx, { name: sitesBucket, tags }),
+    ensureBucket(ctx, {
+      name: storageBucket,
+      tags,
+      cors: [
+        {
+          AllowedOrigins: [`http://*.${domain}:${opts.port}`, `http://localhost:${opts.port}`],
+          AllowedMethods: ['GET', 'PUT', 'POST', 'HEAD'],
+          AllowedHeaders: ['*'],
+          ExposeHeaders: ['ETag'],
+          MaxAgeSeconds: 3600,
+        },
+      ],
+    }),
+    // Session replay chunks (`plat dev`'s ingest writes them, as the platform's does).
+    ensureBucket(ctx, { name: replayBucket, tags }),
+    ensureTable(ctx, {
+      name: platformNames.stateTable,
+      pk: 'pk',
+      sk: 'sk',
+      gsis: [['gsi1', 'gsi1pk', 'gsi1sk']],
+      tags,
+    }),
+    ensureTable(ctx, {
+      name: platformNames.telemetryTable,
+      pk: 'pk',
+      sk: 'sk',
+      ttlAttribute: 'ttl',
+      tags,
+    }),
+  ]);
 
   return {
     v: 1,

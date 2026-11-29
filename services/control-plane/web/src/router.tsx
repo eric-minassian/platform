@@ -18,7 +18,7 @@ import {
 } from '@ericminassian/platform-core';
 import {
   createBrowserHistory,
-  createRootRoute,
+  createRootRouteWithContext,
   createRoute,
   createRouter,
   type RouterHistory,
@@ -28,6 +28,9 @@ import {
 } from '@tanstack/react-router';
 import { Schema } from 'effect';
 import { Shell } from './components/shell/shell.tsx';
+import { alertRulesAtom, deploymentAtom, deploymentsAtom } from './data/atoms.ts';
+import { overviewReads } from './data/overview.ts';
+import { prefetch, prefetchApp, type RouterContext } from './data/prefetch.ts';
 import { RETENTION_SPANS } from './lib/analytics.ts';
 import { searchSchema } from './lib/search.ts';
 import { type AtLeast, type TimeSearch, validateTimeSearch } from './lib/time.ts';
@@ -70,7 +73,16 @@ const page = <K extends string>(load: () => Promise<Record<K, React.ComponentTyp
   lazyRouteComponent(load, name);
 
 // A path nothing matches gets the console's frame around the message (the shell route is pathless).
-const rootRoute = createRootRoute({ component: Outlet, notFoundComponent: NotFoundPage });
+const rootRoute = createRootRouteWithContext<RouterContext>()({
+  component: Outlet,
+  notFoundComponent: NotFoundPage,
+});
+
+/** The stage an app page shows, from its search (prod by default, as `useStage`). */
+const stageOf = (search: object): string => {
+  const stage = (search as { readonly stage?: unknown }).stage;
+  return typeof stage === 'string' && stage ? stage : 'prod';
+};
 
 export const loginRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -110,6 +122,12 @@ export const appRoute = createRoute({
   path: '/apps/$app',
   validateSearch: searchSchema({ stage: Schema.String }),
   search: { middlewares: [retainSearchParams<TimeSearch & { stage?: string | undefined }>(['stage'])] },
+  // Every app page reads these (the layout, the sidebar and the charts' deployment markers).
+  loader: ({ context, params: { app }, location }) => {
+    const stage = stageOf(location.search);
+    prefetchApp(context.registry, app, stage);
+    prefetch(context.registry, [deploymentsAtom({ app, stage }), alertRulesAtom({ app, stage })]);
+  },
   component: page(() => import('./pages/app/layout.tsx'), 'AppLayout'),
   notFoundComponent: page(() => import('./pages/app/layout.tsx'), 'AppPageNotFound'),
 });
@@ -127,14 +145,16 @@ const child = <P extends string>(
     component,
   });
 
-export const overviewRoute = child(
-  '/',
-  'Overview',
-  page(() => import('./pages/app/overview.tsx'), 'OverviewPage'),
-  {
-    time: true,
+export const overviewRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/',
+  staticData: { title: 'Overview', time: true },
+  loader: ({ context, params: { app }, location }) => {
+    const search = location.search as Record<string, unknown>;
+    prefetch(context.registry, overviewReads(app, stageOf(search), validateTimeSearch(search)));
   },
-);
+  component: page(() => import('./pages/app/overview.tsx'), 'OverviewPage'),
+});
 
 export const logsRoute = createRoute({
   getParentRoute: () => appRoute,
@@ -161,6 +181,9 @@ export const traceRoute = createRoute({
   getParentRoute: () => appRoute,
   path: 'traces/$trace',
   staticData: { title: 'Trace', parent: { title: 'Traces', to: '/apps/$app/traces' } },
+  // `at`: a moment of the trace (epoch ms; a line of it, from the link), so it's read from the half
+  // hour either side rather than the week a bare id needs.
+  validateSearch: searchSchema({ at: Schema.Finite }),
   component: page(() => import('./pages/app/trace.tsx'), 'TracePage'),
 });
 
@@ -316,6 +339,9 @@ export const deploymentRoute = createRoute({
   getParentRoute: () => appRoute,
   path: 'deployments/$deployment',
   staticData: { title: 'Deployment', parent: { title: 'Deployments', to: '/apps/$app/deployments' } },
+  loader: ({ context, params }) => {
+    prefetch(context.registry, [deploymentAtom(params.deployment)]);
+  },
   component: page(() => import('./pages/app/deployment.tsx'), 'DeploymentPage'),
 });
 
@@ -387,6 +413,8 @@ export const createConsoleRouter = (history: RouterHistory = createBrowserHistor
   createRouter({
     routeTree,
     history,
+    // The atom registry comes from the app (`App`), where the pages read through it.
+    context: {},
     defaultPreload: 'intent',
     defaultErrorComponent: RouteError,
     scrollRestoration: true,

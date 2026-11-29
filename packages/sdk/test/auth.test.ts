@@ -5,7 +5,7 @@ import { loginUrl, logoutUrl } from '../src/api.ts';
 import { parseCookies, serializeCookie } from '../src/runtime/auth/cookies.ts';
 import { getUser, unauthorized } from '../src/runtime/auth/index.ts';
 import { challengeFor, decodeFlow, encodeFlow } from '../src/runtime/auth/pkce.ts';
-import { acceptedIssuers } from '../src/runtime/auth/tokens.ts';
+import { acceptedIssuers, prefetchSigningKeys, verifyToken } from '../src/runtime/auth/tokens.ts';
 import { captureTelemetry, createPlatformFetch, resetPlatform, useTestBindings } from '../src/testing.ts';
 
 describe('cookie + pkce helpers', () => {
@@ -51,6 +51,49 @@ describe('token issuers', () => {
     expect(
       acceptedIssuers({ mode: 'local', issuer: cognito, jwksUri: `${emulator}/.well-known/jwks.json` }),
     ).toEqual([cognito, emulator, `https://cognito-idp.us-east-1.localhost:4566/${pool}`]);
+  });
+});
+
+describe('signing keys', () => {
+  it('are read while the server starts, and the first token check uses that read', async () => {
+    const issuer = 'https://cognito-idp.us-east-1.amazonaws.com/us-east-1_warm';
+    const jwksUri = `${issuer}/.well-known/jwks.json`;
+    const { privateKey, publicKey } = await generateKeyPair('RS256');
+    const jwk = { ...(await exportJWK(publicKey)), kid: 'w1', alg: 'RS256', use: 'sig' };
+    const realFetch = globalThis.fetch;
+    let reads = 0;
+    globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input instanceof Request ? input.url : input) !== jwksUri) return realFetch(input, init);
+      reads++;
+      return Response.json({ keys: [jwk] });
+    };
+    try {
+      prefetchSigningKeys({ jwksUri });
+      expect(reads).toBe(1);
+      const token = await new SignJWT({ token_use: 'id' })
+        .setProtectedHeader({ alg: 'RS256', kid: 'w1' })
+        .setIssuer(issuer)
+        .setAudience('client-w')
+        .setSubject('user-w')
+        .setExpirationTime('1h')
+        .sign(privateKey);
+      const user = await verifyToken(
+        {
+          mode: 'cognito',
+          userPoolId: 'us-east-1_warm',
+          clientId: 'client-w',
+          issuer,
+          jwksUri,
+          loginUrl: 'https://login.example.com',
+          required: false,
+        },
+        token,
+      );
+      expect(user.id).toBe('user-w');
+      expect(reads).toBe(1);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 });
 

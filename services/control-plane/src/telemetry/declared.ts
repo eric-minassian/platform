@@ -51,7 +51,7 @@ export class DeclaredAnalytics extends Context.Service<
               (s) => s.currentDeployment,
             );
             if (Option.isNone(current)) return undefined;
-            const deployment = yield* store.getDeployment(current.value);
+            const deployment = yield* store.getAppDeployment(app, current.value);
             return stageAnalyticsOf(
               Option.getOrUndefined(Option.flatMapNullishOr(deployment, (d) => d.manifest)),
             );

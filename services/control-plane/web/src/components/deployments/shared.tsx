@@ -11,6 +11,7 @@ import { type ReactElement, type ReactNode, useEffect } from 'react';
 import { ApiClient } from '../../client.ts';
 import { appChanged, deploymentsChanged } from '../../data/atoms.ts';
 import { fmtSpan, shortId } from '../../format.ts';
+import { isAway, onReturn } from '../../lib/presence.ts';
 import { cn } from '../../lib/utils.ts';
 import { ConfirmAction } from '../actions/confirm-action.tsx';
 import { report } from '../actions/report.ts';
@@ -139,15 +140,19 @@ export function DeploymentSource({
   );
 }
 
-/** Refetches `atom` every `ms` while the tab is visible; no polling without `ms`. */
+/** Refetches `atom` every `ms` while someone is looking (`isAway`); no polling without `ms`. */
 export function usePoll(atom: Atom.Atom<unknown>, ms: number | undefined): void {
   const refresh = useAtomRefresh(atom);
   useEffect(() => {
     if (!ms) return undefined;
     const id = setInterval(() => {
-      if (document.visibilityState === 'visible') refresh();
+      if (!isAway()) refresh();
     }, ms);
-    return () => clearInterval(id);
+    const off = onReturn(refresh);
+    return () => {
+      clearInterval(id);
+      off();
+    };
   }, [refresh, ms]);
 }
 

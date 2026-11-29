@@ -26,7 +26,7 @@ import {
 } from '@ericminassian/platform-core';
 import { createClients } from './clients.ts';
 import { ensureRealtimePlatform } from './drivers/appsync.ts';
-import { ensureHostRecords } from './drivers/kvs.ts';
+import { ensureHostRecords, syncPlatformEntry } from './drivers/kvs.ts';
 import { putObject } from './drivers/s3.ts';
 import { ensureLocal } from './local.ts';
 import { deployStage, destroyStage, expireStorage, listStageResources, rollbackStage } from './stage.ts';
@@ -91,6 +91,20 @@ export interface DeployStageInput {
   webCompute?: WebCompute;
   /** Use this role instead of creating the per-stage role (the control plane runs privileged). */
   roleArn?: string;
+  /**
+   * The route the stage serves now, when the caller keeps it (the control
+   * plane records every route it writes on the stage): `null` for a stage
+   * without one. Absent, the engine reads it from the route store, which
+   * bills the read.
+   */
+  liveRoute?: RouteRecord | null;
+  /**
+   * Called once the new route is written, before the old builds are cleaned
+   * up, with what `deployStage` will return: from here on edges pick the
+   * deployment up, so the caller can start checking that they serve it.
+   * Nothing after the route write can fail the deploy.
+   */
+  onRouteWritten?: (result: DeployStageResult) => void;
   /** Extra environment variables for web + worker (merged over manifest `env`). */
   extraEnv?: Record<string, string>;
   logRetentionDays?: number;
@@ -137,6 +151,14 @@ export interface RollbackStageInput {
   revisionId?: string;
   /** That deployment's function version (request mode). */
   version?: string;
+  /** The route the stage serves now, as `DeployStageInput.liveRoute`. */
+  liveRoute?: RouteRecord | null;
+  /**
+   * That deployment's `web.reservedConcurrency`, reserved for the server
+   * when it runs in request mode (`null`: none). Absent, the reservation is
+   * left as it is. Rolling back to instance mode releases it.
+   */
+  reservedConcurrency?: number | null;
 }
 
 export interface DestroyStageInput {
@@ -185,7 +207,8 @@ export interface Engine {
   /**
    * Make the route store's entries for platform.config.ts `hosts` match them (`hostRecords` in
    * core), removing the entries of hosts no longer there. Returns the hosts it changed; nothing
-   * on a platform without a route store.
+   * on a platform without a route store. The store is read only when the hosts changed since the
+   * last call or a week has passed.
    */
   ensureHosts(platform: PlatformRuntimeConfig): Promise<string[]>;
 }
@@ -203,10 +226,17 @@ export function createEngine(opts: EngineOptions): Engine {
     listStageResources: (app, stage) => listStageResources(ctx, app, stage),
     putArtifact: (platform, key, body) => putObject(ctx, { bucket: platform.artifactsBucket, key, body }),
     ensureRealtimePlatform: (platform) => ensureRealtimePlatform(ctx, platform),
-    ensureHosts: async (platform) =>
-      platform.kvsArn
-        ? ensureHostRecords(ctx, platform.kvsArn, hostRecords(platform.hosts, platform.domain))
-        : [],
+    ensureHosts: async (platform) => {
+      const kvsArn = platform.kvsArn;
+      if (!kvsArn) return [];
+      const records = hostRecords(platform.hosts, platform.domain);
+      let changed: string[] = [];
+      // Listing the store is billed per page: skipped while the hosts are what was last written.
+      await syncPlatformEntry(ctx, { kvsArn, entry: 'hosts', content: JSON.stringify(records) }, async () => {
+        changed = await ensureHostRecords(ctx, kvsArn, records);
+      });
+      return changed;
+    },
   };
   contexts.set(engine, ctx);
   return engine;

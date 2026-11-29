@@ -47,7 +47,9 @@ import { freePort, waitForPort } from '../src/util/net.ts';
 import { FIXTURES } from './helpers.ts';
 
 // End to end through the real engine + SDK on the AWS Emulator: what `plat dev`
-// and `plat test` do, minus the router and the frontend dev server.
+// and `plat test` do, minus the router and the frontend dev server. The run shares
+// one emulator (emulator-setup.ts), so each suite deploys the fixture as an app of
+// its own: none sees another's stage.
 const root = join(FIXTURES, 'basic-app');
 const { manifest } = await loadProject(root);
 
@@ -142,6 +144,7 @@ describe.skipIf(!findEmulatorBinary())('local stage on the AWS Emulator', () => 
 describe.skipIf(!findEmulatorBinary())('local realtime on the AWS Emulator', () => {
   const realtimeManifest: ResolvedManifest = {
     ...manifest,
+    name: 'basic-realtime',
     realtime: { subscribe: 'public', channels: ['board', 'boards/*'] },
   };
   let stage: LocalStage;
@@ -230,6 +233,7 @@ describe.skipIf(!findEmulatorBinary())('local realtime on the AWS Emulator', () 
 describe.skipIf(!findEmulatorBinary())('local email on the AWS Emulator', () => {
   const emailManifest: ResolvedManifest = {
     ...manifest,
+    name: 'basic-email',
     // The fixture server sends what it's given; paths resolve from the app's root.
     web: { ...manifest.web!, server: '../email-server.ts' },
     email: { name: 'Basic', dailyLimit: 2 },
@@ -287,11 +291,11 @@ describe.skipIf(!findEmulatorBinary())('local email on the AWS Emulator', () => 
     expect(stage.bindings.email).toMatchObject({
       mode: 'local',
       name: 'Basic',
-      tenant: 'basic-app--test',
+      tenant: 'basic-email--test',
       dailyLimit: 2,
       usageTable: stage.platform.telemetryTable,
     });
-    expect(stage.bindings.email?.from).toMatch(/^basic-app--test@mail\./);
+    expect(stage.bindings.email?.from).toMatch(/^basic-email--test@mail\./);
   });
 
   it('shows what the server sends in the inbox, and counts it against the daily limit', async () => {
@@ -310,7 +314,7 @@ describe.skipIf(!findEmulatorBinary())('local email on the AWS Emulator', () => 
       {
         id: sent.body.id,
         at: expect.any(String) as unknown,
-        app: 'basic-app',
+        app: 'basic-email',
         stage: 'test',
         from: `"Basic" <${stage.bindings.email!.from}>`,
         // A reserved test domain: deployed stages would skip it, the inbox shows it.
@@ -339,6 +343,7 @@ describe.skipIf(!findEmulatorBinary())('local email on the AWS Emulator', () => 
 describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator', () => {
   const filesManifest: ResolvedManifest = {
     ...manifest,
+    name: 'basic-files',
     storage: ['uploads', 'snapshots'],
     storageOptions: { uploads: { public: false }, snapshots: { public: true } },
   };
@@ -418,7 +423,7 @@ describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator'
       port: 0,
       state: () => ({
         record: localRouteRecord({
-          app: 'basic-app',
+          app: filesManifest.name,
           stage: 'test',
           deploymentId: 'd',
           hasServer: false,
@@ -440,7 +445,7 @@ describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator'
       ],
     });
     relayPort = (relayRouter.address() as AddressInfo).port;
-    const origin = `http://basic-app.localhost:${relayPort}`;
+    const origin = `http://${filesManifest.name}.localhost:${relayPort}`;
     const body = new Uint8Array([137, 80, 78, 71]);
     try {
       // What a browser sends straight to the presigned URL: the emulator refuses its Origin.
@@ -482,6 +487,7 @@ describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator'
 describe.skipIf(!findEmulatorBinary())('local analytics on the AWS Emulator', () => {
   const measured: ResolvedManifest = {
     ...manifest,
+    name: 'basic-analytics',
     analytics: { events: [], replay: 1 },
     flags: { beta: {} },
   };

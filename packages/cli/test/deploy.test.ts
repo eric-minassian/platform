@@ -58,6 +58,29 @@ describe('waitForDeployment', () => {
     expect(calls[0]).toBe('GET https://api.test/v1/deployments/d1 Bearer tok');
   });
 
+  it('reports the URL once, as soon as the deployer records it (its route is written)', async () => {
+    const calls: string[] = [];
+    const url = 'https://shop.example.com';
+    const api = fakeApi(
+      [
+        { id: 'd1', status: 'running', events: [] },
+        { id: 'd1', status: 'running', events: [], url },
+        { id: 'd1', status: 'running', events: [], url },
+        { id: 'd1', status: 'succeeded', events: [], url },
+      ],
+      calls,
+    );
+    const seen: Array<[string, number]> = [];
+    const d = await waitForDeployment(api, 'd1', {
+      timeoutMs: 5_000,
+      pollMs: 1,
+      onUrl: (u) => seen.push([u, calls.length]),
+    });
+    expect(d.status).toBe('succeeded');
+    // On the poll that first saw it, while the deployment still ran.
+    expect(seen).toEqual([[url, 2]]);
+  });
+
   it('times out', async () => {
     const api = fakeApi([{ id: 'd1', status: 'running', events: [] }]);
     await expect(waitForDeployment(api, 'd1', { timeoutMs: 5, pollMs: 2 })).rejects.toThrow(/timed out/);

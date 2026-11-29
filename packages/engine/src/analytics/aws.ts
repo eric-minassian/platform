@@ -444,7 +444,9 @@ export function ingestFromEnvironment(env: Readonly<Record<string, string | unde
   const s3 = new S3Client({});
   const perDay = Number(env[INGEST_ENV.replaySessionsPerDay]);
   return createIngest({
-    store: dynamoIngestStore(new DynamoDBClient({}), need(INGEST_ENV.table)),
+    // The telemetry table is provisioned (foundation/src/stack.ts): more attempts wait out a
+    // throttled burst instead of dropping the beacon.
+    store: dynamoIngestStore(new DynamoDBClient({ maxAttempts: 6 }), need(INGEST_ENV.table)),
     logs: cloudWatchLogSink(new CloudWatchLogsClient({})),
     maps: s3MapSource(s3, need(INGEST_ENV.artifactsBucket)),
     replays: s3ReplaySink(s3, need(INGEST_ENV.replayBucket)),

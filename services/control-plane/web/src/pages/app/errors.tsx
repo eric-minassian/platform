@@ -420,7 +420,14 @@ function Detail({ app, stage, group }: { app: string; stage: string; group: Erro
           <Button
             variant="outline"
             size="sm"
-            render={<Link to="/apps/$app/traces/$trace" params={{ app, trace: group.sample.trace }} />}
+            render={
+              // The sample is the group's latest occurrence.
+              <Link
+                to="/apps/$app/traces/$trace"
+                params={{ app, trace: group.sample.trace }}
+                search={(prev) => ({ ...prev, at: Date.parse(group.lastSeen) })}
+              />
+            }
           >
             <ChartGantt />
             A trace that hit it

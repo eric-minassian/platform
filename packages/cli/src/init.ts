@@ -44,12 +44,17 @@ const TEXT_EXT = new Set([
   '',
 ]);
 
-/** Published CLI: `template/` inside the package. In this repo: `templates/app`. */
-export function templateDir(): string {
-  const packaged = join(cliPackageRoot(), 'template');
-  if (existsSync(join(packaged, APP_CONFIG_FILE))) return packaged;
-  const repo = resolve(cliPackageRoot(), '..', '..', 'templates', 'app');
+/**
+ * In this repo: `templates/app`. Published CLI: `template/` inside the
+ * package, which the build copies from it. The repo's comes first, since a
+ * checkout can also hold a copy from an earlier build that's out of date;
+ * an installed package has no `templates/app` two directories up.
+ */
+export function templateDir(root = cliPackageRoot()): string {
+  const repo = resolve(root, '..', '..', 'templates', 'app');
   if (existsSync(join(repo, APP_CONFIG_FILE))) return repo;
+  const packaged = join(root, 'template');
+  if (existsSync(join(packaged, APP_CONFIG_FILE))) return packaged;
   throw new CliError('app template not found (broken CLI install?)');
 }
 
