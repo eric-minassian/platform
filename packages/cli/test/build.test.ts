@@ -1,5 +1,5 @@
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from '../src/build.ts';
@@ -130,6 +130,77 @@ describe('buildApp', () => {
     expect(
       zipFileNames(readFileSync(again.files['server.zip']!)).filter((n) => n.endsWith('.mjs')),
     ).toHaveLength(2);
+  });
+
+  /** A server whose request `import()`s package `pkg` and answers what its `hello` export says. */
+  const lazyPackageApp = (pkg: string, files: Record<string, string>) => {
+    const root = copyFixture('basic-app');
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, 'node_modules', pkg, path)), { recursive: true });
+      writeFileSync(join(root, 'node_modules', pkg, path), text);
+    }
+    writeFileSync(
+      join(root, 'src/server.ts'),
+      [
+        'export default {',
+        '  fetch: async (): Promise<Response> => {',
+        `    const { hello } = await import('${pkg}');`,
+        '    return new Response(hello());',
+        '  },',
+        '};',
+        '',
+      ].join('\n'),
+    );
+    return root;
+  };
+
+  const answer = async (root: string, tag: string) => {
+    const endpoint = process.env.AWS_LAMBDA_HTTP_ENDPOINT;
+    try {
+      delete process.env.AWS_LAMBDA_HTTP_ENDPOINT;
+      const bundle = pathToFileURL(join(root, '.plat/build/server/index.mjs')).href;
+      const mod = (await import(`${bundle}?${tag}`)) as {
+        handler: { requestMode: { fetch: (req: Request) => Promise<Response> } };
+      };
+      return await (await mod.handler.requestMode.fetch(new Request('https://app.example.com/'))).text();
+    } finally {
+      if (endpoint !== undefined) process.env.AWS_LAMBDA_HTTP_ENDPOINT = endpoint;
+    }
+  };
+
+  it('loads a dual package’s ES build on demand, named exports and all (the AWS SDK’s shape)', async () => {
+    const root = lazyPackageApp('dual', {
+      'package.json': JSON.stringify({ name: 'dual', main: 'cjs.js', module: 'esm.js' }),
+      'cjs.js': "exports.hello = () => 'from cjs';\n",
+      'esm.js': "export const hello = () => 'from esm';\n",
+    });
+    const { files } = await buildApp({
+      cwd: root,
+      resolveOverrides: SDK_STUBS,
+      quiet: true,
+      only: ['server'],
+    });
+    expect(zipFileNames(readFileSync(files['server.zip']!)).filter((n) => n.endsWith('.mjs'))).toHaveLength(
+      2,
+    );
+    expect(await answer(root, 'dual')).toBe('from esm');
+  });
+
+  it('bundles without splitting when it `import()`s a CommonJS-only package, keeping its named exports', async () => {
+    const root = lazyPackageApp('@acme/legacy', {
+      'package.json': JSON.stringify({ name: '@acme/legacy', main: 'index.js' }),
+      'index.js': "exports.hello = () => 'from cjs';\n",
+    });
+    const lines: string[] = [];
+    const { files } = await buildApp({
+      cwd: root,
+      resolveOverrides: SDK_STUBS,
+      only: ['server'],
+      log: (line) => lines.push(line),
+    });
+    expect(zipFileNames(readFileSync(files['server.zip']!))).toEqual(['index.mjs', 'index.mjs.map']);
+    expect(lines).toContain('bundled without code splitting: import() of CommonJS @acme/legacy');
+    expect(await answer(root, 'legacy')).toBe('from cjs');
   });
 
   it('fails when any part fails, once the others are done', async () => {

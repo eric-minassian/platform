@@ -1,9 +1,9 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildApp } from '@ericminassian/plat';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -22,11 +22,11 @@ function staticClosure(dir: string, entry: string): Set<string> {
 
 describe('the control plane server’s cold start', () => {
   const out = mkdtempSync(join(tmpdir(), 'plat-cold-start-'));
+  const dir = join(out, 'server');
+  beforeAll(() => buildApp({ cwd: root, only: ['server'], outDir: out, quiet: true }), 120_000);
   afterAll(() => rmSync(out, { recursive: true, force: true }));
 
-  it('loads neither the engine nor the Lambda client, which only the worker’s jobs need', async () => {
-    await buildApp({ cwd: root, only: ['server'], outDir: out, quiet: true });
-    const dir = join(out, 'server');
+  it('loads neither the engine nor the Lambda client, which only the worker’s jobs need', () => {
     const all = readdirSync(dir).filter((f) => f.endsWith('.mjs'));
     const loaded = staticClosure(dir, 'index.mjs');
     const text = (files: Iterable<string>) =>
@@ -38,5 +38,26 @@ describe('the control plane server’s cold start', () => {
     expect(text(all)).toContain(invoke);
     expect(text(loaded)).not.toContain(engine);
     expect(text(loaded)).not.toContain(invoke);
-  }, 120_000);
+  });
+
+  // 0.7.0 shipped chunks of the AWS SDK's CommonJS builds, which export only `default`, so
+  // `new (await import('@aws-sdk/client-s3')).S3Client(…)` threw and every deploy's create failed.
+  it('gives every package it loads on demand its named exports', async () => {
+    const lazy = new Set(
+      readdirSync(dir)
+        .filter((f) => f.endsWith('.mjs'))
+        .flatMap((f) =>
+          [...readFileSync(join(dir, f), 'utf8').matchAll(/import\("\.\/([^"]+)"\)/g)].map((m) => m[1]!),
+        ),
+    );
+    expect(lazy.size).toBeGreaterThan(5);
+    const defaultOnly: string[] = [];
+    for (const chunk of lazy) {
+      const ns = (await import(pathToFileURL(join(dir, chunk)).href)) as Record<string, unknown>;
+      const keys = Object.keys(ns);
+      if (keys.length === 1 && keys[0] === 'default' && typeof ns.default === 'object' && ns.default)
+        defaultOnly.push(chunk);
+    }
+    expect(defaultOnly).toEqual([]);
+  }, 60_000);
 });

@@ -65,8 +65,9 @@ test('errors: a source filter, and a browser error shows its page, browser and s
   expect(changed.ok, changed.error?.message).toBe(true);
   await waitFor(() => expect(router.state.location.search).toMatchObject({ source: 'browser' }));
   const detail = await screen.findByRole('region', { name: 'TypeError' });
-  expect(within(detail).getByText('Page')).toBeTruthy();
-  expect(within(detail).getByText(/Chrome|Safari|Firefox|Edge/)).toBeTruthy();
+  // The occurrence (its page and browser) loads after the group's panel does.
+  expect(await within(detail).findByText('Page')).toBeTruthy();
+  expect(await within(detail).findByText(/Chrome|Safari|Firefox|Edge/)).toBeTruthy();
   const session = await within(detail).findByRole('link', { name: 'View session' });
   expect(session.getAttribute('href')).toMatch(/^\/apps\/atlas\/sessions\/[^/?]+\?/);
   await agent.act({ steps: [{ ref: 'Source', action: 'setValue', args: ['Server'] }] });
