@@ -38,13 +38,17 @@ type ChannelsOf<P extends string> = P extends `${infer Prefix}/*` ? `${Prefix}/$
 // oxlint-disable-next-line typescript/no-explicit-any -- handlers choose their own payload types
 export type AnyPayload = any;
 
+/** A queue declared under `queues`. Without a registered config, any string. */
 export type QueueName = Registered extends true ? Keys<Queues> : string;
+/** An event type declared under `events`. Without a registered config, any string. */
 export type EventType = Registered extends true
   ? Events extends readonly string[]
     ? Items<Events>
     : Keys<Events>
   : string;
+/** A cron declared under `crons`. Without a registered config, any string. */
 export type CronName = Registered extends true ? (App extends { crons: infer C } ? Keys<C> : never) : string;
+/** A store declared under `storage`. Without a registered config, any string. */
 export type StoreName = Registered extends true
   ? Stores extends readonly string[]
     ? Items<Stores>
@@ -56,6 +60,7 @@ export type PublicStoreName = Registered extends true
     ? never
     : { [K in Keys<Stores>]: Stores[K] extends { public: true } ? K : never }[Keys<Stores>]
   : string;
+/** A secret declared under `secrets`. Without a registered config, any string. */
 export type SecretName = Registered extends true
   ? App extends { secrets: infer S }
     ? Items<S>

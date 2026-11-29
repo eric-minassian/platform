@@ -92,7 +92,9 @@ export function parseStageHost(host: string, domain: string): { app: string; sta
  * what it owns. Limits: app ≤ 30 + stage ≤ 20 → base ≤ 52 chars.
  */
 export const names = {
+  /** What every resource of the stage is named after, or starts with. */
   base: (app: string, stage: string) => `${app}--${stage}`,
+  /** The stage's DynamoDB table (`db`): every collection maps onto it. */
   table: (app: string, stage: string) => `${app}--${stage}`,
   /** The server's Lambda Web Function (instance mode). */
   webFunction: (app: string, stage: string) => `${app}--${stage}`,
@@ -109,6 +111,7 @@ export const names = {
    * route doesn't (`live` predates the second one).
    */
   webEndpoints: () => ['live', 'live-b'] as const,
+  /** The worker's Lambda function: every queue, event and cron handler that doesn't run in one of its own. */
   workerFunction: (app: string, stage: string) => `${app}--${stage}--worker`,
   /**
    * The function a queue, event or cron handler with its own memory or timeout
@@ -134,13 +137,18 @@ export const names = {
   devEventTap: (app: string, stage: string) => `${app}--${stage}--plat-dev-events`,
   /** A queue's SQS queue and its dead-letter queue, before queues were pushed (0.4.0). */
   legacyQueue: (app: string, stage: string, key: string) => `${app}--${stage}--${key}`,
+  /** A pre-0.4.0 queue's dead-letter queue. */
   legacyDeadLetterQueue: (app: string, stage: string, key: string) => `${app}--${stage}--${key}--dlq`,
+  /** The stage's EventBridge bus: `Events.publish` puts events on it, and a rule per declared type invokes the worker. */
   eventBus: (app: string, stage: string) => `${app}--${stage}`,
   /** EventBridge rule names are ≤ 64 chars; long event types are hashed. */
   eventRule: (app: string, stage: string, eventType: string) =>
     fit(`${app}--${stage}--${eventType.replace(/[^A-Za-z0-9._-]/g, '_')}`, 64),
+  /** The stage's EventBridge Scheduler group: its crons' schedules, and the one-shot schedules that retry failed jobs. */
   scheduleGroup: (app: string, stage: string) => `${app}--${stage}`,
+  /** A cron's schedule in the stage's group: the cron's key. */
   schedule: (cronKey: string) => cronKey,
+  /** The stage's app client in the shared user pool (`auth`). */
   userPoolClient: (app: string, stage: string) => `${app}--${stage}`,
   /** SES tenant and its configuration set (≤ 64 chars each; the base is ≤ 52). */
   emailTenant: (app: string, stage: string) => `${app}--${stage}`,
@@ -152,9 +160,12 @@ export const names = {
    */
   logGroup: (app: string, stage: string, component: 'web' | 'web.local' | 'worker' | 'browser') =>
     `/platform/apps/${app}/${stage}/${component}`,
+  /** The prefix of every log group of an app, or of one of its stages. */
   logGroupPrefix: (app: string, stage?: string) =>
     stage ? `/platform/apps/${app}/${stage}/` : `/platform/apps/${app}/`,
+  /** The SSM path of a stage's secrets, a SecureString per name (`plat secrets set`). */
   secretsPath: (app: string, stage: string) => `/platform/apps/${app}/${stage}/secrets/`,
+  /** The SSM path of an app's secrets for every stage (`plat secrets set --shared`). */
   sharedSecretsPath: (app: string) => `/platform/apps/${app}/_shared/secrets/`,
   /** SSM SecureString holding the stage key (see `Bindings.stageKey`); outside the secrets path. */
   stageKeyParameter: (app: string, stage: string) => `/platform/apps/${app}/${stage}/stage-key`,
@@ -166,6 +177,7 @@ export const names = {
     `${PUBLIC_STORAGE_ROOT}${names.storagePrefix(app, stage, store)}`,
   /** Prefix inside the shared sites bucket for one deployment's static files. */
   sitePrefix: (app: string, stage: string, deploymentId: string) => `${app}/${stage}/${deploymentId}`,
+  /** A file of a deployment's build in the artifacts bucket, e.g. `worker.zip`. */
   artifactKey: (app: string, stage: string, deploymentId: string, file: string) =>
     `${app}/${stage}/${deploymentId}/${file}`,
   /**
@@ -178,6 +190,7 @@ export const names = {
   /** A replay chunk in the replay bucket: `<app>/<stage>/<YYYY-MM-DD>/<sid>/<seq>` (gzipped rrweb events). */
   replayKey: (app: string, stage: string, day: string, sid: string, seq: number) =>
     `${app}/${stage}/${day}/${sid}/${String(seq).padStart(8, '0')}`,
+  /** The prefix of every replay chunk of a stage. */
   replayPrefix: (app: string, stage: string) => `${app}/${stage}/`,
 } as const;
 
@@ -186,13 +199,19 @@ export const IAM_APP_PATH = '/platform/apps/';
 
 /** Shared, account-scoped platform resources. */
 export const platformNames = {
+  /** Deployments' builds (bundles and manifests) and their source maps. */
   artifactsBucket: (accountId: string, region: string) => `platform-${accountId}-${region}-artifacts`,
+  /** Every deployment's static files, each under its `sitePrefix`. */
   sitesBucket: (accountId: string, region: string) => `platform-${accountId}-${region}-sites`,
+  /** Every stage's file stores, each under its `storagePrefix` (or `publicStoragePrefix`). */
   storageBucket: (accountId: string, region: string) => `platform-${accountId}-${region}-storage`,
   /** Session replay chunks, deleted by a lifecycle rule after `REPLAY_RETENTION_DAYS`. */
   replayBucket: (accountId: string, region: string) => `platform-${accountId}-${region}-replays`,
+  /** The control plane's records: apps, stages, deployments, alert rules, flags (`records.ts` in the control plane). */
   stateTable: 'platform',
+  /** The telemetry processor's rollups and error groups, which the console and `plat metrics` read. */
   telemetryTable: 'platform-telemetry',
+  /** The router's KeyValueStore: a route record per host. */
   keyValueStore: 'platform-routes',
   /**
    * The router CloudFront Function's name, before `-<hash of its code>`: changed code is a new
@@ -206,7 +225,9 @@ export const platformNames = {
   analyticsFunction: 'platform-analytics',
   /** The secret the router sends it (`ANALYTICS_ORIGIN_HEADER`), a SecureString. */
   analyticsSecretParameter: '/platform/config/analytics-secret',
+  /** The Cognito user pool every app's users sign in to. */
   userPool: 'platform-users',
+  /** The permissions boundary on every stage's IAM role. */
   boundaryPolicy: 'platform-app-boundary',
   /** The AppSync Event API every stage's channel namespace lives in. */
   realtimeApi: 'platform-realtime',
@@ -216,8 +237,11 @@ export const platformNames = {
   realtimePublicKey: 'platform-public-subscribe',
   /** The control plane's own app name (services/control-plane/plat.config.ts), stage prod. */
   controlPlaneApp: 'platform',
+  /** The control plane's IAM role: its API, deployer and telemetry run as it. */
   controlPlaneRole: 'platform-control-plane',
+  /** The role the platform's own deploy (`deploy-platform.yml`) assumes from GitHub Actions. */
   ciRole: 'platform-ci',
+  /** The SNS topic of the platform's own alarms, which mails `ALERT_EMAIL`. */
   alertsTopic: 'platform-alerts',
   /**
    * The edge floor's AWS WAF web ACL, which the control plane creates and attaches to the router
@@ -239,9 +263,13 @@ export const platformNames = {
    * feed it to the telemetry processor.
    */
   edgeLogGroup: '/platform/edge',
+  /** The access log's delivery source, destination, resource policy and subscription filter. */
   edgeLogDelivery: 'platform-edge',
+  /** What the foundation produced (`PlatformRuntimeConfig`), as JSON in SSM, for the control plane. */
   runtimeConfigParameter: '/platform/config/runtime',
+  /** The key that signs the console's session cookies and platform tokens, a SecureString. */
   sessionKeyParameter: '/platform/config/session-key',
+  /** The GitHub App's credentials (console sign-in, error issues), a parameter each. */
   githubAppParameterPrefix: '/platform/config/github-app/',
 } as const;
 

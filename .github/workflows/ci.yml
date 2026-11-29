@@ -24,6 +24,10 @@ jobs:
       - name: Enable pnpm (corepack)
         run: corepack enable
       - run: pnpm install --frozen-lockfile
+      # The docs site imports the data its generator writes and the types `astro sync` writes
+      # (`astro:content`), which lint and typecheck need.
+      - name: Generate the docs site's data and types
+        run: pnpm --filter @ericminassian/platform-docs sync
       - name: Lint
         run: pnpm lint
       - name: Check formatting
@@ -32,6 +36,24 @@ jobs:
         run: pnpm typecheck
       - name: Unit tests
         run: pnpm test
+
+  # The docs site, built as it deploys: it fails when the code leaves a gap the docs would have to
+  # paper over (an endpoint without a summary, a command or option without a description, an
+  # undocumented export or config field) or a link points nowhere.
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - name: Build the docs site
+        run: pnpm --filter @ericminassian/platform-docs build
 
   integration:
     runs-on: ubuntu-latest

@@ -1,0 +1,10 @@
+---
+title: Router playground
+description: Run the edge router's decide() on a route record and a request.
+---
+
+import RouterPlayground from '../../../components/RouterPlayground.tsx';
+
+Every request to an app reaches one CloudFront Function, which looks up the host's route record in a KeyValueStore and asks `decide()` where the request goes. This page runs that same file, `packages/core/src/router/decide.js`, which the edge inlines and `plat dev`'s router imports, so its answers are the edge's.
+
+<RouterPlayground client:load />

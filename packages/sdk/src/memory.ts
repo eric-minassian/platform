@@ -34,12 +34,15 @@ import {
   type StoreFor,
 } from './services.ts';
 
+/** A message `Queues.send` or `sendBatch` sent. */
 export interface SentMessage {
   readonly queue: string;
   readonly body: unknown;
+  /** `delay`, in whole seconds. */
   readonly delaySeconds?: number;
 }
 
+/** An event `Events.publish` published. */
 export interface PublishedEvent {
   readonly type: string;
   readonly detail: unknown;
@@ -61,11 +64,13 @@ export interface SentEmail {
   readonly html?: string;
 }
 
+/** A job `Jobs.invoke` invoked. */
 export interface InvokedJob {
   readonly name: string;
   readonly payload: unknown;
 }
 
+/** A `Metrics.count` (its `n` is `value`) or `Metrics.value`. */
 export interface RecordedMetric {
   readonly name: string;
   readonly value: number;
@@ -82,6 +87,7 @@ export interface TrackedEvent {
 /** A flag's first read in a request or job (each read outside one). */
 export interface FlagExposure {
   readonly flag: string;
+  /** What it read, as a string: a variant, `true` or `false`. */
   readonly variant: string;
 }
 
@@ -89,11 +95,15 @@ export interface FlagExposure {
 export class PlatformMemory extends Context.Service<
   PlatformMemory,
   {
+    /** Queue messages sent, oldest first; nothing runs them. */
     readonly sent: Effect.Effect<ReadonlyArray<SentMessage>>;
+    /** Events published, oldest first; nothing handles them. */
     readonly published: Effect.Effect<ReadonlyArray<PublishedEvent>>;
+    /** Realtime events published, oldest first. */
     readonly realtime: Effect.Effect<ReadonlyArray<RealtimePublish>>;
     /** Messages `Email.send` accepted, oldest first. */
     readonly emails: Effect.Effect<ReadonlyArray<SentEmail>>;
+    /** `Metrics` calls, oldest first. */
     readonly metrics: Effect.Effect<ReadonlyArray<RecordedMetric>>;
     /** Every `RateLimits` check, oldest first, with the key it counted and whether it fit. */
     readonly rateLimits: Effect.Effect<ReadonlyArray<RateLimitCheck>>;
@@ -106,13 +116,16 @@ export class PlatformMemory extends Context.Service<
   }
 >()('@ericminassian/platform/PlatformMemory') {}
 
+/** What `Platform.layerMemory` starts with. */
 export interface MemoryOptions {
   /**
    * Users `Auth` recognizes. A request is signed in as the user whose `id` it
    * sends as a bearer token (`Authorization: Bearer <id>`).
    */
   readonly users?: ReadonlyArray<User>;
+  /** Secret values by name; `Secrets.get` of any other is a defect, as when one isn't set. */
   readonly secrets?: Readonly<Record<string, string>>;
+  /** `AppInfo`'s values; unset ones are those of app `test-app` on stage `test`. */
   readonly app?: Partial<AppInfo['Service']>;
   /**
    * The app's `realtime.channels` patterns. With them, `Realtime` rejects

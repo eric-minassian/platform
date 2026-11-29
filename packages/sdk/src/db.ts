@@ -61,6 +61,11 @@ export type DocumentSchema = Schema.Codec<object, Record<string, unknown>> & {
 type FieldOf<S extends DocumentSchema> = keyof S['Type'] & string;
 type Fields<S extends DocumentSchema> = FieldOf<S> | readonly FieldOf<S>[];
 
+/**
+ * A collection's schema and keys, for `Db.collection`. A document's key is its
+ * partition and sort fields: `get`, `update` and `delete` take those, and
+ * `query` reads one partition in sort order.
+ */
 export interface CollectionOptions<S extends DocumentSchema, P extends FieldOf<S>, K extends FieldOf<S>> {
   readonly schema: S;
   /** Field(s) forming the partition key. */
@@ -75,6 +80,7 @@ export interface CollectionOptions<S extends DocumentSchema, P extends FieldOf<S
   readonly ttl?: FieldOf<S>;
 }
 
+/** One page of a `query`'s documents. */
 export interface Page<T> {
   readonly items: ReadonlyArray<T>;
   /**
@@ -130,6 +136,7 @@ export interface TransactWrites<T, Key extends keyof T> {
    * the document out of the index); otherwise it is a defect.
    */
   update(key: Pick<T, Key>, patch: Partial<Omit<T, Key>>): TransactWrite<true>;
+  /** Delete, whether or not the document exists. */
   delete(key: Pick<T, Key>): TransactWrite<false>;
   /** Writes nothing, but cancels the transaction unless the document exists (with `exists: false`, unless it doesn't). */
   check(key: Pick<T, Key>, options?: { readonly exists?: boolean }): TransactWrite<true>;
@@ -142,6 +149,7 @@ export interface TransactWrites<T, Key extends keyof T> {
  */
 export interface Collection<T, Key extends keyof T> {
   readonly name: string;
+  /** The document with this key, or none. */
   get(key: Pick<T, Key>, options?: GetOptions): Effect.Effect<Option.Option<T>>;
   /** Create or replace. */
   put(document: T): Effect.Effect<T>;
@@ -180,6 +188,7 @@ export interface Collection<T, Key extends keyof T> {
     amounts: A & { readonly [F in Exclude<keyof A, NumberField<T, Key>>]: never },
     ...options: IncrementCreate<T, Key, A>
   ): Effect.Effect<T>;
+  /** Delete the document with this key; nothing happens when there is none. */
   delete(key: Pick<T, Key>): Effect.Effect<void>;
   /**
    * Create or replace many documents, in batches of 25. Not atomic: a defect
@@ -213,6 +222,13 @@ type TransactError<W extends TransactWrite> = W extends TransactWrite<false> ? n
 export class Db extends Context.Service<
   Db,
   {
+    /**
+     * The collection `name`: documents of `options.schema`, keyed by its
+     * `partition` and `sort` fields. Collections share the stage's table, so
+     * this provisions nothing. Documents are found by the name and key fields
+     * they were written with: renaming a collection or changing its key
+     * leaves earlier documents unreachable.
+     */
     collection<S extends DocumentSchema, const P extends FieldOf<S>, const K extends FieldOf<S> = never>(
       name: string,
       options: CollectionOptions<S, P, K>,

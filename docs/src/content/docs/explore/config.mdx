@@ -1,0 +1,10 @@
+---
+title: Config builder
+description: Pick building blocks and get their plat.config.ts, its manifest and what a stage of it gets.
+---
+
+import ConfigBuilder from '../../../components/ConfigBuilder.tsx';
+
+Pick the building blocks an app needs to get the `plat.config.ts` that declares them. Its manifest is checked by `parseManifest`, the validation `plat deploy` and the API run, and what a stage gets is named by the engine's own `names`, so the result is what the platform would accept and provision.
+
+<ConfigBuilder client:load />
