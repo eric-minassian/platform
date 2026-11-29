@@ -2,7 +2,6 @@ packages:
   - packages/*
   - services/*
   - foundation
-  - docs
   - templates/*
 
 # esbuild ships its native binary through a postinstall script; `plat build`

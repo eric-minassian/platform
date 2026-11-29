@@ -29,10 +29,6 @@ on:
         description: Directory containing plat.config.ts
         type: string
         default: '.'
-      fetch-depth:
-        description: Commits to check out (0 for all history and tags, for a build that reads them)
-        type: number
-        default: 1
 
 permissions:
   id-token: write
@@ -51,8 +47,6 @@ jobs:
       e2e: ${{ steps.e2e.outputs.present }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: ${{ inputs.fetch-depth }}
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
@@ -110,8 +104,6 @@ jobs:
       deployment: ${{ steps.deploy.outputs.deployment }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: ${{ inputs.fetch-depth }}
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
@@ -158,8 +150,6 @@ jobs:
       deployment: ${{ steps.deploy.outputs.deployment }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: ${{ inputs.fetch-depth }}
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
@@ -193,8 +183,6 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: ${{ inputs.fetch-depth }}
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
@@ -269,8 +257,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: ${{ inputs.fetch-depth }}
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}

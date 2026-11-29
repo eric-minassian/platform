@@ -36,7 +36,6 @@ export type LazyClientName = Exclude<keyof Clients, 'ddb'>;
 
 /** Minimal client shape (tests may substitute `{ send }` fakes). */
 export interface SendClient {
-  /** Sends an AWS SDK command and resolves with its output. */
   send(command: unknown): Promise<unknown>;
 }
 

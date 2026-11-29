@@ -28,21 +28,17 @@ import { invokeJob } from './runtime/worker.ts';
 export class AppInfo extends Context.Service<
   AppInfo,
   {
-    /** The app's name. */
     readonly name: string;
     /** `prod`, `pr-12`, `local`, `test`. */
     readonly stage: string;
-    /** Public hostname, e.g. `todo.ericminassian.com`. */
     readonly host: string;
     /** Public origin, e.g. `https://todo.ericminassian.com`. */
     readonly url: string;
-    /** The id of the deployment running. */
     readonly revision: string;
     /** Under `plat dev` / `plat test`. */
     readonly isLocal: boolean;
   }
 >()('@ericminassian/platform/AppInfo') {
-  /** From the stage's bindings. */
   static readonly layer: Layer.Layer<AppInfo> = Layer.sync(AppInfo, () =>
     AppInfo.of({
       name: app.name,
@@ -63,7 +59,6 @@ export class Auth extends Context.Service<
     readonly currentUser: Effect.Effect<Option.Option<User>, never, HttpServerRequest.HttpServerRequest>;
   }
 >()('@ericminassian/platform/Auth') {
-  /** Reads the session from each request, through the stage's bindings. */
   static readonly layer: Layer.Layer<Auth> = Layer.succeed(
     Auth,
     Auth.of({
@@ -76,7 +71,6 @@ export class Auth extends Context.Service<
   );
 }
 
-/** Options for `Queues.send`. */
 export interface SendOptions {
   /**
    * Run it no sooner than this, up to a year. Delays are kept to the minute:
@@ -94,19 +88,10 @@ export interface SendOptions {
 export class Queues extends Context.Service<
   Queues,
   {
-    /** Sends one message to `queue`; with `delay`, it runs no sooner than that. */
     send<K extends QueueName>(queue: K, body: QueueBody<K>, options?: SendOptions): Effect.Effect<void>;
-    /**
-     * Sends each body as its own message, ten at a time. Every one is tried;
-     * when any fail, it's a defect saying how many.
-     */
     sendBatch<K extends QueueName>(queue: K, bodies: Iterable<QueueBody<K>>): Effect.Effect<void>;
   }
 >()('@ericminassian/platform/Queues') {
-  /**
-   * Through the stage's bindings: a message is an asynchronous invoke of the
-   * function its handler runs in, and a delayed one a one-time schedule.
-   */
   static readonly layer: Layer.Layer<Queues> = Layer.succeed(
     Queues,
     Queues.of({
@@ -127,12 +112,8 @@ export const delaySeconds = (delay: Duration.Input): number => Math.round(Durati
 /** This stage's event bus; event types are the ones under `events` in `plat.config.ts`. */
 export class Events extends Context.Service<
   Events,
-  {
-    /** Publishes `detail` as an event of `type`; the worker's handler for `type` receives it. */
-    publish<K extends EventType>(type: K, detail: EventDetail<K>): Effect.Effect<void>;
-  }
+  { publish<K extends EventType>(type: K, detail: EventDetail<K>): Effect.Effect<void> }
 >()('@ericminassian/platform/Events') {
-  /** The stage's EventBridge bus, through its bindings. */
   static readonly layer: Layer.Layer<Events> = Layer.succeed(
     Events,
     Events.of({ publish: (type, detail) => Effect.promise(() => events.publish(type, detail)) }),
@@ -153,7 +134,6 @@ export class Realtime extends Context.Service<
     publishMany<C extends ChannelName>(channel: C, events: Iterable<ChannelEvent<C>>): Effect.Effect<void>;
   }
 >()('@ericminassian/platform/Realtime') {
-  /** The stage's AppSync Events channel namespace, through its bindings. */
   static readonly layer: Layer.Layer<Realtime> = Layer.succeed(
     Realtime,
     Realtime.of({
@@ -206,7 +186,6 @@ export class Email extends Context.Service<
     send(message: EmailMessage): Effect.Effect<{ readonly id: string }, EmailNotSent>;
   }
 >()('@ericminassian/platform/Email') {
-  /** SES, through the stage's bindings; under `plat dev` and `plat test`, the local inbox. */
   static readonly layer: Layer.Layer<Email> = Layer.succeed(
     Email,
     Email.of({
@@ -237,16 +216,9 @@ export interface Store {
     body: Uint8Array | string,
     options?: { readonly contentType?: string; readonly cacheControl?: string },
   ): Effect.Effect<void>;
-  /** The file's bytes, or none when there's no file at `key`. */
   get(key: string): Effect.Effect<Option.Option<Uint8Array>>;
-  /** The file as UTF-8 text, or none. */
   getText(key: string): Effect.Effect<Option.Option<string>>;
-  /** Deletes the file; a key with no file is left as it is. */
   delete(key: string): Effect.Effect<void>;
-  /**
-   * The files whose keys start with `prefix`, in key order, a page at a time
-   * (`limit`, at most 1,000): continue with `cursor` while it's set.
-   */
   list(
     prefix?: string,
     options?: { readonly cursor?: string; readonly limit?: number },
@@ -263,10 +235,6 @@ export interface Store {
       readonly expiresIn?: Duration.Input;
     },
   ): Effect.Effect<string>;
-  /**
-   * URL anyone can `GET` the file from until it expires (default 15 minutes).
-   * With `filename`, browsers save it under that name.
-   */
   downloadUrl(
     key: string,
     options?: { readonly expiresIn?: Duration.Input; readonly filename?: string },
@@ -286,15 +254,10 @@ export interface PublicStore extends Store {
 /** What `Storage.store(name)` gives: a `PublicStore` for a store declared `public: true`. */
 export type StoreFor<Name extends string> = Name extends PublicStoreName ? PublicStore : Store;
 
-/** File stores declared under `storage` in `plat.config.ts`. */
 export class Storage extends Context.Service<
   Storage,
-  {
-    /** The store `name`: a `PublicStore` when it's declared `public: true`. */
-    store<Name extends StoreName>(name: Name): StoreFor<Name>;
-  }
+  { store<Name extends StoreName>(name: Name): StoreFor<Name> }
 >()('@ericminassian/platform/Storage') {
-  /** The stage's bucket, through its bindings. */
   static readonly layer: Layer.Layer<Storage> = Layer.succeed(
     Storage,
     Storage.of({
@@ -344,14 +307,9 @@ export class Secrets extends Context.Service<
   {
     /** The value; a defect naming the `plat secrets set` command when it isn't set. */
     get(name: SecretName): Effect.Effect<Redacted.Redacted>;
-    /** The value, or none when it isn't set. */
     getOptional(name: SecretName): Effect.Effect<Option.Option<Redacted.Redacted>>;
   }
 >()('@ericminassian/platform/Secrets') {
-  /**
-   * SSM, through the stage's bindings: the stage's value, else the app's
-   * shared one (`plat secrets set` without `--stage`), cached for five minutes.
-   */
   static readonly layer: Layer.Layer<Secrets> = Layer.succeed(
     Secrets,
     Secrets.of({
@@ -381,7 +339,6 @@ export class Jobs extends Context.Service<
     invoke(name: string, payload: unknown): Effect.Effect<void>;
   }
 >()('@ericminassian/platform/Jobs') {
-  /** The stage's worker function, through its bindings; the local worker under `plat dev` and `plat test`. */
   static readonly layer: Layer.Layer<Jobs> = Layer.succeed(
     Jobs,
     Jobs.of({ invoke: (name, payload) => Effect.promise(() => invokeJob(name, payload)) }),
@@ -392,13 +349,10 @@ export class Jobs extends Context.Service<
 export class Metrics extends Context.Service<
   Metrics,
   {
-    /** Counts `n` (default 1) more of `name`. */
     count(name: string, n?: number): Effect.Effect<void>;
-    /** Records one measurement of `name`, e.g. a size or duration, in `unit` (any label, such as `ms`). */
     value(name: string, value: number, unit?: string): Effect.Effect<void>;
   }
 >()('@ericminassian/platform/Metrics') {
-  /** Writes `metric` lines with the stage's telemetry. */
   static readonly layer: Layer.Layer<Metrics> = Layer.succeed(
     Metrics,
     Metrics.of({

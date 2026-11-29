@@ -5,15 +5,10 @@ import type { AppWorkerHandlers, JobContext, JobHandlers, LogsBatch } from './ru
 
 type Job<R> = Effect.Effect<unknown, unknown, R>;
 
-/**
- * What `defineWorker` takes: the layer its handlers run with, a handler for
- * each queue, event and cron in `plat.config.ts` (`queues`, `events`,
- * `crons`, typed from it), and any direct `invoke` handlers.
- */
 export type WorkerDefinition<R, E> = {
   /** Services the handlers use (usually `Platform.layer` and the app's own), built once per instance. */
   readonly layer: Layer.Layer<R, E>;
-  /** Direct invocations by name (`Jobs.invoke`); the result is the invoke's result. */
+  /** Direct invocations by name (`invokeJob`); the result is the invoke's result. */
   readonly invoke?: Readonly<Record<string, (payload: AnyPayload, ctx: JobContext) => Job<NoInfer<R>>>>;
   /**
    * CloudWatch Logs subscription deliveries (system use: the platform's

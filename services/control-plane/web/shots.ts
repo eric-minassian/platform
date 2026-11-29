@@ -67,22 +67,11 @@ const LOOKUPS: Record<string, (api: string) => Promise<string>> = {
   },
 };
 
-/**
- * Pages shot with something opened on them, which a full-panel shot would close (it resizes the
- * window): the window as it is instead.
- */
-const OPENED: Record<string, { path: string; open: (page: import('playwright').Page) => Promise<void> }> = {
-  'account-menu': {
-    path: '/',
-    open: (page) => page.getByRole('button', { name: /^Account: / }).click(),
-  },
-};
-
 const { values, positionals } = parseArgs({
   options: { out: { type: 'string', default: 'shots' }, theme: { type: 'string', default: 'light' } },
   allowPositionals: true,
 });
-const known = [...Object.keys(PAGES), ...Object.keys(LOOKUPS), ...Object.keys(OPENED)];
+const known = [...Object.keys(PAGES), ...Object.keys(LOOKUPS)];
 const unknown = positionals.filter((p) => !known.includes(p));
 if (unknown.length) {
   console.error(`Unknown pages: ${unknown.join(', ')}. Pages: ${known.join(', ')}`);
@@ -164,17 +153,12 @@ try {
     await page.emulateMedia({ colorScheme: theme });
     for (const name of pages) {
       problems.length = 0;
-      const opened = OPENED[name];
-      const path = opened?.path ?? PAGES[name] ?? (await LOOKUPS[name]!(process.env.PLATFORM_DEV_API));
+      const path = PAGES[name] ?? (await LOOKUPS[name]!(process.env.PLATFORM_DEV_API));
       await page.goto(`${base}${path}`, { waitUntil: 'networkidle' });
       // Charts draw after their data arrives.
       await page.waitForTimeout(1500);
       const file = join(out, themes.length > 1 ? `${name}-${theme}.png` : `${name}.png`);
-      if (opened) {
-        await opened.open(page);
-        await page.waitForTimeout(300);
-        await page.screenshot({ path: file });
-      } else await fullPanel(page, file);
+      await fullPanel(page, file);
       console.log(file);
       for (const p of problems) console.warn(`  ${name}: ${p.split('\n')[0]}`);
     }
