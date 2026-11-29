@@ -66,34 +66,6 @@ function entry(c: Change): string {
   ].join('');
 }
 
-/** Filters entries by package and kind; the page works without it, everything shown. */
-const FILTER_SCRIPT = `
-document.addEventListener('DOMContentLoaded', () => {
-  const root = document.querySelector('.pd-changelog-filter');
-  if (!root) return;
-  const state = { scope: 'all', kind: 'all' };
-  const apply = () => {
-    for (const el of document.querySelectorAll('.pd-change')) {
-      const scopeOk = state.scope === 'all' || el.dataset.scopes.split(' ').includes(state.scope);
-      const kindOk = state.kind === 'all' || el.dataset.kind === state.kind;
-      el.hidden = !(scopeOk && kindOk);
-    }
-    for (const group of document.querySelectorAll('.pd-release')) {
-      const any = group.querySelector('.pd-change:not([hidden])');
-      group.querySelector('.pd-release-empty').hidden = Boolean(any);
-    }
-  };
-  root.addEventListener('click', (e) => {
-    const b = e.target.closest('button[data-filter]');
-    if (!b) return;
-    state[b.dataset.filter] = b.dataset.value;
-    for (const other of root.querySelectorAll('button[data-filter="' + b.dataset.filter + '"]'))
-      other.setAttribute('aria-pressed', String(other === b));
-    apply();
-  });
-});
-`;
-
 export function generateChangelog(site: Site): void {
   const tags = releaseTags();
   const releases: { name: string; date: string; range: string | undefined }[] = [];
@@ -136,8 +108,6 @@ export function generateChangelog(site: Site): void {
       title: 'Changelog',
       description: 'What changed in the platform, release by release, from git.',
       editUrl: false,
-      tableOfContents: { minHeadingLevel: 2, maxHeadingLevel: 2 },
-      head: [{ tag: 'script', content: FILTER_SCRIPT }],
     },
     body,
   });

@@ -1,0 +1,19 @@
+---
+title: A deploy
+description: What happens between `git push` and a new deployment serving, step by step, with the code each step runs in.
+sidebar: { order: 4 }
+---
+
+import DeployTimeline from '../../../components/concepts/DeployTimeline.tsx';
+
+A push to a pull request deploys its preview, `pr-<n>`, and a push to main deploys `prod`. The app's repo holds no AWS credentials: its workflow calls the platform's reusable one, and `plat deploy` signs in with the job's GitHub OIDC token. Step through a deploy below; each step sits in the lane of what runs it and links the code it happens in.
+
+<DeployTimeline client:visible />
+
+Three properties come from this order:
+
+- **The route switch is last.** Everything before it is built beside the live deployment: files under a new prefix, the server on the endpoint or alias the live route doesn't use. A deploy that fails before the switch leaves users where they were.
+- **Files and server switch together.** One KeyValueStore write names both, so no edge serves new pages with an old server. An edge still on the old record serves the old version of both until it reads the new one.
+- **A rollback is a route write.** The previous deployment's files and server are kept, so rolling back points the record at them again.
+
+The design's [Deploy flow](/design/deploy-flow/) has the rules on who may deploy what, and the [Deploys and previews](/build/deploys/) guide the commands and endpoints.

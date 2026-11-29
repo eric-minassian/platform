@@ -62,11 +62,6 @@ const DESIGN_PAGES: Record<string, { slug: string; label?: string }> = {
   'risks-and-open-items': { slug: 'open-items' },
   'decision-log': { slug: 'decisions' },
 };
-const APP_GUIDE_PAGES: Record<string, { slug: string; title: string }> = {
-  'sdk-reference-ericminassianplatform': { slug: 'sdk', title: 'The SDK' },
-  'debugging-add---json-for-machine-output': { slug: 'debugging', title: 'Debugging' },
-  'local-loop': { slug: 'local-development', title: 'Local development' },
-};
 
 interface Part {
   readonly path: string;
@@ -98,6 +93,21 @@ function recipesToSections(markdown: string): string {
     } else out.push(line.startsWith('  ') ? line.slice(2) : line);
   }
   return out.join('\n');
+}
+
+/** The app guide with its Recipes section's bullets turned into `###` sections. */
+function recipesInGuide(markdown: string): string {
+  const hs = headings(markdown);
+  const at = hs.find((h) => h.depth === 2 && headingText(h.text) === 'Recipes');
+  if (!at) return markdown;
+  const end = hs.find((h) => h.depth === 2 && h.line > at.line)?.line;
+  const lines = markdown.split('\n');
+  const section = lines.slice(at.line + 1, end).join('\n');
+  return [
+    ...lines.slice(0, at.line + 1),
+    recipesToSections(section),
+    ...(end === undefined ? [] : lines.slice(end)),
+  ].join('\n');
 }
 
 function splitAtH2(
@@ -139,7 +149,12 @@ function sources(): Source[] {
       parts: [
         {
           path: page,
-          data: { title: title || headingText(h1?.text ?? ''), description, editUrl: githubEditUrl(path) },
+          data: {
+            title: title || headingText(h1?.text ?? ''),
+            description,
+            sidebar: { order: 100 },
+            editUrl: githubEditUrl(path),
+          },
           from: h1 ? h1.line + 1 : 0,
           to: markdown.split('\n').length,
           shift: 0,
@@ -152,38 +167,17 @@ function sources(): Source[] {
     whole(
       AGENT_GUIDE,
       agentGuide,
-      'start/quickstart.md',
-      'Quickstart',
-      'Install plat, create an app, ship it and operate it.',
+      'start/agents.md',
+      'For agents',
+      'The guide the console gives AI agents: set up plat, create and ship an app, operate it.',
     ),
-    {
-      path: APP_GUIDE,
-      markdown: appGuide,
-      parts: splitAtH2(
-        appGuide,
-        (heading, slug, i) => {
-          const o = APP_GUIDE_PAGES[slug];
-          const title = o?.title ?? headingText(heading);
-          // The first section (Golden rules) stays on the overview page, under the intro.
-          if (i === 0)
-            return { path: 'build/index.md', data: { title: 'Build an app' }, prefix: `## ${heading}` };
-          return {
-            path: `build/${o?.slug ?? slug}.md`,
-            data: { title, sidebar: { order: i + 1 }, editUrl: githubEditUrl(APP_GUIDE) },
-          };
-        },
-        {
-          path: 'build/index.md',
-          data: {
-            title: 'Build an app',
-            description:
-              'How an app on the platform is laid out and written, from the template every app starts from.',
-            sidebar: { order: 1, label: 'Start here' },
-            editUrl: githubEditUrl(APP_GUIDE),
-          },
-        },
-      ),
-    },
+    whole(
+      APP_GUIDE,
+      appGuide,
+      'build/app-guide.md',
+      'The app guide',
+      'Every app gets this guide as AGENTS.md: the layout, the code, every recipe, testing, deploying and debugging.',
+    ),
     {
       path: DESIGN,
       markdown: design,
@@ -326,13 +320,12 @@ export function generateGuides(site: Site): GuidesModel {
     const bodies = new Map<string, { part: Part; chunks: string[] }>();
     for (const part of source.parts) {
       let body = lines.slice(part.from, part.to).join('\n').trim();
-      if (source.path === APP_GUIDE) body = body.replaceAll(TEMPLATE_APP_NAME, '<app>');
-      if (part.path === 'build/recipes.md') body = recipesToSections(body);
+      if (source.path === APP_GUIDE) body = recipesInGuide(body.replaceAll(TEMPLATE_APP_NAME, '<app>'));
       body = escapePlaceholders(rewriteLinks(promoteHeadings(body, part.shift), resolve));
       if (part.prefix) body = `${part.prefix}\n\n${body}`;
       // The guide is written to an app's own repo ("this app"); say so where it starts.
-      if (source.path === APP_GUIDE && part.path === 'build/index.md' && !part.prefix) {
-        body = `:::note\nThis section is the guide \`plat init\` puts in every new app as \`AGENTS.md\` (from \`templates/app\`), so it speaks to the app's own repo.\n:::\n\n${body}`;
+      if (source.path === APP_GUIDE) {
+        body = `<div class="pd-note">This is the guide <code>plat init</code> puts in every new app as <code>AGENTS.md</code> (from <code>templates/app</code>), so it speaks to the app's own repo.</div>\n\n${body}`;
       }
       const entry = bodies.get(part.path) ?? { part, chunks: [] };
       entry.chunks.push(body);
@@ -355,17 +348,26 @@ export function generateGuides(site: Site): GuidesModel {
         if (slug === 'decisions')
           body = decisionLog(site, lines.slice(part.from, part.to).join('\n'), resolve);
       }
-      if (path === 'build/recipes.md') {
+      if (source.path === APP_GUIDE) {
         const slug = pageSlugger();
-        const sections = body.split(/^(?=## )/m).filter((s) => s.startsWith('## '));
-        for (const s of sections) {
-          const label = headingText(s.slice(3, s.indexOf('\n') === -1 ? undefined : s.indexOf('\n')));
+        const hs = headings(body);
+        const pageLines = body.split('\n');
+        const recipesAt = hs.findIndex((h) => h.depth === 2 && headingText(h.text) === 'Recipes');
+        hs.forEach((h, i) => {
+          const id = slug(h.text);
+          if (recipesAt < 0 || i <= recipesAt || h.depth !== 3) return;
+          if (hs.slice(recipesAt + 1, i).some((o) => o.depth === 2)) return;
+          const end = hs.slice(i + 1).find((o) => o.depth <= 3)?.line ?? pageLines.length;
+          const label = headingText(h.text);
           recipes.set(label, {
             label,
-            url: `${pageUrl(path)}#${slug(label)}`,
-            markdown: s.slice(s.indexOf('\n') + 1).trim(),
+            url: `${pageUrl(path)}#${id}`,
+            markdown: lines
+              .slice(h.line + 1, end)
+              .join('\n')
+              .trim(),
           });
-        }
+        });
       }
       site.add({ path, data: part.data, body });
     }

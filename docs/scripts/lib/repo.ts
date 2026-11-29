@@ -40,7 +40,7 @@ export function githubUrl(path: string, line?: number, ref = headCommit()): stri
   return `${GITHUB_REPO_URL}/${kind}/${ref}/${path}${line ? `#L${line}` : ''}`;
 }
 
-/** The edit page of a file on main, for Starlight's "Edit page" link. */
+/** The edit page of a file on main, for a page's edit link. */
 export const githubEditUrl = (path: string) => `${GITHUB_REPO_URL}/edit/main/${path}`;
 
 export interface Commit {

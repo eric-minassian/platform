@@ -1,0 +1,20 @@
+---
+title: Who can do what
+description: Members, CI runs, app users and a stage's own code, each checked by its own rule.
+sidebar: { order: 9 }
+---
+
+import AccessCheck from '../../../components/concepts/AccessCheck.tsx';
+
+Four kinds of caller reach the platform, and a different rule checks each.
+
+- **Members** are GitHub accounts listed in `platform.config.ts`, each a member or an admin. They sign in to the console with GitHub, or run `plat login`. A member manages the apps they own, an admin all of them. Membership is checked on every request, so removing someone takes effect with the next platform deploy.
+- **CI runs** show GitHub's OIDC token, so no secret is stored. The token must come from the app's registered repo: prod deploys only from `main`, and `pr-<n>` only from that pull request.
+- **App users** sign in through one shared Cognito user pool, one account for every app. Each stage has its own app client, and its sessions live on its own host.
+- **A stage's code** runs as the stage's IAM role, which reaches only that stage's resources and sits under the platform's permissions boundary.
+
+<AccessCheck client:visible />
+
+App repos hold no AWS credentials: only the control plane provisions anything.
+
+For depth: the design's [Identity](/design/identity/) and [Isolation and security](/design/isolation-and-security/), and the [Auth](/build/auth/) and [Secrets and config](/build/secrets/) guides.

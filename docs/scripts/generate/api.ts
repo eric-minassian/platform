@@ -1,7 +1,7 @@
 /**
  * The HTTP API reference: the OpenAPI document of `PlatformApi`, the same
  * `HttpApi` the control plane serves and the console's client is generated
- * from. starlight-openapi renders it under /reference/api/, and it is
+ * from. The site renders it under /reference/api/, and it is
  * published as /openapi.json.
  */
 import { PLATFORM_DEFAULTS } from '@ericminassian/platform-core';
@@ -30,7 +30,7 @@ const METHODS = ['get', 'put', 'post', 'delete', 'patch', 'head', 'options'] as 
 /** The console's session cookie (`CONSOLE_COOKIE` in the control plane). */
 const CONSOLE_COOKIE = '__plat_console';
 
-/** How starlight-openapi names an operation's page. */
+/** An operation's page (`src/pages/reference/api/operations/[slug].astro`). */
 const operationUrl = (operationId: string) => `/reference/api/operations/${slug(operationId)}/`;
 
 /** Which operations sit behind `Authenticated`, by operation id (`<group>.<endpoint>`). */

@@ -1,17 +1,9 @@
 /**
  * One deploy, from `git push` to the route switch and the health check, in
- * the order the code runs it. Each step names where it happens: a repo path
- * and, optionally, text on the line it starts at. scripts/generate/architecture.ts
- * finds that line (a gap if the text is gone) and writes the GitHub links to
- * src/generated/architecture.json, so a moved function fails the docs build
- * instead of leaving a stale link.
+ * the order the code runs it. Each step names where it happens (a `CodeRef`,
+ * which scripts/generate/architecture.ts locates at build, as for refs.ts).
  */
-
-export interface CodeRef {
-  readonly path: string;
-  /** Text on the line the link points at; the first line containing it. */
-  readonly find?: string;
-}
+import type { CodeRef } from './refs.ts';
 
 export const PHASES = {
   workflow: 'GitHub Actions',

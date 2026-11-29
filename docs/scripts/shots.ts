@@ -17,18 +17,24 @@ import { chromium } from 'playwright';
 import { docsRoot } from './lib/repo.ts';
 
 const PAGES: Record<string, string> = {
-  overview: '/',
-  'how-it-works': '/start/how-it-works/',
+  home: '/',
   quickstart: '/start/quickstart/',
-  block: '/blocks/jobs/',
+  'big-picture': '/concepts/big-picture/',
+  anatomy: '/concepts/anatomy/',
+  request: '/concepts/request/',
+  deploy: '/concepts/deploy/',
+  jobs: '/concepts/jobs/',
+  data: '/concepts/data/',
+  observability: '/concepts/observability/',
+  cost: '/concepts/cost/',
+  access: '/concepts/access/',
+  block: '/build/jobs/',
   config: '/reference/config/',
   sdk: '/reference/sdk/',
   cli: '/reference/cli/observe/',
-  api: '/reference/api/operations/deploymentscreate/',
-  names: '/explore/names/',
-  router: '/explore/router/',
-  'config-builder': '/explore/config/',
-  design: '/design/',
+  api: '/reference/api/',
+  'api-operation': '/reference/api/operations/deploymentscreate/',
+  design: '/design/routing/',
   decisions: '/design/decisions/',
   changelog: '/changelog/',
 };
@@ -76,8 +82,8 @@ try {
   await mkdir(out, { recursive: true });
   for (const theme of themes) {
     const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: theme });
-    // Starlight keeps the reader's choice here and applies it before the page paints.
-    await context.addInitScript((t) => localStorage.setItem('starlight-theme', t), theme);
+    // The site's color scheme preference (src/lib/color-scheme.ts), applied before the page paints.
+    await context.addInitScript((t) => localStorage.setItem('platform-docs:color-scheme', t), theme);
     const page = await context.newPage();
     const problems: string[] = [];
     page.on('pageerror', (e) => problems.push(String(e)));

@@ -1,35 +1,34 @@
 ---
-title: Overview
-description: A personal, AI-first PaaS on one AWS account, and what an app on it gets.
-tableOfContents: false
+title: The platform
+description: Small web apps at their own address, from a TypeScript codebase and one config file. No infrastructure code, no AWS keys, about nothing at rest.
+toc: false
 ---
 
 import BlockGrid from '../../components/BlockGrid.astro';
 
-The platform runs small web apps at `https://<app>.ericminassian.com`. An app is TypeScript code plus a `plat.config.ts` that declares what it needs; the platform provisions it, deploys it from GitHub, routes to it, signs its users in and monitors it. Every pull request gets its own preview. The app's repo has no infrastructure code and no AWS credentials, and an idle app costs about nothing.
+Write an app, declare what it needs in `plat.config.ts`, and push. The platform provisions it on AWS, deploys every pull request to a preview, serves `main` at `https://<app>.ericminassian.com`, signs its users in and records every request, job and error. Agents drive it through the `plat` CLI, and so can you.
 
-It's built for AI agents to drive: the `plat` CLI creates, runs, deploys and observes apps, and every command has `--json`. Creating apps is invite-only; members are GitHub accounts listed in the platform's `platform.config.ts`.
+<div class="not-prose mt-8 grid gap-3 sm:grid-cols-3">
+  <a
+    href="/start/quickstart/"
+    class="grid gap-1 rounded-xl border px-4 py-3.5 transition-colors hover:bg-muted"
+  >
+    <span class="text-sm font-semibold">Quickstart</span>
+    <span class="text-[13px] text-muted-foreground">From install to a live URL in four steps.</span>
+  </a>
+  <a
+    href="/concepts/big-picture/"
+    class="grid gap-1 rounded-xl border px-4 py-3.5 transition-colors hover:bg-muted"
+  >
+    <span class="text-sm font-semibold">The big picture</span>
+    <span class="text-[13px] text-muted-foreground">How it fits together, as a map you can open up.</span>
+  </a>
+  <a href="/reference/cli/" class="grid gap-1 rounded-xl border px-4 py-3.5 transition-colors hover:bg-muted">
+    <span class="text-sm font-semibold">Reference</span>
+    <span class="text-[13px] text-muted-foreground">Config, SDK, CLI and HTTP API, from the code.</span>
+  </a>
+</div>
 
 ## What an app gets
 
-Most are a line or two in `plat.config.ts` and a service in the SDK; deploys, observability and rate limits come with every app. Each page covers declaring it, using it, operating it and how it works.
-
 <BlockGrid />
-
-## Start here
-
-- [Quickstart](/start/quickstart/): install `plat`, create an app, ship it and operate it.
-- [Build an app](/build/): how an app is laid out and written, from the template every app starts from.
-- [How it works](/start/how-it-works/): the design on one page, with the architecture you can click through.
-
-## Look things up
-
-- [plat.config.ts](/reference/config/), the [SDK](/reference/sdk/), the [CLI](/reference/cli/) and the [HTTP API](/reference/api/), generated from the code at every build.
-- [Explore](/explore/names/): resource names, the router and a config builder, each running the platform's own code in the page.
-
-## Follow along
-
-- The [changelog](/changelog/), release by release, with what's on main but not yet released.
-- The [decision log](/design/decisions/) and the [open items](/design/open-items/) in the design.
-
-These docs are also plain text for agents at [`/llms.txt`](/llms.txt), and the API's OpenAPI document is at [`/openapi.json`](/openapi.json).
