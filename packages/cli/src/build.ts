@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import type { ArtifactFile, ResolvedManifest } from '@ericminassian/platform-core';
-import { build as esbuild, type Plugin } from 'esbuild';
+import { type BuildOptions as EsbuildOptions, build as esbuild, type Metafile, type Plugin } from 'esbuild';
 import { cliVersion, loadProject, type Project } from './project.ts';
 import { buildFailureList } from './util/esbuild.ts';
 import { CliError, EXIT, step } from './util/output.ts';
@@ -30,6 +30,8 @@ export interface BuildOptions {
   resolveOverrides?: Record<string, string>;
   minify?: boolean;
   quiet?: boolean;
+  /** Where progress lines go (default: the terminal, unless `quiet`). */
+  log?: (line: string) => void;
 }
 
 export interface BuildResult {
@@ -53,7 +55,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   const { root, manifest, raw } = project;
   const outDir = resolve(opts.outDir ?? join(root, '.plat', 'build'));
   const want = (part: BuildPart) => !opts.only || opts.only.includes(part);
-  const log = opts.quiet ? () => {} : step;
+  const log = opts.log ?? (opts.quiet ? () => {} : step);
 
   validateForBuild(root, manifest);
   rmSync(outDir, { recursive: true, force: true });
@@ -75,6 +77,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       contents: `import app from ${JSON.stringify(entry)};\nimport { serve } from ${JSON.stringify(SDK_SERVER)};\nexport const handler = await serve(app);\n`,
       plugins,
       minify,
+      log,
     });
     files['server.zip'] = writeZip(outDir, 'server.zip', zipDirectory(dir));
   };
@@ -82,7 +85,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   const worker = async () => {
     if (!manifest.worker || !want('worker')) return;
     log('bundling worker');
-    const dir = await bundleWorker(root, manifest, join(outDir, 'worker'), { plugins, minify });
+    const dir = await bundleWorker(root, manifest, join(outDir, 'worker'), { plugins, minify, log });
     files['worker.zip'] = writeZip(outDir, 'worker.zip', zipDirectory(dir));
   };
 
@@ -147,7 +150,7 @@ export async function bundleWorker(
   root: string,
   manifest: ResolvedManifest,
   outDir: string,
-  opts: { plugins?: Plugin[]; minify?: boolean } = {},
+  opts: { plugins?: Plugin[]; minify?: boolean; log?: (msg: string) => void } = {},
 ): Promise<string> {
   if (!manifest.worker) throw new Error('manifest has no worker');
   const entry = resolve(root, manifest.worker.entry);
@@ -157,6 +160,7 @@ export async function bundleWorker(
     contents: `import def from ${JSON.stringify(entry)};\nimport { createWorkerHandler } from ${JSON.stringify(SDK_WORKER)};\nexport const handler = createWorkerHandler(def);\n`,
     plugins: opts.plugins ?? [],
     minify: opts.minify ?? true,
+    ...(opts.log ? { log: opts.log } : {}),
   });
 }
 
@@ -200,6 +204,13 @@ function describeWorkerNeeds(m: ResolvedManifest): string {
  * the same directory so code that finds files next to its own module
  * (`import.meta.url`) finds them wherever it ended up. Each file gets its
  * source map beside it.
+ *
+ * A split chunk of a CommonJS module exports only `default` (esbuild 0.28),
+ * where Node's own `import()` also gives its named exports: `(await
+ * import('@aws-sdk/client-s3')).S3Client` would be undefined. So packages
+ * resolve to their ES build (`module`) first, as the AWS SDK's and most dual
+ * packages have one, and a bundle that still `import()`s a CommonJS module is
+ * built again without splitting, where esbuild keeps Node's interop.
  */
 async function bundle(o: {
   root: string;
@@ -207,41 +218,69 @@ async function bundle(o: {
   contents: string;
   plugins: Plugin[];
   minify: boolean;
+  log?: (msg: string) => void;
 }): Promise<string> {
-  // A rebuild into the same directory (`plat dev`) mustn't leave the last build's chunks behind.
-  rmSync(o.outDir, { recursive: true, force: true });
-  mkdirSync(o.outDir, { recursive: true });
-  try {
-    await esbuild({
-      stdin: { contents: o.contents, resolveDir: o.root, sourcefile: 'platform-entry.ts', loader: 'ts' },
-      outdir: o.outDir,
-      entryNames: 'index',
-      chunkNames: '[name]-[hash]',
-      outExtension: { '.js': '.mjs' },
-      splitting: true,
-      bundle: true,
-      platform: 'node',
-      format: 'esm',
-      target: 'node24',
-      minify: o.minify,
-      sourcemap: 'external',
-      sourcesContent: false,
-      legalComments: 'none',
-      logLevel: 'silent',
-      // ESM bundles of CJS dependencies still call require(). process.getBuiltinModule
-      // (not a static `import 'node:module'`) keeps the bundle loadable in runtimes
-      // without node:module, such as the AWS Emulator's Lambda sandbox. Every chunk gets it.
-      banner: {
-        js: "const require = globalThis.process?.getBuiltinModule?.('module')?.createRequire(import.meta.url);",
-      },
-      plugins: o.plugins,
-      absWorkingDir: o.root,
-    });
-  } catch (err) {
-    throw new CliError(`bundling failed:${buildFailureList(err)}`);
+  const options = {
+    stdin: { contents: o.contents, resolveDir: o.root, sourcefile: 'platform-entry.ts', loader: 'ts' },
+    outdir: o.outDir,
+    entryNames: 'index',
+    chunkNames: '[name]-[hash]',
+    outExtension: { '.js': '.mjs' },
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node24',
+    mainFields: ['module', 'main'],
+    minify: o.minify,
+    sourcemap: 'external',
+    sourcesContent: false,
+    legalComments: 'none',
+    logLevel: 'silent',
+    metafile: true,
+    // ESM bundles of CJS dependencies still call require(). process.getBuiltinModule
+    // (not a static `import 'node:module'`) keeps the bundle loadable in runtimes
+    // without node:module, such as the AWS Emulator's Lambda sandbox. Every chunk gets it.
+    banner: {
+      js: "const require = globalThis.process?.getBuiltinModule?.('module')?.createRequire(import.meta.url);",
+    },
+    plugins: o.plugins,
+    absWorkingDir: o.root,
+  } satisfies EsbuildOptions;
+  const run = async (splitting: boolean) => {
+    // A rebuild into the same directory (`plat dev`) mustn't leave the last build's chunks behind.
+    rmSync(o.outDir, { recursive: true, force: true });
+    mkdirSync(o.outDir, { recursive: true });
+    try {
+      return await esbuild({ ...options, splitting });
+    } catch (err) {
+      throw new CliError(`bundling failed:${buildFailureList(err)}`);
+    }
+  };
+  const split = await run(true);
+  const commonJs = dynamicCommonJsImports(split.metafile);
+  if (commonJs.length) {
+    await run(false);
+    o.log?.(`bundled without code splitting: import() of CommonJS ${commonJs.join(', ')}`);
   }
   return o.outDir;
 }
+
+/** Packages (or files) a bundle `import()`s that esbuild read as CommonJS. */
+export function dynamicCommonJsImports(metafile: Metafile): string[] {
+  const found = new Set<string>();
+  for (const input of Object.values(metafile.inputs))
+    for (const i of input.imports)
+      if (i.kind === 'dynamic-import' && metafile.inputs[i.path]?.format === 'cjs')
+        found.add(packageOf(i.path));
+  return [...found].toSorted();
+}
+
+const packageOf = (path: string): string => {
+  const at = path.lastIndexOf('node_modules/');
+  if (at === -1) return path;
+  const [first, second] = path.slice(at + 'node_modules/'.length).split('/');
+  return first?.startsWith('@') ? `${first}/${second}` : (first ?? path);
+};
 
 function overridePlugin(map: Record<string, string>): Plugin {
   const keys = Object.keys(map);
