@@ -55,7 +55,12 @@ describe('foundation stack', () => {
     ])
       template.hasResourceProperties('AWS::S3::Bucket', { BucketName: bucket });
     template.hasResourceProperties('AWS::DynamoDB::Table', { TableName: platformNames.stateTable });
-    template.hasResourceProperties('AWS::DynamoDB::Table', { TableName: platformNames.telemetryTable });
+    // Named outright: a table switching from on-demand needs BillingMode in the template.
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: platformNames.telemetryTable,
+      BillingMode: 'PROVISIONED',
+      ProvisionedThroughput: { ReadCapacityUnits: 25, WriteCapacityUnits: 25 },
+    });
     template.hasResourceProperties('AWS::CloudFront::KeyValueStore', { Name: platformNames.keyValueStore });
     template.hasResourceProperties('AWS::CloudFront::Function', { Name: routerFunctionName() });
     template.hasResourceProperties('AWS::Cognito::UserPool', { UserPoolName: platformNames.userPool });
