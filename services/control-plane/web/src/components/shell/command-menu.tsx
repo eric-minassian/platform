@@ -168,7 +168,7 @@ export function CommandMenu({
               {apps.map((a) => (
                 // Matched by name only: a description matched letter by letter makes noise ("dep" → atlas).
                 <CommandItem key={a.app.name} value={`app:${a.app.name}`} label={a.app.name}>
-                  <AppMark name={a.app.name} className="size-4 text-[9px]" />
+                  <AppMark name={a.app.name} icon={a.icon} className="size-4 text-[9px]" />
                   {a.app.name}
                   {a.app.description && (
                     <span className="truncate text-xs text-subtle">{a.app.description}</span>

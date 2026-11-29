@@ -65,8 +65,38 @@ export function BrandMark({ className }: { className?: string }) {
   );
 }
 
-/** An app's mark: its first letter on a flat tint picked from its name, so apps tell apart at a glance. */
-export function AppMark({ name, className }: { name: string; className?: string }) {
+/**
+ * An app's mark: prod's favicon when it has one, else the app's first letter on a flat tint picked
+ * from its name, so apps tell apart at a glance. While the app's summary is `loading`, a blank tile
+ * holds the place, so the letter never shows only to be swapped for the favicon.
+ */
+export function AppMark({
+  name,
+  icon,
+  loading = false,
+  className,
+}: {
+  name: string;
+  /** Prod's favicon, a `data:` URL (`AppSummary.icon`). */
+  icon?: string | undefined;
+  loading?: boolean;
+  className?: string;
+}) {
+  // One the browser can't draw gives way to the letter.
+  const [broken, setBroken] = useState<string>();
+  const tile = cn('size-5 shrink-0 rounded-[5px]', className);
+  if (loading) return <Skeleton aria-hidden className={tile} />;
+  if (icon && icon !== broken) {
+    return (
+      <img
+        src={icon}
+        alt=""
+        aria-hidden
+        onError={() => setBroken(icon)}
+        className={cn(tile, 'object-contain')}
+      />
+    );
+  }
   const hues = [250, 285, 165, 45, 340, 205];
   let h = 0;
   for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0;
@@ -74,10 +104,7 @@ export function AppMark({ name, className }: { name: string; className?: string 
   return (
     <span
       aria-hidden
-      className={cn(
-        'grid size-5 shrink-0 place-items-center rounded-[5px] text-[11px] font-semibold text-white uppercase',
-        className,
-      )}
+      className={cn('grid place-items-center text-[11px] font-semibold text-white uppercase', tile)}
       style={{ background: `oklch(0.55 0.13 ${hue})` }}
     >
       {name.slice(0, 1)}
@@ -382,7 +409,10 @@ function ScopeSwitcher({ app, folded }: { app: string; folded: boolean }) {
   const apps = Option.getOrElse(AsyncResult.value(useAtomValue(appsAtom)), () => []).toSorted((a, b) =>
     a.app.name.localeCompare(b.app.name, undefined, { numeric: true }),
   );
-  const summary = Option.getOrUndefined(AsyncResult.value(useAppSummary(app)));
+  const summaryResult = useAppSummary(app);
+  const summary = Option.getOrUndefined(AsyncResult.value(summaryResult));
+  // Whichever of the app's summary and the list arrives first has its icon.
+  const known = summary ?? apps.find((a) => a.app.name === app);
   const current = stageOf(summary, stage);
   const stages = summary?.stages.filter((s) => s.status !== 'destroyed') ?? [];
   const path = usePathname();
@@ -412,7 +442,11 @@ function ScopeSwitcher({ app, folded }: { app: string; folded: boolean }) {
           : 'px-2',
       )}
     >
-      <AppMark name={app} />
+      <AppMark
+        name={app}
+        icon={known?.icon}
+        loading={known === undefined && summaryResult._tag !== 'Failure'}
+      />
       <span className={cn(label(folded), 'flex-1 truncate font-medium')}>{app}</span>
       <span
         className={cn(
@@ -470,7 +504,7 @@ function ScopeSwitcher({ app, folded }: { app: string; folded: boolean }) {
               <CommandGroupLabel>Apps</CommandGroupLabel>
               {apps.map((a) => (
                 <CommandItem key={a.app.name} value={`app:${a.app.name}`} label={a.app.name}>
-                  <AppMark name={a.app.name} className="size-4 text-[9px]" />
+                  <AppMark name={a.app.name} icon={a.icon} className="size-4 text-[9px]" />
                   {a.app.name}
                   {a.app.name === app && <Check className="ml-auto text-foreground" />}
                 </CommandItem>

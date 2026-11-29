@@ -1,4 +1,4 @@
-import { PROD_STAGE, type StageRecord, validateAppName } from '@ericminassian/platform-core';
+import { type AppSummary, PROD_STAGE, type StageRecord, validateAppName } from '@ericminassian/platform-core';
 import type { Command } from 'commander';
 import pc from 'picocolors';
 import { CliError, EXIT, result, table } from '../util/output.ts';
@@ -7,6 +7,9 @@ import { shortTime } from '../util/time.ts';
 import { action, apiFor, type CommonOpts, withCommon } from './common.ts';
 
 const usd = (n: number) => (n > 0 && n < 0.01 ? '<$0.01' : `$${n.toFixed(2)}`);
+
+/** A summary without prod's icon: a `data:` URL for the console, only noise in a terminal or an agent's context. */
+const withoutIcon = ({ icon: _icon, ...summary }: AppSummary) => summary;
 
 /** `request (≈ $0.04/mo; instance ≈ $3.10)`: how the server runs and, for prod, what each mode costs. */
 export function describeCompute(stage: Pick<StageRecord, 'compute' | 'computeEstimate'>): string {
@@ -54,7 +57,7 @@ export function registerApps(program: Command): void {
 
   withCommon(apps.command('list').description('list apps you can see')).action(
     action(async (opts: CommonOpts) => {
-      const list = await apiFor(opts).listApps();
+      const list = (await apiFor(opts).listApps()).map(withoutIcon);
       result(list, (l) =>
         table(
           l.map((s) => ({
@@ -79,7 +82,7 @@ export function registerApps(program: Command): void {
 
   withCommon(apps.command('show <name>').description('app details, stages and health')).action(
     action(async (name: string, opts: CommonOpts) => {
-      const s = await apiFor(opts).getApp(name);
+      const s = withoutIcon(await apiFor(opts).getApp(name));
       result(s, (v) =>
         [
           `${pc.bold(v.app.name)}  ${pc.dim(v.app.description ?? '')}`,

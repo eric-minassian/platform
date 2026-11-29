@@ -1561,4 +1561,35 @@ describe('app summary', () => {
       assert.deepStrictEqual(all[0]?.features, { prod: ['db'] });
     }),
   );
+
+  it.effect('carries the icon of the deployment live on prod, and deployments never carry theirs', () =>
+    Effect.gen(function* () {
+      const icon = 'data:image/svg+xml;base64,PHN2Zy8+';
+      const { request, signIn } = yield* setup({
+        store: memoryStore({
+          apps: [shop, { ...shop, name: 'blog' }],
+          stages: [prodStage(), prodStage({ app: 'blog', currentDeployment: 'b1' })],
+          deployments: [
+            { ...liveDeployment(), icon },
+            { ...liveDeployment(), id: 'b1', app: 'blog', icon: null },
+          ],
+        }),
+      });
+      const bob = yield* signIn('bob');
+      const ada = yield* signIn('ada');
+      const one = (yield* json(yield* request('/v1/apps/shop', { headers: bob }))) as AppSummary;
+      assert.strictEqual(one.icon, icon);
+      assert.notProperty(one.lastDeployment, 'icon');
+      const all = (yield* json(yield* request('/v1/apps', { headers: ada }))) as AppSummary[];
+      assert.deepStrictEqual(
+        all.map((a) => [a.app.name, a.icon]),
+        [
+          ['blog', undefined],
+          ['shop', icon],
+        ],
+      );
+      const dep = (yield* json(yield* request('/v1/deployments/d1', { headers: bob }))) as object;
+      assert.notProperty(dep, 'icon');
+    }),
+  );
 });

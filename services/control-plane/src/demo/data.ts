@@ -101,7 +101,12 @@ export interface DemoApp {
   readonly stages: readonly string[];
   /** Its hosts in platform.config.ts `hosts`, which prod is visited at. */
   readonly hosts?: readonly string[];
+  /** Prod's favicon, as the API gives it; the others keep their letter. */
+  readonly icon?: string;
 }
+
+/** An SVG as the `data:` URL the API gives an icon as. */
+const svgIcon = (svg: string) => `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
 
 const created = new Date(T0 - 60 * DAY).toISOString();
 const record = (name: string, description: string): AppRecord => ({
@@ -116,6 +121,9 @@ const record = (name: string, description: string): AppRecord => ({
 export const APPS: readonly DemoApp[] = [
   {
     record: record('atlas', 'Reads feeds and keeps a searchable index of their items'),
+    icon: svgIcon(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0f766e"/><g fill="none" stroke="#fff" stroke-width="1.8"><circle cx="16" cy="16" r="9"/><ellipse cx="16" cy="16" rx="4" ry="9"/><path d="M7 16h18"/></g></svg>',
+    ),
     peak: 54,
     routes: [
       { method: 'GET', route: '/api/search', share: 0.44, median: 120, spread: 2.3 },
@@ -167,6 +175,9 @@ export const APPS: readonly DemoApp[] = [
   },
   {
     record: record('inbox', 'Collects replies to the newsletter and sends the digest'),
+    icon: svgIcon(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#27272a"/><path d="M8 17.5 10.5 10h11l2.5 7.5V22H8zm0 0h5l1 2h4l1-2h5" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linejoin="round"/></svg>',
+    ),
     peak: 6,
     routes: [
       { method: 'GET', route: '/api/threads', share: 0.6, median: 60, spread: 2.2 },
