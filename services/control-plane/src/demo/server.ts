@@ -279,6 +279,7 @@ function summary(app: DemoApp): AppSummary {
       stages.map((s) => [s.stage, stageFeatures(demoManifest(app) as unknown as ResolvedManifest)]),
     ),
     ...(app.hosts ? { hosts: [...app.hosts] } : {}),
+    ...(app.icon ? { icon: app.icon } : {}),
   };
 }
 

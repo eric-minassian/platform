@@ -105,6 +105,7 @@ export const AppsLive = HttpApiBuilder.group(
       );
       const lastDeployment = deployments[0];
       const hosts = hostsOf(settings.platform.hosts, app.name);
+      const icon = Option.isSome(live) ? live.value.icon : undefined;
       return {
         app,
         stages: stages.filter((s) => s.status !== 'destroyed').map(publicStage),
@@ -116,6 +117,7 @@ export const AppsLive = HttpApiBuilder.group(
         ...(Option.isSome(live) ? { listed: live.value.manifest?.listed ?? true } : {}),
         ...(Object.keys(features).length ? { features } : {}),
         ...(hosts.length ? { hosts } : {}),
+        ...(icon ? { icon } : {}),
       } satisfies AppSummary;
     });
 

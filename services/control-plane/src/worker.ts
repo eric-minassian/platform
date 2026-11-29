@@ -15,6 +15,7 @@ import { EdgeFloor } from './edge-floor.ts';
 import { AppEmail } from './email.ts';
 import { Flags } from './flags.ts';
 import { GitHub } from './github.ts';
+import { SiteIcons } from './icons.ts';
 import { StageJob, WorkerJobs } from './jobs/call.ts';
 import { ComputeChooser } from './jobs/compute.ts';
 import { CostCollector } from './jobs/cost.ts';
@@ -58,6 +59,8 @@ const WorkerLive = Layer.mergeAll(
       WorkerJobs.layer.pipe(Layer.provide(Queues.layer)),
     ),
   ),
+  // The deployer reads a prod deploy's icon, and the icons job those it missed.
+  Layer.provideMerge(SiteIcons.layer),
   Layer.provideMerge(BaseLive),
 );
 
@@ -124,6 +127,12 @@ export default defineWorker({
         Effect.flatMap((r) => Effect.logInfo('compute estimated').pipe(Effect.annotateLogs(r))),
       ),
     reaper: () => Reaper.use((r) => r.run),
+    icons: () =>
+      SiteIcons.use((i) => i.run).pipe(
+        Effect.flatMap((r) =>
+          r.read ? Effect.logInfo('read app icons').pipe(Effect.annotateLogs(r)) : Effect.void,
+        ),
+      ),
     'realtime-key': () => RealtimeKey.use((k) => k.run),
     'storage-expiry': () => StorageExpiry.use((s) => s.run),
     'analytics-salt': () =>

@@ -12,6 +12,7 @@ import { TestClock } from 'effect/testing';
 import { Artifacts } from '../src/artifacts.ts';
 import { Deployer, DeployFailed, StageEngine } from '../src/deploy.ts';
 import { Flags } from '../src/flags.ts';
+import { type IconTarget, SiteIcons } from '../src/icons.ts';
 import { type DeploymentItem, type FlagItem, type StageItem, Store } from '../src/store.ts';
 import { awsLayer, memoryStore, settingsLayer, telemetryTable } from './support.ts';
 
@@ -78,6 +79,8 @@ const deployer = (options: {
   readonly flags?: ReadonlyArray<FlagItem>;
   /** Receives what the deployer writes to the telemetry table (the flags document). */
   readonly telemetryWrites?: Array<Record<string, unknown>>;
+  /** Receives the deployments whose icon the deployer reads. */
+  readonly icons?: Array<IconTarget>;
 }) =>
   Deployer.layer.pipe(
     Layer.provide([
@@ -127,6 +130,9 @@ const deployer = (options: {
           }) as unknown as typeof globalThis.fetch),
         ),
       ),
+      Layer.mock(SiteIcons, {
+        capture: (dep) => Effect.sync(() => void options.icons?.push(dep)),
+      }),
       settingsLayer(),
     ]),
     Layer.provideMerge(
@@ -187,6 +193,38 @@ describe('Deployer.run', () => {
       );
     }).pipe(Effect.provide(deployer({ deployments: [deployment('d1')], stages: [liveStage] }))),
   );
+
+  it.effect('reads a prod deployment’s icon once it is live', () => {
+    const icons: Array<IconTarget> = [];
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      assert.deepStrictEqual(icons, [
+        { app: 'shop', id: 'd1', url: 'https://shop.example.com', route: route('d1') },
+      ]);
+    }).pipe(Effect.provide(deployer({ deployments: [deployment('d1')], stages: [liveStage], icons })));
+  });
+
+  it.effect('reads no preview’s icon: the console shows prod’s', () => {
+    const icons: Array<IconTarget> = [];
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('p1'));
+      assert.strictEqual(
+        (yield* Store.use((st) => st.getDeployment('p1'))).pipe(Option.getOrThrow).status,
+        'succeeded',
+      );
+      assert.deepStrictEqual(icons, []);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [deployment('p1', { stage: 'pr-1' })],
+          stages: [{ ...liveStage, stage: 'pr-1', preview: true }],
+          deploy: () => Effect.succeed({ ...deployed, route: route('p1') }),
+          served: 'p1',
+          icons,
+        }),
+      ),
+    );
+  });
 
   it.live('rides out transient failures recording success, since the stage already serves it', () => {
     let throttled = 0;

@@ -27,6 +27,7 @@ describe('control plane plat.config.ts', () => {
       'analytics-salt',
       'compute',
       'cost',
+      'icons',
       'pinger',
       'realtime-key',
       'reaper',
