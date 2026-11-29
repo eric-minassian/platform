@@ -7,6 +7,7 @@ import { clientInfo } from './client-info.ts';
 import { addToCounter, type CounterWrite, readCounter } from './runtime/rate-limit.ts';
 import { emit } from './runtime/telemetry.ts';
 
+/** A limit for `RateLimits.check` and `enforce`, and what this use counts as. */
 export interface RateLimitOptions {
   /** Uses allowed in any span of `per`: a positive integer. */
   readonly max: number;
@@ -21,6 +22,7 @@ export interface RateLimitOptions {
   readonly key?: string | undefined;
 }
 
+/** What `RateLimits.check` found. */
 export interface RateLimitResult {
   /** Whether the use fit, and so was counted. A use that doesn't fit isn't counted. */
   readonly ok: boolean;

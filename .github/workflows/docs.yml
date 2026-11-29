@@ -1,0 +1,25 @@
+# The docs site (docs/, https://docs.ericminassian.com) is an app on the
+# platform like any other, deployed by the same reusable pipeline: every pull
+# request gets a preview (docs--pr-<n>) with its link commented on the PR, and
+# main deploys prod. The site is generated from the code at its commit, so a
+# PR's preview shows the docs as that PR leaves them.
+name: docs
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  platform:
+    uses: ./.github/workflows/app.yml
+    with:
+      working-directory: docs
+      # The changelog and each page's recent changes read the whole history and the release tags.
+      fetch-depth: 0

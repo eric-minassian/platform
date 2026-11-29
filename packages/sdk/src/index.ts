@@ -51,6 +51,10 @@ export {
 } from './db.ts';
 export { AuthenticationLayer, toFetchHandler } from './http.ts';
 export { observability } from './observability.ts';
+/**
+ * The layers that provide every service: `Platform.layer`, the stage's real
+ * resources, and `Platform.layerMemory`, in memory for unit tests.
+ */
 export * as Platform from './platform.ts';
 export {
   type RateLimitCheck,

@@ -36,6 +36,7 @@ export class Unauthorized extends Schema.TaggedError<Unauthorized, { readonly br
   { message: Schema.String, loginUrl: Schema.String },
   { httpApiStatus: 401 },
 ) {
+  /** The 401 the platform answers a signed-out request with: its message and sign-in path. */
   static readonly signedOut = (): Unauthorized =>
     new Unauthorized({ message: UNAUTHORIZED_BODY.message, loginUrl: UNAUTHORIZED_BODY.loginUrl });
 }

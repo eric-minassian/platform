@@ -1,3 +1,4 @@
+import { PLATFORM_DEFAULTS } from '@ericminassian/platform-core';
 import { Command } from 'commander';
 import { registerAccount } from './commands/account.ts';
 import { registerAlerts } from './commands/alerts.ts';
@@ -17,15 +18,23 @@ export function createProgram(): Command {
     )
     .version(cliVersion(), '-v, --version')
     .showHelpAfterError('(run with --help for usage)')
-    .configureHelp({ sortSubcommands: false });
+    .configureHelp({ sortSubcommands: false })
+    .addHelpText('after', `\nDocs: ${PLATFORM_DEFAULTS.docsUrl}`);
 
+  // `plat --help` lists commands under these headings, and the docs site's CLI reference is grouped by them.
+  program.commandsGroup('Develop and deploy:');
   registerLifecycle(program);
+  program.commandsGroup('Apps and account:');
   registerApps(program);
   registerAccount(program);
+  program.commandsGroup('Observe:');
   registerObserve(program);
-  registerAnalytics(program);
-  registerFlags(program);
   registerAlerts(program);
+  program.commandsGroup('Analytics:');
+  registerAnalytics(program);
+  program.commandsGroup('Flags and experiments:');
+  registerFlags(program);
+  program.commandsGroup('Operate:');
   registerManage(program);
   registerEmail(program);
   return program;

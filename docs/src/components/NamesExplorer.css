@@ -1,0 +1,123 @@
+.ne {
+  container-type: inline-size;
+}
+.ne-inputs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.5fr);
+  gap: 0.75rem;
+  align-items: start;
+}
+.ne-presets {
+  display: flex;
+  gap: 0.25rem;
+  margin-top: 0.125rem;
+}
+.ne-presets button {
+  padding: 0 0.375rem;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--pd-muted);
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+.ne-presets button:hover {
+  color: var(--sl-color-white);
+  background: var(--pd-fill);
+}
+.ne-presets button[aria-pressed='true'] {
+  color: var(--sl-color-white);
+  background: var(--pd-fill-2);
+}
+.ne-handler-inputs {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: 0.375rem;
+}
+.ne-errors:empty {
+  display: none;
+}
+.ne-errors {
+  margin-top: 0.5rem;
+}
+.ne-errors p {
+  margin: 0;
+}
+.ne-base,
+.ne-empty {
+  margin: 1rem 0 0;
+  color: var(--pd-muted);
+}
+
+.ne-groups {
+  display: grid;
+  margin-top: 1rem;
+  border: 1px solid var(--pd-border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.ne-group + .ne-group {
+  border-top: 1px solid var(--pd-border);
+}
+.ne-group header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.5rem 0.875rem;
+  background: var(--pd-fill);
+}
+.ne-group h4 {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--sl-color-white);
+}
+.ne-group header a {
+  font-size: 0.75rem;
+}
+.ne-group dl {
+  display: grid;
+  margin: 0;
+  padding: 0.375rem 0;
+}
+.ne-group dl > div {
+  display: grid;
+  grid-template-columns: 11rem minmax(0, 1fr);
+  gap: 0.125rem 1rem;
+  padding: 0.3125rem 0.875rem;
+}
+.ne-group dt {
+  color: var(--pd-muted);
+}
+.ne-group dd {
+  display: grid;
+  gap: 0.125rem;
+  margin: 0;
+  min-width: 0;
+}
+.ne-group dd > code {
+  justify-self: start;
+  border: 0;
+  padding: 0;
+  font-size: 0.8125rem;
+  color: var(--sl-color-white);
+  overflow-wrap: anywhere;
+}
+.ne-note {
+  font-size: 0.75rem;
+  color: var(--pd-subtle);
+}
+
+@container (max-width: 34rem) {
+  .ne-inputs {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .ne-handler {
+    grid-column: 1 / -1;
+  }
+  .ne-group dl > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

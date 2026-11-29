@@ -7,6 +7,7 @@ A private, invite-only PaaS. It runs TypeScript apps at `https://<app>.ericminas
 - Work through the `plat` CLI, not this website. The web console needs a person to sign in with GitHub, so don't try to sign in.
 - Every command accepts `--json`. `plat --help` and `plat <command> --help` list the flags.
 - This guide is also plain text at https://platform.ericminassian.com/llms.txt. If your fetch tool summarized this page, download that file (for example with `curl`) to get the exact commands.
+- The full docs (every command and option, the SDK, `plat.config.ts`, the HTTP API, the design) are at https://docs.ericminassian.com, and as one plain-text file at https://docs.ericminassian.com/llms-full.txt.
 
 ## 1. Set up
 

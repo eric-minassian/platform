@@ -80,6 +80,12 @@ const page = () => {
   return client;
 };
 
+/**
+ * The page's realtime connection: one WebSocket carries every subscription,
+ * open while something is subscribed.
+ *
+ * @namespace
+ */
 export const RealtimeClient = {
   /**
    * Events published to `channel` (or below a declared `prefix/*`) while the
