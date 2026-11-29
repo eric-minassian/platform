@@ -3,10 +3,15 @@
  * src/generated/decisions.json, rendered from the repo's own Markdown by the
  * site's generator (so their HTML is trusted), with `text` to filter on.
  */
+import {
+  InputClear,
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from '@ericminassian/platform-control-plane/ui/input.tsx';
+import { Search } from 'lucide-react';
 import { useDeferredValue, useId, useMemo, useState } from 'react';
 import decisions from '../generated/decisions.json';
-import './ui.css';
-import './DecisionTable.css';
 
 interface Decision {
   readonly decisionHtml: string;
@@ -16,6 +21,10 @@ interface Decision {
 
 const ROWS: readonly Decision[] = decisions;
 const INDEX = ROWS.map((r) => r.text.toLowerCase());
+
+/** The generator's HTML: inline code and links, styled like the prose around the table. */
+const rendered =
+  '[&_a]:text-info [&_a]:underline [&_a]:decoration-info/35 [&_a]:underline-offset-[3px] hover:[&_a]:decoration-current [&_code]:rounded-[4px] [&_code]:border [&_code]:bg-muted [&_code]:px-1 [&_code]:py-px [&_code]:font-mono [&_code]:text-[0.86em] [&_code]:[overflow-wrap:anywhere] [&_p+p]:mt-2 [&_ul]:list-disc [&_ul]:pl-5';
 
 export default function DecisionTable() {
   const id = useId();
@@ -27,55 +36,66 @@ export default function DecisionTable() {
   }, [deferred]);
 
   return (
-    <div className="pd-ui not-content dt">
-      <div className="dt-filter">
-        <label className="pd-visually-hidden" htmlFor={`${id}-q`}>
-          Filter decisions
-        </label>
-        <svg viewBox="0 0 16 16" aria-hidden="true">
-          <circle cx="7" cy="7" r="4.25" fill="none" stroke="currentColor" strokeWidth="1.5" />
-          <path
-            d="m10.25 10.25 3.25 3.25"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
+    <div className="not-prose my-6 text-[13.5px] leading-relaxed">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <InputGroup className="max-w-80 flex-1 basis-56">
+          <InputGroupAddon>
+            <Search />
+          </InputGroupAddon>
+          <InputGroupInput
+            aria-label="Filter decisions"
+            aria-describedby={`${id}-count`}
+            placeholder="Filter decisions"
+            value={query}
+            autoComplete="off"
+            spellCheck={false}
+            onValueChange={(value) => setQuery(value)}
           />
-        </svg>
-        <input
-          id={`${id}-q`}
-          className="pd-input"
-          type="search"
-          placeholder="Filter decisions"
-          value={query}
-          autoComplete="off"
-          spellCheck={false}
-          aria-describedby={`${id}-count`}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        <span id={`${id}-count`} className="dt-count" aria-live="polite">
+          <InputClear label="Clear the filter" />
+        </InputGroup>
+        <span id={`${id}-count`} className="text-[13px] text-muted-foreground tabular" aria-live="polite">
           {shown.length === ROWS.length ? `${ROWS.length} decisions` : `${shown.length} of ${ROWS.length}`}
         </span>
       </div>
+
       {shown.length > 0 ? (
-        <table className="dt-table">
-          <thead>
+        <table className="mt-3 w-full border-separate border-spacing-0 overflow-hidden rounded-xl border max-sm:block md:table-fixed">
+          <thead className="max-sm:hidden">
             <tr>
-              <th scope="col">Decision</th>
-              <th scope="col">Why</th>
+              <th
+                scope="col"
+                className="w-[34%] border-b bg-muted px-4 py-2 text-left text-[12.5px] font-medium text-muted-foreground"
+              >
+                Decision
+              </th>
+              <th
+                scope="col"
+                className="border-b bg-muted px-4 py-2 text-left text-[12.5px] font-medium text-muted-foreground"
+              >
+                Why
+              </th>
             </tr>
           </thead>
-          <tbody>
+          <tbody className="max-sm:block">
             {shown.map((r) => (
-              <tr key={r.text}>
-                <td className="dt-decision" dangerouslySetInnerHTML={{ __html: r.decisionHtml }} />
-                <td dangerouslySetInnerHTML={{ __html: r.whyHtml }} />
+              <tr
+                key={r.text}
+                className="group max-sm:block max-sm:border-b max-sm:px-4 max-sm:py-3 max-sm:last:border-b-0"
+              >
+                <td
+                  className={`px-4 py-2.5 align-top font-medium group-[:not(:last-child)]:border-b max-sm:block max-sm:border-0! max-sm:p-0 ${rendered}`}
+                  dangerouslySetInnerHTML={{ __html: r.decisionHtml }}
+                />
+                <td
+                  className={`px-4 py-2.5 align-top text-muted-foreground group-[:not(:last-child)]:border-b max-sm:mt-1.5 max-sm:block max-sm:border-0! max-sm:p-0 ${rendered}`}
+                  dangerouslySetInnerHTML={{ __html: r.whyHtml }}
+                />
               </tr>
             ))}
           </tbody>
         </table>
       ) : (
-        <p className="dt-empty">No decision matches “{query.trim()}”.</p>
+        <p className="mt-4 text-muted-foreground">No decision matches “{query.trim()}”.</p>
       )}
     </div>
   );

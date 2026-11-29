@@ -1,76 +1,23 @@
 ---
-// The building blocks an app gets, from scripts/generate/blocks.ts: a row each, so any number of them
-// reads as one list.
+// The building blocks an app gets, from scripts/generate/blocks.ts: a row each, so any number of them reads as one list.
 import blocks from '../generated/blocks.json';
 ---
 
-<ul class="pd-blocks">
+<ul class="not-prose mt-4 grid list-none border-t p-0">
   {
     blocks.map((b) => (
-      <li>
-        <a href={b.url}>
-          <span class="pd-block-name">
-            <span class="pd-block-title">{b.title}</span>
-            {b.config.length > 0 && <code class="pd-block-config">{b.config.join(' · ')}</code>}
+      <li class="m-0 border-b">
+        <a
+          href={b.url}
+          class="grid gap-x-6 gap-y-1 px-2 py-3 transition-colors hover:bg-muted sm:grid-cols-[12rem_minmax(0,1fr)]"
+        >
+          <span class="grid content-start gap-0.5">
+            <span class="text-sm font-semibold">{b.title}</span>
+            {b.config.length > 0 && <code class="font-mono text-xs text-subtle">{b.config.join(' · ')}</code>}
           </span>
-          <span class="pd-block-summary">{b.summary}</span>
+          <span class="text-[13.5px] leading-relaxed text-muted-foreground">{b.summary}</span>
         </a>
       </li>
     ))
   }
 </ul>
-
-<style>
-  .pd-blocks {
-    list-style: none;
-    padding: 0;
-    margin: 1rem 0 0;
-    border-top: 1px solid var(--pd-border);
-  }
-  .pd-blocks li {
-    margin: 0;
-    border-bottom: 1px solid var(--pd-border);
-  }
-  .pd-blocks a {
-    display: grid;
-    grid-template-columns: 13rem minmax(0, 1fr);
-    gap: 0.25rem 1.5rem;
-    padding: 0.8rem 0.5rem;
-    text-decoration: none;
-    color: inherit;
-    transition: background-color 120ms;
-  }
-  .pd-blocks a:hover {
-    background: var(--pd-fill);
-  }
-  .pd-blocks a:focus-visible {
-    outline: 2px solid var(--pd-info);
-    outline-offset: -2px;
-  }
-  .pd-block-name {
-    display: grid;
-    gap: 0.15rem;
-    align-content: start;
-  }
-  .pd-block-title {
-    font-weight: 600;
-    color: var(--sl-color-white);
-  }
-  .pd-block-summary {
-    font-size: var(--sl-text-sm);
-    color: var(--pd-muted);
-    line-height: 1.55;
-  }
-  .pd-block-config {
-    font-size: 0.75rem;
-    color: var(--pd-subtle);
-    background: none;
-    border: 0;
-    padding: 0;
-  }
-  @media (max-width: 40rem) {
-    .pd-blocks a {
-      grid-template-columns: minmax(0, 1fr);
-    }
-  }
-</style>

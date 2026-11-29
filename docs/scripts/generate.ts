@@ -14,6 +14,7 @@ import { generateChangelog } from './generate/changelog.ts';
 import { generateCli, readCli } from './generate/cli.ts';
 import { generateConfig } from './generate/config.ts';
 import { generateGuides } from './generate/guides.ts';
+import { generateLlms } from './generate/llms.ts';
 import { generateMeta } from './generate/meta.ts';
 import { generateNames } from './generate/names.ts';
 import { generateSdk } from './generate/sdk.ts';
@@ -39,6 +40,8 @@ generateChangelog(site);
 generateNames(site);
 generateBlocks(site, { api, cli, types, guides });
 generateMeta(site);
+// Last: it reads every page the others wrote.
+generateLlms(site);
 
 site.write();
 

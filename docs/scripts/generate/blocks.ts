@@ -35,13 +35,29 @@ interface Block {
   readonly recipes: readonly string[];
   /** Code the block lives in, for its recent changes. */
   readonly paths: readonly string[];
+  /** The concept page (`/concepts/<slug>/`) that pictures it. */
+  readonly concept?: keyof typeof CONCEPTS;
 }
+
+/** The concept pages a block can point at, by slug, with their titles. */
+const CONCEPTS = {
+  'big-picture': 'The big picture',
+  anatomy: 'Anatomy of an app',
+  request: 'A request',
+  deploy: 'A deploy',
+  jobs: 'Jobs',
+  data: 'Data and files',
+  observability: 'Watching it run',
+  cost: 'What it costs',
+  access: 'Who can do what',
+} as const;
 
 const SDK = '@ericminassian/platform';
 
 const BLOCKS: readonly Block[] = [
   {
     slug: 'web',
+    concept: 'request',
     title: 'Web server and site',
     summary:
       "An HTTP API server and a static site on the app's own host, scaled to zero, with every request logged and traced.",
@@ -62,6 +78,7 @@ const BLOCKS: readonly Block[] = [
   },
   {
     slug: 'deploys',
+    concept: 'deploy',
     title: 'Deploys and previews',
     summary:
       'A preview for every pull request and prod on every merge, deployed from GitHub Actions with no AWS credentials, rolled back in seconds.',
@@ -89,6 +106,7 @@ const BLOCKS: readonly Block[] = [
   },
   {
     slug: 'auth',
+    concept: 'access',
     title: 'Auth',
     summary:
       "Sign-in with the shared user pool, managed login pages in the app's name, and the signed-in user in handlers.",
@@ -106,6 +124,7 @@ const BLOCKS: readonly Block[] = [
   },
   {
     slug: 'database',
+    concept: 'data',
     title: 'Database',
     summary:
       'A document database per stage on DynamoDB: typed collections declared in code, indexes, transactions and opaque cursors.',
@@ -131,6 +150,7 @@ const BLOCKS: readonly Block[] = [
   },
   {
     slug: 'jobs',
+    concept: 'jobs',
     title: 'Jobs',
     summary:
       'Queues, events and crons handled by one worker: pushed, never polled, retried on failure and kept as dead letters you can redrive.',
@@ -159,6 +179,7 @@ const BLOCKS: readonly Block[] = [
   },
   {
     slug: 'storage',
+    concept: 'data',
     title: 'Storage',
     summary:
       'Named file stores with browser uploads, and public stores the edge serves directly, with expiry.',
@@ -172,6 +193,7 @@ const BLOCKS: readonly Block[] = [
   },
   {
     slug: 'secrets',
+    concept: 'access',
     title: 'Secrets and config',
     summary: 'Secrets set per stage or for every stage, never shown again, and plain environment variables.',
     config: ['secrets', 'env'],
@@ -184,6 +206,7 @@ const BLOCKS: readonly Block[] = [
   },
   {
     slug: 'realtime',
+    concept: 'request',
     title: 'Realtime',
     summary:
       'Typed channels the server and worker publish to and browsers subscribe to over WebSockets, $0 at rest.',
@@ -218,6 +241,7 @@ const BLOCKS: readonly Block[] = [
   },
   {
     slug: 'analytics',
+    concept: 'observability',
     title: 'Browser analytics',
     summary:
       'Page views, Core Web Vitals, errors, product events, funnels, retention and session replay, with nothing to instrument.',
@@ -265,6 +289,7 @@ const BLOCKS: readonly Block[] = [
   },
   {
     slug: 'rate-limits',
+    concept: 'request',
     title: 'Rate limits',
     summary:
       "Abuse limits for public endpoints, counted in the stage's own table: per network, per client or per user.",
@@ -278,6 +303,7 @@ const BLOCKS: readonly Block[] = [
   },
   {
     slug: 'observability',
+    concept: 'observability',
     title: 'Observability',
     summary:
       'Logs, metrics, traces, grouped errors, uptime and alerts for every app with no instrumentation, in the console and the CLI.',
@@ -353,12 +379,18 @@ function sdkKey(ref: string): string {
   return ref.startsWith('#') ? `${SDK}${ref}` : ref;
 }
 
+/** A tab of a block's page: Markdown inside a `<section>` of `<pd-tabs>` (the site script makes the tab list). */
+const tab = (label: string, body: readonly string[]) =>
+  [`<section data-tab="${label}">`, '', ...body.filter(Boolean).flatMap((b) => [b, '']), '</section>'].join(
+    '\n',
+  );
+
 function blockPage(site: Site, block: Block, models: Models, example: Map<string, string>): string {
   const where = `docs/scripts/generate/blocks.ts: ${block.slug}`;
-  const sections: string[] = [block.summary];
+  const tabs: string[] = [];
   const surfaces: string[] = [];
 
-  // Declare it
+  // Declare
   if (block.config.length) {
     const fields = block.config.map((key) => {
       const field = models.types.appConfig.get(key);
@@ -376,56 +408,59 @@ function blockPage(site: Site, block: Block, models: Models, example: Map<string
           `- ${field ? `[${code(key)}](${field.url})` : code(key)}${field?.comment ? `: ${field.comment.replace(/\s*\n\s*/g, ' ')}` : ''}`,
       )
       .join('\n');
-    sections.push(
-      '## Declare it',
-      `In \`plat.config.ts\`${snippet ? ", as in the design's example app" : ''}:`,
-      snippet ? '```ts\n' + snippet + '\n```' : '',
-      list,
+    tabs.push(
+      tab('Declare', [
+        `In \`plat.config.ts\`${snippet ? ", as in the design's example app" : ''}:`,
+        snippet ? '```ts\n' + snippet + '\n```' : '',
+        list,
+      ]),
     );
     surfaces.push(
       `<a href="${fields[0]?.field?.url ?? '/reference/config/'}"><span>Config</span>${escapeHtml(block.config.join(', '))}</a>`,
     );
   }
 
-  // Use it
+  // Use: the recipes, then what the SDK has for it.
   const recipes = block.recipes.map((label) => {
     const recipe = models.guides.recipes.get(label);
     if (!recipe) site.gap(`${where} → ${label}`, 'the block names a recipe the app guide does not have');
     return recipe;
   });
-  if (recipes.some(Boolean)) {
-    sections.push(
-      '## Use it',
-      ...recipes.flatMap((r) => (r ? [`### ${r.label}`, r.markdown] : [])),
-      `From the app guide's [Recipes](/build/recipes/), which every new app gets as \`AGENTS.md\`.`,
-    );
-  }
-
-  // In the SDK
   const symbols = block.sdk.map((ref) => {
     const symbol = models.types.sdk.get(sdkKey(ref));
     if (!symbol && models.types.sdk.size)
       site.gap(`${where} → ${ref}`, 'the block names an SDK export that does not exist');
     return { ref, symbol };
   });
-  if (symbols.length) {
+  if (recipes.some(Boolean) || symbols.length) {
     const rows = symbols.map(({ ref, symbol }) => {
       const name = ref.slice(ref.indexOf('#') + 1);
       const from = sdkKey(ref).slice(0, sdkKey(ref).indexOf('#'));
       return `| ${symbol ? `[${code(name)}](${symbol.url})` : code(name)} | ${code(from)} | ${cell(symbol?.summary ?? '')} |`;
     });
-    sections.push('## In the SDK', ['| Export | From | |', '| --- | --- | --- |', ...rows].join('\n'));
-    surfaces.push(
-      `<a href="${symbols[0]?.symbol?.url ?? '/reference/sdk/'}"><span>SDK</span>${escapeHtml(
-        symbols
-          .map((s) => s.ref.slice(s.ref.indexOf('#') + 1))
-          .slice(0, 2)
-          .join(', '),
-      )}</a>`,
+    tabs.push(
+      tab('Use', [
+        ...recipes.flatMap((r) => (r ? [`### ${r.label}`, r.markdown] : [])),
+        recipes.some(Boolean)
+          ? `From the [app guide's recipes](/build/app-guide/#recipes), which every new app gets as \`AGENTS.md\`.`
+          : '',
+        symbols.length ? '### In the SDK' : '',
+        symbols.length ? ['| Export | From | |', '| --- | --- | --- |', ...rows].join('\n') : '',
+      ]),
     );
+    if (symbols.length) {
+      surfaces.push(
+        `<a href="${symbols[0]?.symbol?.url ?? '/reference/sdk/'}"><span>SDK</span>${escapeHtml(
+          symbols
+            .map((s) => s.ref.slice(s.ref.indexOf('#') + 1))
+            .slice(0, 2)
+            .join(', '),
+        )}</a>`,
+      );
+    }
   }
 
-  // Operate it
+  // Operate
   const commands = block.cli.flatMap((path) => {
     const c = models.cli.byPath.get(path);
     if (!c) {
@@ -443,68 +478,81 @@ function blockPage(site: Site, block: Block, models: Models, example: Map<string
     return [op];
   });
   if (commands.length || operations.length) {
-    sections.push('## Operate it');
-    if (commands.length) {
-      sections.push(
-        [
-          '| Command | |',
-          '| --- | --- |',
-          ...commands.map((c) => `| [${code(c.path)}](${c.url}) | ${cell(sentence(c.description))} |`),
-        ].join('\n'),
-      );
+    tabs.push(
+      tab('Operate', [
+        commands.length
+          ? [
+              '| Command | |',
+              '| --- | --- |',
+              ...commands.map((c) => `| [${code(c.path)}](${c.url}) | ${cell(sentence(c.description))} |`),
+            ].join('\n')
+          : '',
+        operations.length
+          ? `The console and \`plat\` call the platform's API for these; anything with a platform token can too.`
+          : '',
+        operations.length
+          ? [
+              '| Endpoint | |',
+              '| --- | --- |',
+              ...operations.map(
+                (o) => `| [${code(`${o.method} ${o.path}`)}](${o.url}) | ${cell(o.summary)} |`,
+              ),
+            ].join('\n')
+          : '',
+      ]),
+    );
+    if (commands.length)
       surfaces.push(
         `<a href="${commands[0]!.url}"><span>CLI</span>${escapeHtml(block.cli.slice(0, 2).join(', '))}</a>`,
       );
-    }
-    if (operations.length) {
-      sections.push(
-        `The console and \`plat\` call the platform's API for these; anything with a platform token can too.`,
-        [
-          '| Endpoint | |',
-          '| --- | --- |',
-          ...operations.map((o) => `| [${code(`${o.method} ${o.path}`)}](${o.url}) | ${cell(o.summary)} |`),
-        ].join('\n'),
-      );
+    if (operations.length)
       surfaces.push(
         `<a href="${operations[0]!.url}"><span>API</span>${operations.length} endpoint${operations.length === 1 ? '' : 's'}</a>`,
       );
-    }
   }
 
-  // How it works
+  // How it works: the concept with its picture, then the design's own words.
   const design = block.design.map((slug) => {
     const s = models.guides.design.get(slug);
     if (!s) site.gap(`${where} → design/${slug}`, 'the block names a design section that does not exist');
     return s;
   });
-  if (design.some(Boolean)) {
-    sections.push(
-      '## How it works',
-      ...design.flatMap((s) => (s ? [s.intro, `More in the design: [${s.title}](${s.url}).`] : [])),
+  if (block.concept || design.some(Boolean)) {
+    const concept = block.concept ? CONCEPTS[block.concept] : undefined;
+    tabs.push(
+      tab('How it works', [
+        concept ? `See it in a picture: [${concept}](/concepts/${block.concept}/).` : '',
+        ...design.flatMap((s) => (s ? [s.intro, `More in the design: [${s.title}](${s.url}).`] : [])),
+      ]),
     );
     const first = design.find(Boolean);
     if (first) surfaces.push(`<a href="${first.url}"><span>Design</span>${escapeHtml(first.title)}</a>`);
   }
 
-  // Recent changes
+  // Changes
   for (const p of block.paths)
     if (!repoFileExists(p)) site.gap(`${where} → ${p}`, 'the block names a code path that does not exist');
   const recent = commits({ paths: block.paths.filter(repoFileExists), limit: 6 }).map(parseCommit);
   if (recent.length) {
-    sections.push(
-      '## Recent changes',
-      `The latest commits to its code (${block.paths.map((p) => `[${code(p)}](${githubUrl(p)})`).join(', ')}). The [changelog](/changelog/) has every release.`,
-      `<div class="pd-rows">${recent
-        .map(
-          (c) =>
-            `<p><span class="pd-date">${c.date}</span><a class="pd-hash" href="${GITHUB_REPO_URL}/commit/${c.hash}">${c.hash.slice(0, 7)}</a><span>${renderInline(c.subject)}</span></p>`,
-        )
-        .join('')}</div>`,
+    tabs.push(
+      tab('Changes', [
+        `<div class="pd-rows">${recent
+          .map(
+            (c) =>
+              `<p><span class="pd-date">${c.date}</span><a class="pd-hash" href="${GITHUB_REPO_URL}/commit/${c.hash}">${c.hash.slice(0, 7)}</a><span>${renderInline(c.subject)}</span></p>`,
+          )
+          .join('')}</div>`,
+        `The latest commits to its code (${block.paths.map((p) => `[${code(p)}](${githubUrl(p)})`).join(', ')}). The [changelog](/changelog/) has every release.`,
+      ]),
     );
   }
 
-  if (surfaces.length) sections.splice(1, 0, `<div class="pd-surfaces">${surfaces.join('')}</div>`);
-  return sections.filter(Boolean).join('\n\n');
+  return [
+    surfaces.length ? `<div class="pd-surfaces">${surfaces.join('')}</div>` : '',
+    ['<pd-tabs>', ...tabs, '</pd-tabs>'].join('\n'),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 export interface BlockCard {
@@ -528,15 +576,22 @@ export function generateBlocks(site: Site, models: Models): BlockCard[] {
   }
   const cards = BLOCKS.map((block, i) => {
     site.add({
-      path: `blocks/${block.slug}.md`,
-      data: { title: block.title, description: block.summary, sidebar: { order: i + 1 }, editUrl: false },
+      path: `build/${block.slug}.md`,
+      // The tabs are the page's outline.
+      data: {
+        title: block.title,
+        description: block.summary,
+        sidebar: { order: i + 1 },
+        editUrl: false,
+        toc: false,
+      },
       body: blockPage(site, block, models, example),
     });
     return {
       slug: block.slug,
       title: block.title,
       summary: block.summary,
-      url: `/blocks/${block.slug}/`,
+      url: `/build/${block.slug}/`,
       config: block.config,
     };
   });

@@ -1,0 +1,19 @@
+---
+title: Anatomy of an app
+description: One `plat.config.ts`, line by line, and what each line makes in AWS for a stage.
+sidebar: { order: 2 }
+---
+
+import ConfigAnatomy from '../../../components/concepts/ConfigAnatomy.tsx';
+
+An app is TypeScript and one config file. `plat.config.ts` says what the app uses, with no infrastructure code and nothing about AWS. `plat` evaluates it to a JSON manifest, and the control plane makes what the manifest declares for each stage, under names it can work out again from `<app>--<stage>`.
+
+Below is the design's example app. Point at a line, or move through them with the arrow keys, to see what it makes for a stage and what that costs while nobody uses it. Switch to `pr-12` for a preview's names.
+
+<ConfigAnatomy client:visible />
+
+Most lines cost nothing at rest: the server, the worker and the schedules run only when something happens, and the rest bills per use. What stays is what's stored: files in S3, items in the table, log lines for as long as they're kept.
+
+The same file types the app's code. The SDK reads it through `Register`, so a misspelled queue, a body of the wrong shape or a missing handler fails `tsc` before anything deploys.
+
+The [plat.config.ts reference](/reference/config/) lists every field, the design's [app contract](/design/app-contract/) covers the rest of what an app is, and the [app guide](/build/app-guide/) builds one.

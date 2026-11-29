@@ -1,14 +1,15 @@
 # Written by scripts/generate.ts on every build (GENERATED_CONTENT in scripts/lib/site.ts).
 src/generated/
 src/content/docs/build/
-src/content/docs/blocks/
 src/content/docs/reference/
 src/content/docs/design/
 src/content/docs/runbooks/
 src/content/docs/changelog.md
-src/content/docs/start/quickstart.md
+src/content/docs/start/agents.md
 public/openapi.json
 # Astro's
 .astro/
 dist/
 shots/
+public/llms.txt
+public/llms-full.txt

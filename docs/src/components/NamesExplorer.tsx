@@ -4,6 +4,15 @@
  * with. Validation is the platform's too, against the reserved names in
  * platform.config.ts (src/generated/architecture.json).
  */
+import { Button } from '@ericminassian/platform-control-plane/ui/button.tsx';
+import { Input } from '@ericminassian/platform-control-plane/ui/input.tsx';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@ericminassian/platform-control-plane/ui/select.tsx';
 import {
   emailDomain,
   emailFromAddress,
@@ -13,6 +22,7 @@ import {
   LOCAL_STAGE,
   names,
   PLATFORM_DEFAULTS,
+  type PlatformConfig,
   platformNames,
   stageHost,
   telemetryKeys,
@@ -21,13 +31,18 @@ import {
 } from '@ericminassian/platform-core';
 import { useId, useState } from 'react';
 import generated from '../generated/architecture.json';
-import type { ArchitectureData } from './architecture/model.ts';
-import { Inline, RepoPath } from './inline.tsx';
+import { Breakable, Code, Control, Controls, Figure, Ticked } from './concepts/readout.tsx';
 import { type BlockId, BLOCKS, blockUrl } from './site-links.ts';
-import './ui.css';
-import './NamesExplorer.css';
 
-const { platform } = generated as unknown as ArchitectureData;
+/** What the generator writes from platform.config.ts that names depend on. */
+interface PlatformFacts {
+  readonly domain: string;
+  readonly zone: string;
+  readonly region: string;
+  readonly reservedAppNames: readonly string[];
+  readonly hosts: PlatformConfig['hosts'];
+}
+const platform = (generated as unknown as { platform: PlatformFacts }).platform;
 const ACCOUNT = '<account>';
 const bucket = (of: (account: string, region: string) => string) => of(ACCOUNT, platform.region);
 
@@ -225,6 +240,7 @@ function groups(app: string, stage: string, kind: HandlerKind, handler: string):
 }
 
 const STAGES = ['prod', 'pr-12', 'local'] as const;
+const KIND_ITEMS = HANDLER_KINDS.map((k) => ({ value: k, label: k }));
 
 export default function NamesExplorer() {
   const [app, setApp] = useState('todo');
@@ -236,86 +252,94 @@ export default function NamesExplorer() {
   const appError = validateAppName(app, platform.reservedAppNames);
   const stageError = validateStageName(stage);
   const valid = !appError && !stageError;
+  const field = 'font-mono text-[13px]';
 
   return (
-    <div className="pd-ui not-content ne">
-      <div className="ne-inputs">
-        <div className="pd-field">
-          <label className="pd-label" htmlFor={`${id}-app`}>
-            App
-          </label>
-          <input
+    <Figure label="Resource names for an app and stage">
+      <Controls className="grid grid-cols-2 items-start gap-x-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.6fr)]">
+        <Control label="App" htmlFor={`${id}-app`}>
+          <Input
             id={`${id}-app`}
-            className="pd-input"
+            className={field}
             value={app}
             spellCheck={false}
             autoCapitalize="off"
             autoComplete="off"
             aria-invalid={Boolean(appError)}
             aria-describedby={appError ? `${id}-app-error` : undefined}
-            onChange={(e) => setApp(e.target.value)}
+            onValueChange={setApp}
           />
-        </div>
-        <div className="pd-field">
-          <label className="pd-label" htmlFor={`${id}-stage`}>
-            Stage
-          </label>
-          <input
+        </Control>
+        <Control label="Stage" htmlFor={`${id}-stage`}>
+          <Input
             id={`${id}-stage`}
-            className="pd-input"
+            className={field}
             value={stage}
             spellCheck={false}
             autoCapitalize="off"
             autoComplete="off"
             aria-invalid={Boolean(stageError)}
-            aria-describedby={stageError ? `${id}-stage-error` : `${id}-stages`}
-            onChange={(e) => setStage(e.target.value)}
+            aria-describedby={stageError ? `${id}-stage-error` : undefined}
+            onValueChange={setStage}
           />
-          <div className="ne-presets" id={`${id}-stages`}>
+          <div className="-ml-1 flex gap-0.5" role="group" aria-label="Stage presets">
             {STAGES.map((s) => (
-              <button key={s} type="button" aria-pressed={stage === s} onClick={() => setStage(s)}>
+              <Button
+                key={s}
+                variant="ghost"
+                size="xs"
+                className="font-mono aria-pressed:bg-accent aria-pressed:text-foreground"
+                aria-pressed={stage === s}
+                onClick={() => setStage(s)}
+              >
                 {s}
-              </button>
+              </Button>
             ))}
           </div>
-        </div>
-        <div className="pd-field ne-handler">
-          <span className="pd-label" id={`${id}-handler`}>
-            Handler with its own function
-          </span>
-          <div className="ne-handler-inputs" role="group" aria-labelledby={`${id}-handler`}>
-            <select
-              className="pd-select"
-              aria-label="Kind"
-              value={kind}
-              onChange={(e) => setKind(e.target.value as HandlerKind)}
-            >
-              {HANDLER_KINDS.map((k) => (
-                <option key={k} value={k}>
-                  {k}
-                </option>
-              ))}
-            </select>
-            <input
-              className="pd-input"
+        </Control>
+        <Control
+          label="Handler with its own function"
+          labelId={`${id}-handler`}
+          className="col-span-2 sm:col-span-1"
+        >
+          <div
+            className="grid grid-cols-[6rem_minmax(0,1fr)] gap-1.5"
+            role="group"
+            aria-labelledby={`${id}-handler`}
+          >
+            <Select items={KIND_ITEMS} value={kind} onValueChange={(v) => v && setKind(v)}>
+              <SelectTrigger aria-label="Kind" className={field}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {HANDLER_KINDS.map((k) => (
+                  <SelectItem key={k} value={k}>
+                    <span className="font-mono text-[13px]">{k}</span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Input
               aria-label="Name"
+              className={field}
               value={handler}
               spellCheck={false}
               autoCapitalize="off"
               autoComplete="off"
-              onChange={(e) => setHandler(e.target.value)}
+              onValueChange={setHandler}
             />
           </div>
-        </div>
-      </div>
-      <div className="ne-errors" aria-live="polite">
+        </Control>
+      </Controls>
+
+      <div aria-live="polite">
         {appError && (
-          <p id={`${id}-app-error`} className="pd-error">
+          <p id={`${id}-app-error`} className="px-4 pt-3 text-[13px] text-bad">
             {appError}
           </p>
         )}
         {stageError && (
-          <p id={`${id}-stage-error`} className="pd-error">
+          <p id={`${id}-stage-error`} className="px-4 pt-3 text-[13px] text-bad">
             {stageError}
           </p>
         )}
@@ -323,30 +347,40 @@ export default function NamesExplorer() {
 
       {valid ? (
         <>
-          <p className="ne-base">
-            Every name below starts from <code>{names.base(app, stage)}</code>: <code>--</code> can't appear
-            in an app or stage name, so the engine finds what it owns from names alone.
+          <p className="px-4 pt-3 pb-1 text-[13px] text-muted-foreground">
+            Every name starts from <Code>{names.base(app, stage)}</Code>: <Code>--</Code> can't appear in an
+            app or stage name, so one stage's resources never match another's.
           </p>
-          <div className="ne-groups">
+          <div className="divide-y">
             {groups(app, stage, kind, handler)
               .filter((g) => !g.hidden)
               .map((g) => (
-                <section key={g.title} className="ne-group" aria-label={g.title}>
-                  <header>
-                    <h4>{g.title}</h4>
-                    {g.block && <a href={blockUrl(g.block)}>{BLOCKS[g.block]}</a>}
+                <section key={g.title} aria-label={g.title} className="px-4 py-3">
+                  <header className="mb-1.5 flex items-baseline justify-between gap-4">
+                    <h4 className="text-[13px] font-medium">{g.title}</h4>
+                    {g.block && (
+                      <a
+                        href={blockUrl(g.block)}
+                        className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                      >
+                        {BLOCKS[g.block]}
+                      </a>
+                    )}
                   </header>
-                  <dl>
+                  <dl className="grid gap-1.5">
                     {g.rows.map((r) => (
-                      <div key={r.label}>
-                        <dt>{r.label}</dt>
-                        <dd>
-                          <code>
-                            <RepoPath path={r.value} />
-                          </code>
+                      <div
+                        key={r.label}
+                        className="grid gap-x-4 gap-y-0.5 sm:grid-cols-[11rem_minmax(0,1fr)]"
+                      >
+                        <dt className="text-[13px] text-muted-foreground">{r.label}</dt>
+                        <dd className="grid min-w-0 gap-0.5">
+                          <span className="font-mono text-[12.5px] [overflow-wrap:anywhere]">
+                            <Breakable text={r.value} />
+                          </span>
                           {r.note && (
-                            <span className="ne-note">
-                              <Inline text={r.note} />
+                            <span className="text-xs text-subtle">
+                              <Ticked text={r.note} />
                             </span>
                           )}
                         </dd>
@@ -358,8 +392,10 @@ export default function NamesExplorer() {
           </div>
         </>
       ) : (
-        <p className="ne-empty">The platform refuses this name, so the stage gets nothing.</p>
+        <p className="px-4 py-3 text-[13px] text-muted-foreground">
+          The platform refuses this name, so the stage gets nothing.
+        </p>
       )}
-    </div>
+    </Figure>
   );
 }

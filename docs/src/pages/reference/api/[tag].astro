@@ -1,0 +1,26 @@
+---
+/** A group of the HTTP API (an OpenAPI tag): what it covers, then its operations. */
+import { groups, paragraphs } from '../../../components/api/model.ts';
+import OperationList from '../../../components/api/OperationList.astro';
+import '../../../components/api/api.css';
+import { Inline } from '../../../components/inline.tsx';
+import Docs from '../../../layouts/Docs.astro';
+
+export function getStaticPaths() {
+  return groups.map((group) => ({ params: { tag: group.name.toLowerCase() }, props: { group } }));
+}
+
+const { group } = Astro.props;
+const [lead, ...more] = paragraphs(group.description);
+---
+
+<Docs title={group.title} description={lead} toc={false}>
+  {
+    more.map((p) => (
+      <p>
+        <Inline text={p} />
+      </p>
+    ))
+  }
+  <OperationList operations={group.operations} />
+</Docs>

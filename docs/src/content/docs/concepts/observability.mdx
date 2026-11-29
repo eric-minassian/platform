@@ -1,0 +1,23 @@
+---
+title: Watching it run
+description: Each request writes a JSON line, and the platform turns it into a log row, rollups and, when it matters, a trace.
+sidebar: { order: 7 }
+---
+
+import TelemetryLine from '../../../components/concepts/TelemetryLine.astro';
+
+Apps write no instrumentation. The SDK owns the server and the worker, so every request writes a `req` line to stdout, every job a `job` line, and every error an `err` line with a fingerprint. Lambda ships them to the stage's log groups.
+
+<TelemetryLine />
+
+A request holds the spans of its calls (database, queues, `fetch`) until it ends, then writes them if it failed, took a second or longer, or its trace is one of 1 in 20. The choice hashes the trace id, so every hop of a trace makes the same one. Otherwise its line only counts them, which keeps a typical request to one line.
+
+One subscription filter for the whole account sends the kinds the platform aggregates (`req`, `err`, `job`, `metric` and a few more, never `span` or `log`) to the telemetry processor. It adds them into rollups by the minute, hour and day and groups errors by fingerprint. Nothing is written without traffic, and no app gets CloudWatch metrics, alarms or dashboards of its own.
+
+## Where it shows up
+
+- The console: each stage's Metrics, Logs, Errors and Traces pages.
+- The CLI: `plat logs`, `plat metrics`, `plat errors`, `plat traces <id>`.
+- Alert rules: each watches one series of a stage's rollups every minute and can email when it crosses its threshold and when it recovers.
+
+For depth: the [Observability](/build/observability/) guide and the design's [Observability](/design/observability/).

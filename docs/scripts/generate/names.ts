@@ -120,7 +120,7 @@ export function generateNames(site: Site): void {
       editUrl: false,
     },
     body: [
-      `The engine finds what it owns from names and tags, with no state file, so these names are part of the platform's contract (see [Naming](/design/naming/)). The examples are computed by core's \`names\` and \`platformNames\` with ${sample}; [Resource names](/explore/names/) computes them for any app and stage.`,
+      `The engine finds what it owns from names and tags, with no state file, so these names are part of the platform's contract (see [Naming](/design/naming/)). The examples are computed by core's \`names\` and \`platformNames\` with ${sample}; [Data and files](/concepts/data/) computes them for any app and stage.`,
       '## Per stage',
       "Everything for a stage shares the base `<app>--<stage>`; `--` can't appear in app or stage names, so one stage's resources never match another's.",
       table('names', names),

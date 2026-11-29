@@ -6,6 +6,7 @@
 
 export const BLOCKS = {
   web: 'Web',
+  deploys: 'Deploys',
   auth: 'Auth',
   database: 'Database',
   jobs: 'Jobs',
@@ -50,7 +51,22 @@ export const DESIGN_SECTIONS = {
 } as const;
 export type DesignSlug = keyof typeof DESIGN_SECTIONS;
 
-export const blockUrl = (block: BlockId) => `/blocks/${block}/`;
+/** The concept pages (`src/content/docs/concepts/`), in reading order. */
+export const CONCEPTS = {
+  'big-picture': 'The big picture',
+  anatomy: 'Anatomy of an app',
+  request: 'A request',
+  deploy: 'A deploy',
+  jobs: 'Jobs',
+  data: 'Data and files',
+  observability: 'Watching it run',
+  cost: 'What it costs',
+  access: 'Who can do what',
+} as const;
+export type ConceptSlug = keyof typeof CONCEPTS;
+export const conceptUrl = (slug: ConceptSlug) => `/concepts/${slug}/`;
+
+export const blockUrl = (block: BlockId) => `/build/${block}/`;
 export const designUrl = (slug: DesignSlug) => `/design/${slug}/`;
 
 /**

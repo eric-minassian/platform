@@ -1,0 +1,389 @@
+/*
+ * The console's design system (Tailwind, Geist, its light/dark tokens and base
+ * styles), so the docs are the same product to look at. Everything below uses
+ * its tokens: --canvas, --background, --foreground, --muted-foreground,
+ * --subtle, --muted, --accent, --border, --border-strong, --ring and the
+ * status colors.
+ */
+@import '@ericminassian/platform-control-plane/styles.css';
+
+/* Class names in the console's UI components, which the islands render. */
+@source '../../../services/control-plane/web/src/components/ui';
+
+/* ---- Prose: what Markdown renders ---------------------------------------- */
+
+/*
+ * In `components`, so a utility class on an element still wins; and nothing
+ * inside a `.not-prose` block (cards, a figure, an island) takes these.
+ */
+@layer components {
+  .prose {
+    font-size: 15px;
+    line-height: 1.7;
+    color: var(--foreground);
+    min-width: 0;
+  }
+  .prose > * + * {
+    margin-top: 1rem;
+  }
+  .prose :is(h2, h3, h4):not(.not-prose *) {
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.3;
+    text-wrap: balance;
+    scroll-margin-top: 4.5rem;
+  }
+  .prose h2:not(.not-prose *) {
+    font-size: 1.25rem;
+    margin-top: 2.5rem;
+    padding-top: 1.25rem;
+    border-top: 1px solid var(--border);
+  }
+  .prose h3:not(.not-prose *) {
+    font-size: 1.0625rem;
+    margin-top: 2rem;
+  }
+  .prose h4:not(.not-prose *) {
+    font-size: 0.9375rem;
+    margin-top: 1.5rem;
+  }
+  .prose :is(h2, h3, h4):not(.not-prose *) + * {
+    margin-top: 0.6rem;
+  }
+  .prose a:not(.not-prose *) {
+    color: var(--info);
+    text-decoration: underline;
+    text-decoration-color: color-mix(in oklch, var(--info) 35%, transparent);
+    text-underline-offset: 3px;
+  }
+  .prose a:not(.not-prose *):hover {
+    text-decoration-color: currentColor;
+  }
+  .prose a:not(.not-prose *):has(> code:only-child) {
+    text-decoration: none;
+  }
+  .prose :is(ul, ol):not(.not-prose *) {
+    padding-left: 1.25rem;
+  }
+  .prose ul:not(.not-prose *) {
+    list-style: disc;
+  }
+  .prose ol:not(.not-prose *) {
+    list-style: decimal;
+  }
+  .prose li:not(.not-prose *) + li,
+  .prose li:not(.not-prose *) > :is(ul, ol) {
+    margin-top: 0.35rem;
+  }
+  .prose li:not(.not-prose *)::marker {
+    color: var(--subtle);
+  }
+  .prose strong:not(.not-prose *) {
+    font-weight: 600;
+  }
+  .prose hr:not(.not-prose *) {
+    border: 0;
+    border-top: 1px solid var(--border);
+    margin-block: 2rem;
+  }
+  .prose blockquote:not(.not-prose *) {
+    border-left: 2px solid var(--border-strong);
+    padding-left: 1rem;
+    color: var(--muted-foreground);
+  }
+  .prose :not(pre) > code:not(.not-prose *) {
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+    background: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 0.1em 0.35em;
+    overflow-wrap: anywhere;
+  }
+  .prose a > code:not(.not-prose *) {
+    color: var(--info);
+  }
+  .prose table:not(.not-prose *) {
+    display: block;
+    width: 100%;
+    overflow-x: auto;
+    border-collapse: collapse;
+    font-size: 13.5px;
+    line-height: 1.55;
+  }
+  .prose :is(th, td):not(.not-prose *) {
+    text-align: left;
+    vertical-align: top;
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .prose th:not(.not-prose *) {
+    font-weight: 500;
+    font-size: 12.5px;
+    color: var(--muted-foreground);
+    background: var(--muted);
+    white-space: nowrap;
+  }
+  .prose :is(td, th):not(.not-prose *):first-child {
+    padding-left: 0.5rem;
+  }
+  .prose details:not(.not-prose *) {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 0.6rem 1rem;
+  }
+  .prose details:not(.not-prose *) > summary {
+    cursor: pointer;
+    font-weight: 500;
+    color: var(--muted-foreground);
+  }
+  .prose details[open]:not(.not-prose *) > summary {
+    margin-bottom: 0.75rem;
+    color: var(--foreground);
+  }
+}
+
+/* Code blocks: Shiki writes both themes; the site's scheme picks one. */
+.prose pre:not(.not-prose *),
+pre.astro-code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.65;
+  background: var(--muted) !important;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+  position: relative;
+}
+.astro-code span {
+  color: var(--shiki-light);
+}
+:root[data-color-scheme='dark'] .astro-code span {
+  color: var(--shiki-dark);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-color-scheme='light']) .astro-code span {
+    color: var(--shiki-dark);
+  }
+}
+.pd-copy {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.45rem;
+  font: 500 11.5px var(--font-sans);
+  color: var(--muted-foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.15rem 0.5rem;
+  opacity: 0;
+  transition: opacity 120ms;
+}
+pre:hover > .pd-copy,
+.pd-copy:focus-visible {
+  opacity: 1;
+}
+
+/* A note in running text. */
+.pd-note {
+  border: 1px solid var(--border);
+  background: var(--muted);
+  border-radius: 10px;
+  padding: 0.75rem 1rem;
+  font-size: 14px;
+  color: var(--muted-foreground);
+}
+
+/* ---- Generated pieces (scripts/generate/) -------------------------------- */
+
+/* Tabs: every panel is in the page; the site script shows one at a time. */
+pd-tabs {
+  display: block;
+  margin-top: 1.25rem;
+}
+.pd-tablist {
+  display: flex;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+.pd-tablist button {
+  font: 500 13.5px var(--font-sans);
+  color: var(--muted-foreground);
+  padding: 0.5rem 0.75rem;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  white-space: nowrap;
+}
+.pd-tablist button:hover {
+  color: var(--foreground);
+}
+.pd-tablist button[aria-selected='true'] {
+  color: var(--foreground);
+  border-bottom-color: var(--foreground);
+}
+pd-tabs > section {
+  padding-top: 1.25rem;
+}
+pd-tabs > section > * + * {
+  margin-top: 1rem;
+}
+pd-tabs > section[hidden] {
+  display: none;
+}
+
+/* Rows of commits. */
+.pd-rows {
+  display: grid;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  font-size: 13.5px;
+}
+.pd-rows > * {
+  display: grid;
+  grid-template-columns: 6.5rem 4.5rem minmax(0, 1fr);
+  gap: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  margin: 0 !important;
+}
+.pd-rows > *:last-child {
+  border-bottom: 0;
+}
+.pd-rows :where(.pd-date, .pd-hash) {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--subtle);
+  padding-top: 0.1rem;
+  text-decoration: none;
+}
+@media (max-width: 40rem) {
+  .pd-rows > * {
+    grid-template-columns: 6.5rem minmax(0, 1fr);
+  }
+  .pd-rows .pd-hash {
+    display: none;
+  }
+}
+
+/* Chips naming every surface of a building block. */
+.pd-surfaces {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+.prose .pd-surfaces a {
+  display: inline-flex;
+  gap: 0.4rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 0.1rem 0.55rem;
+  font-size: 12.5px;
+  color: var(--foreground);
+  text-decoration: none;
+}
+.pd-surfaces a span {
+  color: var(--subtle);
+}
+.prose .pd-surfaces a:hover {
+  background: var(--muted);
+}
+
+.pd-badge {
+  font: 500 11px var(--font-mono);
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  padding: 0 0.45rem;
+  white-space: nowrap;
+}
+.pd-badge.ok {
+  color: var(--ok);
+}
+.pd-badge.warn {
+  color: var(--warn);
+}
+.pd-badge.bad {
+  color: var(--bad);
+}
+.pd-badge.info {
+  color: var(--info);
+}
+.pd-badge.muted {
+  color: var(--muted-foreground);
+}
+
+/* The changelog. */
+.pd-changelog-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 12.5px;
+}
+.pd-changelog-filter span {
+  color: var(--subtle);
+  margin-inline: 0.5rem 0.15rem;
+}
+.pd-changelog-filter span:first-child {
+  margin-inline-start: 0;
+}
+.pd-changelog-filter button {
+  color: var(--muted-foreground);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 0.05rem 0.6rem;
+}
+.pd-changelog-filter button[aria-pressed='true'] {
+  color: var(--background);
+  background: var(--foreground);
+  border-color: var(--foreground);
+}
+.pd-release {
+  display: grid;
+  border-top: 1px solid var(--border);
+}
+.pd-change {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.7rem 0;
+  border-bottom: 1px solid var(--border);
+  margin: 0 !important;
+}
+.pd-change[hidden] {
+  display: none;
+}
+.pd-change-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+}
+.pd-change-subject {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+.prose .pd-hash {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--subtle);
+  text-decoration: none;
+}
+.pd-change-scopes {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--subtle);
+}
+.pd-change-summary {
+  margin: 0.1rem 0 0 !important;
+  color: var(--muted-foreground);
+  font-size: 14px;
+}
+.pd-release-empty {
+  color: var(--subtle);
+  font-size: 14px;
+  padding: 0.7rem 0;
+  margin: 0 !important;
+}

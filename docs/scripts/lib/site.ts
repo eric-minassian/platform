@@ -16,18 +16,17 @@ import { contentRoot, docsRoot, generatedRoot } from './repo.ts';
  */
 export const GENERATED_CONTENT = [
   'build',
-  'blocks',
   'reference',
   'design',
   'runbooks',
   'changelog.md',
-  'start/quickstart.md',
+  'start/agents.md',
 ] as const;
 
 export interface Page {
   /** Relative to `src/content/docs`, e.g. `build/recipes.md`. */
   readonly path: string;
-  /** Starlight frontmatter: `title` at least. */
+  /** Frontmatter (`src/content.config.ts`): `title` at least. */
   readonly data: { readonly title: string } & Record<string, unknown>;
   readonly body: string;
 }

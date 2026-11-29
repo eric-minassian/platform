@@ -5,7 +5,9 @@
   "description": "The platform's control plane: API, console, deployer and telemetry, deployed as a platform app.",
   "type": "module",
   "exports": {
-    "./records": "./src/records.ts"
+    "./records": "./src/records.ts",
+    "./styles.css": "./web/src/index.css",
+    "./ui/*": "./web/src/components/ui/*"
   },
   "scripts": {
     "typecheck": "effect-tsgo tsc --noEmit && effect-tsgo tsc --noEmit -p web/tsconfig.json",
