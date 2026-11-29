@@ -78,11 +78,28 @@ const WebSchema = Schema.Struct({
   compute: Schema.Literals(WEB_COMPUTE_SETTINGS).pipe(orElse('auto')),
   memoryMb: intBetween(128, 10240).pipe(orElse(WEB_REQUEST_MEMORY_MB)),
   maxEnvironments: Schema.optional(intBetween(2, 10000)),
-}).check(
-  Schema.makeFilter((w) =>
-    w.server || w.static ? undefined : 'web needs a server, a static directory, or both',
-  ),
-);
+  reservedConcurrency: Schema.optional(intBetween(1, 1000)),
+})
+  .check(
+    Schema.makeFilter((w) =>
+      w.server || w.static ? undefined : 'web needs a server, a static directory, or both',
+    ),
+  )
+  .check(
+    Schema.makeFilter((w) =>
+      w.reservedConcurrency === undefined
+        ? undefined
+        : !w.server
+          ? { path: ['reservedConcurrency'], issue: 'reserves concurrency for web.server, which is not set' }
+          : w.compute === 'instance'
+            ? {
+                path: ['reservedConcurrency'],
+                issue:
+                  "applies to request mode, and web.compute is 'instance' (a Web Function scales on its own quota)",
+              }
+            : undefined,
+    ),
+  );
 
 const WORKER_TIMEOUT_SECONDS = 60;
 const WORKER_MEMORY_MB = 512;
@@ -306,6 +323,16 @@ export interface WebConfig {
   memoryMb?: number;
   /** Most environments prod's Web Function (instance mode) runs at once, 2-10000. Default 10; previews 2. */
   maxEnvironments?: number;
+  /**
+   * Lambda concurrency kept for the server in request mode alone, 1-1000:
+   * it never runs more requests at once than this, and the account's other
+   * functions can't take these. Each request in flight needs its own
+   * environment in request mode, so a page that makes many calls at once
+   * needs room for all of them. Reserved concurrency comes out of what the
+   * account's other functions share, which Lambda keeps at least 100 of.
+   * Default: none reserved (the server shares the account's pool).
+   */
+  reservedConcurrency?: number;
 }
 
 export interface WorkerConfig {

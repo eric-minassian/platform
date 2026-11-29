@@ -2,13 +2,20 @@
 export { contentTypeFor } from '@ericminassian/platform-core';
 
 export const IMMUTABLE = 'public, max-age=31536000, immutable';
-export const REVALIDATE = 'public, max-age=0, must-revalidate';
+/**
+ * Browsers ask again each time; the edge keeps it a year. A deployment's
+ * files live under a prefix of its own, which is part of the edge's cache
+ * key, so a file never changes under its key: a new deployment's
+ * `index.html` is a new entry, and the edge doesn't go back to S3 on every
+ * page load.
+ */
+export const REVALIDATE = 'public, max-age=0, s-maxage=31536000, must-revalidate';
 
 /**
  * Hashed build output (Vite puts it under `assets/`, Astro under `_astro/`,
- * or any file with an 8+ char content hash in its name) never changes, so the
- * edge caches it for a year. Everything else (index.html, robots.txt, ...)
- * revalidates.
+ * or any file with an 8+ char content hash in its name) never changes, so
+ * browsers and the edge keep it for a year. Everything else (index.html,
+ * robots.txt, ...) the edge keeps and browsers revalidate.
  */
 export function cacheControlFor(path: string): string {
   const p = path.replace(/^\/+/, '');

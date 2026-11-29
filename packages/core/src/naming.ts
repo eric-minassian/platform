@@ -195,6 +195,18 @@ export const platformNames = {
   telemetryTable: 'platform-telemetry',
   keyValueStore: 'platform-routes',
   /**
+   * The route store's ETag as of the engine's last write (a standard parameter: free). Every write
+   * names the ETag it expects, and starting from this one spares it a DescribeKeyValueStore, which
+   * KVS bills like a write; a write it got out of date for reads the store's and tries again.
+   */
+  routeStoreETagParameter: '/platform/config/route-store/etag',
+  /**
+   * What the engine last wrote for one of the platform's own route-store entries (`realtime`,
+   * `analytics`, `hosts`): a hash and when, so a deploy or the nightly job with nothing new to
+   * write skips reading the store (a billed call) until a weekly check.
+   */
+  routeStoreEntryParameter: (entry: string) => `/platform/config/route-store/entries/${entry}`,
+  /**
    * The router CloudFront Function's name, before `-<hash of its code>`: changed code is a new
    * function, which the distribution switches to in the same update that brings any origin the
    * code needs, so no edge runs code ahead of its origins.

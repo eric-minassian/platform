@@ -32,7 +32,7 @@ import { actorOf } from '../authz.ts';
 import { Settings } from '../config.ts';
 import { WorkerJobs } from '../jobs/call.ts';
 import { type DeploymentItem, Store } from '../store.ts';
-import { Access, publicDeployment, publicStage } from './access.ts';
+import { Access, publicDeployment, publicStage, publicSummary } from './access.ts';
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -111,15 +111,7 @@ export const DeploymentsLive = HttpApiBuilder.group(
         Effect.gen(function* () {
           const { app } = yield* access.memberApp(params.app);
           const limit = Math.max(1, Math.min(query.limit || 50, 200));
-          // With a stage filter, read further back so the filtered page can fill up.
-          const list = yield* store.listDeployments(app.name, query.stage ? 200 : limit);
-          return (
-            list
-              .filter((d) => !query.stage || d.stage === query.stage)
-              .slice(0, limit)
-              // List view: drop the event log and manifest (fetch one deployment for those).
-              .map(({ events: _e, manifest: _m, ...d }) => publicDeployment({ ...d, events: [] }))
-          );
+          return (yield* store.listDeployments(app.name, limit, query.stage || undefined)).map(publicSummary);
         }),
 
       create: ({ params, payload }) =>

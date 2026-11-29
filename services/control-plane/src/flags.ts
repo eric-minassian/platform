@@ -348,7 +348,7 @@ export class Flags extends Context.Service<
           (s) => s.currentDeployment,
         );
         if (Option.isNone(current)) return {};
-        const deployment = yield* store.getDeployment(current.value);
+        const deployment = yield* store.getAppDeployment(app, current.value);
         return Option.getOrUndefined(deployment)?.manifest?.flags ?? {};
       });
 

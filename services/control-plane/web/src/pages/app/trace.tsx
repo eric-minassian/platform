@@ -21,6 +21,7 @@ import {
   WaterfallRowHeader,
   WaterfallTick,
 } from '@ui-sdk/react/waterfall';
+import { AsyncResult, Atom } from 'effect/reactivity';
 import { ChevronRight, ChevronsDownUp, ChevronsUpDown, Copy, ScrollText } from 'lucide-react';
 import { type ReactNode, useMemo, useState } from 'react';
 import { ApiClient, fresh, timeToLive } from '../../client.ts';
@@ -53,17 +54,35 @@ import { layoutTrace, type TraceLayout, type TraceLine, type TraceSpan } from '.
 import { cn } from '../../lib/utils.ts';
 import { traceRoute } from '../../router.tsx';
 
-// A finished trace doesn't change, and each read runs a Logs Insights query.
-const traceAtom = family((k: { app: string; stage: string; trace: string }) =>
+/** How far either side of a moment of a trace its lines are looked for: a trace lasts minutes at most. */
+const AROUND_MS = 30 * 60_000;
+
+// A finished trace doesn't change, and each read runs a Logs Insights query over the stage's logs
+// in its window: the week, when nothing says when the trace happened.
+const traceQuery = family((k: { app: string; stage: string; trace: string; at?: number | undefined }) =>
   fresh(
     ApiClient.query('observe', 'trace', {
       params: { app: k.app, trace: k.trace },
-      query: { stage: k.stage, range: '7d' },
+      query:
+        k.at === undefined
+          ? { stage: k.stage, range: '7d' }
+          : { stage: k.stage, from: String(k.at - AROUND_MS), to: String(k.at + AROUND_MS) },
       timeToLive,
     }),
     { staleTime: '10 minutes' },
   ),
 );
+
+/** The trace around `at`, or over the week when it isn't there (a link's moment may be off). */
+const traceAtom = family((k: { app: string; stage: string; trace: string; at?: number | undefined }) => {
+  const week = traceQuery({ app: k.app, stage: k.stage, trace: k.trace });
+  if (k.at === undefined) return week;
+  const near = traceQuery(k);
+  return Atom.make((get) => {
+    const result = get(near);
+    return AsyncResult.isSuccess(result) && result.value.events.length === 0 ? get(week) : result;
+  });
+});
 
 const copyId = (trace: string) =>
   void navigator.clipboard.writeText(trace).then(
@@ -87,8 +106,9 @@ const LEVEL_TEXT: Record<string, string> = {
 
 export function TracePage() {
   const { app, trace } = traceRoute.useParams();
+  const { at } = traceRoute.useSearch();
   const stage = useStage();
-  const result = useAtomValue(traceAtom({ app, stage, trace }));
+  const result = useAtomValue(traceAtom({ app, stage, trace, at }));
   return (
     <>
       <BackLink to="/apps/$app/traces" params={{ app }}>

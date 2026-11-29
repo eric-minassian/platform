@@ -19,7 +19,7 @@ import { Settings } from '../config.ts';
 import { Dns } from '../dns.ts';
 import { type Patch, Store } from '../store.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
-import { Access, publicDeployment, publicStage } from './access.ts';
+import { Access, publicStage, publicSummary } from './access.ts';
 
 /** Telemetry a view shows if it can read it; the view is still useful without. */
 export const ifAvailable = <A>(what: string, effect: Effect.Effect<A>): Effect.Effect<Option.Option<A>> =>
@@ -57,39 +57,47 @@ export const AppsLive = HttpApiBuilder.group(
     /**
      * `alerts`: the app's counts, when the rules could be read. `everyStage`: read every live
      * stage's deployment for its parts (one app's page), not prod's alone (the list of apps).
+     * What doesn't depend on the stages is read with them: two rounds of reads in all.
      */
     const summarize = Effect.fn('summarize')(function* (
       app: AppRecord,
-      alertsOf: Option.Option<AlertCounts>,
+      alertsOf: Effect.Effect<Option.Option<AlertCounts>>,
       everyStage = false,
     ) {
-      const [stages, deployments, cost] = yield* Effect.all(
+      const [stages, deployments, cost, prodTraffic, appAlerts] = yield* Effect.all(
         [
           store.listStages(app.name),
           store.listDeployments(app.name, 1),
           ifAvailable('cost', telemetry.cost(app.name)),
+          // Shown only with a live prod.
+          ifAvailable('traffic', telemetry.traffic(app.name)),
+          alertsOf,
         ],
         { concurrency: 'unbounded' },
       );
       const prod = stages.find((s) => s.stage === PROD_STAGE && s.status === 'active');
-      const [health, traffic, live] = prod
-        ? yield* Effect.all(
-            [
-              ifAvailable('health', telemetry.health(app.name, prod.up ?? null)),
-              ifAvailable('traffic', telemetry.traffic(app.name)),
-              prod.currentDeployment ? store.getDeployment(prod.currentDeployment) : Effect.succeedNone,
-            ],
-            { concurrency: 'unbounded' },
-          )
-        : [Option.none(), Option.none(), Option.none()];
       const others = everyStage
         ? stages.filter((s) => s !== prod && s.status === 'active' && s.currentDeployment)
         : [];
-      const lives = yield* Effect.forEach(
-        others,
-        (s) => Effect.map(store.getDeployment(s.currentDeployment!), (d) => [s.stage, d] as const),
+      const [health, live, lives] = yield* Effect.all(
+        [
+          prod ? ifAvailable('health', telemetry.health(app.name, prod.up ?? null)) : Effect.succeedNone,
+          prod?.currentDeployment
+            ? store.getAppDeployment(app.name, prod.currentDeployment)
+            : Effect.succeedNone,
+          Effect.forEach(
+            others,
+            (s) =>
+              Effect.map(
+                store.getAppDeployment(app.name, s.currentDeployment!),
+                (d) => [s.stage, d] as const,
+              ),
+            { concurrency: 'unbounded' },
+          ),
+        ],
         { concurrency: 'unbounded' },
       );
+      const traffic = prod ? prodTraffic : Option.none();
       const features = Object.fromEntries(
         [...(prod ? [[prod.stage, live] as const] : []), ...lives].flatMap(([stage, d]) =>
           Option.isSome(d) && d.value.manifest ? [[stage, stageFeatures(d.value.manifest)]] : [],
@@ -102,9 +110,9 @@ export const AppsLive = HttpApiBuilder.group(
         stages: stages.filter((s) => s.status !== 'destroyed').map(publicStage),
         health: Option.getOrNull(health),
         ...(Option.isSome(cost) ? { costMonthToDateUsd: cost.value.monthToDateUsd } : {}),
-        ...(lastDeployment ? { lastDeployment: publicDeployment(lastDeployment) } : {}),
+        ...(lastDeployment ? { lastDeployment: publicSummary(lastDeployment) } : {}),
         ...(Option.isSome(traffic) ? { traffic: traffic.value } : {}),
-        ...(Option.isSome(alertsOf) ? { alerts: alertsOf.value } : {}),
+        ...(Option.isSome(appAlerts) ? { alerts: appAlerts.value } : {}),
         ...(Option.isSome(live) ? { listed: live.value.manifest?.listed ?? true } : {}),
         ...(Object.keys(features).length ? { features } : {}),
         ...(hosts.length ? { hosts } : {}),
@@ -116,17 +124,15 @@ export const AppsLive = HttpApiBuilder.group(
     return handlers.handleAll({
       list: () =>
         Effect.gen(function* () {
-          const me = yield* access.member;
-          const visible = (yield* store.listApps).filter((a) => canAccessApp(me, a));
-          // One read of every app's rules rather than one per app.
-          const counts = yield* ifAvailable('alerts', Effect.map(alerts.listAll, alertCounts));
+          // One read of every app's rules rather than one per app, beside the apps'.
+          const [me, apps, counts] = yield* Effect.all(
+            [access.member, store.listApps, ifAvailable('alerts', Effect.map(alerts.listAll, alertCounts))],
+            { concurrency: 'unbounded' },
+          );
+          const visible = apps.filter((a) => canAccessApp(me, a));
           const summaries = yield* Effect.forEach(
             visible,
-            (app) =>
-              summarize(
-                app,
-                Option.map(counts, (c) => c.get(app.name) ?? noAlerts),
-              ),
+            (app) => summarize(app, Effect.succeed(Option.map(counts, (c) => c.get(app.name) ?? noAlerts))),
             { concurrency: 8 },
           );
           return summaries.toSorted((x, y) => x.app.name.localeCompare(y.app.name));
@@ -172,7 +178,7 @@ export const AppsLive = HttpApiBuilder.group(
       get: ({ params }) =>
         Effect.gen(function* () {
           const { app } = yield* access.memberApp(params.app);
-          const counts = yield* ifAvailable(
+          const counts = ifAvailable(
             'alerts',
             Effect.map(alerts.list(app.name), (rules) => alertCounts(rules).get(app.name) ?? noAlerts),
           );

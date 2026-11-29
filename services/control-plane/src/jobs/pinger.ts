@@ -22,7 +22,6 @@
  * email it also reads SES's sending status, and alerts when SES pauses or
  * resumes it.
  */
-import { PublishCommand } from '@aws-sdk/client-sns';
 import { PutCommand } from '@aws-sdk/lib-dynamodb';
 import {
   bucketStart,
@@ -37,10 +36,10 @@ import {
 } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Layer, Option } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
-import { Aws, tryAws } from '../aws.ts';
+import { Aws, sdk, tryAws, tryAwsWith } from '../aws.ts';
 import { Settings } from '../config.ts';
 import { AppEmail } from '../email.ts';
-import { type DeploymentItem, type StageItem, Store } from '../store.ts';
+import { type DeploymentWithManifest, type StageItem, Store } from '../store.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
 
 const UPTIME_TTL_DAYS = 35;
@@ -190,15 +189,20 @@ export class Pinger extends Context.Service<
         Effect.gen(function* () {
           const { alertsTopicArn } = yield* settings.runtime;
           if (!alertsTopicArn) return;
-          yield* tryAws(() =>
-            aws
-              .sns()
-              .send(new PublishCommand({ TopicArn: alertsTopicArn, Subject: subject, Message: message })),
+          yield* tryAwsWith(
+            sdk(() => import('@aws-sdk/client-sns')),
+            (m) =>
+              aws
+                .sns()
+                .send(new m.PublishCommand({ TopicArn: alertsTopicArn, Subject: subject, Message: message })),
           );
         });
 
       /** Records SES's sending status for a prod stage that sends email, and alerts when it changes. */
-      const checkEmail = Effect.fnUntraced(function* (s: StageItem, live: DeploymentItem | undefined) {
+      const checkEmail = Effect.fnUntraced(function* (
+        s: StageItem,
+        live: DeploymentWithManifest | undefined,
+      ) {
         if (live?.manifest?.email === undefined) {
           // A stage that stopped sending email has no pause to remember.
           if (s.emailPaused !== undefined)
@@ -246,7 +250,7 @@ export class Pinger extends Context.Service<
       const checkStage = Effect.fnUntraced(function* (s: StageItem) {
         const { telemetryTable } = yield* settings.runtime;
         const live = s.currentDeployment
-          ? Option.getOrUndefined(yield* store.getDeployment(s.currentDeployment))
+          ? Option.getOrUndefined(yield* store.getAppDeployment(s.app, s.currentDeployment))
           : undefined;
         // The route names a Web Function endpoint only when there's a server: the answer when the
         // live deployment can't be read.

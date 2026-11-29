@@ -1,7 +1,7 @@
 import { runInNewContext } from 'node:vm';
 import { Schema } from 'effect';
 import { describe, expect, it } from 'vitest';
-import { buildRouterFunctionCode } from '../src/cloudfront-function.ts';
+import { buildRouterFunctionCode, ORIGIN_KEEPALIVE_SECONDS } from '../src/cloudfront-function.ts';
 import {
   AGENT_CACHE_HOST,
   AGENT_PATH_PREFIX,
@@ -621,6 +621,8 @@ describe('router decide', () => {
     expect(originConfigs[0]).toMatchObject({
       originAccessControlConfig: { enabled: false },
       customHeaders: { [ORIGIN_HEADER]: 'secret-1' },
+      // CloudFront's default (5 s) would make a call after a short pause open a new connection.
+      timeouts: { readTimeout: 60, keepAliveTimeout: ORIGIN_KEEPALIVE_SECONDS },
     });
     // A viewer's copy never reaches the server; the origin's custom header carries the secret.
     expect(res.headers[ORIGIN_HEADER]).toBeUndefined();
@@ -631,6 +633,7 @@ describe('router decide', () => {
     expect(instance.headers[ORIGIN_HEADER]).toBeUndefined();
     expect(originConfigs[1]).toMatchObject({
       originAccessControlConfig: { enabled: true, originType: 'lambda' },
+      timeouts: { readTimeout: 60, keepAliveTimeout: ORIGIN_KEEPALIVE_SECONDS },
     });
     expect(originConfigs[1]).not.toHaveProperty('customHeaders');
   });
@@ -774,6 +777,7 @@ describe('router decide', () => {
       customHeaders: { [ANALYTICS_APP_HEADER]: 'docs', [ANALYTICS_STAGE_HEADER]: 'pr-4' },
     });
     expect(originConfigs[1]?.customHeaders).not.toHaveProperty(ANALYTICS_REPLAY_HEADER);
+    expect(originConfigs[1]).toMatchObject({ timeouts: { keepAliveTimeout: ORIGIN_KEEPALIVE_SECONDS } });
 
     // An alias's beacons belong to the app it serves.
     await request('www.example.com', BEACON_PATH, {}, { method: 'POST' });
@@ -785,6 +789,21 @@ describe('router decide', () => {
     const { request, origins } = edge({ 'shop.example.com': { ...both, an: {} } });
     expect((await request('shop.example.com', BEACON_PATH, {}, { method: 'POST' })).statusCode).toBe(404);
     expect(origins).toEqual([]);
+  });
+
+  it('keys a file’s cache entry on its path alone, whatever the query', async () => {
+    const { request } = edge({ 'shop.example.com': both });
+    const page = await request(
+      'shop.example.com',
+      '/apps/shop',
+      {},
+      { method: 'GET', querystring: { range: { value: '24h' }, 'response-content-type': { value: 'x' } } },
+    );
+    expect(page.uri).toBe('/a/prod/d1/index.html');
+    expect(page.querystring).toEqual({});
+    // A server still gets the query the viewer sent.
+    const api = await request('shop.example.com', '/api/todos', {}, { querystring: { q: { value: '1' } } });
+    expect(api.querystring).toEqual({ q: { value: '1' } });
   });
 
   it('pairs a file with the not-found origin, for the requests CloudFront fails over', async () => {

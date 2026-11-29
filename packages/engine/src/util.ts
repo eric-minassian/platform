@@ -64,27 +64,37 @@ export async function ignoreNotFound<T>(p: Promise<T>): Promise<T | undefined> {
   }
 }
 
-/** Poll until `fn` returns a truthy value. */
+/** How long `waitFor` polls at its flat interval before it backs off. */
+const FLAT_POLL_MS = 30_000;
+
+/**
+ * Poll until `fn` returns a truthy value: every `intervalMs` (default 400 ms)
+ * for the first 30 s, which is when nearly every update, version or table
+ * settles and a late look costs the deploy that long; then backing off to
+ * 5 s, so a long wait doesn't spend the API's rate limit.
+ */
 export async function waitFor<T>(
   what: string,
   fn: () => Promise<T | undefined | null | false>,
   opts: { timeoutMs?: number; intervalMs?: number } = {},
 ): Promise<T> {
-  const deadline = Date.now() + (opts.timeoutMs ?? 120_000);
-  let interval = opts.intervalMs ?? 500;
+  const start = Date.now();
+  const deadline = start + (opts.timeoutMs ?? 120_000);
+  let interval = opts.intervalMs ?? 400;
   for (;;) {
     const v = await fn();
     if (v) return v;
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    const now = Date.now();
+    if (now > deadline) throw new Error(`Timed out waiting for ${what}`);
     await sleep(interval);
-    interval = Math.min(interval * 1.5, 5_000);
+    if (now - start >= FLAT_POLL_MS) interval = Math.min(interval * 1.5, 5_000);
   }
 }
 
 /** Retry while `when(error)` is true (e.g. IAM eventual consistency). */
 export async function retry<T>(
   fn: () => Promise<T>,
-  opts: { when: (e: unknown) => boolean; attempts?: number; delayMs?: number },
+  opts: { when: (e: unknown) => boolean; attempts?: number; delayMs?: number; maxDelayMs?: number },
 ): Promise<T> {
   const attempts = opts.attempts ?? 10;
   let delay = opts.delayMs ?? 1_000;
@@ -94,9 +104,30 @@ export async function retry<T>(
     } catch (e) {
       if (i >= attempts || !opts.when(e)) throw e;
       await sleep(delay);
-      delay = Math.min(delay * 1.5, 10_000);
+      delay = Math.min(delay * 1.5, opts.maxDelayMs ?? 10_000);
     }
   }
+}
+
+/**
+ * Retrying a call that names a role created moments ago: IAM takes ~10 s
+ * before Lambda can assume it. Polled about every 1.5 s, so the call goes
+ * through soon after it can, for up to ~90 s.
+ */
+export const ROLE_PROPAGATION = { attempts: 60, delayMs: 1_000, maxDelayMs: 1_500 } as const;
+
+/** Waits for every promise, then fails with the first failure, so nothing runs on after a deploy fails. */
+export async function settleAll<T extends readonly unknown[] | []>(
+  promises: T,
+): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const results: ReadonlyArray<PromiseSettledResult<unknown>> = await Promise.allSettled(
+    promises as readonly unknown[],
+  );
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failed) throw failed.reason;
+  return results.map((r) => (r as PromiseFulfilledResult<unknown>).value) as {
+    -readonly [K in keyof T]: Awaited<T[K]>;
+  };
 }
 
 /** Run async work over items with bounded concurrency. */

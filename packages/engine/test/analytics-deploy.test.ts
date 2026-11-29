@@ -76,6 +76,7 @@ function fakeAws(opts: { existing?: string[]; logGroups?: string[] } = {}) {
       return {};
     },
     DescribeKeyValueStoreCommand: () => ({ ETag: 'e1' }),
+    GetResourcesCommand: () => ({ ResourceTagMappingList: [] }),
     CreateRoleCommand: () => ({ Role: { Arn: `arn:aws:iam::${ACCT}:role/platform/apps/site--prod` } }),
     CreateEventBusCommand: () => ({ EventBusArn: 'arn:bus' }),
     DescribeLogGroupsCommand: ({ logGroupNamePrefix }) => ({

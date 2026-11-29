@@ -4,6 +4,7 @@ import { useNavigate, useParams, useSearch } from '@tanstack/react-router';
 import { AsyncResult, type Atom } from 'effect/reactivity';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { usePrefs } from './prefs.tsx';
+import { isAway, onReturn } from './presence.ts';
 import {
   apiTime,
   resolveWindow,
@@ -13,15 +14,19 @@ import {
   zoomTo,
 } from './time.ts';
 
-/** Re-renders every `ms` while the tab is visible, for windows that move with now. */
+/** Re-renders every `ms` while someone is looking (`isAway`), for windows that move with now. */
 export function useNow(ms: number | undefined): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!ms) return undefined;
     const id = setInterval(() => {
-      if (document.visibilityState === 'visible') setNow(Date.now());
+      if (!isAway()) setNow(Date.now());
     }, ms);
-    return () => clearInterval(id);
+    const off = onReturn(() => setNow(Date.now()));
+    return () => {
+      clearInterval(id);
+      off();
+    };
   }, [ms]);
   return now;
 }
@@ -76,7 +81,9 @@ export function useAppName(): string | undefined {
 
 /**
  * Refreshes a query on the viewer's auto-refresh interval while the window
- * is relative (an absolute window never changes), and the tab is visible.
+ * is relative (an absolute window never changes) and someone is looking: not
+ * while the tab is hidden, nor after 10 minutes without input (`isAway`). A
+ * refresh skipped meanwhile happens as soon as they're back.
  */
 export function useAutoRefresh(atom: Atom.Atom<unknown>, relative: boolean): void {
   const refresh = useAtomRefresh(atom);
@@ -90,10 +97,20 @@ export function useAutoRefresh(atom: Atom.Atom<unknown>, relative: boolean): voi
   }, [refreshNonce, refresh]);
   useEffect(() => {
     if (!relative || !refreshMs) return undefined;
+    let missed = false;
     const id = setInterval(() => {
-      if (document.visibilityState === 'visible') refresh();
+      if (isAway()) missed = true;
+      else refresh();
     }, refreshMs);
-    return () => clearInterval(id);
+    const off = onReturn(() => {
+      if (!missed) return;
+      missed = false;
+      refresh();
+    });
+    return () => {
+      clearInterval(id);
+      off();
+    };
   }, [refresh, refreshMs, relative]);
 }
 

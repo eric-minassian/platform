@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -78,6 +78,8 @@ export async function startEmulator(opts: StartEmulatorOptions = {}): Promise<Em
   if (!bin) throw new Error(EMULATOR_INSTALL_HINT);
   const home = opts.home ?? join(tmpdir(), `plat-emulator-${process.pid}-${Date.now()}`);
   mkdirSync(home, { recursive: true });
+  // A home of our own holds only this run's certificate and credentials: gone with the emulator.
+  const removeHome = opts.home ? () => {} : () => rmSync(home, { recursive: true, force: true });
   const args = ['-p', String(opts.port ?? 0), '-t', 'off'];
   if (opts.idleTimeoutSeconds) args.push('--idle-timeout', String(opts.idleTimeoutSeconds));
   const child = spawn(bin, args, {
@@ -118,7 +120,10 @@ export async function startEmulator(opts: StartEmulatorOptions = {}): Promise<Em
 
   return {
     ...buildConnection(info.endpoint, info.caFile, readCredentials(info.credentialsFile), region),
-    stop: () => stopChild(child),
+    stop: async () => {
+      await stopChild(child);
+      removeHome();
+    },
   };
 }
 

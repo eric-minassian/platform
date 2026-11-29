@@ -1,14 +1,13 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createAgent } from '@ui-sdk/react/agent';
-import { expect, test, vi } from 'vitest';
+import { expect, test } from 'vitest';
 import { expectNamed } from '../../test/agent.ts';
+import { fetched } from '../../test/demo-api.ts';
 import { renderConsole } from '../../test/render.tsx';
 
 let approve = false;
 const agent = createAgent({ allow: (step) => !step.confirm || approve });
-// Watched from before the API client first reads `fetch`, which it keeps.
-const fetched = vi.spyOn(globalThis, 'fetch');
 
 test('flags: every flag with its switch, rules, exposures and experiment; a dropped one can be deleted', async () => {
   await renderConsole('/apps/atlas/flags', 'Flags');

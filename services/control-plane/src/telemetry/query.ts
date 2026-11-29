@@ -2,8 +2,7 @@
  * Reads rollups back out of the telemetry table and shapes them into the API
  * DTOs. The mapping functions are pure (unit tested); `TelemetryQuery` does the I/O.
  */
-import { DescribeLogGroupsCommand } from '@aws-sdk/client-cloudwatch-logs';
-import { QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { GetCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import {
   type AppSummary,
   autoQueryResolution,
@@ -52,7 +51,7 @@ import {
   widerSampledNote,
 } from '@ericminassian/platform-core';
 import { absurd, Clock, Context, Duration, Effect, Exit, Layer, Option, Schema } from 'effect';
-import { Aws, AwsError, tryAws } from '../aws.ts';
+import { Aws, AwsError, sdk, tryAws, tryAwsWith } from '../aws.ts';
 import { Settings } from '../config.ts';
 
 type Item = Record<string, unknown>;
@@ -1028,6 +1027,8 @@ export class TelemetryQuery extends Context.Service<
     limits(app: string, stage: string, range: TimeRange): Effect.Effect<LimitsResponse>;
     /** Most recently seen first. */
     errors(app: string, stage: string): Effect.Effect<ReadonlyArray<ErrorGroup>>;
+    /** One error group; none when the stage has no group with that fingerprint. */
+    error(app: string, stage: string, fingerprint: string): Effect.Effect<Option.Option<ErrorGroup>>;
     /** Triage from the console (the one write the API makes here); false when there's no such group. */
     setErrorStatus(
       app: string,
@@ -1215,6 +1216,23 @@ export class TelemetryQuery extends Context.Service<
         return (res.Items ?? []).map(toErrorGroup).toSorted((x, y) => y.lastSeen.localeCompare(x.lastSeen));
       }, Effect.orDie);
 
+      const error = Effect.fn('TelemetryQuery.error')(function* (
+        app: string,
+        stage: string,
+        fingerprint: string,
+      ) {
+        const { telemetryTable } = yield* settings.runtime;
+        const res = yield* tryAws(() =>
+          aws.ddb().send(
+            new GetCommand({
+              TableName: telemetryTable,
+              Key: { pk: telemetryKeys.errors(app, stage), sk: fingerprint },
+            }),
+          ),
+        );
+        return Option.map(Option.fromNullishOr(res.Item), toErrorGroup);
+      }, Effect.orDie);
+
       const setErrorStatus = Effect.fn('TelemetryQuery.setErrorStatus')(function* (
         app: string,
         stage: string,
@@ -1317,8 +1335,12 @@ export class TelemetryQuery extends Context.Service<
 
       // A log group's creation never changes, so once found it's kept for the process's life.
       const edgeCountingSince = yield* Effect.cachedWithTTL(
-        tryAws(() =>
-          aws.logs().send(new DescribeLogGroupsCommand({ logGroupNamePrefix: platformNames.edgeLogGroup })),
+        tryAwsWith(
+          sdk(() => import('@aws-sdk/client-cloudwatch-logs')),
+          (m) =>
+            aws
+              .logs()
+              .send(new m.DescribeLogGroupsCommand({ logGroupNamePrefix: platformNames.edgeLogGroup })),
         ).pipe(
           Effect.map((res) => {
             const created = res.logGroups?.find(
@@ -1346,6 +1368,7 @@ export class TelemetryQuery extends Context.Service<
         customMetrics,
         limits,
         errors,
+        error,
         setErrorStatus,
         uptime,
         lastUptime,

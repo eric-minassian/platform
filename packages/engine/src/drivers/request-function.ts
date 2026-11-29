@@ -19,8 +19,8 @@ import {
 } from '@aws-sdk/client-lambda';
 import { NODE_RUNTIME } from '@ericminassian/platform-core';
 import type { S3Location } from '../index.ts';
-import { type EngineContext, errorMessage, errorName, ignoreNotFound, retry, waitFor } from '../util.ts';
-import { waitReady } from './lambda.ts';
+import { type EngineContext, errorName, ignoreNotFound, ROLE_PROPAGATION, retry, waitFor } from '../util.ts';
+import { hasCode, hasSettings, isReady, isRolePropagation, isUpdateInProgress, waitReady } from './lambda.ts';
 
 /**
  * A stage's server in request mode: a regular Lambda function (arm64) that
@@ -49,13 +49,19 @@ export interface RequestFunctionSpec {
   deploymentId: string;
   description: string;
   tags?: Record<string, string>;
+  /** The zip's SHA-256, base64 (`objectSha256`): a function already running it keeps its code. */
+  codeSha256?: string | undefined;
 }
 
-const isRolePropagation = (e: unknown) =>
-  errorName(e) === 'InvalidParameterValueException' && /role|assume/i.test(errorMessage(e));
-const isUpdateInProgress = (e: unknown) => errorName(e) === 'ResourceConflictException';
-
-/** Create or update the function from `spec`, then publish it as a version. */
+/**
+ * Create or update the function from `spec` and publish it as a version. An
+ * update changes the configuration, then the code with `Publish`, so the
+ * version comes out of the code update: two rounds of Lambda's updates
+ * instead of three. Either is skipped when the function already has it; with
+ * the code unchanged, PublishVersion makes the version, or answers the
+ * newest one when nothing changed since it was published (the same build and
+ * settings, so the same server).
+ */
 export async function publishRequestFunction(
   ctx: EngineContext,
   spec: RequestFunctionSpec,
@@ -79,6 +85,7 @@ export async function publishRequestFunction(
   const code = { S3Bucket: spec.code.bucket, S3Key: spec.code.key, S3ObjectVersion: spec.code.versionId };
 
   let arn: string;
+  let published: string | undefined;
   if (!existing) {
     const res = await retry(
       () =>
@@ -89,40 +96,66 @@ export async function publishRequestFunction(
             Architectures: ['arm64'],
             Code: code,
             Tags: spec.tags,
+            Publish: true,
           }),
         ),
-      { when: isRolePropagation, attempts: 15, delayMs: 2_000 },
+      { when: isRolePropagation, ...ROLE_PROPAGATION },
     );
     arn = res.FunctionArn!;
+    published = res.Version;
     ctx.log('info', 'created function', `function ${spec.name}`);
   } else {
     arn = existing.FunctionArn!;
-    await waitReady(ctx, spec.name);
-    await retry(
-      () =>
-        lambda.send(
-          new UpdateFunctionCodeCommand({ FunctionName: spec.name, ...code, Architectures: ['arm64'] }),
-        ),
-      { when: isUpdateInProgress },
-    );
-    await waitReady(ctx, spec.name);
-    await retry(
-      () => lambda.send(new UpdateFunctionConfigurationCommand({ FunctionName: spec.name, ...config })),
-      {
-        when: (e) => isUpdateInProgress(e) || isRolePropagation(e),
-      },
-    );
+    const current = isReady(existing) ? existing : await waitReady(ctx, spec.name);
+    if (!hasSettings(current, config)) {
+      await retry(
+        () => lambda.send(new UpdateFunctionConfigurationCommand({ FunctionName: spec.name, ...config })),
+        { when: (e) => isUpdateInProgress(e) || isRolePropagation(e), ...ROLE_PROPAGATION },
+      );
+      await waitReady(ctx, spec.name);
+    }
+    if (!hasCode(current, spec.codeSha256, 'arm64')) {
+      const res = await retry(
+        () =>
+          lambda.send(
+            new UpdateFunctionCodeCommand({
+              FunctionName: spec.name,
+              ...code,
+              Architectures: ['arm64'],
+              Publish: true,
+            }),
+          ),
+        { when: isUpdateInProgress },
+      );
+      published = res.Version;
+    }
     if (spec.tags) await lambda.send(new TagResourceCommand({ Resource: arn, Tags: spec.tags }));
   }
-  await waitReady(ctx, spec.name);
-  const published = await retry(
-    () => lambda.send(new PublishVersionCommand({ FunctionName: spec.name, Description: spec.deploymentId })),
-    { when: isUpdateInProgress },
-  );
-  const version = published.Version!;
+  // Both calls answer with the version they published; a `$LATEST` answer means none was. Without a
+  // code update there was no call to publish with.
+  let version = published && published !== '$LATEST' ? published : undefined;
+  if (!version) {
+    await waitReady(ctx, spec.name);
+    const res = await retry(
+      () =>
+        lambda.send(new PublishVersionCommand({ FunctionName: spec.name, Description: spec.deploymentId })),
+      { when: isUpdateInProgress },
+    );
+    version = res.Version!;
+  }
+  const v = version;
   await waitFor(
-    `function ${spec.name} version ${version}`,
-    async () => (await getVersionState(ctx, spec.name, version)) === 'Active',
+    `function ${spec.name} version ${v}`,
+    async () => {
+      const c = await ignoreNotFound(
+        lambda.send(new GetFunctionConfigurationCommand({ FunctionName: spec.name, Qualifier: v })),
+      );
+      if (c?.State === 'Failed')
+        throw new Error(`function ${spec.name} version ${v} failed: ${c.StateReason}`);
+      if (c?.LastUpdateStatus === 'Failed')
+        throw new Error(`function ${spec.name} version ${v} update failed: ${c.LastUpdateStatusReason}`);
+      return c !== undefined && isReady(c);
+    },
     { timeoutMs: 300_000 },
   );
   ctx.log('info', `published version ${version}`, `function ${spec.name}`);

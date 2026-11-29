@@ -7,7 +7,6 @@
  * the live deployment's build in the other mode (actor `platform`), and the
  * deployer runs it like any other.
  */
-import { GetMetricDataCommand } from '@aws-sdk/client-cloudwatch';
 import {
   COMPUTE_SWITCH_RULE,
   type ComputeEstimate,
@@ -27,8 +26,8 @@ import {
 } from '@ericminassian/platform-core';
 import { Clock, Context, DateTime, Effect, Layer, Option } from 'effect';
 import { Artifacts } from '../artifacts.ts';
-import { Aws, accountConcurrency, tryAws } from '../aws.ts';
-import { type DeploymentItem, type StageItem, stageCompute } from '../records.ts';
+import { Aws, accountConcurrency, sdk, tryAwsWith } from '../aws.ts';
+import { type DeploymentWithManifest, type StageItem, stageCompute } from '../records.ts';
 import { Store } from '../store.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
 import { WorkerJobs } from './call.ts';
@@ -48,7 +47,7 @@ export type ComputeDecision =
     };
 
 /** Why a prod stage has nothing to compare, if it hasn't. */
-export function computeSkip(stage: StageItem, live: DeploymentItem): string | undefined {
+export function computeSkip(stage: StageItem, live: DeploymentWithManifest): string | undefined {
   if (!live.manifest?.web?.server) return 'no server';
   // A build that only runs as a Web Function has nothing to compare.
   if (!supportsRequestMode(live.sdk)) return 'built with an SDK before request mode';
@@ -59,7 +58,7 @@ export function computeSkip(stage: StageItem, live: DeploymentItem): string | un
 /** Today's estimate and step of the switching rule for one prod stage (pure). */
 export function decideCompute(input: {
   readonly stage: StageItem;
-  readonly live: DeploymentItem;
+  readonly live: DeploymentWithManifest;
   readonly traffic: { readonly minutes: ReadonlyArray<MinuteTraffic>; readonly initMs?: number };
   /** Peak memory of the stage's Web Function environments, when CloudWatch has it. */
   readonly instanceMemoryMb?: number;
@@ -129,27 +128,29 @@ export class ComputeChooser extends Context.Service<
         to: number,
       ) {
         const period = Math.ceil((to - from) / 60_000) * 60;
-        const res = yield* tryAws(() =>
-          aws.cloudwatch().send(
-            new GetMetricDataCommand({
-              StartTime: new Date(from),
-              EndTime: new Date(to),
-              MetricDataQueries: [
-                {
-                  Id: 'memory',
-                  MetricStat: {
-                    Metric: {
-                      Namespace: 'AWS/Lambda/Web',
-                      MetricName: 'EnvironmentMaxMemoryUsage',
-                      Dimensions: [{ Name: 'FunctionName', Value: names.webFunction(app, stage) }],
+        const res = yield* tryAwsWith(
+          sdk(() => import('@aws-sdk/client-cloudwatch')),
+          (m) =>
+            aws.cloudwatch().send(
+              new m.GetMetricDataCommand({
+                StartTime: new Date(from),
+                EndTime: new Date(to),
+                MetricDataQueries: [
+                  {
+                    Id: 'memory',
+                    MetricStat: {
+                      Metric: {
+                        Namespace: 'AWS/Lambda/Web',
+                        MetricName: 'EnvironmentMaxMemoryUsage',
+                        Dimensions: [{ Name: 'FunctionName', Value: names.webFunction(app, stage) }],
+                      },
+                      Period: period,
+                      Stat: 'Maximum',
                     },
-                    Period: period,
-                    Stat: 'Maximum',
                   },
-                },
-              ],
-            }),
-          ),
+                ],
+              }),
+            ),
         );
         const values = res.MetricDataResults?.[0]?.Values ?? [];
         return values.length ? Math.max(...values) : undefined;
@@ -158,7 +159,7 @@ export class ComputeChooser extends Context.Service<
       /** A deployment of the live build in `to` mode, queued for the deployer. False if its build expired. */
       const switchTo = Effect.fnUntraced(function* (
         stage: StageItem,
-        live: DeploymentItem,
+        live: DeploymentWithManifest,
         from: WebCompute,
         to: WebCompute,
         estimate: ComputeEstimate,
@@ -202,7 +203,9 @@ export class ComputeChooser extends Context.Service<
       });
 
       const choose = Effect.fnUntraced(function* (stage: StageItem, now: number) {
-        const live = Option.getOrUndefined(yield* store.getDeployment(stage.currentDeployment ?? ''));
+        const live = Option.getOrUndefined(
+          yield* store.getAppDeployment(stage.app, stage.currentDeployment ?? ''),
+        );
         if (!live) return false;
         if (computeSkip(stage, live)) {
           if (stage.computeEstimate || stage.computeStreak)

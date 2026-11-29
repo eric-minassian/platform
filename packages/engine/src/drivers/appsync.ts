@@ -20,7 +20,7 @@ import {
   type RealtimeSubscribe,
 } from '@ericminassian/platform-core';
 import { type EngineContext, errorName, ignoreNotFound } from '../util.ts';
-import { getKey, putKey } from './kvs.ts';
+import { getKey, putKey, syncPlatformEntry } from './kvs.ts';
 
 /**
  * AppSync Events: each stage with `realtime` gets a channel namespace in the
@@ -196,7 +196,9 @@ export async function ensurePublicApiKey(
 /**
  * Make the platform's realtime usable: the public key exists and is far from
  * expiry, and the router's entry (`REALTIME_KVS_KEY`) names AppSync's domains
- * and that key. Written only when it changed, so the nightly call is a read.
+ * and that key. Written only when it changed, and the store read only when
+ * the entry did or a week has passed (`syncPlatformEntry`), so the nightly
+ * call costs nothing on the route store.
  * Returns the entry (what `plat dev`'s local router serves), or undefined on
  * a platform without realtime. Without a route store (the emulator) nothing
  * is written.
@@ -209,12 +211,16 @@ export async function ensureRealtimePlatform(
   if (!rt) return undefined;
   const key = await ensurePublicApiKey(ctx, rt.apiId);
   const entry: RealtimeEdgeEntry = { v: 1, o: rt.realtimeDomain, h: rt.httpDomain, k: key };
-  if (platform.kvsArn) {
+  const kvsArn = platform.kvsArn;
+  if (kvsArn) {
     const value = JSON.stringify(entry);
-    if ((await getKey(ctx, platform.kvsArn, REALTIME_KVS_KEY)) !== value) {
-      await putKey(ctx, platform.kvsArn, REALTIME_KVS_KEY, value);
+    // Every realtime deploy and the nightly job get here: the store is read only when the entry
+    // changed (a new key) or for the weekly check.
+    await syncPlatformEntry(ctx, { kvsArn, entry: 'realtime', content: value }, async () => {
+      if ((await getKey(ctx, kvsArn, REALTIME_KVS_KEY)) === value) return;
+      await putKey(ctx, kvsArn, REALTIME_KVS_KEY, value);
       ctx.log('info', 'updated the realtime route entry', `route ${REALTIME_KVS_KEY}`);
-    }
+    });
   }
   return entry;
 }

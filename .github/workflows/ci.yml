@@ -12,44 +12,154 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Every check is a job of its own, so they run side by side; each sets up the same way (the
+# anchored steps in `lint`, reused below). The ruleset on main requires `check`, `integration`
+# and `template-e2e`: the first two stand for the jobs they need (see the end).
 jobs:
-  check:
+  lint:
+    name: Lint and formatting
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - &checkout
+        uses: actions/checkout@v7
+      - &setup-node
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
-      - name: Enable pnpm (corepack)
+      - &corepack
+        name: Enable pnpm (corepack)
         run: corepack enable
-      - run: pnpm install --frozen-lockfile
+      # The store pnpm links packages from, kept across runs: an install then downloads only what
+      # the lockfile added. Every job restores it; this one saves it after a change to the lockfile.
+      - &find-store
+        name: Find the pnpm store
+        id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - &restore-store
+        name: Restore the pnpm store
+        id: pnpm-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: pnpm-store-${{ runner.os }}-${{ runner.arch }}-
+      - &install
+        name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Save the pnpm store
+        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
       - name: Lint
         run: pnpm lint
       - name: Check formatting
         run: pnpm format:check
+
+  typecheck:
+    name: Typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *setup-node
+      - *corepack
+      - *find-store
+      - *restore-store
+      - *install
       - name: Typecheck
         run: pnpm typecheck
-      - name: Unit tests
-        run: pnpm test
 
-  integration:
+  # The control plane's tests (the console's pages, rendered in jsdom) take as long as all the
+  # others together, so they get a runner of their own.
+  unit:
+    name: Unit tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: control plane
+            run: pnpm --filter @ericminassian/platform-control-plane test
+          - name: packages
+            run: pnpm --recursive --filter '!@ericminassian/platform-control-plane' test
+    steps:
+      - *checkout
+      - *setup-node
+      - *corepack
+      - *find-store
+      - *restore-store
+      - *install
+      - name: Unit tests
+        run: ${{ matrix.run }}
+
+  # Against the AWS Emulator. Each package's suite starts one and runs its files in parallel
+  # against it; the engine's is the longest, so it runs alone.
+  integration-tests:
+    name: Integration (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: engine
+            run: pnpm --filter @ericminassian/platform-engine test:integration
+          - name: CLI
+            run: pnpm --filter @ericminassian/plat test:integration
+          - name: SDK and template
+            run: pnpm --filter @ericminassian/platform --filter platform-app-template test:integration
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
-      - name: Install the AWS Emulator
+      - *checkout
+      - *setup-node
+      - *corepack
+      - *find-store
+      - *restore-store
+      - *install
+      # The emulator, unpacked, is kept under its release's ETag: a new release is downloaded and
+      # unpacked (1.2 GB out of an xz archive, most of an install's time) once, then restored.
+      - &find-emulator
+        name: Find the AWS Emulator release
+        id: emulator
         run: |
-          curl -fsSLo /tmp/aws-emulator.deb https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_amd64.deb
-          sudo apt-get install -y /tmp/aws-emulator.deb
-          aws-emulator -v
-      - name: Integration tests (engine, SDK, CLI against the emulator)
-        run: pnpm test:integration
+          url=https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_amd64.deb
+          etag=$(curl -fsSI "$url" | tr -d '\r' | awk 'tolower($1) == "etag:" { gsub(/[^A-Za-z0-9_-]/, "", $2); print $2 }' || true)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "key=aws-emulator-unpacked-${{ runner.arch }}-${etag:-$(date -u +%Y-%m-%d)}" >> "$GITHUB_OUTPUT"
+      - &restore-emulator
+        name: Restore the AWS Emulator
+        id: emulator-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/aws-emulator
+          key: ${{ steps.emulator.outputs.key }}
+      - &download-emulator
+        name: Download the AWS Emulator
+        if: steps.emulator-cache.outputs.cache-hit != 'true'
+        env:
+          URL: ${{ steps.emulator.outputs.url }}
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/aws-emulator.deb" "$URL"
+          mkdir -p ~/.cache/aws-emulator
+          dpkg-deb -x "$RUNNER_TEMP/aws-emulator.deb" ~/.cache/aws-emulator
+      - &save-emulator
+        name: Save the AWS Emulator
+        if: steps.emulator-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/aws-emulator
+          key: ${{ steps.emulator.outputs.key }}
+      # Where the package installs it, /opt/aws-emulator, under the cache: on PATH as `aws-emulator`.
+      - &emulator-path
+        name: Put the AWS Emulator on PATH
+        run: |
+          echo "$HOME/.cache/aws-emulator/opt/aws-emulator/bin" >> "$GITHUB_PATH"
+          ~/.cache/aws-emulator/opt/aws-emulator/bin/aws-emulator -v
+      - name: Integration tests
+        run: ${{ matrix.run }}
 
   # The template's browser tests, against `plat dev` (Playwright starts it), so
   # the suite every new app starts with keeps passing.
@@ -60,19 +170,52 @@ jobs:
       run:
         working-directory: templates/app
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
-      - name: Install the AWS Emulator
+      - *checkout
+      - *setup-node
+      - *corepack
+      - *find-store
+      - *restore-store
+      - *install
+      - name: Find Playwright
+        id: playwright
         run: |
-          curl -fsSLo /tmp/aws-emulator.deb https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_amd64.deb
-          sudo apt-get install -y /tmp/aws-emulator.deb
-          aws-emulator -v
-      - name: Install Chromium
-        run: pnpm exec playwright install --with-deps chromium
+          version=$(pnpm exec playwright --version)
+          echo "version=${version#Version }" >> "$GITHUB_OUTPUT"
+      # The headless shell is all headless Chromium runs, so it's all that's installed and kept.
+      - name: Restore Chromium
+        id: chromium
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+      # In the background, while the emulator is set up; `Wait for Chromium` collects it. The
+      # download is skipped when the cache restored this version; the system libraries aren't cached.
+      - name: Start installing Chromium
+        # Its own output goes to a file: a background process holding the step's would keep the
+        # step from finishing.
+        run: |
+          (
+            set +e
+            pnpm exec playwright install --with-deps --only-shell chromium
+            echo $? > "$RUNNER_TEMP/chromium.exit"
+          ) > "$RUNNER_TEMP/chromium.log" 2>&1 < /dev/null &
+      - *find-emulator
+      - *restore-emulator
+      - *download-emulator
+      - *save-emulator
+      - *emulator-path
+      - name: Wait for Chromium
+        run: |
+          deadline=$((SECONDS + 600))
+          until [ -f "$RUNNER_TEMP/chromium.exit" ] || (( SECONDS >= deadline )); do sleep 1; done
+          cat "$RUNNER_TEMP/chromium.log"
+          exit "$(cat "$RUNNER_TEMP/chromium.exit" 2>/dev/null || echo 1)"
+      - name: Save Chromium
+        if: steps.chromium.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.chromium.outputs.cache-primary-key }}
       - name: Browser tests (plat dev)
         run: pnpm run test:e2e
       - name: Upload traces
@@ -84,3 +227,25 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
           overwrite: true
+
+  # The checks the ruleset requires. They run whatever happened to the jobs they need (a required
+  # check that's skipped would count as passed) and pass only when all of those passed.
+  check:
+    if: always()
+    needs: [lint, typecheck, unit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Lint, typecheck and unit tests passed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1
+
+  integration:
+    if: always()
+    needs: [integration-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Integration tests passed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1

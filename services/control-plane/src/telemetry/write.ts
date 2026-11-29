@@ -2,10 +2,9 @@
  * Telemetry processor I/O: applies an Aggregation to the telemetry table and
  * alerts on new (or regressed) error groups.
  */
-import { PublishCommand } from '@aws-sdk/client-sns';
 import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { Cause, Context, Effect, Layer, Option } from 'effect';
-import { Aws, AwsError, tryAws } from '../aws.ts';
+import { Aws, AwsError, sdk, tryAws, tryAwsWith } from '../aws.ts';
 import { Settings } from '../config.ts';
 import { GitHub } from '../github.ts';
 import { Store } from '../store.ts';
@@ -101,14 +100,16 @@ export class TelemetryWriter extends Context.Service<
 
         const { alertsTopicArn } = yield* settings.runtime;
         if (alertsTopicArn) {
-          yield* tryAws(() =>
-            aws.sns().send(
-              new PublishCommand({
-                TopicArn: alertsTopicArn,
-                Subject: `[platform] ${g.app}/${g.stage}: ${g.name}`.slice(0, 99),
-                Message: text,
-              }),
-            ),
+          yield* tryAwsWith(
+            sdk(() => import('@aws-sdk/client-sns')),
+            (m) =>
+              aws.sns().send(
+                new m.PublishCommand({
+                  TopicArn: alertsTopicArn,
+                  Subject: `[platform] ${g.app}/${g.stage}: ${g.name}`.slice(0, 99),
+                  Message: text,
+                }),
+              ),
           );
         }
 

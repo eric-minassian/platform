@@ -2,19 +2,23 @@
  * Jobs on the control plane's own worker.
  *
  * Engine operations that write the CloudFront KeyValueStore run in the worker
- * (an Event Function), never in the API (a Web Function): KVS PutKey is
- * SigV4A-signed, and from the Web Function runtime it failed with
- * "Authentication failed" while the same call from the worker succeeds. So
- * the API runs rollbacks with `call` and waits for the result, and starts
- * deploys and destroys on the `stages` queue, whose handler has a function of
- * its own with Lambda's full 15 minutes and room for artifacts (plat.config.ts).
+ * (an Event Function), never in the API: KVS PutKey is SigV4A-signed, and
+ * from the Web Function runtime it failed with "Authentication failed" while
+ * the same call from the worker succeeds. The API runs in request mode, a
+ * plain function, but a rollback to an earlier deployment can put it back on
+ * its Web Function. So the API runs rollbacks with `call` and waits for the
+ * result, and starts deploys and destroys on the `stages` queue, whose
+ * handler has a function of its own with Lambda's full 15 minutes and room
+ * for artifacts (plat.config.ts).
  */
-import { InvokeCommand } from '@aws-sdk/client-lambda';
 import { Queues } from '@ericminassian/platform';
 import { decodeBindings } from '@ericminassian/platform-core';
 import { Config, Context, Effect, Layer, Option, Schema } from 'effect';
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
-import { Aws, tryAws } from '../aws.ts';
+import { Aws, sdk, tryAwsWith } from '../aws.ts';
+
+/** Loaded on the first rollback: the API's cold start needn't import it. */
+const lambda = sdk(() => import('@aws-sdk/client-lambda'));
 
 /** The job ran and failed; `message` is its error's. */
 export class WorkerJobFailed extends Schema.TaggedError<WorkerJobFailed, { readonly brand: unique symbol }>()(
@@ -71,9 +75,9 @@ export class WorkerJobs extends Context.Service<
       const callLambda = Effect.fnUntraced(function* (body: string, name: string) {
         const worker = decodeBindings(process.env.PLATFORM_BINDINGS).worker;
         if (!worker) return yield* Effect.die(new Error('the control plane has no worker binding'));
-        const out = yield* tryAws(() =>
+        const out = yield* tryAwsWith(lambda, (m) =>
           aws.lambda().send(
-            new InvokeCommand({
+            new m.InvokeCommand({
               FunctionName: worker,
               InvocationType: 'RequestResponse',
               Payload: new TextEncoder().encode(body),

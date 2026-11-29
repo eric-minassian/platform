@@ -4,11 +4,11 @@
  * Untagged spend (the platform's shared resources) is recorded as `_platform`,
  * and the account total as `_total`. One Cost Explorer call ≈ $0.01.
  */
-import { GetCostAndUsageCommand, type ResultByTime } from '@aws-sdk/client-cost-explorer';
+import type { ResultByTime } from '@aws-sdk/client-cost-explorer';
 import { PutCommand } from '@aws-sdk/lib-dynamodb';
 import { TAGS } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Layer } from 'effect';
-import { Aws, tryAws } from '../aws.ts';
+import { Aws, sdk, tryAws, tryAwsWith } from '../aws.ts';
 import { Settings } from '../config.ts';
 import { costKey } from '../telemetry/query.ts';
 
@@ -38,6 +38,9 @@ export function parseCostResults(results: readonly ResultByTime[]): Map<string, 
   return out;
 }
 
+// Loaded on the job's first run: the API server imports this module for the cost keys above.
+const costExplorer = sdk(() => import('@aws-sdk/client-cost-explorer'));
+
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 export class CostCollector extends Context.Service<
@@ -59,9 +62,9 @@ export class CostCollector extends Context.Service<
         const results: ResultByTime[] = [];
         let NextPageToken: string | undefined;
         do {
-          const res = yield* tryAws(() =>
+          const res = yield* tryAwsWith(costExplorer, (m) =>
             aws.ce().send(
-              new GetCostAndUsageCommand({
+              new m.GetCostAndUsageCommand({
                 TimePeriod: { Start: day(now - days * 86_400_000), End: day(now) },
                 Granularity: 'DAILY',
                 Metrics: ['UnblendedCost'],

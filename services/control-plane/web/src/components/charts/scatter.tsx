@@ -38,7 +38,8 @@ export function DurationScatter({
   from: number;
   to: number;
   height?: number;
-  onOpen: (id: string) => void;
+  /** A point picked: its id and when it was (epoch ms). */
+  onOpen: (id: string, at: number) => void;
   /** The points haven't arrived yet: a skeleton, not an empty plot. */
   loading?: boolean;
   ariaLabel: string;
@@ -131,7 +132,7 @@ export function DurationScatter({
             ariaLabel={ariaLabel}
             onRender={onRender}
             onSelect={(point) => {
-              if (point) onOpen(point.datum.id);
+              if (point) onOpen(point.datum.id, point.datum.at.getTime());
             }}
           />
           {geometry && (

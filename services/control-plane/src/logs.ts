@@ -4,16 +4,10 @@
  * `browser` holds the analytics ingest's lines). The Insights queries
  * themselves are built in insights.ts.
  */
-import {
-  DescribeLogGroupsCommand,
-  type FilteredLogEvent,
-  FilterLogEventsCommand,
-  GetQueryResultsCommand,
-  type GetQueryResultsCommandOutput,
-  type LiveTailSessionLogEvent,
-  StartLiveTailCommand,
-  StartQueryCommand,
-  StopQueryCommand,
+import type {
+  FilteredLogEvent,
+  GetQueryResultsCommandOutput,
+  LiveTailSessionLogEvent,
 } from '@aws-sdk/client-cloudwatch-logs';
 import {
   autoQueryResolution,
@@ -33,8 +27,10 @@ import {
   type TracesResponse,
 } from '@ericminassian/platform-core';
 import { BadRequest, NotFound } from '@ericminassian/platform-core/platform-api';
-import { absurd, Clock, Context, Effect, Layer, Schedule, Schema, Stream } from 'effect';
-import { Aws, AwsError, toAwsError, tryAws } from './aws.ts';
+import { absurd, Cache, Clock, Context, Effect, Exit, Layer, Schedule, Schema, Stream } from 'effect';
+import { Aws, AwsError, sdk, toAwsError, tryAws, tryAwsWith } from './aws.ts';
+
+const cwl = sdk(() => import('@aws-sdk/client-cloudwatch-logs'));
 import { Settings } from './config.ts';
 import {
   checkLogFilters,
@@ -297,6 +293,48 @@ interface SearchOptions {
 /** Logs Insights query states that won't change any more. */
 const FINISHED = new Set(['Complete', 'Failed', 'Cancelled', 'Timeout']);
 
+/**
+ * When to ask whether a Logs Insights query finished: soon (a stage's queries
+ * mostly take under a second), then less often, at most a second apart.
+ */
+const FIRST_POLL = '150 millis';
+const NEXT_POLLS = Schedule.min([Schedule.exponential('150 millis', 1.5), Schedule.spaced('1 second')]).pipe(
+  Schedule.jittered,
+);
+/**
+ * GetQueryResults allows 10 calls a second for the whole account, which a
+ * search's five facet queries polling at once can go over: a throttled poll
+ * waits and asks again.
+ */
+const THROTTLED_POLL = {
+  while: AwsError.is('ThrottlingException'),
+  schedule: Schedule.exponential('200 millis').pipe(Schedule.jittered),
+  times: 6,
+};
+/**
+ * The part of `from`..`to` an error group's occurrences can be in: from a
+ * little before its first to a little after its last, which the processor
+ * records within seconds of the line. Up to the end of a window that reaches
+ * the present, as the newest may not be recorded yet. None when they can't
+ * be in the range at all (pure).
+ */
+export function occurrenceWindow(
+  from: number,
+  to: number,
+  seen: { readonly first: number; readonly last: number } | undefined,
+  now: number,
+): { readonly from: number; readonly to: number } | undefined {
+  if (!seen) return { from, to };
+  const start = Math.max(from, seen.first - SEEN_MARGIN_MS);
+  const end = to >= now - LIVE_EDGE_MS ? to : Math.min(to, seen.last + SEEN_MARGIN_MS);
+  return start < end ? { from: start, to: end } : undefined;
+}
+const SEEN_MARGIN_MS = 5 * 60_000;
+const LIVE_EDGE_MS = 15 * 60_000;
+
+/** A stage's log groups appear with its first deploy and rarely change after. */
+const LOG_GROUPS_TTL = '1 minute';
+
 /** How long a request waits for its Logs Insights queries. */
 const QUERY_TIMEOUT = '25 seconds';
 
@@ -374,6 +412,8 @@ export class Logs extends Context.Service<
       readonly from: number;
       readonly to: number;
       readonly res?: QueryResolution | undefined;
+      /** The group's first and last occurrence (epoch ms): only that part of the range is read. */
+      readonly seen?: { readonly first: number; readonly last: number } | undefined;
     }): Effect.Effect<ErrorOccurrencesResponse, BadRequest>;
     /**
      * The rows of a Logs Insights query the control plane built from
@@ -402,13 +442,14 @@ export class Logs extends Context.Service<
        * when the stage has them. `web.local` (Web Function environments)
        * isn't one.
        */
-      const stageStreams = Effect.fnUntraced(function* (app: string, stage: string) {
+      const describeStreams = Effect.fnUntraced(function* (key: string) {
+        const [app = '', stage = ''] = key.split('/');
         const prefix = names.logGroupPrefix(app, stage);
         const streams: Array<{ stream: LogStream; group: string }> = [];
         let nextToken: string | undefined;
         do {
-          const res = yield* tryAws(() =>
-            aws.logs().send(new DescribeLogGroupsCommand({ logGroupNamePrefix: prefix, nextToken })),
+          const res = yield* tryAwsWith(cwl, (m) =>
+            aws.logs().send(new m.DescribeLogGroupsCommand({ logGroupNamePrefix: prefix, nextToken })),
           );
           for (const { logGroupName: group } of res.logGroups ?? []) {
             const stream = group?.slice(prefix.length);
@@ -418,6 +459,12 @@ export class Logs extends Context.Service<
         } while (nextToken);
         return streams.toSorted((a, b) => a.stream.localeCompare(b.stream));
       });
+      // Every search, facet and context read asks for them; a failed read isn't kept.
+      const streamsCache = yield* Cache.makeWith(describeStreams, {
+        capacity: 500,
+        timeToLive: (exit) => (Exit.isSuccess(exit) ? LOG_GROUPS_TTL : 0),
+      });
+      const stageStreams = (app: string, stage: string) => Cache.get(streamsCache, `${app}/${stage}`);
 
       /** Each named stream with its log group; a name that isn't a stream fails with `invalid`. */
       const withGroups = (
@@ -455,6 +502,7 @@ export class Logs extends Context.Service<
       }) {
         const empty: GetQueryResultsCommandOutput = { $metadata: {}, results: [], status: 'Complete' };
         if (o.groups.length === 0) return empty;
+        const { GetQueryResultsCommand, StartQueryCommand, StopQueryCommand } = yield* cwl;
         const { queryId } = yield* tryAws(() =>
           aws.logs().send(
             new StartQueryCommand({
@@ -467,9 +515,12 @@ export class Logs extends Context.Service<
           ),
         );
         if (!queryId) return empty;
-        const done = yield* tryAws(() => aws.logs().send(new GetQueryResultsCommand({ queryId }))).pipe(
-          Effect.delay('750 millis'),
-          Effect.repeat({ until: (res) => FINISHED.has(res.status ?? ''), schedule: Schedule.forever }),
+        const poll = tryAws(() => aws.logs().send(new GetQueryResultsCommand({ queryId }))).pipe(
+          Effect.retry(THROTTLED_POLL),
+        );
+        const done = yield* Effect.sleep(FIRST_POLL).pipe(
+          Effect.andThen(poll),
+          Effect.repeat({ until: (res) => FINISHED.has(res.status ?? ''), schedule: NEXT_POLLS }),
           Effect.onInterrupt(() =>
             tryAws(() => aws.logs().send(new StopQueryCommand({ queryId }))).pipe(Effect.ignore),
           ),
@@ -568,9 +619,9 @@ export class Logs extends Context.Service<
           const pages = yield* Effect.forEach(
             targets,
             ({ stream, group }) =>
-              tryAws(() =>
+              tryAwsWith(cwl, (m) =>
                 aws.logs().send(
-                  new FilterLogEventsCommand({
+                  new m.FilterLogEventsCommand({
                     logGroupName: group,
                     startTime: options.from,
                     endTime: options.to,
@@ -686,9 +737,9 @@ export class Logs extends Context.Service<
               let nextToken: string | undefined;
               // FilterLogEvents can answer a page with no events and a token; a busy window stops at `cap`.
               for (let page = 0; page < 50; page++) {
-                const res = yield* tryAws(() =>
+                const res = yield* tryAwsWith(cwl, (m) =>
                   aws.logs().send(
-                    new FilterLogEventsCommand({
+                    new m.FilterLogEventsCommand({
                       logGroupName: group,
                       startTime: Math.max(0, start),
                       // Inclusive: [start, end) ends a millisecond before `end`.
@@ -759,9 +810,9 @@ export class Logs extends Context.Service<
               Effect.sync(() => new AbortController()),
               (controller) => Effect.sync(() => controller.abort()),
             );
-            const res = yield* tryAws(() =>
+            const res = yield* tryAwsWith(cwl, (m) =>
               aws.logs().send(
-                new StartLiveTailCommand({
+                new m.StartLiveTailCommand({
                   logGroupIdentifiers: groups.slice(0, LIVE_TAIL_MAX_GROUPS).map(({ group }) => arn(group)),
                   ...(pattern ? { logEventFilterPattern: pattern } : {}),
                 }),
@@ -895,22 +946,21 @@ export class Logs extends Context.Service<
           readonly from: number;
           readonly to: number;
           readonly res?: QueryResolution | undefined;
+          readonly seen?: { readonly first: number; readonly last: number } | undefined;
         }) {
           if (!FINGERPRINT_PATTERN.test(options.fingerprint))
             return yield* BadRequest.of('invalid fingerprint');
           const { from, to } = options;
-          const auto = autoQueryResolution(
-            from,
-            to,
-            yield* Clock.currentTimeMillis,
-            Number.POSITIVE_INFINITY,
-          );
+          const now = yield* Clock.currentTimeMillis;
+          const auto = autoQueryResolution(from, to, now, Number.POSITIVE_INFINITY);
           // A narrow chart asks for wider buckets; finer ones than the range's would only multiply them.
           const res =
             options.res && QUERY_RESOLUTION_MS[options.res] > QUERY_RESOLUTION_MS[auto] ? options.res : auto;
+          const scan = occurrenceWindow(from, to, options.seen, now);
+          if (!scan) return occurrencesOf({ res, from, to, buckets: [], revs: [] });
           const groups = yield* existingGroups(options.app, options.stage, undefined);
-          const queries = occurrencesQueries({ fingerprint: options.fingerprint, from, to, res });
-          const run = (query: string) => Effect.map(runQuery({ groups, from, to, query }), rowsOf);
+          const queries = occurrencesQueries({ fingerprint: options.fingerprint, ...scan, res });
+          const run = (query: string) => Effect.map(runQuery({ groups, ...scan, query }), rowsOf);
           const [buckets, revs] = yield* Effect.all([run(queries.buckets), run(queries.revs)], {
             concurrency: 'unbounded',
           }).pipe(

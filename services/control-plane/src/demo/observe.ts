@@ -465,12 +465,24 @@ export interface DemoRequest {
   readonly calls: number;
 }
 
+/**
+ * A stage's succeeded deployments, newest first, with when each went live. Every request line
+ * asks for its `rev`, so these are built once rather than as records each time (the demo's
+ * deployments never change while it runs).
+ */
+const liveDeployments = new Map<string, ReadonlyArray<{ readonly at: number; readonly id: string }>>();
+
 /** The live deployment's id at `ts`, for `rev` fields. */
 export function revAt(app: string, stage: string, ts: number): string {
-  const live = deploymentsOf(app, stage).find(
-    (d) => d.status === 'succeeded' && Date.parse(d.finishedAt ?? d.createdAt) <= ts,
-  );
-  return live?.id ?? 'dep_unknown';
+  const key = `${app}/${stage}`;
+  let live = liveDeployments.get(key);
+  if (!live) {
+    live = deploymentsOf(app, stage)
+      .filter((d) => d.status === 'succeeded')
+      .map((d) => ({ at: Date.parse(d.finishedAt ?? d.createdAt), id: d.id }));
+    liveDeployments.set(key, live);
+  }
+  return live.find((d) => d.at <= ts)?.id ?? 'dep_unknown';
 }
 
 /** A trace id that encodes its request: minute, route and sequence, so the trace endpoint can rebuild it. */
@@ -565,26 +577,32 @@ const base = (app: string, stage: string, ts: number, rev: string, trace: string
   trace,
 });
 
+/** The trace endpoint's requests of a minute: the sample `traceEvents` rebuilds a trace from. */
+const tracedRequestsAt = (app: DemoApp, stage: string, minute: number) => requestsAt(app, stage, minute, 6);
+
+/** A request's own event, as its trace and its log line carry it. */
+function requestEvent(app: DemoApp, stage: string, r: DemoRequest): TelemetryEvent {
+  return {
+    ...base(app.record.name, stage, r.ts, r.rev, r.trace),
+    t: 'req',
+    method: r.route.method,
+    route: r.route.route,
+    status: r.status,
+    dur: r.dur,
+    span: `${r.trace.slice(0, 15)}0`,
+    ...(r.recorded ? {} : { calls: r.calls, callMs: Math.round(r.dur * 0.6) }),
+  };
+}
+
 export function traceEvents(app: DemoApp, stage: string, trace: string): TelemetryEvent[] {
   const d = decodeTrace(trace);
   if (!d) return [];
-  const r = requestsAt(app, stage, d.minute, 6).find((x) => x.trace === trace);
+  const r = tracedRequestsAt(app, stage, d.minute).find((x) => x.trace === trace);
   if (!r) return [];
   const start = r.ts - r.dur;
   const b = (ts: number) => base(app.record.name, stage, ts, r.rev, trace);
   const failed = r.status >= 500;
-  const events: TelemetryEvent[] = [
-    {
-      ...b(r.ts),
-      t: 'req',
-      method: r.route.method,
-      route: r.route.route,
-      status: r.status,
-      dur: r.dur,
-      span: `${trace.slice(0, 15)}0`,
-      ...(r.recorded ? {} : { calls: r.calls, callMs: Math.round(r.dur * 0.6) }),
-    },
-  ];
+  const events: TelemetryEvent[] = [requestEvent(app, stage, r)];
   if (r.recorded) {
     const parent = `${trace.slice(0, 15)}0`;
     const spans: Array<[string, string, number, number, 'ok' | 'error']> = r.route.broken
@@ -644,8 +662,9 @@ export const ERROR_STACK = `TypeError: Cannot read properties of undefined (read
 // Logs
 // ---------------------------------------------------------------------------
 
-function lineFor(app: DemoApp, stage: string, r: DemoRequest): LogLine[] {
-  const event = traceEvents(app, stage, r.trace).find((e) => e.t === 'req');
+/** `traced` is the request as its trace rebuilds it (`tracedRequestsAt`), whose event the line carries. */
+function lineFor(app: DemoApp, stage: string, r: DemoRequest, traced: DemoRequest | undefined): LogLine[] {
+  const event = traced && requestEvent(app, stage, traced);
   const lines: LogLine[] = [
     {
       ts: new Date(r.ts).toISOString(),
@@ -763,8 +782,10 @@ export function logLines(
   let m = Math.floor(end / MIN) * MIN;
   let scanned = 0;
   while (m >= w.from && lines.length < opts.limit && scanned < 3000) {
+    // Built once a minute, not once a line: the facet stats read thousands of minutes a request.
+    const traced = new Map(tracedRequestsAt(app, stage, m).map((r) => [r.trace, r]));
     const minute = [
-      ...requestsAt(app, stage, m, 3).flatMap((r) => lineFor(app, stage, r)),
+      ...requestsAt(app, stage, m, 3).flatMap((r) => lineFor(app, stage, r, traced.get(r.trace))),
       ...workerLines(app, stage, m),
       ...(opts.extra?.(m) ?? []),
     ]

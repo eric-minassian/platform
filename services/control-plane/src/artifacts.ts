@@ -2,11 +2,11 @@
  * A deployment's build artifacts in the artifacts bucket: the CLI uploads
  * them with presigned POST forms, and the deployer reads them back.
  */
-import { GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
-import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
 import { type ArtifactFile, names, type PresignedPost } from '@ericminassian/platform-core';
 import { Context, Effect, Layer, Option } from 'effect';
-import { Aws, AwsError, tryAws } from './aws.ts';
+import { Aws, AwsError, sdk, tryAws } from './aws.ts';
+
+const s3 = sdk(() => import('@aws-sdk/client-s3'));
 import { Settings } from './config.ts';
 
 const MAX_ARTIFACT_BYTES = 250 * 1024 * 1024;
@@ -51,10 +51,11 @@ export class Artifacts extends Context.Service<
         files: ReadonlyArray<ArtifactFile>,
       ) {
         const Bucket = yield* bucket;
+        const { createPresignedPost } = yield* sdk(() => import('@aws-sdk/s3-presigned-post'));
         const forms: Partial<Record<ArtifactFile, PresignedPost>> = {};
         for (const file of files) {
-          const post = yield* tryAws(() =>
-            createPresignedPost(aws.s3(), {
+          const post = yield* tryAws(async () =>
+            createPresignedPost(await aws.s3Client(), {
               Bucket,
               Key: key(ref, file),
               Conditions: [['content-length-range', 1, MAX_ARTIFACT_BYTES]],
@@ -69,6 +70,7 @@ export class Artifacts extends Context.Service<
       const locate = Effect.fn('Artifacts.locate')(function* (ref: ArtifactRef, file: ArtifactFile) {
         const Bucket = yield* bucket;
         const Key = key(ref, file);
+        const { HeadObjectCommand } = yield* s3;
         return yield* tryAws(() => aws.s3().send(new HeadObjectCommand({ Bucket, Key }))).pipe(
           Effect.map((head) =>
             Option.some<ArtifactLocation>({
@@ -83,6 +85,7 @@ export class Artifacts extends Context.Service<
 
       const readText = Effect.fn('Artifacts.readText')(function* (ref: ArtifactRef, file: ArtifactFile) {
         const Bucket = yield* bucket;
+        const { GetObjectCommand } = yield* s3;
         const res = yield* tryAws(() => aws.s3().send(new GetObjectCommand({ Bucket, Key: key(ref, file) })));
         return yield* tryAws(async () => (await res.Body?.transformToString()) ?? '');
       }, Effect.orDie);

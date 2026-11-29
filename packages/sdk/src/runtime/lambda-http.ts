@@ -4,6 +4,7 @@ import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { ORIGIN_HEADER, originSecret } from '@ericminassian/platform-core';
 import { tryBindings } from './bindings.ts';
+import { compressResponse } from './compress.ts';
 
 /**
  * Request mode: the server bundle as a regular Lambda function behind a
@@ -14,6 +15,9 @@ import { tryBindings } from './bindings.ts';
  * - A request body is at most 6 MB (Lambda's limit for a synchronous invoke;
  *   a binary body arrives base64-encoded, which counts). A response streams
  *   up to 200 MB; past its first 6 MB, at up to 2 MB/s.
+ * - The function URL streams a response without a Content-Length, which
+ *   CloudFront needs to compress it, so text-like answers are compressed here
+ *   (`compressResponse`).
  * - Function URLs take requests from anyone, so the router sends the stage's
  *   origin secret in `ORIGIN_HEADER` and anything without it is answered 403
  *   before any app code runs. The app never sees the header.
@@ -128,6 +132,11 @@ export function createRequestModeHandler(
       );
       return;
     }
-    await streamResponse(streaming, responseStream, await fetch(toWebRequest(event)));
+    const response = await fetch(toWebRequest(event));
+    await streamResponse(
+      streaming,
+      responseStream,
+      await compressResponse(event.headers?.['accept-encoding'], response),
+    );
   });
 }

@@ -1,10 +1,17 @@
 import type { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
 import { assert, describe, it } from '@effect/vitest';
 import type { TelemetryEvent } from '@ericminassian/platform-core';
-import { type Duration, Effect, Fiber, Layer, Stream } from 'effect';
+import { Clock, type Duration, Effect, Fiber, Layer, Stream } from 'effect';
 import { TestClock } from 'effect/testing';
 import { decodeInsightsCursor } from '../src/insights.ts';
-import { CONTEXT_READ_CAP, lastEventsBefore, Logs, type TimedEvent, type WindowReader } from '../src/logs.ts';
+import {
+  CONTEXT_READ_CAP,
+  lastEventsBefore,
+  Logs,
+  occurrenceWindow,
+  type TimedEvent,
+  type WindowReader,
+} from '../src/logs.ts';
 import { awsLayer, settingsLayer } from './support.ts';
 
 type Command = { readonly constructor: { readonly name: string }; readonly input: Record<string, unknown> };
@@ -161,6 +168,52 @@ describe('filtered log search', () => {
       );
       assert.match((yield* search({ filters: { routes: ['/a" or "'] } })).message, /path pattern/);
       assert.deepStrictEqual(logs.started(), []);
+    }),
+  );
+
+  it.effect('asks for results soon after starting a query, and reads the log groups once a minute', () =>
+    Effect.gen(function* () {
+      const logs = logsWith(insights(() => []));
+      const described = () => logs.sent.filter((c) => c.constructor.name === 'DescribeLogGroupsCommand');
+      yield* logs.use((l) =>
+        Effect.gen(function* () {
+          const search = l.search({
+            app: 'shop',
+            stage: 'prod',
+            from: 0,
+            to: 1,
+            filters: { status: ['5xx'] },
+          });
+          const t0 = yield* Clock.currentTimeMillis;
+          yield* settle(search, '50 millis');
+          assert.isAtMost((yield* Clock.currentTimeMillis) - t0, 150);
+          yield* settle(search, '50 millis');
+          assert.strictEqual(described().length, 1);
+          yield* TestClock.adjust('61 seconds');
+          yield* settle(search, '50 millis');
+          assert.strictEqual(described().length, 2);
+        }),
+      );
+    }),
+  );
+
+  it.effect('waits out a throttled poll instead of failing the search', () =>
+    Effect.gen(function* () {
+      let polls = 0;
+      const answer = insights(() => []);
+      const logs = logsWith((command) => {
+        if (command.constructor.name === 'GetQueryResultsCommand' && polls++ < 2)
+          throw awsError('ThrottlingException', 'Rate exceeded');
+        return answer(command);
+      });
+      const result = yield* settle(
+        logs.use((l) =>
+          l.search({ app: 'shop', stage: 'prod', from: 0, to: 1, filters: { status: ['5xx'] } }),
+        ),
+        '100 millis',
+      );
+      assert.deepStrictEqual(result.lines, []);
+      assert.strictEqual(polls, 3);
     }),
   );
 
@@ -676,4 +729,30 @@ describe('live tail', () => {
       ]);
     }),
   );
+});
+
+describe('error occurrences', () => {
+  const H = 3_600_000;
+  const now = T0;
+  it('reads only where the group’s occurrences can be', () => {
+    const week = { from: now - 168 * H, to: now };
+    // Seen over the last two days: up to now, as the newest may not be on the group yet.
+    assert.deepStrictEqual(
+      occurrenceWindow(week.from, week.to, { first: now - 48 * H, last: now - H }, now),
+      {
+        from: now - 48 * H - 300_000,
+        to: now,
+      },
+    );
+    // A window in the past ends a little after the last one.
+    assert.deepStrictEqual(
+      occurrenceWindow(now - 100 * H, now - 50 * H, { first: now - 90 * H, last: now - 80 * H }, now),
+      { from: now - 90 * H - 300_000, to: now - 80 * H + 300_000 },
+    );
+    // Last seen before the window: nothing to read.
+    assert.isUndefined(
+      occurrenceWindow(now - 24 * H, now - 12 * H, { first: now - 90 * H, last: now - 80 * H }, now),
+    );
+    assert.deepStrictEqual(occurrenceWindow(week.from, week.to, undefined, now), week);
+  });
 });

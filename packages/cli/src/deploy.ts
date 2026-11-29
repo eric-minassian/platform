@@ -10,7 +10,7 @@ import type {
 import pc from 'picocolors';
 import type { ApiClient } from './api.ts';
 import { buildApp } from './build.ts';
-import { confirmServedHere, edgeChecksFor } from './edge.ts';
+import { type EdgeCheck, edgeChecksFor, startEdgeCheck } from './edge.ts';
 import { appendStepSummary, deriveStage, gitInfo, isGitHubActions, setOutput } from './github.ts';
 import { appSdkVersion, loadProject } from './project.ts';
 import { CliError, EXIT, info, step, success } from './util/output.ts';
@@ -23,7 +23,10 @@ export interface DeployOptions {
   wait: boolean;
   timeoutMs?: number;
   pollMs?: number;
-  /** How long to wait for this machine's nearest edge to serve the deployment. */
+  /**
+   * How long to wait, once the platform reports the deployment live, for this machine's nearest
+   * edge to serve it.
+   */
   edgeTimeoutMs?: number;
 }
 
@@ -60,12 +63,17 @@ export async function deploy(api: ApiClient, opts: DeployOptions): Promise<Deplo
     hasStatic: !!files['static.zip'],
   });
 
-  for (const name of Object.keys(files) as ArtifactFile[]) {
+  const uploads = (Object.keys(files) as ArtifactFile[]).map((name) => {
     const post = created.uploads[name];
     if (!post) throw new CliError(`the API did not return an upload URL for ${name}`);
-    step(`uploading ${name}`);
-    await uploadPresignedPost(post, files[name]!, name);
-  }
+    return { name, post };
+  });
+  step(`uploading ${uploads.map((u) => u.name).join(', ')}`);
+  const uploaded = await Promise.allSettled(
+    uploads.map(({ name, post }) => uploadPresignedPost(post, files[name]!, name)),
+  );
+  const failed = uploaded.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failed) throw failed.reason;
 
   step('starting deployment');
   let deployment = await api.startDeployment(id);
@@ -74,12 +82,25 @@ export async function deploy(api: ApiClient, opts: DeployOptions): Promise<Deplo
     return { deployment, url: deployment.url };
   }
 
-  deployment = await waitForDeployment(api, id, {
-    timeoutMs: opts.timeoutMs ?? 15 * 60_000,
-    pollMs: opts.pollMs ?? 2_000,
-    onEvent: printEvent,
-  });
+  // The deployer records the deployment's URL as soon as its route is written: edges pick it up
+  // from then on, so this machine checks while the deployer checks the edge nearest it.
+  let check: EdgeCheck | undefined;
+  const startCheck = (url: string) => {
+    check ??= startEdgeCheck(url, id, edge);
+  };
+  try {
+    deployment = await waitForDeployment(api, id, {
+      timeoutMs: opts.timeoutMs ?? 15 * 60_000,
+      pollMs: opts.pollMs ?? 1_000,
+      onEvent: printEvent,
+      onUrl: startCheck,
+    });
+  } catch (e) {
+    check?.stop();
+    throw e;
+  }
   if (deployment.status !== 'succeeded') {
+    check?.stop();
     throw new CliError(
       `deployment ${id} ${deployment.status}${deployment.error ? `: ${deployment.error}` : ''}`,
       {
@@ -89,8 +110,12 @@ export async function deploy(api: ApiClient, opts: DeployOptions): Promise<Deplo
     );
   }
   const url = deployment.url;
-  if (url)
-    await confirmServedHere(url, id, edge, opts.edgeTimeoutMs ? { timeoutMs: opts.edgeTimeoutMs } : {});
+  if (url) {
+    startCheck(url);
+    await check?.confirm(opts.edgeTimeoutMs);
+  } else {
+    check?.stop();
+  }
   success(`deployed ${app} to ${stage}${url ? `: ${pc.underline(url)}` : ''}`);
   if (isGitHubActions()) {
     if (url) setOutput('url', url);
@@ -121,18 +146,33 @@ export async function uploadPresignedPost(post: PresignedPost, path: string, nam
   }
 }
 
+/**
+ * Polls the deployment until it finishes, streaming its events. `onUrl` is
+ * called once, when its record first has a URL (the deployer sets it as the
+ * route is written).
+ */
 export async function waitForDeployment(
   api: ApiClient,
   id: string,
-  opts: { timeoutMs: number; pollMs: number; onEvent?: (e: DeploymentEventEntry) => void },
+  opts: {
+    timeoutMs: number;
+    pollMs: number;
+    onEvent?: (e: DeploymentEventEntry) => void;
+    onUrl?: (url: string) => void;
+  },
 ): Promise<DeploymentRecord> {
   const deadline = Date.now() + opts.timeoutMs;
   let seen = 0;
+  let url: string | undefined;
   for (;;) {
     const d = await api.getDeployment(id);
     const events = d.events ?? [];
     for (const e of events.slice(seen)) opts.onEvent?.(e);
     seen = Math.max(seen, events.length);
+    if (d.url && !url) {
+      url = d.url;
+      opts.onUrl?.(url);
+    }
     if (TERMINAL_STATUSES.includes(d.status)) return d;
     if (Date.now() > deadline) {
       throw new CliError(`timed out waiting for deployment ${id} (status ${d.status})`, {

@@ -173,56 +173,76 @@ const rule = (
     createdAt: iso(T0 - RULES_SINCE),
     updatedAt: iso(T0 - RULES_SINCE),
   };
-  // Its state, value and history are what the evaluator makes of the demo's minutes, from a week
-  // before the server started (evaluated now, so the first read is quick) and on as it runs.
-  const evaluate = alertEvaluator(findApp(app)!, r, T0 - RULES_SINCE);
-  evaluate(nowMinute());
-  evaluators.set(id, evaluate);
+  evaluators.set(id, evaluatorOf(r));
   return r;
 };
 
-const alertRules = new Map<string, AlertRule>(
-  [
-    rule(
-      'a_5xx',
-      'atlas',
-      'Requests failing',
-      { metric: 'requests', stat: 'percent', filter: { status: ['5xx'] } },
-      'above',
-      2.5,
-      10,
-    ),
-    rule(
-      'a_p95',
-      'atlas',
-      'Search is slow',
-      { metric: 'latency', stat: 'p95', filter: { routes: ['GET /api/search'] } },
-      'above',
-      600,
-      10,
-    ),
-    rule(
-      'a_jobs',
-      'atlas',
-      'Refresh jobs failing',
-      { metric: 'jobs', stat: 'count', filter: { jobs: ['queue:refresh'], outcome: 'error' } },
-      'above',
-      3,
-      15,
-    ),
-    rule(
-      'n_5xx',
-      'notes',
-      'Requests failing',
-      { metric: 'requests', stat: 'percent', filter: { status: ['5xx'] } },
-      'above',
-      2,
-      30,
-    ),
-  ].map((r) => [r.id, r]),
-);
+/**
+ * A demo rule's state, value and history: what the evaluator makes of the demo's minutes, from a
+ * week before the server started (evaluated now, so the first read is quick) and on as it runs.
+ */
+function evaluatorOf(r: AlertRule) {
+  const evaluate = alertEvaluator(findApp(r.app)!, r, T0 - RULES_SINCE);
+  evaluate(nowMinute());
+  return evaluate;
+}
+
+/** The demo's own rules, as it starts. */
+const DEMO_RULES: ReadonlyArray<AlertRule> = [
+  rule(
+    'a_5xx',
+    'atlas',
+    'Requests failing',
+    { metric: 'requests', stat: 'percent', filter: { status: ['5xx'] } },
+    'above',
+    2.5,
+    10,
+  ),
+  rule(
+    'a_p95',
+    'atlas',
+    'Search is slow',
+    { metric: 'latency', stat: 'p95', filter: { routes: ['GET /api/search'] } },
+    'above',
+    600,
+    10,
+  ),
+  rule(
+    'a_jobs',
+    'atlas',
+    'Refresh jobs failing',
+    { metric: 'jobs', stat: 'count', filter: { jobs: ['queue:refresh'], outcome: 'error' } },
+    'above',
+    3,
+    15,
+  ),
+  rule(
+    'n_5xx',
+    'notes',
+    'Requests failing',
+    { metric: 'requests', stat: 'percent', filter: { status: ['5xx'] } },
+    'above',
+    2,
+    30,
+  ),
+];
+
+const alertRules = new Map<string, AlertRule>(DEMO_RULES.map((r) => [r.id, r]));
 
 const errorStatus = new Map<string, 'open' | 'resolved' | 'ignored'>();
+
+/** Rules, their history, triage and runs by hand as the demo starts, undoing its writes. */
+export function resetServerState(): void {
+  alertRules.clear();
+  for (const r of DEMO_RULES) {
+    alertRules.set(r.id, r);
+    // An edit to what a rule watches dropped its evaluator.
+    if (!evaluators.has(r.id)) evaluators.set(r.id, evaluatorOf(r));
+  }
+  pastEvents.length = 0;
+  errorStatus.clear();
+  manualRuns.clear();
+}
 
 // ---------------------------------------------------------------------------
 // Summaries

@@ -1,9 +1,14 @@
-import type { LambdaClient } from '@aws-sdk/client-lambda';
 import { assert, describe, it } from '@effect/vitest';
-import type { AppRecord, ArtifactFile, DeploymentRecord } from '@ericminassian/platform-core';
+import {
+  type AppRecord,
+  type ArtifactFile,
+  type DeploymentRecord,
+  parseManifest,
+} from '@ericminassian/platform-core';
 import type { DeployStageInput, DeployStageResult, RollbackStageInput } from '@ericminassian/platform-engine';
-import { Effect, Exit, Layer, Option } from 'effect';
+import { Effect, Exit, Fiber, Layer, Option } from 'effect';
 import { FetchHttpClient } from 'effect/http';
+import { TestClock } from 'effect/testing';
 import { Artifacts } from '../src/artifacts.ts';
 import { Deployer, DeployFailed, StageEngine } from '../src/deploy.ts';
 import { Flags } from '../src/flags.ts';
@@ -64,6 +69,8 @@ const deployer = (options: {
   readonly deploy?: StageEngine['Service']['deploy'];
   readonly rollback?: (input: RollbackStageInput) => void;
   readonly served?: string;
+  /** Called on each request to the edge. */
+  readonly onFetch?: () => void;
   /** Wraps the in-memory store, e.g. to make some writes fail. */
   readonly store?: (store: Store['Service']) => Store['Service'];
   /** The account's Lambda concurrency limit (default 1,000). */
@@ -76,12 +83,11 @@ const deployer = (options: {
     Layer.provide([
       Flags.layer.pipe(Layer.provide([telemetryTable(options.telemetryWrites), settingsLayer()])),
       awsLayer({
-        lambda: () =>
-          ({
-            send: async () => ({
-              AccountLimit: { ConcurrentExecutions: options.accountConcurrency ?? 1000 },
-            }),
-          }) as unknown as LambdaClient,
+        lambda: () => ({
+          send: async () => ({
+            AccountLimit: { ConcurrentExecutions: options.accountConcurrency ?? 1000 },
+          }),
+        }),
       }),
       Layer.mock(Artifacts, {
         readText: () =>
@@ -115,8 +121,10 @@ const deployer = (options: {
       }),
       FetchHttpClient.layer.pipe(
         Layer.provide(
-          Layer.succeed(FetchHttpClient.Fetch, (async () =>
-            Response.json({ revision: options.served ?? 'd1' })) as unknown as typeof globalThis.fetch),
+          Layer.succeed(FetchHttpClient.Fetch, (async () => {
+            options.onFetch?.();
+            return Response.json({ revision: options.served ?? 'd1' });
+          }) as unknown as typeof globalThis.fetch),
         ),
       ),
       settingsLayer(),
@@ -140,6 +148,9 @@ const deployer = (options: {
       ),
     ),
   );
+
+const supersededBy = (id: string) =>
+  `superseded by ${id}, a newer deployment of the stage; this one changed nothing`;
 
 const read = Effect.gen(function* () {
   const store = yield* Store;
@@ -418,6 +429,222 @@ describe('Deployer.run', () => {
     });
   });
 
+  it.effect('hands the engine the route the stage serves, so it needn’t read the route store', () => {
+    const inputs: DeployStageInput[] = [];
+    const run = (stages: ReadonlyArray<StageItem>) =>
+      Deployer.use((d) => d.run('d1')).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [deployment('d1')],
+            stages,
+            deploy: (input) =>
+              Effect.sync(() => {
+                inputs.push(input);
+                return deployed;
+              }),
+          }),
+        ),
+      );
+    return Effect.gen(function* () {
+      yield* run([liveStage]);
+      // A new stage (the API records it as deploying first), and one destroyed earlier.
+      yield* run([{ ...liveStage, currentDeployment: undefined, route: undefined }]);
+      yield* run([{ ...liveStage, status: 'destroyed', currentDeployment: undefined, route: undefined }]);
+      assert.deepStrictEqual(
+        inputs.map((i) => i.liveRoute),
+        [route('d0'), null, null],
+      );
+    });
+  });
+
+  it.effect('checks the edge as soon as the route is written, while the engine cleans up', () => {
+    const seen: string[] = [];
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      const { dep, messages } = yield* read;
+      assert.deepStrictEqual(seen, [
+        'route written',
+        'url https://shop.example.com',
+        'edge asked',
+        'cleaned up',
+      ]);
+      assert.strictEqual(dep.status, 'succeeded');
+      assert.isBelow(
+        messages.indexOf('waiting for the edge to serve this deployment'),
+        messages.indexOf('deleted old version 3'),
+      );
+      assert.strictEqual(messages.at(-2), 'edge is serving this deployment');
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [deployment('d1')],
+          stages: [liveStage],
+          onFetch: () => seen.push('edge asked'),
+          store: (store) =>
+            Store.of({
+              ...store,
+              updateDeployment: (app, id, patch, ifStatus) =>
+                Effect.suspend(() => {
+                  if (patch.url && !patch.status) seen.push(`url ${patch.url}`);
+                  return store.updateDeployment(app, id, patch, ifStatus);
+                }),
+            }),
+          deploy: (input, log) =>
+            Effect.gen(function* () {
+              input.onRouteWritten?.(deployed);
+              seen.push('route written');
+              // The engine goes on cleaning up; the deployer's check runs meanwhile.
+              for (let i = 0; i < 100 && !seen.includes('edge asked'); i++) yield* Effect.yieldNow;
+              log({ level: 'info', msg: 'deleted old version 3' });
+              seen.push('cleaned up');
+              return deployed;
+            }),
+        }),
+      ),
+    );
+  });
+
+  describe('one deployment of a stage at a time', () => {
+    const counting = (calls: string[]) => (input: DeployStageInput) =>
+      Effect.sync(() => {
+        calls.push(input.deploymentId);
+        return { ...deployed, route: route(input.deploymentId) };
+      });
+
+    it.effect('gives way to a newer deployment of the stage, changing nothing', () => {
+      const calls: string[] = [];
+      return Effect.gen(function* () {
+        yield* Deployer.use((d) => d.run('d1'));
+        const { dep, stage } = yield* read;
+        assert.deepStrictEqual(calls, []);
+        assert.deepStrictEqual(
+          [dep.status, dep.error],
+          ['failed', 'superseded by d2, a newer deployment of the stage; this one changed nothing'],
+        );
+        // The newer one owns the stage.
+        assert.deepStrictEqual([stage.status, stage.currentDeployment], ['deploying', 'd0']);
+      }).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [deployment('d1'), deployment('d2', { status: 'running' })],
+            stages: [liveStage],
+            deploy: counting(calls),
+          }),
+        ),
+      );
+    });
+
+    it.effect('waits while an earlier one runs, then deploys from what that one left', () => {
+      const calls: string[] = [];
+      return Effect.gen(function* () {
+        const store = yield* Store;
+        const run = yield* Deployer.use((d) => d.run('d2')).pipe(Effect.forkChild);
+        yield* TestClock.adjust('5 seconds');
+        assert.deepStrictEqual(calls, []);
+        // The earlier deployment finishes, and leaves the stage on d1.
+        yield* store.updateDeployment('shop', 'd1', { status: 'succeeded' });
+        yield* store.updateStage('shop', 'prod', { currentDeployment: 'd1', route: route('d1') });
+        yield* TestClock.adjust('2 seconds');
+        yield* Fiber.join(run);
+        assert.deepStrictEqual(calls, ['d2']);
+        const dep = Option.getOrThrow(yield* store.getDeployment('d2'));
+        assert.strictEqual(dep.status, 'succeeded');
+        assert.include(
+          dep.events.map((e) => e.msg),
+          'waiting for d1, an earlier deployment of prod, to finish',
+        );
+        const stage = Option.getOrThrow(yield* store.getStage('shop', 'prod'));
+        assert.deepStrictEqual([stage.previousDeployment, stage.previousRoute?.d], ['d1', 'd1']);
+      }).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [deployment('d1', { status: 'running' }), deployment('d2')],
+            stages: [liveStage],
+            deploy: counting(calls),
+            served: 'd2',
+          }),
+        ),
+      );
+    });
+
+    it.effect('gives up on an earlier one that runs for longer than a deploy takes', () =>
+      Effect.gen(function* () {
+        const store = yield* Store;
+        const run = yield* Deployer.use((d) => d.run('d2')).pipe(Effect.forkChild);
+        yield* TestClock.adjust('6 minutes');
+        yield* Fiber.join(run);
+        const dep = Option.getOrThrow(yield* store.getDeployment('d2'));
+        assert.deepStrictEqual(
+          [dep.status, dep.error],
+          ['failed', 'd1, an earlier deployment of prod, is still running; deploy again once it finishes'],
+        );
+      }).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [deployment('d1', { status: 'running' }), deployment('d2')],
+            stages: [liveStage],
+          }),
+        ),
+      ),
+    );
+  });
+
+  describe('one deployment of a stage at a time, while the index lags', () => {
+    const counting = (calls: string[]) => (input: DeployStageInput) =>
+      Effect.sync(() => {
+        calls.push(input.deploymentId);
+        return { ...deployed, route: route(input.deploymentId) };
+      });
+
+    it.effect('waits for an earlier deployment that still reads queued', () => {
+      const calls: string[] = [];
+      return Effect.gen(function* () {
+        const store = yield* Store;
+        const run = yield* Deployer.use((d) => d.run('d2')).pipe(Effect.forkChild);
+        yield* TestClock.adjust('5 seconds');
+        assert.deepStrictEqual(calls, []);
+        // d1 ran meanwhile, saw d2, and gave way.
+        yield* store.updateDeployment('shop', 'd1', { status: 'failed' });
+        yield* TestClock.adjust('2 seconds');
+        yield* Fiber.join(run);
+        assert.deepStrictEqual(calls, ['d2']);
+      }).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [deployment('d1'), deployment('d2')],
+            stages: [liveStage],
+            deploy: counting(calls),
+            served: 'd2',
+          }),
+        ),
+      );
+    });
+
+    it.effect('runs one of two deployments started together, the newer, and never both', () => {
+      const calls: string[] = [];
+      return Effect.gen(function* () {
+        const store = yield* Store;
+        const runs = yield* Effect.forEach(['d1', 'd2'], (id) =>
+          Deployer.use((d) => d.run(id)).pipe(Effect.forkChild),
+        );
+        for (let i = 0; i < 5; i++) yield* TestClock.adjust('2 seconds');
+        yield* Fiber.joinAll(runs);
+        assert.deepStrictEqual(calls, ['d2']);
+        const d1 = Option.getOrThrow(yield* store.getDeployment('d1'));
+        assert.deepStrictEqual([d1.status, d1.error], ['failed', supersededBy('d2')]);
+      }).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [deployment('d1'), deployment('d2')],
+            stages: [liveStage],
+            deploy: counting(calls),
+            served: 'd2',
+          }),
+        ),
+      );
+    });
+  });
+
   it.effect('runs a deployment once, however often the job is retried', () =>
     Effect.gen(function* () {
       yield* Deployer.use((d) => d.run('d1'));
@@ -429,6 +656,122 @@ describe('Deployer.run', () => {
         deployer({ deployments: [deployment('d1', { status: 'running' })], stages: [liveStage] }),
       ),
     ),
+  );
+});
+
+describe('recording what the edge serves', () => {
+  const routeOf = (store: Store['Service']) =>
+    Effect.map(store.getStage('shop', 'prod'), (s) => {
+      const stage = Option.getOrThrow(s);
+      return [stage.routePending, stage.route?.d] as const;
+    });
+
+  it.effect(
+    'marks the stage before the route can change, and records the route the moment it is written',
+    () => {
+      let store: Store['Service'] | undefined;
+      const seen: Array<readonly [string | undefined, string | undefined]> = [];
+      return Effect.gen(function* () {
+        yield* Deployer.use((d) => d.run('d1'));
+        assert.deepStrictEqual(seen, [
+          ['d1', 'd0'],
+          [undefined, 'd1'],
+        ]);
+        const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'prod'));
+        assert.deepStrictEqual([stage.routePending, stage.currentDeployment], [undefined, 'd1']);
+      }).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [deployment('d1')],
+            stages: [liveStage],
+            store: (s) => (store = s),
+            deploy: (input) =>
+              Effect.gen(function* () {
+                seen.push(yield* routeOf(store!));
+                input.onRouteWritten?.(deployed);
+                // The record lands while the engine still cleans up.
+                for (let i = 0; i < 100 && seen.length < 2; i++) {
+                  const now = yield* routeOf(store!);
+                  if (now[0] === undefined) seen.push(now);
+                  else yield* Effect.yieldNow;
+                }
+                return deployed;
+              }),
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect('reads the route store after a job that died between writing the route and recording it', () => {
+    const inputs: DeployStageInput[] = [];
+    return Effect.gen(function* () {
+      const store = yield* Store;
+      // d1 writes the route, then its job dies before the stage records it.
+      yield* Deployer.use((d) => d.run('d1'));
+      assert.deepStrictEqual(yield* routeOf(store), ['d1', 'd0']);
+      // The next deployment can't go by the record: the engine reads what the edge serves.
+      yield* store.updateDeployment('shop', 'd2', { status: 'queued' });
+      yield* Deployer.use((d) => d.run('d2'));
+      assert.isFalse('liveRoute' in inputs[1]!);
+      assert.deepStrictEqual(yield* routeOf(store), [undefined, 'd2']);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [deployment('d1'), deployment('d2', { status: 'awaiting_upload' })],
+          stages: [liveStage],
+          served: 'd2',
+          store: (s) =>
+            Store.of({
+              ...s,
+              // The record of d1's route never lands: its job is gone first.
+              updateStage: (app, stage, patch) =>
+                patch.currentDeployment === 'd1' ? Effect.never : s.updateStage(app, stage, patch),
+            }),
+          deploy: (input) =>
+            Effect.gen(function* () {
+              inputs.push(input);
+              const result = { ...deployed, route: route(input.deploymentId) };
+              input.onRouteWritten?.(result);
+              if (input.deploymentId === 'd1') return yield* Effect.die(new Error('the job died'));
+              return result;
+            }),
+        }),
+      ),
+    );
+  });
+
+  it.effect(
+    'rolls back by what the route store says while a write is pending, and records the result',
+    () => {
+      const inputs: RollbackStageInput[] = [];
+      return Effect.gen(function* () {
+        yield* Deployer.use((d) => d.rollback('shop', 'prod'));
+        assert.isFalse('liveRoute' in inputs[0]!);
+        const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'prod'));
+        assert.deepStrictEqual([stage.routePending, stage.route?.d], [undefined, 'd0']);
+      }).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [
+              deployment('d0', { status: 'succeeded', route: route('d0'), revisionId: 'rev0' }),
+              deployment('d1', { status: 'succeeded', route: route('d1') }),
+            ],
+            stages: [
+              {
+                ...liveStage,
+                status: 'active',
+                currentDeployment: 'd1',
+                previousDeployment: 'd0',
+                route: route('d1'),
+                routePending: 'd2',
+              },
+            ],
+            rollback: (input) => inputs.push(input),
+          }),
+        ),
+      );
+    },
   );
 });
 
@@ -485,6 +828,8 @@ describe('Deployer.rollback', () => {
         [inputs[0]?.version, inputs[0]?.revisionId, inputs[0]?.route.c],
         ['4', undefined, 'r'],
       );
+      // What the stage serves now, as recorded: the engine needn't read the route store.
+      assert.deepStrictEqual(inputs[0]?.liveRoute, route('d0'));
       const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'prod'));
       assert.deepStrictEqual(
         [stage.compute, stage.currentRevision, stage.computeStreak],
@@ -511,6 +856,39 @@ describe('Deployer.rollback', () => {
         }),
       ),
     );
+  });
+
+  it.effect('hands the engine the target’s reserved concurrency when its manifest is known', () => {
+    const inputs: RollbackStageInput[] = [];
+    const stage = {
+      ...liveStage,
+      status: 'active' as const,
+      currentDeployment: 'd1',
+      previousDeployment: 'd0',
+    };
+    const run = (manifest: DeploymentItem['manifest']) =>
+      Deployer.use((d) => d.rollback('shop', 'prod')).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [
+              { ...previous, ...(manifest ? { manifest } : {}) },
+              deployment('d1', { status: 'succeeded', route: route('d1') }),
+            ],
+            stages: [stage],
+            rollback: (input) => inputs.push(input),
+          }),
+        ),
+      );
+    const web = { server: 'src/server.ts', compute: 'request' as const };
+    return Effect.gen(function* () {
+      yield* run(parseManifest({ name: 'shop', web: { ...web, reservedConcurrency: 50 } }));
+      yield* run(parseManifest({ name: 'shop', web }));
+      yield* run(undefined);
+      assert.deepStrictEqual(
+        inputs.map((i) => ('reservedConcurrency' in i ? i.reservedConcurrency : 'absent')),
+        [50, null, 'absent'],
+      );
+    });
   });
 
   it.effect('refuses what it cannot roll back to', () =>

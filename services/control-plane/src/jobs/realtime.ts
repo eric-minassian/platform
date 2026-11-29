@@ -36,8 +36,10 @@ export class RealtimeKey extends Context.Service<
     /**
      * Daily. AppSync API keys expire after at most a year and public stages'
      * browsers subscribe with one, so the engine extends it (to a year from
-     * now) and rewrites the router's realtime entry. Nothing to do on a
-     * platform without an Event API.
+     * now) and keeps the router's realtime entry current. The entry names the
+     * key, which an extension doesn't change, so the run touches the route
+     * store (billed per call) only for a new key or the engine's weekly check.
+     * Nothing to do on a platform without an Event API.
      */
     readonly run: Effect.Effect<{ readonly realtime: boolean }, DeployFailed>;
   }

@@ -18,6 +18,7 @@ import { bucketFormat } from '../../lib/time.ts';
 import { useResolvedScheme } from '../../lib/use-scheme.ts';
 import { TICK_LABELS, timeAxis, timeDomain } from './axis.ts';
 import { useChartGroup } from './chart-group.tsx';
+import { groupCursor } from './group-cursor.ts';
 import { ChartOverlay, MARKER_STRIP_PX, markersWithin, usePlotGeometry, useZoomDrag } from './overlay.tsx';
 import { useElementWidth } from './use-width.ts';
 
@@ -95,6 +96,7 @@ export function LatencyHeatmap({
   ariaLabel: string;
 }) {
   const group = useChartGroup();
+  const cursor = groupCursor(group.cursor);
   const scheme = useResolvedScheme();
   const wrapper = useRef<HTMLDivElement>(null);
   const width = useElementWidth(wrapper);
@@ -170,11 +172,11 @@ export function LatencyHeatmap({
         : {}),
       color: { scale: () => scaleSequential((t: number) => rampColor(t, scheme)), domain: [0, 1] },
       theme: { grid: 'var(--chart-grid)', muted: 'var(--subtle)', foreground: 'var(--muted-foreground)' },
-      ...(group.cursor
+      ...(cursor
         ? {
             cursor: {
               use: cursorHost,
-              controller: group.cursor,
+              controller: cursor,
               mode: 'focus' as const,
               match: 'x' as const,
             },
@@ -197,7 +199,7 @@ export function LatencyHeatmap({
         },
       },
     });
-  }, [timestamps, stepMs, histogram, width, group.utc, group.window, group.cursor, group.markers, scheme]);
+  }, [timestamps, stepMs, histogram, width, group.utc, group.window, cursor, group.markers, scheme]);
 
   return (
     <div ref={wrapper} className="relative min-w-0 select-none" style={{ height }} {...zoom.handlers}>

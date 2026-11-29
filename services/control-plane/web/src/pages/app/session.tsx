@@ -735,7 +735,7 @@ function ItemText({ app, item }: { app: string; item: Item }) {
             <Link
               to="/apps/$app/traces/$trace"
               params={{ app, trace: e.trace }}
-              search={(prev) => ({ ...prev, at: undefined, f: undefined })}
+              search={(prev) => ({ ...prev, at: Date.parse(item.ts), f: undefined })}
               aria-label={`Trace of ${e.method} ${e.route}`}
               className={cn(
                 'ml-auto inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground hover:text-foreground',

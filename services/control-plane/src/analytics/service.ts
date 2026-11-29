@@ -4,9 +4,7 @@
  * funnels, retention, sessions and experiments, and the replay bucket for
  * replays. The shapes are built in rollups.ts and queries.ts (pure).
  */
-import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { QueryCommand } from '@aws-sdk/lib-dynamodb';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
   type AnalyticsDimension,
   type AnalyticsFilters,
@@ -37,7 +35,7 @@ import {
 } from '@ericminassian/platform-core';
 import { BadRequest, NotFound } from '@ericminassian/platform-core/platform-api';
 import { Clock, Context, Effect, Layer } from 'effect';
-import { Aws, tryAws } from '../aws.ts';
+import { Aws, sdk, tryAws } from '../aws.ts';
 import { Settings } from '../config.ts';
 import type { VariantCounts } from '../experiments.ts';
 import { Logs, type StageStream, streamOfLogGroup } from '../logs.ts';
@@ -694,6 +692,10 @@ export class Analytics extends Context.Service<
           const bucket = (yield* settings.runtime).analytics?.replayBucket;
           if (!bucket)
             return yield* new NotFound({ code: 'not_found', message: 'this platform has no replay bucket' });
+          const [{ GetObjectCommand, ListObjectsV2Command }, { getSignedUrl }] = yield* Effect.all([
+            sdk(() => import('@aws-sdk/client-s3')),
+            sdk(() => import('@aws-sdk/s3-request-presigner')),
+          ]);
           const days: string[] = [];
           for (let t = o.from; t <= o.to + 86_400_000 && days.length < REPLAY_DAYS; t += 86_400_000) {
             const day = utcDay(t);
@@ -733,8 +735,8 @@ export class Analytics extends Context.Service<
           const urls = yield* Effect.forEach(
             chunks,
             (c) =>
-              tryAws(() =>
-                getSignedUrl(aws.s3(), new GetObjectCommand({ Bucket: bucket, Key: c.key }), {
+              tryAws(async () =>
+                getSignedUrl(await aws.s3Client(), new GetObjectCommand({ Bucket: bucket, Key: c.key }), {
                   expiresIn: REPLAY_URL_SECONDS,
                 }),
               ),

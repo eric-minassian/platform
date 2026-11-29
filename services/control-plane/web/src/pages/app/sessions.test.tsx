@@ -1,44 +1,11 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createAgent } from '@ui-sdk/react/agent';
-import { expect, test, vi } from 'vitest';
+import { expect, test } from 'vitest';
 import { expectNamed } from '../../test/agent.ts';
 import { renderConsole } from '../../test/render.tsx';
 
 const agent = createAgent();
-
-/**
- * rrweb rebuilds a recording into a sandboxed iframe, which jsdom can't
- * provide; this stands in for its replayer with the clock the player drives.
- */
-vi.mock('@rrweb/replay', () => ({
-  Replayer: class {
-    private offset = 0;
-    private readonly start: number;
-    private readonly end: number;
-    constructor(events: ReadonlyArray<{ timestamp: number }>) {
-      this.start = events[0]!.timestamp;
-      this.end = events.at(-1)!.timestamp;
-    }
-    on() {
-      return this;
-    }
-    getMetaData() {
-      return { startTime: this.start, endTime: this.end, totalTime: this.end - this.start };
-    }
-    getCurrentTime() {
-      return this.offset;
-    }
-    play(offset = this.offset) {
-      this.offset = offset;
-    }
-    pause(offset = this.offset) {
-      this.offset = offset;
-    }
-    setConfig() {}
-    destroy() {}
-  },
-}));
 
 test('sessions: filters live in the URL, and a session opens with its moment', async () => {
   const { router } = await renderConsole('/apps/atlas/sessions', 'Sessions');

@@ -1,3 +1,4 @@
+import type { S3Client } from '@aws-sdk/client-s3';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 /**
  * Test doubles for the control plane: settings for a test platform, an
@@ -167,12 +168,21 @@ export const memoryStore = (
           deployments.set(deployment.id, deployment);
         }),
       getDeployment: (id) => Effect.sync(() => Option.fromNullishOr(deployments.get(id))),
-      listDeployments: (app, limit = 50) =>
+      getAppDeployment: (app, id) =>
+        Effect.sync(() =>
+          Option.map(
+            Option.filter(Option.fromNullishOr(deployments.get(id)), (d) => d.app === app),
+            ({ events: _events, ...d }) => d,
+          ),
+        ),
+      // As the table's lists: without manifests or event logs.
+      listDeployments: (app, limit = 50, stage) =>
         Effect.sync(() =>
           [...deployments.values()]
-            .filter((d) => d.app === app)
+            .filter((d) => d.app === app && (stage === undefined || d.stage === stage))
             .toSorted((a, b) => b.id.localeCompare(a.id))
-            .slice(0, limit),
+            .slice(0, limit)
+            .map(({ events: _events, manifest: _manifest, ...d }) => d),
         ),
       updateDeployment: (_app, id, patch, ifStatus) =>
         Effect.sync(() => {
@@ -187,6 +197,7 @@ export const memoryStore = (
           if (current)
             deployments.set(id, { ...current, events: [...current.events, ...events].slice(0, 500) });
         }),
+      migrateDeployments: Effect.succeed({ moved: 0, waiting: 0 }),
       getEdgeFloor: Effect.sync(() => Option.fromNullishOr(edgeFloor)),
       setEdgeFloor: (item) =>
         Effect.sync(() => {
@@ -292,16 +303,21 @@ export const wallClockAt = (ms: number) =>
     () => Effect.sync(() => vi.useRealTimers()),
   );
 
-/** AWS clients for a test: the ones given, and clients that fail loudly for the rest. */
+/**
+ * AWS clients for a test: the ones given, and clients that fail loudly for the rest. A test's
+ * `s3`, when it's a real client (with a fake `send`), also presigns.
+ */
 export const awsLayer = (clients: Partial<Aws['Service']>): Layer.Layer<Aws> => {
   const missing = (name: string) => () => {
     throw new Error(`the test gave no ${name} client`);
   };
+  const { s3 } = clients;
   return Layer.succeed(
     Aws,
     Aws.of({
       ddb: missing('ddb'),
       s3: missing('s3'),
+      s3Client: s3 ? async () => s3() as S3Client : missing('s3Client'),
       ssm: missing('ssm'),
       lambda: missing('lambda'),
       sqs: missing('sqs'),

@@ -232,12 +232,20 @@ export class FoundationStack extends Stack {
     });
     tag(state, 'state');
 
-    // Telemetry rollups and error groups; rows expire through TTL.
+    // Telemetry rollups and error groups; rows expire through TTL. Provisioned at DynamoDB's
+    // always-free 25 write and 25 read units (this is the account's only provisioned table):
+    // rollup writes were ~87% of the account's on-demand write bill. Measured November 2026, the
+    // busiest 5 minutes used 2,188 write and 473 read units of the 7,500 each that 25/s allows,
+    // before the burst bucket (300 s of unused units) that a console page's rollup reads (a few
+    // hundred units) draw on; writers retry throttles (services/control-plane/src/aws.ts, the
+    // analytics ingest). Far past a million page views a month this needs on-demand again.
     const telemetry = new dynamodb.Table(this, 'TelemetryTable', {
       tableName: platformNames.telemetryTable,
       partitionKey: { name: 'pk', type: dynamodb.AttributeType.STRING },
       sortKey: { name: 'sk', type: dynamodb.AttributeType.STRING },
-      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      billingMode: dynamodb.BillingMode.PROVISIONED,
+      writeCapacity: 25,
+      readCapacity: 25,
       timeToLiveAttribute: 'ttl',
       removalPolicy: RemovalPolicy.RETAIN,
     });
@@ -321,6 +329,10 @@ export class FoundationStack extends Stack {
       memorySize: 256,
       timeout: Duration.seconds(5),
       logGroup: notFoundLogs,
+      // WARN drops Lambda's START/END/REPORT lines, as the engine does for apps' functions: these
+      // handlers log nothing of their own, so those lines were all their (billed) log volume.
+      loggingFormat: lambda.LoggingFormat.JSON,
+      systemLogLevelV2: lambda.SystemLogLevel.WARN,
       environment: { SITES_BUCKET: sites.bucketName },
       bundling: {
         format: OutputFormat.ESM,
@@ -679,6 +691,10 @@ export class FoundationStack extends Stack {
       memorySize: 256,
       timeout: Duration.seconds(5),
       logGroup: authorizerLogs,
+      // WARN drops Lambda's START/END/REPORT lines, as the engine does for apps' functions: these
+      // handlers log nothing of their own, so those lines were all their (billed) log volume.
+      loggingFormat: lambda.LoggingFormat.JSON,
+      systemLogLevelV2: lambda.SystemLogLevel.WARN,
       bundling: {
         format: OutputFormat.ESM,
         target: 'node24',
@@ -763,6 +779,10 @@ export class FoundationStack extends Stack {
       timeout: Duration.seconds(10),
       reservedConcurrentExecutions: 50,
       logGroup: ingestLogs,
+      // WARN drops Lambda's START/END/REPORT lines, as the engine does for apps' functions: these
+      // handlers log nothing of their own, so those lines were all their (billed) log volume.
+      loggingFormat: lambda.LoggingFormat.JSON,
+      systemLogLevelV2: lambda.SystemLogLevel.WARN,
       environment: {
         [INGEST_ENV.table]: telemetry.tableName,
         [INGEST_ENV.artifactsBucket]: artifacts.bucketName,

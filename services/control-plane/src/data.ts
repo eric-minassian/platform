@@ -5,9 +5,7 @@
  * name) and `pk = <collection>#<partition values>`; internal key attributes
  * are `pk`, `sk`, `gsi{1,2,3}pk`, `gsi{1,2,3}sk`.
  */
-import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { QueryCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
   type DataCollections,
   type DataPage,
@@ -17,7 +15,7 @@ import {
 } from '@ericminassian/platform-core';
 import { BadRequest, NotFound } from '@ericminassian/platform-core/platform-api';
 import { Context, Effect, Layer } from 'effect';
-import { Aws, AwsError, tryAws } from './aws.ts';
+import { Aws, AwsError, sdk, tryAws } from './aws.ts';
 import { Settings } from './config.ts';
 
 /** A store of a stage; a public one's files are under the public prefix. */
@@ -185,6 +183,7 @@ export class DataBrowser extends Context.Service<
       ) {
         const { storageBucket } = yield* settings.runtime;
         const base = storePrefix(options);
+        const { ListObjectsV2Command } = yield* sdk(() => import('@aws-sdk/client-s3'));
         const res = yield* tryAws(() =>
           aws.s3().send(
             new ListObjectsV2Command({
@@ -210,9 +209,13 @@ export class DataBrowser extends Context.Service<
       ) {
         const { storageBucket } = yield* settings.runtime;
         if (options.key.includes('..')) return yield* Effect.die(new Error('invalid key'));
-        return yield* tryAws(() =>
+        const [{ GetObjectCommand }, { getSignedUrl }] = yield* Effect.all([
+          sdk(() => import('@aws-sdk/client-s3')),
+          sdk(() => import('@aws-sdk/s3-request-presigner')),
+        ]);
+        return yield* tryAws(async () =>
           getSignedUrl(
-            aws.s3(),
+            await aws.s3Client(),
             new GetObjectCommand({
               Bucket: storageBucket,
               Key: storePrefix(options) + options.key,

@@ -1,4 +1,3 @@
-import { GetDistributionConfigCommand, UpdateDistributionCommand } from '@aws-sdk/client-cloudfront';
 /**
  * The edge floor: a per-client request limit at the edge for every app
  * (`limits.edgeRequestsPerMinute`, an AWS WAF rate-based rule on the router
@@ -26,18 +25,8 @@ import { GetDistributionConfigCommand, UpdateDistributionCommand } from '@aws-sd
  * `stats` reads it back for the admin page: blocked and allowed requests from
  * CloudWatch, and the requests WAF sampled as it blocked them.
  */
-import { DescribeAlarmsCommand, type Dimension, type MetricAlarm } from '@aws-sdk/client-cloudwatch';
-import {
-  type CreateWebACLRequest,
-  CreateWebACLCommand,
-  DeleteWebACLCommand,
-  GetSampledRequestsCommand,
-  GetWebACLCommand,
-  ListWebACLsCommand,
-  type SampledHTTPRequest,
-  UpdateWebACLCommand,
-  type WebACLSummary,
-} from '@aws-sdk/client-wafv2';
+import type { Dimension, MetricAlarm } from '@aws-sdk/client-cloudwatch';
+import type { CreateWebACLRequest, SampledHTTPRequest, WebACLSummary } from '@aws-sdk/client-wafv2';
 import {
   EDGE_RATE_LIMITED_BODY,
   EDGE_RETRY_AFTER_SECONDS,
@@ -46,13 +35,17 @@ import {
   type EdgeFloorState,
   platformNames,
 } from '@ericminassian/platform-core';
-import { platformTags } from '@ericminassian/platform-engine';
 import { Clock, Context, Effect, Layer, Option } from 'effect';
-import { Aws, AwsError, tryAws } from './aws.ts';
+import { Aws, AwsError, sdk, tryAws } from './aws.ts';
 import { cloudWatchRange, denseSeries, readMetrics, sumQueries } from './cloudwatch.ts';
 import { Settings } from './config.ts';
 import { Store } from './store.ts';
 import type { TimeRange } from './telemetry/query.ts';
+
+// Only the worker's reconcile and the admin page call these.
+const waf = sdk(() => import('@aws-sdk/client-wafv2'));
+const cloudfront = sdk(() => import('@aws-sdk/client-cloudfront'));
+const cloudwatch = sdk(() => import('@aws-sdk/client-cloudwatch'));
 
 /** How long the floor stays on after the alarm is back to OK, so a flood that pauses doesn't flap it. */
 export const EDGE_FLOOR_HOLD_MS = 60 * 60_000;
@@ -242,6 +235,7 @@ export class EdgeFloor extends Context.Service<
 
       /** The floor's web ACL, if it exists. */
       const findWebAcl = Effect.gen(function* () {
+        const { ListWebACLsCommand } = yield* waf;
         let NextMarker: string | undefined;
         do {
           const res = yield* tryAws((signal) =>
@@ -257,8 +251,10 @@ export class EdgeFloor extends Context.Service<
       /** Creates the web ACL, or brings an existing one to `limit`; answers its ARN. */
       const ensureWebAcl = Effect.fnUntraced(function* (limit: number) {
         const definition = edgeFloorWebAcl(limit);
+        const { CreateWebACLCommand, GetWebACLCommand, UpdateWebACLCommand } = yield* waf;
         const existing = yield* findWebAcl;
         if (Option.isNone(existing)) {
+          const { platformTags } = yield* sdk(() => import('@ericminassian/platform-engine'));
           const created = yield* tryAws((signal) =>
             aws.wafv2().send(
               new CreateWebACLCommand({
@@ -313,6 +309,7 @@ export class EdgeFloor extends Context.Service<
       const deleteWebAcl = Effect.gen(function* () {
         const existing = yield* findWebAcl;
         if (Option.isNone(existing)) return true;
+        const { DeleteWebACLCommand } = yield* waf;
         const { Id, LockToken } = existing.value;
         return yield* tryAws((signal) =>
           aws
@@ -329,6 +326,7 @@ export class EdgeFloor extends Context.Service<
       });
 
       const readDistribution = Effect.fnUntraced(function* (Id: string) {
+        const { GetDistributionConfigCommand } = yield* cloudfront;
         const res = yield* tryAws((signal) =>
           aws.cloudfront().send(new GetDistributionConfigCommand({ Id }), { abortSignal: signal }),
         );
@@ -343,18 +341,21 @@ export class EdgeFloor extends Context.Service<
         webAcl: string,
       ) =>
         // A change since the read fails on the ETag (PreconditionFailed); the next run retries.
-        tryAws((signal) =>
-          aws.cloudfront().send(
-            new UpdateDistributionCommand({
-              Id: d.Id,
-              IfMatch: d.etag,
-              DistributionConfig: { ...d.config, WebACLId: webAcl },
-            }),
-            { abortSignal: signal },
+        Effect.flatMap(cloudfront, ({ UpdateDistributionCommand }) =>
+          tryAws((signal) =>
+            aws.cloudfront().send(
+              new UpdateDistributionCommand({
+                Id: d.Id,
+                IfMatch: d.etag,
+                DistributionConfig: { ...d.config, WebACLId: webAcl },
+              }),
+              { abortSignal: signal },
+            ),
           ),
         );
 
       const readAlarm = Effect.gen(function* () {
+        const { DescribeAlarmsCommand } = yield* cloudwatch;
         const res = yield* tryAws((signal) =>
           aws.cloudwatch().send(
             new DescribeAlarmsCommand({
@@ -439,6 +440,7 @@ export class EdgeFloor extends Context.Service<
       const samples = Effect.fnUntraced(function* (now: number) {
         const acl = yield* findWebAcl;
         if (Option.isNone(acl) || !acl.value.ARN) return [];
+        const { GetSampledRequestsCommand } = yield* waf;
         const res = yield* tryAws((signal) =>
           aws.wafv2().send(
             new GetSampledRequestsCommand({

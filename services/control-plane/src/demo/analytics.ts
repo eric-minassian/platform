@@ -1390,8 +1390,8 @@ const flag = (app: string, name: string, state: FlagState, at: number, by = 'dem
 
 export const EXPERIMENT_START = T0 - 9 * DAY - 3 * HOUR;
 
-/** Flags' rules, kept in memory: the demo's writes change them. */
-export const demoFlags = new Map<string, DemoFlag>(
+/** The demo's flags as it starts. */
+const initialFlags = (): Array<readonly [string, DemoFlag]> =>
   [
     flag('atlas', 'new-ranking', { enabled: true, rollout: 50, salt: '5f1c09ab2e7d4c61' }, T0 - 2 * DAY),
     flag(
@@ -1425,8 +1425,10 @@ export const demoFlags = new Map<string, DemoFlag>(
       T0 - 30 * DAY,
     ),
     flag('notes', 'cursor-trails', { enabled: false, rollout: 0, salt: '7b2f84c0e19ad653' }, T0 - 6 * DAY),
-  ].map((f) => [`${f.app}/${f.stage}/${f.name}`, f]),
-);
+  ].map((f) => [`${f.app}/${f.stage}/${f.name}`, f] as const);
+
+/** Flags' rules, kept in memory: the demo's writes change them. */
+export const demoFlags = new Map<string, DemoFlag>(initialFlags());
 
 const EXPERIMENTS: ReadonlyArray<Experiment & { readonly app: string }> = [
   {
@@ -1464,6 +1466,14 @@ const EXPERIMENTS: ReadonlyArray<Experiment & { readonly app: string }> = [
 export const demoExperiments = new Map<string, Experiment & { readonly app: string }>(
   EXPERIMENTS.map((x) => [`${x.app}/${x.stage}/${x.id}`, x]),
 );
+
+/** Flags and experiments as the demo starts, undoing its writes. */
+export function resetFlags(): void {
+  demoFlags.clear();
+  for (const [key, f] of initialFlags()) demoFlags.set(key, f);
+  demoExperiments.clear();
+  for (const x of EXPERIMENTS) demoExperiments.set(`${x.app}/${x.stage}/${x.id}`, x);
+}
 
 /** Exposures of a stage's flags over the last 24 hours, by variant. */
 export function flagExposures(

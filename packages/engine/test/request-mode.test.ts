@@ -34,6 +34,8 @@ function fakeAws(
     aliases?: Record<string, string>;
     route?: RouteRecord;
     staticFiles?: boolean;
+    /** Answer a create or code update with `$LATEST`, as if `Publish` weren't there. */
+    ignorePublish?: boolean;
   } = {},
 ) {
   const calls: Array<{ name: string; input: Input }> = [];
@@ -47,23 +49,26 @@ function fakeAws(
     route: opts.route,
   };
   const arn = `arn:aws:lambda:us-east-1:111122223333:function:${FUNCTION}`;
+  const publish = () => {
+    const v = String(Math.max(0, ...state.versions.map(Number)) + 1);
+    state.versions.push(v);
+    return v;
+  };
   const handlers: Record<string, (input: Input) => unknown> = {
     GetFunctionConfigurationCommand: ({ Qualifier }) => {
       if (!state.exists || (Qualifier && !state.versions.includes(Qualifier))) throw notFound();
       return { FunctionArn: arn, State: 'Active', LastUpdateStatus: 'Successful' };
     },
-    CreateFunctionCommand: () => {
+    CreateFunctionCommand: (input) => {
       state.exists = true;
-      return { FunctionArn: arn };
+      return { FunctionArn: arn, Version: input.Publish && !opts.ignorePublish ? publish() : '$LATEST' };
     },
-    UpdateFunctionCodeCommand: () => ({}),
+    UpdateFunctionCodeCommand: (input) => ({
+      Version: input.Publish && !opts.ignorePublish ? publish() : '$LATEST',
+    }),
     UpdateFunctionConfigurationCommand: () => ({}),
     TagResourceCommand: () => ({}),
-    PublishVersionCommand: () => {
-      const v = String(Math.max(0, ...state.versions.map(Number)) + 1);
-      state.versions.push(v);
-      return { Version: v };
-    },
+    PublishVersionCommand: () => ({ Version: publish() }),
     GetAliasCommand: ({ Name }) => {
       const v = state.aliases.get(Name!);
       if (!v) throw notFound();
@@ -148,7 +153,7 @@ const spec = {
 };
 
 describe('publishRequestFunction', () => {
-  it('creates an arm64 handler function with quiet JSON logs, then publishes the deployment as a version', async () => {
+  it('creates an arm64 handler function with quiet JSON logs, published as its first version', async () => {
     const aws = fakeAws();
     expect(await publishRequestFunction(aws.ctx, spec)).toMatchObject({ version: '1' });
     expect(aws.sent('CreateFunctionCommand')[0]).toMatchObject({
@@ -158,21 +163,29 @@ describe('publishRequestFunction', () => {
       Architectures: ['arm64'],
       MemorySize: 1024,
       LoggingConfig: { LogFormat: 'JSON', SystemLogLevel: 'WARN', LogGroup: '/platform/apps/shop/prod/web' },
+      Publish: true,
     });
-    expect(aws.sent('PublishVersionCommand')).toEqual([{ FunctionName: FUNCTION, Description: 'd1' }]);
+    expect(aws.sent('PublishVersionCommand')).toEqual([]);
   });
 
-  it('updates code and settings of an existing function before publishing', async () => {
+  it('updates the settings, then the code, which publishes the version', async () => {
     const aws = fakeAws({ versions: ['1'] });
     expect(await publishRequestFunction(aws.ctx, { ...spec, deploymentId: 'd2' })).toMatchObject({
       version: '2',
     });
     const order = aws.calls.map((c) => c.name).filter((n) => /Update|Publish|Create/.test(n));
-    expect(order).toEqual([
-      'UpdateFunctionCodeCommand',
-      'UpdateFunctionConfigurationCommand',
-      'PublishVersionCommand',
-    ]);
+    expect(order).toEqual(['UpdateFunctionConfigurationCommand', 'UpdateFunctionCodeCommand']);
+    expect(aws.sent('UpdateFunctionCodeCommand')[0]).toMatchObject({ Publish: true });
+    // The function was ready, and the published version is waited for, not the function again.
+    expect(aws.calls.filter((c) => c.name === 'GetFunctionConfigurationCommand').length).toBe(3);
+  });
+
+  it('publishes a version itself when the update answers with $LATEST', async () => {
+    const aws = fakeAws({ versions: ['1'], ignorePublish: true });
+    expect(await publishRequestFunction(aws.ctx, { ...spec, deploymentId: 'd2' })).toMatchObject({
+      version: '2',
+    });
+    expect(aws.sent('PublishVersionCommand')).toEqual([{ FunctionName: FUNCTION, Description: 'd2' }]);
   });
 });
 

@@ -3,6 +3,11 @@
 # only for this repo's main branch (no GitHub environment here: that would
 # change the OIDC subject the role trusts). Account-specific values live in
 # repository variables, not in this public repo.
+#
+# A commit that changes nothing deployed (docs, the app template, other
+# workflows, tests) since the last commit this deployed is skipped. A
+# `workflow_run` can't filter by path, so the job compares the two itself;
+# running it by hand always deploys.
 name: deploy-platform
 
 on:
@@ -20,6 +25,10 @@ concurrency:
   group: deploy-platform
   cancel-in-progress: false
 
+env:
+  # Where each deploy records the commit it deployed, for the next one to compare against.
+  DEPLOYED_COMMIT_PARAMETER: /platform/config/deployed-commit
+
 jobs:
   deploy:
     if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
@@ -29,23 +38,57 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-      - name: Enable pnpm (corepack)
-        run: corepack enable
-      - run: pnpm install --frozen-lockfile
       - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/platform/platform-ci
           aws-region: us-east-1
+      # Against the commit last deployed, not the previous one: CI on main cancels runs a newer push
+      # overtakes, and those commits were never deployed.
+      - name: Look for changes to what's deployed
+        id: changes
+        env:
+          # Paths no phase of the deploy reads.
+          NOT_DEPLOYED: '^(docs|templates)/|^\.github/workflows/(app|ci|claude|release)\.yml$|\.md$|(^|/)test/|\.test\.tsx?$|(^|/)vitest[^/]*\.config\.ts$'
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          deployed=$(aws ssm get-parameter --name "$DEPLOYED_COMMIT_PARAMETER" --query Parameter.Value --output text 2>/dev/null || true)
+          if [ -z "$deployed" ] || ! git fetch --quiet --no-tags --depth=1 origin "$deployed"; then
+            echo "no record of a deployed commit here; deploying"
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "$deployed" HEAD | grep -Ev "$NOT_DEPLOYED" || true)
+          if [ -n "$changed" ]; then
+            echo "changed since ${deployed:0:7}:"
+            printf '%s\n' "$changed" | sed 's/^/  /'
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "nothing deployed changed since ${deployed:0:7}; skipping the deploy"
+          fi
+      - uses: actions/setup-node@v7
+        if: steps.changes.outputs.deploy == 'true'
+        with:
+          node-version: '24'
+      - name: Enable pnpm (corepack)
+        if: steps.changes.outputs.deploy == 'true'
+        run: corepack enable
+      - if: steps.changes.outputs.deploy == 'true'
+        run: pnpm install --frozen-lockfile
       - name: Diff the foundation stack
+        if: steps.changes.outputs.deploy == 'true'
         env:
           DNS_DELEGATION_ROLE_ARN: ${{ vars.DNS_DELEGATION_ROLE_ARN }}
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
         run: pnpm platform:diff
       - name: Deploy the platform
+        if: steps.changes.outputs.deploy == 'true'
         env:
           DNS_DELEGATION_ROLE_ARN: ${{ vars.DNS_DELEGATION_ROLE_ARN }}
           ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
         run: pnpm platform:deploy
+      - name: Record the deployed commit
+        if: steps.changes.outputs.deploy == 'true'
+        run: aws ssm put-parameter --name "$DEPLOYED_COMMIT_PARAMETER" --type String --overwrite --value "$(git rev-parse HEAD)"

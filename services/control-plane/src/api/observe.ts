@@ -19,7 +19,7 @@ import { checkLogFilters } from '../insights.ts';
 import { AppQueues } from '../jobs/queues.ts';
 import { AppRealtime } from '../jobs/realtime.ts';
 import { Logs, logGroupOf, STREAM_MESSAGE } from '../logs.ts';
-import { type DeploymentItem, type StageItem, stageCompute } from '../records.ts';
+import { type DeploymentWithManifest, type StageItem, stageCompute } from '../records.ts';
 import { Store } from '../store.ts';
 import { parseRange, parseSeriesRange, storedHorizonMs, TelemetryQuery } from '../telemetry/query.ts';
 import { Access, stageParam } from './access.ts';
@@ -42,7 +42,7 @@ const isRealtimeMeasure = (m: string | undefined): m is (typeof REALTIME_MEASURE
   REALTIME_MEASURES.some((x) => x === m);
 
 /** A stage's server on the Cost tab: its mode and setting, and the chooser's latest estimate (pure). */
-export function stageComputeCost(stage: StageItem, live: DeploymentItem | undefined): StageCompute[] {
+export function stageComputeCost(stage: StageItem, live: DeploymentWithManifest | undefined): StageCompute[] {
   const web = live?.manifest?.web;
   const compute = stageCompute(stage);
   if (!web?.server || !compute) return [];
@@ -107,7 +107,9 @@ export const ObserveLive = HttpApiBuilder.group(
       return yield* Effect.forEach(
         stages,
         Effect.fnUntraced(function* (stage) {
-          const live = Option.getOrUndefined(yield* store.getDeployment(stage.currentDeployment ?? ''));
+          const live = Option.getOrUndefined(
+            yield* store.getAppDeployment(app, stage.currentDeployment ?? ''),
+          );
           return { stage, live };
         }),
         { concurrency: 'unbounded' },
@@ -355,6 +357,17 @@ export const ObserveLive = HttpApiBuilder.group(
           if (query.res !== undefined && !isQueryResolution(query.res))
             return yield* BadRequest.of(`res is one of ${Object.keys(QUERY_RESOLUTION_MS).join(', ')}`);
           const range = yield* rangeOf(query, '7d');
+          // Its first and last occurrence bound the read; without them (unreadable), the whole range.
+          const group = yield* telemetry
+            .error(app, stage, params.fingerprint)
+            .pipe(Effect.catchCause(() => Effect.succeedNone));
+          const seen = Option.flatMap(group, (g) => {
+            const first = Date.parse(g.firstSeen);
+            const last = Date.parse(g.lastSeen);
+            return Number.isFinite(first) && Number.isFinite(last)
+              ? Option.some({ first, last })
+              : Option.none();
+          });
           return yield* logs.errorOccurrences({
             app,
             stage,
@@ -362,6 +375,7 @@ export const ObserveLive = HttpApiBuilder.group(
             from: range.from,
             to: range.to,
             res: query.res,
+            ...(Option.isSome(seen) ? { seen: seen.value } : {}),
           });
         }),
     });

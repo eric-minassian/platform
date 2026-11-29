@@ -5,7 +5,7 @@
  * bucket sizes still read the same times), and what a drag across a chart
  * does (zoom the window).
  */
-import { type ChartCursorController, createChartCursor } from '@tanstack/charts/cursor';
+import type { ChartCursorController } from '@tanstack/charts/cursor';
 import { createContext, type ReactNode, useContext, useMemo } from 'react';
 import { useHeld } from '../../lib/hooks.ts';
 
@@ -18,8 +18,17 @@ export interface ChartMarker {
   readonly detail: string;
 }
 
+/**
+ * Where the page's cursor goes once a chart makes it (`groupCursor`). The
+ * group itself makes none: the layout wraps every page in one, and the chart
+ * library should load with the charts, not with every page.
+ */
+export interface CursorSlot {
+  current: ChartCursorController<Date, number> | undefined;
+}
+
 export interface ChartGroupValue {
-  readonly cursor: ChartCursorController<Date, number> | undefined;
+  readonly cursor: CursorSlot | undefined;
   readonly markers: readonly ChartMarker[];
   readonly utc: boolean;
   /** Epoch ms. */
@@ -50,7 +59,7 @@ export function ChartGroup({
   onZoom?: (from: number, to: number) => void;
   children: ReactNode;
 }) {
-  const cursor = useMemo(() => createChartCursor<Date, number>(), []);
+  const cursor = useMemo((): CursorSlot => ({ current: undefined }), []);
   const from = window?.from;
   const to = window?.to;
   const value = useMemo(

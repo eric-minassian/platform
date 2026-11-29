@@ -13,9 +13,15 @@ const app = defineApp({
     spa: true,
     serverRoutes: ['/v1/', '/auth/'],
     timeoutSeconds: 120,
-    // A Web Function scales on its own vCPU quota, so the console keeps answering when apps'
-    // request-mode servers and workers use up the account's Lambda concurrency.
-    compute: 'instance',
+    // Request mode: billed only while a request runs, where a Web Function bills an environment for
+    // ~5 minutes after each visit. It ran in instance mode before because a Web Function scales on
+    // its own vCPU quota, so the console kept answering when apps' request-mode servers and workers
+    // used up the account's Lambda concurrency. Reserved concurrency keeps that: these 50 are the
+    // console's alone. In request mode every request in flight needs an environment of its own, and
+    // a console page fires ~15 API calls at once, so 50 leaves room for a few pages loading
+    // together and CI polling deploys.
+    compute: 'request',
+    reservedConcurrency: 50,
   },
   // The telemetry processor, crons and rollbacks: mostly waiting on DynamoDB and HTTP, so little
   // memory (Lambda bills GB-seconds). Below 512 MB this bundle's cold start, CPU-bound, drags.

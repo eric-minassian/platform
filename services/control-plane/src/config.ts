@@ -1,17 +1,23 @@
 /**
  * What the control plane is configured with: `platform.config.ts` (bundled at
  * build time), and the values the foundation keeps in SSM (shared resources,
- * the session key, the GitHub App). SSM reads are cached for five minutes, and
- * a failed read is retried on the next use.
+ * the session key, the GitHub App).
+ *
+ * The shared resources and the session key are what nearly every request
+ * needs, so they're one SSM read, started as the server starts, so a cold
+ * start's first request finds it done or under way. Values are kept five
+ * minutes, then read again in the background while the kept ones serve: a
+ * request only waits for the first read, and a failed read is tried again by
+ * the next use.
  */
-import { GetParameterCommand, GetParametersByPathCommand } from '@aws-sdk/client-ssm';
+import { GetParametersByPathCommand, GetParametersCommand } from '@aws-sdk/client-ssm';
 import {
   ANALYTICS_RETENTION_DAYS,
   type PlatformConfig,
   type PlatformRuntimeConfig,
   platformNames,
 } from '@ericminassian/platform-core';
-import { Config, Context, Effect, Exit, Layer, Option, Redacted } from 'effect';
+import { Clock, Config, Context, Deferred, Effect, Exit, Layer, Option, Redacted, type Scope } from 'effect';
 import platformConfig from '../../../platform.config.ts';
 import { Aws, tryAws } from './aws.ts';
 
@@ -54,36 +60,39 @@ export class Settings extends Context.Service<
         sessionKey: Config.option(Config.Redacted('PLATFORM_SESSION_KEY')),
       }).pipe(Effect.orDie);
 
-      /** A parameter's value; dies when it's missing or empty, as the foundation always writes them. */
-      const parameter = (Name: string) =>
-        tryAws(() => aws.ssm().send(new GetParameterCommand({ Name, WithDecryption: true }))).pipe(
-          Effect.map((res) => res.Parameter?.Value ?? ''),
-          Effect.filterOrElse(
-            (value) => value !== '',
-            () => Effect.die(new Error(`${Name} is empty`)),
-          ),
-          Effect.orDie,
-        );
+      const runtimeName = platformNames.runtimeConfigParameter;
+      const sessionKeyName = platformNames.sessionKeyParameter;
+      const fromSsm = [
+        ...(Option.isNone(env.runtimeConfig) ? [runtimeName] : []),
+        ...(Option.isNone(env.sessionKey) ? [sessionKeyName] : []),
+      ];
 
-      const runtime: Effect.Effect<PlatformRuntimeConfig> = Option.match(env.runtimeConfig, {
-        onSome: Effect.succeed,
-        onNone: () => parameter(platformNames.runtimeConfigParameter),
-      }).pipe(
+      /** Both values in one read; dies when one is missing or empty, as the foundation always writes them. */
+      const loadCore = Effect.gen(function* () {
+        const values = new Map<string, string>();
+        if (fromSsm.length) {
+          const res = yield* tryAws((abortSignal) =>
+            aws
+              .ssm()
+              .send(new GetParametersCommand({ Names: fromSsm, WithDecryption: true }), { abortSignal }),
+          ).pipe(Effect.orDie);
+          for (const p of res.Parameters ?? []) if (p.Name && p.Value) values.set(p.Name, p.Value);
+        }
+        const value = (name: string, given: Option.Option<string>) =>
+          Option.match(given, {
+            onSome: Effect.succeed,
+            onNone: () => {
+              const v = values.get(name);
+              return v ? Effect.succeed(v) : Effect.die(new Error(`${name} is missing or empty`));
+            },
+          });
         // Written by the foundation deploy (and `plat dev`), which share the
         // `PlatformRuntimeConfig` type with this code.
-        Effect.map((json) => JSON.parse(json) as PlatformRuntimeConfig),
-      );
-
-      const sessionKey: Effect.Effect<Uint8Array> = Option.match(env.sessionKey, {
-        onSome: (key) => Effect.succeed(Redacted.value(key)),
-        onNone: () => parameter(platformNames.sessionKeyParameter),
-      }).pipe(
-        Effect.filterOrElse(
-          (value) => value.length >= 32,
-          () => Effect.die(new Error('the session key is shorter than 32 chars')),
-        ),
-        Effect.map((value): Uint8Array => new TextEncoder().encode(value)),
-      );
+        const runtime = JSON.parse(yield* value(runtimeName, env.runtimeConfig)) as PlatformRuntimeConfig;
+        const key = yield* value(sessionKeyName, Option.map(env.sessionKey, Redacted.value));
+        if (key.length < 32) return yield* Effect.die(new Error('the session key is shorter than 32 chars'));
+        return { runtime, sessionKey: new TextEncoder().encode(key) };
+      });
 
       const githubApp = Effect.gen(function* () {
         const prefix = platformNames.githubAppParameterPrefix;
@@ -107,18 +116,61 @@ export class Settings extends Context.Service<
         });
       }).pipe(Effect.orDie);
 
-      const cached = <A>(load: Effect.Effect<A>) =>
-        Effect.cachedWithTTL(load, (exit) => (Exit.isSuccess(exit) ? '5 minutes' : 0));
+      const scope = yield* Effect.scope;
+      const core = keptFresh(loadCore, KEEP_MS, scope);
+      // Under way while the rest of the server starts and its first request arrives.
+      yield* core.warm;
+      const github = keptFresh(githubApp, KEEP_MS, scope);
 
       return Settings.of({
         platform: platformConfig,
         consoleUrl: env.consoleUrl,
-        runtime: yield* cached(runtime),
-        sessionKey: yield* cached(sessionKey),
-        githubApp: yield* cached(githubApp),
+        runtime: Effect.map(core.get, (c) => c.runtime),
+        sessionKey: Effect.map(core.get, (c) => c.sessionKey),
+        githubApp: github.get,
       });
     }),
   );
+}
+
+const KEEP_MS = 5 * 60_000;
+
+/**
+ * `load`'s value, read on first use (or `warm`) and kept: past `keepMs` it is
+ * read again in the background while the kept value still answers. Reads
+ * run in `scope`, not in the request that started them. One read at a time;
+ * a failed first read fails the uses waiting on it and is tried again by the
+ * next, and a failed refresh keeps the value for the next use to try again.
+ */
+export function keptFresh<A>(
+  load: Effect.Effect<A>,
+  keepMs: number,
+  scope: Scope.Scope,
+): { readonly get: Effect.Effect<A>; readonly warm: Effect.Effect<void> } {
+  let kept: { readonly value: A; readonly at: number } | undefined;
+  let reading: Deferred.Deferred<A> | undefined;
+  // Synchronous from the check to the fork, so two uses never start two reads.
+  const read = Effect.suspend(() => {
+    if (reading) return Effect.succeed(reading);
+    const done = Deferred.makeUnsafe<A>();
+    reading = done;
+    const run = Effect.exit(load).pipe(
+      Effect.flatMap((exit) =>
+        Effect.map(Clock.currentTimeMillis, (at) => {
+          if (Exit.isSuccess(exit)) kept = { value: exit.value, at };
+          reading = undefined;
+          Deferred.doneUnsafe(done, exit);
+        }),
+      ),
+    );
+    return Effect.as(Effect.forkIn(run, scope), done);
+  });
+  const get = Effect.gen(function* () {
+    if (!kept) return yield* Deferred.await(yield* read);
+    if ((yield* Clock.currentTimeMillis) - kept.at > keepMs) yield* read;
+    return kept.value;
+  });
+  return { get, warm: Effect.asVoid(read) };
 }
 
 /** CloudWatch log retention for a stage's log groups. */

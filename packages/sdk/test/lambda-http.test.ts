@@ -1,4 +1,5 @@
 import { Writable } from 'node:stream';
+import { brotliDecompressSync, constants, gunzipSync } from 'node:zlib';
 import { ORIGIN_HEADER, originSecret } from '@ericminassian/platform-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { FunctionUrlEvent, LambdaStreaming, ResponsePrelude } from '../src/runtime/lambda-http.ts';
@@ -161,6 +162,66 @@ describe('request mode', () => {
     expect(reqs).toHaveLength(2);
     expect(reqs[0]).toMatchObject({ route: '/api/echo', status: 200 });
     expect(reqs[1]).not.toHaveProperty('cold');
+  });
+
+  it('compresses text for viewers that take it, as CloudFront can’t without a length', async () => {
+    const { streaming, sent } = fakeStreaming();
+    const rows = JSON.stringify(Array.from({ length: 200 }, (_, i) => ({ id: i, name: `row ${i}` })));
+    const handler = requestModeHandler(
+      () => new Response(rows, { headers: { 'content-type': 'application/json', etag: '"v1"' } }),
+      streaming,
+    );
+    await handler(event({ headers: fromEdge({ 'accept-encoding': 'br,gzip' }) }), new Writable(), {});
+    await handler(event({ headers: fromEdge({ 'accept-encoding': 'gzip' }) }), new Writable(), {});
+    await handler(event({ headers: fromEdge() }), new Writable(), {});
+    const [br, gz, plain] = sent;
+    expect(br?.prelude?.headers).toMatchObject({
+      'content-encoding': 'br',
+      vary: 'accept-encoding',
+      etag: 'W/"v1"',
+    });
+    expect(br!.body.length).toBeLessThan(rows.length / 3);
+    expect(brotliDecompressSync(br!.body).toString()).toBe(rows);
+    expect(gz?.prelude?.headers['content-encoding']).toBe('gzip');
+    expect(gunzipSync(gz!.body).toString()).toBe(rows);
+    expect(plain?.prelude?.headers['content-encoding']).toBeUndefined();
+    expect(plain?.prelude?.headers.vary).toBe('accept-encoding');
+    expect(plain?.body.toString()).toBe(rows);
+  });
+
+  it('streams a compressed body chunk by chunk, and leaves event streams alone', async () => {
+    const { streaming, sent } = fakeStreaming();
+    let push!: (chunk: string) => void;
+    let end!: () => void;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        push = (chunk) => controller.enqueue(new TextEncoder().encode(chunk));
+        end = () => controller.close();
+      },
+    });
+    const handler = requestModeHandler(
+      () => new Response(body, { headers: { 'content-type': 'application/x-ndjson' } }),
+      streaming,
+    );
+    const done = handler(event({ headers: fromEdge({ 'accept-encoding': 'gzip' }) }), new Writable(), {});
+    push('{"line":1}\n');
+    // Each chunk is flushed through the compressor as it comes, before the body ends.
+    await expect.poll(() => sent[0]?.body.length ?? 0).toBeGreaterThan(0);
+    expect(gunzipSync(sent[0]!.body, { finishFlush: constants.Z_SYNC_FLUSH }).toString()).toBe(
+      '{"line":1}\n',
+    );
+    push('{"line":2}\n');
+    end();
+    await done;
+    expect(sent[0]?.prelude?.headers['content-encoding']).toBe('gzip');
+    expect(gunzipSync(sent[0]!.body).toString()).toBe('{"line":1}\n{"line":2}\n');
+
+    const events = requestModeHandler(
+      () => new Response('data: x\n\n'.repeat(200), { headers: { 'content-type': 'text/event-stream' } }),
+      streaming,
+    );
+    await events(event({ headers: fromEdge({ 'accept-encoding': 'br' }) }), new Writable(), {});
+    expect(sent[1]?.prelude?.headers['content-encoding']).toBeUndefined();
   });
 
   it('refuses to run outside Lambda’s streaming runtime', () => {

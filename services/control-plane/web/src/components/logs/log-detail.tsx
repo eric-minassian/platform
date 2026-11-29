@@ -242,7 +242,13 @@ export function LogDetail({
               <Button
                 variant="outline"
                 size="sm"
-                render={<Link to="/apps/$app/traces/$trace" params={{ app, trace: line.trace }} />}
+                render={
+                  <Link
+                    to="/apps/$app/traces/$trace"
+                    params={{ app, trace: line.trace }}
+                    search={(prev) => ({ ...prev, at: Date.parse(line.ts) })}
+                  />
+                }
               >
                 <ChartGantt />
                 Open trace
@@ -266,6 +272,7 @@ export function LogDetail({
                       <Link
                         to="/apps/$app/traces/$trace"
                         params={{ app, trace: value }}
+                        search={(prev) => ({ ...prev, at: Date.parse(line.ts) })}
                         className="rounded-sm text-info outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
                       >
                         {value}

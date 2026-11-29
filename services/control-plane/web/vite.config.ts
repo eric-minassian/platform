@@ -103,7 +103,10 @@ export default defineConfig({
         // Libraries change far less often than the console: their own chunks stay cached across deploys.
         codeSplitting: {
           groups: [
-            { name: 'effect', test: /[\\/]node_modules[\\/](effect|@effect)[\\/]/ },
+            // A group takes its modules' dependencies too, so React gets its own group first: inside
+            // charts, every component's `react/jsx-runtime` import made each page load the charts.
+            { name: 'react', test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/, priority: 2 },
+            { name: 'effect', test: /[\\/]node_modules[\\/](effect|@effect)[\\/]/, priority: 1 },
             {
               name: 'charts',
               test: /[\\/]node_modules[\\/](@tanstack[\\/]charts|d3-[a-z-]+|internmap)[\\/]/,

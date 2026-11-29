@@ -15,9 +15,12 @@ permissions:
   contents: read
   pull-requests: write
 
+# A new push to a PR cancels the run still testing or deploying its last one (a deployment the
+# platform already started finishes first, and the next waits for it); main's runs never cancel
+# each other, so every merge's prod deploy and smoke check runs.
 concurrency:
   group: platform-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
 
 jobs:
   platform:

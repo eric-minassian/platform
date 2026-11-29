@@ -20,7 +20,7 @@ import {
 import { Context, Effect, Layer, Option } from 'effect';
 import { canAccessApp, checkStageAccess, type StageAction } from '../authz.ts';
 import { Settings } from '../config.ts';
-import { type DeploymentItem, type StageItem, Store } from '../store.ts';
+import { type DeploymentItem, type DeploymentSummary, type StageItem, Store } from '../store.ts';
 
 export class Access extends Context.Service<
   Access,
@@ -95,7 +95,7 @@ export class Access extends Context.Service<
         const st = yield* store.getStage(app, stage);
         const current = Option.flatMapNullishOr(st, (s) => s.currentDeployment);
         if (Option.isNone(current)) return Option.none<ResolvedManifest>();
-        const deployment = yield* store.getDeployment(current.value);
+        const deployment = yield* store.getAppDeployment(app, current.value);
         return Option.flatMapNullishOr(deployment, (d) => d.manifest);
       });
 
@@ -120,6 +120,7 @@ export const publicStage = ({
   failures: _f,
   emailPaused: _e,
   emailChangedAt: _ec,
+  routePending: _rp,
   ...stage
 }: StageItem): StageRecord => stage;
 
@@ -130,3 +131,7 @@ export const publicDeployment = ({
   version: _v,
   ...deployment
 }: DeploymentItem): DeploymentRecord => deployment;
+
+/** A deployment as lists show it: without its manifest or event log (its own page reads those). */
+export const publicSummary = (deployment: DeploymentSummary): DeploymentRecord =>
+  publicDeployment({ ...deployment, events: [] });

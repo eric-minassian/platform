@@ -40,11 +40,13 @@ export interface BuildResult {
 
 /**
  * Builds an app into deployable artifacts:
- *  - `server.zip`  → `index.mjs` (+ map): the app's fetch handler wrapped by the SDK server; it
- *                    listens as a Web Function and exports `handler` for request mode
- *  - `worker.zip`  → `index.mjs` (+ map): `export const handler` for the worker Lambda
+ *  - `server.zip`  → `index.mjs` (+ chunks and maps): the app's fetch handler wrapped by the SDK
+ *                    server; it listens as a Web Function and exports `handler` for request mode
+ *  - `worker.zip`  → `index.mjs` (+ chunks and maps): `export const handler` for the worker Lambda
  *  - `static.zip`  → the built frontend
  *  - `manifest.json` → `{ manifest, resolved, build }` (`manifest` is plat.config.ts evaluated to JSON)
+ *
+ * The server and worker bundles and `web.build` run at once: none reads what another writes.
  */
 export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   const project = opts.project ?? (await loadProject(opts.cwd));
@@ -61,7 +63,8 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   const plugins = opts.resolveOverrides ? [overridePlugin(opts.resolveOverrides)] : [];
   const minify = opts.minify ?? true;
 
-  if (manifest.web?.server && want('server')) {
+  const server = async () => {
+    if (!manifest.web?.server || !want('server')) return;
     log('bundling server');
     const entry = resolve(root, manifest.web.server);
     // One bundle for both compute modes: a Web Function runs the module (which listens), a
@@ -74,15 +77,17 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       minify,
     });
     files['server.zip'] = writeZip(outDir, 'server.zip', zipDirectory(dir));
-  }
+  };
 
-  if (manifest.worker && want('worker')) {
+  const worker = async () => {
+    if (!manifest.worker || !want('worker')) return;
     log('bundling worker');
     const dir = await bundleWorker(root, manifest, join(outDir, 'worker'), { plugins, minify });
     files['worker.zip'] = writeZip(outDir, 'worker.zip', zipDirectory(dir));
-  }
+  };
 
-  if (manifest.web?.static && want('static')) {
+  const frontend = async () => {
+    if (!manifest.web?.static || !want('static')) return;
     if (manifest.web.build && !opts.skipWebBuild) {
       log(`building frontend: ${manifest.web.build}`);
       await runCommand(manifest.web.build, root);
@@ -102,7 +107,13 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       });
     }
     files['static.zip'] = writeZip(outDir, 'static.zip', zipDirectory(staticDir));
-  }
+  };
+
+  // Every part finishes (or fails) before the build does, so a failed one never leaves another
+  // still writing into the output.
+  const results = await Promise.allSettled([server(), worker(), frontend()]);
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failed) throw failed.reason;
 
   const manifestPath = join(outDir, 'manifest.json');
   writeFileSync(
@@ -114,7 +125,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
         build: {
           cli: cliVersion(),
           builtAt: new Date().toISOString(),
-          files: Object.keys(files),
+          files: ARTIFACT_ORDER.filter((f) => files[f]),
         },
       },
       null,
@@ -122,10 +133,16 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     )}\n`,
   );
   files['manifest.json'] = manifestPath;
-  return { manifest, files };
+  return {
+    manifest,
+    files: Object.fromEntries(ARTIFACT_ORDER.flatMap((f) => (files[f] ? [[f, files[f]]] : []))),
+  };
 }
 
-/** Bundle just the worker into `outDir/index.mjs` (used by build and `plat dev`). */
+/** The order artifacts are listed in, whichever finished building first. */
+const ARTIFACT_ORDER: readonly ArtifactFile[] = ['server.zip', 'worker.zip', 'static.zip', 'manifest.json'];
+
+/** Bundle just the worker into `outDir/index.mjs`, with its chunks (used by build and `plat dev`). */
 export async function bundleWorker(
   root: string,
   manifest: ResolvedManifest,
@@ -175,6 +192,15 @@ function describeWorkerNeeds(m: ResolvedManifest): string {
   return parts.join(', ') || 'worker';
 }
 
+/**
+ * Bundles `contents` into `outDir/index.mjs`. With `splitting`, each dynamic
+ * `import()` becomes a chunk of its own next to it (`<name>-<hash>.mjs`),
+ * which Node loads only when that import runs: a cold start reads and
+ * compiles what the first request needs, not the whole app. Chunks sit in
+ * the same directory so code that finds files next to its own module
+ * (`import.meta.url`) finds them wherever it ended up. Each file gets its
+ * source map beside it.
+ */
 async function bundle(o: {
   root: string;
   outDir: string;
@@ -182,11 +208,17 @@ async function bundle(o: {
   plugins: Plugin[];
   minify: boolean;
 }): Promise<string> {
+  // A rebuild into the same directory (`plat dev`) mustn't leave the last build's chunks behind.
+  rmSync(o.outDir, { recursive: true, force: true });
   mkdirSync(o.outDir, { recursive: true });
   try {
     await esbuild({
       stdin: { contents: o.contents, resolveDir: o.root, sourcefile: 'platform-entry.ts', loader: 'ts' },
-      outfile: join(o.outDir, 'index.mjs'),
+      outdir: o.outDir,
+      entryNames: 'index',
+      chunkNames: '[name]-[hash]',
+      outExtension: { '.js': '.mjs' },
+      splitting: true,
       bundle: true,
       platform: 'node',
       format: 'esm',
@@ -198,7 +230,7 @@ async function bundle(o: {
       logLevel: 'silent',
       // ESM bundles of CJS dependencies still call require(). process.getBuiltinModule
       // (not a static `import 'node:module'`) keeps the bundle loadable in runtimes
-      // without node:module, such as the AWS Emulator's Lambda sandbox.
+      // without node:module, such as the AWS Emulator's Lambda sandbox. Every chunk gets it.
       banner: {
         js: "const require = globalThis.process?.getBuiltinModule?.('module')?.createRequire(import.meta.url);",
       },
