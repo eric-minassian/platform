@@ -4,13 +4,13 @@
  * Folds to icons (⌘B) to give wide pages room.
  */
 import { useAtomValue } from '@effect/atom-react';
-import { type MeResponse, PLATFORM_DEFAULTS } from '@ericminassian/platform-core';
+import type { MeResponse } from '@ericminassian/platform-core';
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router';
 import { usePreference } from '@ui-sdk/react/preferences';
 import { useShortcutHint } from '@ui-sdk/react/shortcuts';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { BookOpen, Boxes, Check, ChevronsUpDown, LogOut, PanelLeft, Search, Shield } from 'lucide-react';
+import { Boxes, Check, ChevronsUpDown, LogOut, PanelLeft, Search, Shield } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { appsAtom } from '../../data/atoms.ts';
 import { stageOf, useAppSummary, useFiringAlerts, useKnownApp } from '../../data/hooks.ts';
@@ -496,7 +496,6 @@ function UserMenu({ me, folded, onSignOut }: { me: MeResponse; folded: boolean; 
         if (value === 'sign-out') onSignOut();
         else if (value === 'platform') void navigate({ to: '/platform' });
         else if (value === 'apps') void navigate({ to: '/' });
-        else if (value === 'docs') window.open(PLATFORM_DEFAULTS.docsUrl, '_blank', 'noopener');
       }}
     >
       <MenuTrigger
@@ -550,10 +549,6 @@ function UserMenu({ me, folded, onSignOut }: { me: MeResponse; folded: boolean; 
             Platform
           </MenuItem>
         )}
-        <MenuItem value="docs">
-          <BookOpen />
-          Docs
-        </MenuItem>
         <MenuSeparator />
         <MenuItem value="sign-out">
           <LogOut />

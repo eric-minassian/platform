@@ -9,8 +9,6 @@ export const PLATFORM_DEFAULTS = {
   region: 'us-east-1',
   /** Control plane: console + API. */
   apiUrl: 'https://platform.ericminassian.com',
-  /** The docs site (`docs/`, itself an app on the platform). */
-  docsUrl: 'https://docs.ericminassian.com',
   /** Audience the API expects in GitHub Actions OIDC tokens. */
   oidcAudience: 'https://platform.ericminassian.com',
   /** Local dev router. Apps are served at `http://<app>.localhost:<port>`. */

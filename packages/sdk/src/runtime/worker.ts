@@ -36,33 +36,25 @@ import {
   log,
 } from './telemetry.ts';
 
-/** What a worker handler gets about the run it's in, beside its message, event or payload. */
 export interface JobContext {
   /** Trace id propagated from whoever enqueued/published/invoked this job. */
   trace: string;
-  /** Which run this is: 1, then one more for each retry. */
   attempt: number;
   /** Remaining Lambda time in ms. */
   remainingMs(): number;
 }
 
-/** A queue message as its handler gets it; `body` has the type declared with `queue<T>()`. */
 export interface QueueMessage<T = unknown> {
-  /** The same on every run of this message. */
   id: string;
   body: T;
-  /** Which run this is: 1, then one more for each retry. */
   attempt: number;
   sentAt: Date;
 }
 
-/** A published event as its handler gets it; `detail` has the type declared with `event<T>()`. */
 export interface PlatformEvent<T = unknown> {
   id: string;
-  /** The event type, e.g. `todo.created`. */
   type: string;
   detail: T;
-  /** When it was published. */
   time: Date;
 }
 

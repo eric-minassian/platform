@@ -272,7 +272,6 @@ type Payload<T> = { readonly [payloadType]?: T };
 /** The message or detail type declared with `queue<T>()` / `event<T>()`; `unknown` if none. */
 export type PayloadOf<D> = D extends Payload<infer T> ? (unknown extends T ? unknown : T) : unknown;
 
-/** What the stage serves on its host, `<app>.<domain>` in prod. */
 export interface WebConfig {
   /** Entry module whose default export is `toFetchHandler(...)` from `@ericminassian/platform`. */
   server?: string;
@@ -285,12 +284,7 @@ export interface WebConfig {
    * listens on the port `plat dev` passes in `PLATFORM_DEV_WEB_PORT` (and `PORT`):
    * `port` when it is free, otherwise any free port.
    */
-  dev?: {
-    /** Shell command that starts it, in the app's directory. */
-    command: string;
-    /** The port it prefers. */
-    port?: number;
-  };
+  dev?: { command: string; port?: number };
   /** Serve `index.html` for unknown non-file paths (client-side routing). Default `true`. */
   spa?: boolean;
   /** When both `server` and `static` exist, path prefixes handled by the server. Default `['/api/']`. */
@@ -304,8 +298,8 @@ export interface WebConfig {
    * millisecond and nothing while idle. `instance`: a Web Function, whose
    * environments serve many requests at once and are billed for their memory
    * while they live (until about five minutes after the last request).
-   * `auto`: previews run `request`; prod starts on `request` and moves to
-   * whichever mode its traffic makes cheaper, checked daily. Default `auto`.
+   * `auto` (default): previews run `request`; prod starts on `request` and
+   * moves to whichever mode its traffic makes cheaper, checked daily.
    */
   compute?: WebComputeSetting;
   /** Memory of the server in request mode, 128-10240 MB (CPU grows with it). Default 1024. */
@@ -314,11 +308,6 @@ export interface WebConfig {
   maxEnvironments?: number;
 }
 
-/**
- * The worker: one bundle that runs every queue, event and cron handler and
- * `Jobs.invoke` job, in one Lambda function (plus one for each handler that
- * sets its own settings).
- */
 export interface WorkerConfig {
   /** Module whose default export is `defineWorker(...)`. Default `src/worker.ts`. */
   entry?: string;
@@ -377,7 +366,6 @@ export type EventConfig<Detail = unknown> = Payload<Detail> & EventOptions;
 export type CronConfig = string | CronSchedule;
 
 export interface CronSchedule extends HandlerConfig, RetryConfig {
-  /** 5-field cron (`0 3 * * *`, read in `timezone`) or `rate(5 minutes)`. */
   schedule: string;
   /** IANA name, e.g. `America/Los_Angeles`. Default UTC. */
   timezone?: string;
@@ -406,8 +394,8 @@ export interface StoreConfig {
  */
 export interface RealtimeConfig {
   /**
-   * Who may subscribe: anyone (`public`), or signed-in users of this app
-   * (`signed-in`, needs `auth` and `web.server`). Default `public`.
+   * Who may subscribe: anyone (`public`, the default), or signed-in users of
+   * this app (`signed-in`, needs `auth` and `web.server`).
    */
   subscribe?: 'public' | 'signed-in';
   /**
@@ -427,8 +415,8 @@ export interface EmailConfig {
   /** Display name recipients see, e.g. `Todo` → `"Todo" <todo@mail…>`. */
   name?: string;
   /**
-   * Recipients per UTC day, up to the platform's `limits.emailsPerDay`.
-   * Previews and `plat dev` get at most 50. Default 200.
+   * Recipients per UTC day (default 200), up to the platform's
+   * `limits.emailsPerDay`. Previews and `plat dev` get at most 50.
    */
   dailyLimit?: number;
 }
@@ -458,19 +446,9 @@ export interface AnalyticsConfig {
 
 /** Declare one with `flag()` (on or off) or `flag({ variants: ['control', 'b'] })` (the first is the default). */
 export interface FlagConfig<Variant extends string = string> {
-  /**
-   * The values it serves: 2-10 names of 1-20 chars of a-z, 0-9 and hyphens,
-   * starting with a letter. The first is its default. Without them, the flag
-   * is on or off.
-   */
   readonly variants?: readonly Variant[];
 }
 
-/**
- * What `plat.config.ts` declares, as `defineApp`'s argument: everything the
- * app needs from the platform, in cloud-neutral terms. Apps contain no
- * infrastructure code.
- */
 export interface AppConfig {
   /** 3-30 chars of a-z, 0-9 and single hyphens; also the app's host name. */
   name: string;
@@ -478,27 +456,15 @@ export interface AppConfig {
   description?: string;
   /**
    * Whether the platform's public directory (`GET /v1/public/apps`) lists the
-   * prod stage, with its page views; `false` keeps the app out. Default `true`.
+   * prod stage, with its page views. Default true; `false` keeps the app out.
    */
   listed?: boolean;
-  /** The stage's web server and static assets: a `server`, a `static` directory, or both. */
   web?: WebConfig;
   /** Present automatically when any queue, event or cron exists. */
   worker?: WorkerConfig;
-  /**
-   * Sign-in with the shared user pool. `{ required: true }` guards every
-   * non-platform route. Default `false`.
-   */
-  auth?:
-    | boolean
-    | {
-        /**
-         * Send signed-out browsers to sign-in, and answer other signed-out
-         * requests 401, before the app sees them. Default `false`.
-         */
-        required?: boolean;
-      };
-  /** One document database per stage; collections are declared in code. Default `false`. */
+  /** Sign-in with the shared user pool. `{ required: true }` guards every non-platform route. */
+  auth?: boolean | { required?: boolean };
+  /** One document database per stage; collections are declared in code. */
   db?: boolean;
   /** Keys are 1-20 chars of a-z, 0-9 and hyphens. Each needs a handler in the worker. */
   queues?: { readonly [name: string]: QueueConfig };
@@ -519,9 +485,9 @@ export interface AppConfig {
   env?: { readonly [name: string]: string };
   /** Live updates pushed to browsers on typed channels. */
   realtime?: RealtimeConfig;
-  /** Send email with the SDK's `Email` service: `true`, or `{ name, dailyLimit }`. Default `false`. */
+  /** Send email with the SDK's `Email` service: `true`, or `{ name, dailyLimit }`. */
   email?: boolean | EmailConfig;
-  /** Browser analytics: `true`, or `{ events, replay }`. Needs `web`. Default `false`. */
+  /** Browser analytics: `true`, or `{ events, replay }`. Needs `web`. */
   analytics?: boolean | AnalyticsConfig;
   /**
    * Feature flags, set per stage in the console or with `plat flags` (no

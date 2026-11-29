@@ -29,7 +29,6 @@ import { span } from './telemetry.ts';
  * Internal attributes are stripped from everything returned.
  */
 
-/** What a key field holds, as DynamoDB keys do: a string or a number. */
 export type KeyValue = string | number;
 
 type Fields<T> = (keyof T & string) | readonly (keyof T & string)[];
@@ -45,7 +44,6 @@ export interface CollectionOptions<T> {
   ttl?: keyof T & string;
 }
 
-/** How `get` reads: by default eventually consistent. */
 export interface GetOptions {
   /**
    * See every write that finished before this read began. Costs twice the
@@ -78,9 +76,7 @@ export type QueryAllOptions = QuerySource & {
   reverse?: boolean;
 };
 
-/** `queryAll`'s options, plus a page's size and the cursor it continues from. */
 export type QueryOptions = QueryAllOptions & {
-  /** Most documents in the page. A page also ends at 1 MB of data, so it can hold fewer. */
   limit?: number;
   /**
    * A `cursor` from the previous page of this same query (same partition,

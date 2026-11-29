@@ -9,45 +9,28 @@ import { type Hosts, hostsErrors } from './hosts.ts';
 export const MemberRole = Schema.Literals(['admin', 'member']);
 export type MemberRole = typeof MemberRole.Type;
 
-/** Someone who may sign in to the console and the CLI. */
 export interface Member {
-  /** GitHub username, matched without case. */
   github: string;
-  /** `admin`, or `member`: a member's apps count against `limits.appsPerMember`. */
   role: MemberRole;
 }
 
 export interface PlatformConfig {
-  /** Apps are served at `<app>.<domain>` (prod) and `<app>--<stage>.<domain>`. */
   domain: string;
-  /** The AWS region everything runs in. */
   region: string;
   /** Zone delegated to the platform account (console, edge, login). */
   zone: string;
-  /** Where the console is served. */
   consoleHost: string;
   /** Root-zone `*` CNAME target; alias to the router distribution. */
   edgeHost: string;
   /** Cognito managed login custom domain for app end users. */
   loginHost: string;
   /**
-   * The platform's own repo, whose GitHub Actions deploy it.
    * `ownerId`/`repoId` are the numeric GitHub ids (public). Repos created with
    * GitHub's immutable OIDC subject claims sign tokens as
    * `repo:<owner>@<ownerId>/<repo>@<repoId>:...`, so roles that trust GitHub
    * Actions need them (see `gh api repos/<owner>/<repo>/actions/oidc/customization/sub`).
    */
-  github: {
-    /** The platform repo's owner. */
-    owner: string;
-    /** The platform repo's name. */
-    repo: string;
-    /** The owner's numeric GitHub id. */
-    ownerId: number;
-    /** The repo's numeric GitHub id. */
-    repoId: number;
-  };
-  /** Who may sign in. */
+  github: { owner: string; repo: string; ownerId: number; repoId: number };
   members: Member[];
   /** Names that already exist in the root zone (delegated or static records). */
   reservedAppNames: string[];
@@ -60,11 +43,8 @@ export interface PlatformConfig {
   hosts?: Hosts;
   /** Preview stages untouched for this long are destroyed by the reaper. */
   previewTtlDays: number;
-  /** What one member, app or client may use. */
   limits: {
-    /** Apps a member may create; admins have no limit. */
     appsPerMember: number;
-    /** Stages one app may have, prod and previews together. */
     stagesPerApp: number;
     /** Highest `email.dailyLimit` an app may declare (recipients per UTC day). */
     emailsPerDay: number;
@@ -85,26 +65,14 @@ export interface PlatformConfig {
     /** Sessions one stage records for replay per UTC day (`analytics.replay`). Default 1,000. */
     replaySessionsPerDay?: number;
   };
-  /** How long stages keep what they record. */
   telemetry: {
-    /** Days a stage's log groups (its requests, jobs, logs and spans) are kept. */
-    logRetentionDays: {
-      /** For prod. */
-      prod: number;
-      /** For every other stage. */
-      other: number;
-    };
+    logRetentionDays: { prod: number; other: number };
     /**
      * How long a stage's browser log group (analytics' raw lines: sessions,
      * funnels, retention) is kept. Default prod 90, other 7. Rollups keep
      * their own resolutions' times.
      */
-    analyticsRetentionDays?: {
-      /** For prod. */
-      prod: number;
-      /** For every other stage. */
-      other: number;
-    };
+    analyticsRetentionDays?: { prod: number; other: number };
   };
 }
 
@@ -114,12 +82,6 @@ export const ANALYTICS_RETENTION_DAYS = { prod: 90, other: 7 } as const;
 /** How long replay chunks are kept (the replay bucket's lifecycle rule). */
 export const REPLAY_RETENTION_DAYS = 30;
 
-/**
- * The default export of `platform.config.ts`. Returns the config unchanged
- * after checking what types can't: the edge floor's limits (both or neither,
- * `edgeRequestsPerMinute` at least 10), `hosts`, and that no member is listed
- * twice. A problem throws when the file is evaluated.
- */
 export function definePlatformConfig(config: PlatformConfig): PlatformConfig {
   const { edgeRequestsPerMinute: perClient, edgeFloorAt: at } = config.limits;
   // WAF's rate-based rules count from 10 requests.

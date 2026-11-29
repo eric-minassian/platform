@@ -11,11 +11,8 @@ import { getBindings } from './bindings.ts';
 import { client } from './clients.ts';
 import { span } from './telemetry.ts';
 
-/** A file `Store.list` found. */
 export interface StoredObject {
-  /** Its key in the store, without the store's own prefix. */
   key: string;
-  /** In bytes. */
   size: number;
   lastModified?: Date;
 }
