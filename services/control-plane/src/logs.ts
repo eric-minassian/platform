@@ -2,7 +2,8 @@
  * Log search, stats, context, live tail, traces and Logs Insights over an app
  * stage's CloudWatch log groups (`/platform/apps/<app>/<stage>/{web,worker,browser}`:
  * `browser` holds the analytics ingest's lines). The Insights queries
- * themselves are built in insights.ts.
+ * themselves are built in insights.ts; the trace list reads its rows in the
+ * telemetry table first (telemetry/lists.ts).
  */
 import type {
   FilteredLogEvent,
@@ -27,7 +28,7 @@ import {
   type TracesResponse,
 } from '@ericminassian/platform-core';
 import { BadRequest, NotFound } from '@ericminassian/platform-core/platform-api';
-import { absurd, Cache, Clock, Context, Effect, Exit, Layer, Schedule, Schema, Stream } from 'effect';
+import { absurd, Cache, Clock, Context, Effect, Exit, Layer, Option, Schedule, Schema, Stream } from 'effect';
 import { Aws, AwsError, sdk, toAwsError, tryAws, tryAwsWith } from './aws.ts';
 
 const cwl = sdk(() => import('@aws-sdk/client-cloudwatch-logs'));
@@ -62,6 +63,7 @@ import {
   tracesQuery,
 } from './insights.ts';
 import { parseLogMessage } from './telemetry/aggregate.ts';
+import { listTraces, orInsights, tableListReader } from './telemetry/lists.ts';
 
 /** A stage's streams, each a log group. */
 export const STREAMS = ['web', 'worker', 'browser'] as const;
@@ -384,7 +386,10 @@ export class Logs extends Context.Service<
       readonly from: number;
       readonly to: number;
     }): Effect.Effect<ReadonlyArray<TelemetryEvent>, BadRequest>;
-    /** Requests and jobs that started traces, newest first (Logs Insights over their root lines). */
+    /**
+     * Requests, jobs and page views that started traces, newest first: the trace list's rows, or
+     * Logs Insights over their root lines when the list can't answer.
+     */
     traces(options: {
       readonly app: string;
       readonly stage: string;
@@ -436,6 +441,10 @@ export class Logs extends Context.Service<
     Effect.gen(function* () {
       const aws = yield* Aws;
       const settings = yield* Settings;
+      const lists = yield* tableListReader(
+        aws,
+        Effect.map(settings.runtime, (r) => r.telemetryTable),
+      );
 
       /**
        * Every stream of the stage with its log group: web, worker and browser
@@ -881,6 +890,11 @@ export class Logs extends Context.Service<
           const problem = checkTraceFilters(options.filters);
           if (problem) return yield* BadRequest.of(problem);
           const limit = Math.max(1, Math.min(options.limit ?? 200, 1000));
+          const listed = yield* orInsights(
+            listTraces(lists, settings.platform, { ...options, limit }),
+            'trace',
+          );
+          if (Option.isSome(listed)) return listed.value;
           const groups = yield* existingGroups(options.app, options.stage, undefined);
           const done = yield* runQuery({
             groups,

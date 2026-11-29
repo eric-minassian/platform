@@ -257,6 +257,16 @@ export const platformNames = {
   githubAppParameterPrefix: '/platform/config/github-app/',
 } as const;
 
+/**
+ * The log groups the account's telemetry subscription leaves out (foundation/src/deploy.ts): the
+ * processor's own, so it can't feed itself, and the router's access log, which has a filter of its
+ * own. Their lines reach no rollup and no trace list row.
+ */
+export const UNSUBSCRIBED_LOG_GROUPS: readonly string[] = [
+  names.logGroup(platformNames.controlPlaneApp, PROD_STAGE, 'worker'),
+  platformNames.edgeLogGroup,
+];
+
 function fit(name: string, max: number): string {
   if (name.length <= max) return name;
   const hash = fingerprint([name]);

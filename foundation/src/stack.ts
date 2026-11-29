@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
+  ANALYTICS_RETENTION_DAYS,
   cognitoIssuer,
   EDGE_FLOOR_JOB,
   EDGE_LOG_FIELDS,
@@ -796,6 +797,9 @@ export class FoundationStack extends Stack {
         [INGEST_ENV.replaySessionsPerDay]: String(
           config.limits.replaySessionsPerDay ?? REPLAY_SESSIONS_PER_DAY,
         ),
+        [INGEST_ENV.analyticsRetentionDays]: JSON.stringify(
+          config.telemetry.analyticsRetentionDays ?? ANALYTICS_RETENTION_DAYS,
+        ),
       },
       bundling: {
         format: OutputFormat.ESM,
@@ -805,8 +809,8 @@ export class FoundationStack extends Stack {
         externalModules: ['@aws-sdk/*'],
       },
     });
-    // Its own rows of the telemetry table: sessions, users seen, replay counts, salts; and stages'
-    // flags, read only.
+    // Its own rows of the telemetry table: sessions and the session list, users seen, replay counts,
+    // salts; and stages' flags, read only.
     const ingestRows = (keys: string[]) => ({ 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': keys } });
     ingest.addToRolePolicy(
       new iam.PolicyStatement({
@@ -814,6 +818,9 @@ export class FoundationStack extends Stack {
         resources: [telemetry.tableArn],
         conditions: ingestRows([
           telemetryKeys.session('*', '*', '*'),
+          telemetryKeys.sessionList('*', '*', '*'),
+          telemetryKeys.listedSince('sessions'),
+          telemetryKeys.listGaps('sessions', '*', '*'),
           telemetryKeys.dayUsers('*', '*', '*'),
           telemetryKeys.replays('*', '*'),
           telemetryKeys.salt,

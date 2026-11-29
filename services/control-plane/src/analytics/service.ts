@@ -1,8 +1,10 @@
 /**
  * Browser analytics' reads: rollups from the telemetry table for the
- * unfiltered numbers, Logs Insights (through `Logs.rows`) for filters,
- * funnels, retention, sessions and experiments, and the replay bucket for
- * replays. The shapes are built in rollups.ts and queries.ts (pure).
+ * unfiltered numbers, the session list's rows for the sessions list, Logs
+ * Insights (through `Logs.rows`) for filters, funnels, retention, sessions
+ * the list can't answer, a session's lines and experiments, and the replay
+ * bucket for replays. The shapes are built in rollups.ts, queries.ts and
+ * telemetry/lists.ts (pure).
  */
 import { QueryCommand } from '@aws-sdk/lib-dynamodb';
 import {
@@ -34,12 +36,13 @@ import {
   type VitalsResponse,
 } from '@ericminassian/platform-core';
 import { BadRequest, NotFound } from '@ericminassian/platform-core/platform-api';
-import { Clock, Context, Effect, Layer } from 'effect';
+import { Clock, Context, Effect, Layer, Option } from 'effect';
 import { Aws, sdk, tryAws } from '../aws.ts';
 import { Settings } from '../config.ts';
 import type { VariantCounts } from '../experiments.ts';
 import { Logs, type StageStream, streamOfLogGroup } from '../logs.ts';
 import { parseLogMessage } from '../telemetry/aggregate.ts';
+import { listSessions, orInsights, tableListReader } from '../telemetry/lists.ts';
 import { type SeriesRange, seriesBuckets, seriesPlan } from '../telemetry/query.ts';
 import {
   breakdownOf,
@@ -224,6 +227,10 @@ export class Analytics extends Context.Service<
       const aws = yield* Aws;
       const logs = yield* Logs;
       const settings = yield* Settings;
+      const lists = yield* tableListReader(
+        aws,
+        Effect.map(settings.runtime, (r) => r.telemetryTable),
+      );
 
       const readRows = Effect.fnUntraced(function* (pk: string, fromSk: string, toSk: string, dim?: string) {
         const { telemetryTable } = yield* settings.runtime;
@@ -633,6 +640,11 @@ export class Analytics extends Context.Service<
         },
       ) {
         const { from, to } = o;
+        const listed = yield* orInsights(
+          listSessions(lists, settings.platform, { app, stage, ...o }),
+          'session',
+        );
+        if (Option.isSome(listed)) return { sessions: listed.value } satisfies SessionsResponse;
         const run = (query: string, what = 'the sessions') => insights({ app, stage, from, to, query, what });
         // Errors and replays are other lines than views: find their sessions first.
         const kind = o.filters?.errors ? 'err' : o.filters?.replay ? 'replay' : undefined;

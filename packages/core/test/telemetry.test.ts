@@ -1,6 +1,14 @@
 import { Schema } from 'effect';
 import { describe, expect, it } from 'vitest';
-import { isPageView, newTraceId, TelemetryEvent, TRACE_SAMPLE_RATE, traceSampled } from '../src/index.ts';
+import {
+  isPageView,
+  listKeys,
+  newTraceId,
+  telemetryKeys,
+  TelemetryEvent,
+  TRACE_SAMPLE_RATE,
+  traceSampled,
+} from '../src/index.ts';
 
 describe('trace sampling', () => {
   it('samples about TRACE_SAMPLE_RATE of trace ids', () => {
@@ -68,5 +76,36 @@ describe('page views', () => {
     expect(isPageView('GET', '/docs', 304, '-')).toBe(true);
     expect(isPageView('GET', '/index.html', 304, '-')).toBe(true);
     expect(isPageView('GET', '/assets/app-1a2b.css', 304, '-')).toBe(false);
+  });
+});
+
+describe('list keys', () => {
+  const t = Date.parse('2026-11-29T00:00:00.000Z');
+
+  it('sort as the times they start with, then by what follows', () => {
+    const keys = [t + 10, t + 9, t, t - 1, 5, 0].map((ms) => listKeys.sk(ms, '0a'));
+    expect(keys.toSorted().toReversed()).toEqual(keys);
+    expect(listKeys.sk(t, 'ab')).toBe(`${t}#ab`);
+    expect(listKeys.sk(5, 'x')).toBe('0000000000005#x');
+    expect([listKeys.time(listKeys.sk(t, 'cd')), listKeys.id(listKeys.sk(t, 'cd'))]).toEqual([t, 'cd']);
+  });
+
+  it('bound a time range with both ends in, whatever follows the time', () => {
+    const [a, b] = listKeys.between(t, t + 1);
+    for (const ms of [t, t + 1])
+      for (const id of ['0', 'ffffffff', '0123456789abcdef'])
+        expect(listKeys.sk(ms, id) >= a && listKeys.sk(ms, id) <= b).toBe(true);
+    for (const ms of [t - 1, t + 2])
+      expect(listKeys.sk(ms, '0') >= a && listKeys.sk(ms, '0') <= b).toBe(false);
+  });
+
+  it('name each UTC day a range touches, newest first', () => {
+    expect(listKeys.days(t - 1, t)).toEqual(['2026-11-29', '2026-11-28']);
+    expect(listKeys.days(t, t + 86_399_999)).toEqual(['2026-11-29']);
+    expect(listKeys.days(t - 3 * 86_400_000 + 5, t - 1)).toEqual(['2026-11-28', '2026-11-27', '2026-11-26']);
+    expect(listKeys.days(t + 1, t)).toEqual([]);
+    expect(telemetryKeys.traceList('shop', 'prod', '2026-11-29')).toBe('tr#shop#prod#2026-11-29');
+    expect(telemetryKeys.sessionList('shop', 'prod', '2026-11-29')).toBe('ss#shop#prod#2026-11-29');
+    expect(telemetryKeys.listedSince('traces')).toBe('ix#traces');
   });
 });

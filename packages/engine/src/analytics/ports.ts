@@ -24,6 +24,55 @@ export interface SessionRow {
   eng?: boolean;
   /** Recorded for replay (decided when it started). */
   rp?: boolean;
+  /**
+   * Has a session list row (`SessionListUpdate`): it started on an ingest that keeps them. One that
+   * started before has none to add to.
+   */
+  ls?: boolean;
+}
+
+/** A session's row of the session list: by its stage, and its `SessionRow`'s `start` and `sid`. */
+export interface SessionListKey {
+  app: string;
+  stage: string;
+  start: number;
+  sid: string;
+}
+
+/** The first view's fields of a session list row (`SessionListRow`). */
+export interface SessionListFirst {
+  start: number;
+  entry: string;
+  ch: string;
+  ref?: string;
+  country?: string;
+  dev?: string;
+  br?: string;
+  os?: string;
+}
+
+/**
+ * What one beacon (or replay chunk) adds to its session's list row: in one write, so a beacon costs
+ * a write unit at most. Racing ingests' updates commute: counts add, `last` keeps the largest, and
+ * the first view's fields are `first` (set as they are) from the view that started the session and
+ * `fill` (set where missing) from any other, should the first's write have failed.
+ */
+export interface SessionListUpdate {
+  first?: SessionListFirst;
+  fill?: SessionListFirst;
+  /** Its newest line's time. */
+  last: number;
+  pages?: number;
+  events?: number;
+  errors?: number;
+  /** The views (`sessionListView`), and whether one was left out (past `SESSION_LIST_VIEWS`). */
+  views?: string[];
+  more?: boolean;
+  /** The beacon's latest view's signed-in user. */
+  user?: string;
+  replay?: boolean;
+  /** Epoch seconds. */
+  ttl: number;
 }
 
 export interface SessionKey {
@@ -72,6 +121,15 @@ export interface IngestStore {
   ): Promise<boolean>;
   /** The stage's flags (`telemetryKeys.flags`), as the control plane wrote them. */
   flags(app: string, stage: string): Promise<FlagsDocument | undefined>;
+  /** Adds a beacon's lines to its session's list row (`telemetryKeys.sessionList`). */
+  listSession(key: SessionListKey, update: SessionListUpdate, signal?: AbortSignal): Promise<void>;
+  /** Records `since` as when the session list started (`telemetryKeys.listedSince`), unless it was before. */
+  markListed(since: number): Promise<void>;
+  /**
+   * Records that the stage's session list may miss rows of a day (`telemetryKeys.listGaps`): a
+   * write to it failed, or was given up on. Reads of that day ask Logs Insights.
+   */
+  markListGap(app: string, stage: string, day: string, ttl: number): Promise<void>;
 }
 
 /** Writes lines to a log group; nothing when the group doesn't exist (analytics was never on). */

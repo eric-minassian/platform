@@ -14,16 +14,19 @@ import {
   type FacetCount,
   fingerprint,
   JobKind,
+  type JobEvent,
   type LogFilters,
   type LogLevelName,
   type LogLine,
   type LogStatsResponse,
   QUERY_RESOLUTION_MS,
   type QueryResolution,
+  type RequestEvent,
   type StatusClass,
   type TelemetryEvent,
   type TraceFilters,
   type TraceSummary,
+  type ViewEvent,
 } from '@ericminassian/platform-core';
 import { absurd, Schema } from 'effect';
 
@@ -608,35 +611,103 @@ export function tracesQuery(o: {
 }
 
 /**
- * A trace list's row for a root line (a request, job or page view);
- * undefined for any other line. A page view lasts until its first
- * contentful paint (0 for a route change in a single-page app), and its
- * calls are rows of their own.
+ * What a trace list needs of a root line: what `traceSummary` shows and `tracesQuery` filters by.
+ * The trace list's rows (`telemetryKeys.traceList`) are these fields of their lines.
  */
-export function traceSummary(e: TelemetryEvent): TraceSummary | undefined {
-  if ((e.t !== 'req' && e.t !== 'job' && e.t !== 'view') || !e.trace) return undefined;
-  if (e.t === 'view')
+export type TraceRoot = { readonly trace: string } & (
+  | Pick<RequestEvent, 't' | 'ts' | 'rev' | 'span' | 'method' | 'route' | 'status' | 'dur' | 'calls'>
+  | Pick<JobEvent, 't' | 'ts' | 'rev' | 'span' | 'kind' | 'name' | 'status' | 'dur' | 'calls'>
+  | Pick<ViewEvent, 't' | 'ts' | 'rev' | 'span' | 'route' | 'fcp'>
+);
+
+/** A root line's `TraceRoot`; undefined for any other line (`tracesQuery` selects none of them). */
+export function traceRoot(e: TelemetryEvent): TraceRoot | undefined {
+  if (!e.trace) return undefined;
+  const common = { trace: e.trace, ts: e.ts, rev: e.rev, ...(e.span !== undefined ? { span: e.span } : {}) };
+  if (e.t === 'req')
     return {
-      trace: e.trace,
-      ts: new Date(e.ts).toISOString(),
+      ...common,
+      t: 'req',
+      method: e.method,
+      route: e.route,
+      status: e.status,
+      dur: e.dur,
+      ...(e.calls !== undefined ? { calls: e.calls } : {}),
+    };
+  if (e.t === 'job')
+    return {
+      ...common,
+      t: 'job',
+      kind: e.kind,
+      name: e.name,
+      status: e.status,
+      dur: e.dur,
+      ...(e.calls !== undefined ? { calls: e.calls } : {}),
+    };
+  if (e.t === 'view')
+    return { ...common, t: 'view', route: e.route, ...(e.fcp !== undefined ? { fcp: e.fcp } : {}) };
+  return undefined;
+}
+
+/**
+ * Whether a root line passes trace filters: `tracesQuery`'s conditions, for the trace list's rows.
+ * Numbers compare with the literal the query would carry (`num`).
+ */
+export function rootMatches(r: TraceRoot, filters: TraceFilters | undefined): boolean {
+  const f = filters ?? {};
+  const kinds = f.kind ? [f.kind] : narrowsCalls(f) ? ['req', 'job'] : ['view', 'req', 'job'];
+  if (!kinds.includes(r.t)) return false;
+  if (f.routes?.length || f.jobs?.length) {
+    const route = r.t === 'req' && (f.routes ?? []).includes(`${r.method} ${r.route}`);
+    const job = r.t === 'job' && (f.jobs ?? []).includes(`${r.kind}:${r.name}`);
+    if (!route && !job) return false;
+  }
+  if (
+    f.outcome === 'error' &&
+    !((r.t === 'req' && r.status >= 500) || (r.t === 'job' && r.status === 'error'))
+  )
+    return false;
+  if (f.outcome === 'ok' && !((r.t === 'req' && r.status < 500) || (r.t === 'job' && r.status === 'ok')))
+    return false;
+  if (f.minMs !== undefined && !(r.t !== 'view' && r.dur >= Number(num(f.minMs)))) return false;
+  if (f.recorded && r.span === undefined) return false;
+  return true;
+}
+
+/**
+ * A trace list's row for a root line (a request, job or page view). A page view lasts until its
+ * first contentful paint (0 for a route change in a single-page app), and its calls are rows of
+ * their own.
+ */
+export function rootSummary(r: TraceRoot): TraceSummary {
+  if (r.t === 'view')
+    return {
+      trace: r.trace,
+      ts: new Date(r.ts).toISOString(),
       kind: 'view',
-      name: `view ${e.route}`,
+      name: `view ${r.route}`,
       failed: false,
-      dur: Math.round(e.fcp ?? 0),
+      dur: Math.round(r.fcp ?? 0),
       recorded: true,
-      rev: e.rev,
+      rev: r.rev,
     };
   const common = {
-    trace: e.trace,
-    ts: new Date(Math.round(e.ts - e.dur)).toISOString(),
-    dur: e.dur,
-    recorded: e.span !== undefined,
-    ...(e.calls ? { calls: e.calls } : {}),
-    rev: e.rev,
+    trace: r.trace,
+    ts: new Date(Math.round(r.ts - r.dur)).toISOString(),
+    dur: r.dur,
+    recorded: r.span !== undefined,
+    ...(r.calls ? { calls: r.calls } : {}),
+    rev: r.rev,
   };
-  return e.t === 'req'
-    ? { ...common, kind: 'req', name: `${e.method} ${e.route}`, status: e.status, failed: e.status >= 500 }
-    : { ...common, kind: 'job', name: `${e.kind} ${e.name}`, failed: e.status === 'error' };
+  return r.t === 'req'
+    ? { ...common, kind: 'req', name: `${r.method} ${r.route}`, status: r.status, failed: r.status >= 500 }
+    : { ...common, kind: 'job', name: `${r.kind} ${r.name}`, failed: r.status === 'error' };
+}
+
+/** `rootSummary` of a line that is a root (a request, job or page view with a trace). */
+export function traceSummary(e: TelemetryEvent): TraceSummary | undefined {
+  const root = traceRoot(e);
+  return root ? rootSummary(root) : undefined;
 }
 
 // ---------------------------------------------------------------------------

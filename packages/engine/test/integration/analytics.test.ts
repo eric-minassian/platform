@@ -3,7 +3,12 @@ import {
   DescribeLogStreamsCommand,
   GetLogEventsCommand,
 } from '@aws-sdk/client-cloudwatch-logs';
-import { PutItemCommand } from '@aws-sdk/client-dynamodb';
+import {
+  BatchWriteItemCommand,
+  GetItemCommand,
+  PutItemCommand,
+  QueryCommand,
+} from '@aws-sdk/client-dynamodb';
 import {
   GetObjectCommand,
   HeadObjectCommand,
@@ -19,12 +24,17 @@ import {
   BEACON_PATH,
   FLAGS_SK,
   type FlagsDocument,
+  LISTED_SINCE_SK,
+  listKeys,
   names,
   newDeploymentId,
   type PlatformRuntimeConfig,
   parseManifest,
+  parseSessionListView,
   REPLAY_PATH,
+  routeHash,
   telemetryKeys,
+  utcDay,
   type ViewResponse,
 } from '@ericminassian/platform-core';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -278,6 +288,153 @@ describe.skipIf(!hasEmulator)('the analytics ingest on the AWS Emulator', () => 
     // Views of the session keep its count.
     expect(await store.continueSession(key, row, { last: 2, rev: 'd' })).toBe(true);
     expect(await store.addReplayChunk(key, row.sid, 0, limits)).toBe(false);
+  });
+
+  it('keeps each session’s list row, which a key range reads newest first', async () => {
+    const day = utcDay(Date.now());
+    const query = async (pk: string, between: readonly [string, string]) =>
+      (
+        await ctx().clients.dynamodb.send(
+          new QueryCommand({
+            TableName: platform.telemetryTable,
+            KeyConditionExpression: 'pk = :pk AND sk BETWEEN :a AND :b',
+            ExpressionAttributeValues: { ':pk': { S: pk }, ':a': { S: between[0] }, ':b': { S: between[1] } },
+            ScanIndexForward: false,
+          }),
+        )
+      ).Items ?? [];
+    // The two sessions the beacons above started: the later one first.
+    const rows = await query(telemetryKeys.sessionList(app, stage, day), listKeys.between(0, Date.now()));
+    expect(rows).toHaveLength(2);
+    const [other, first] = rows;
+    expect(Number(other!.start!.N)).toBeGreaterThan(Number(first!.start!.N));
+    expect({
+      pages: first!.pages?.N,
+      events: first!.events?.N,
+      replay: first!.replay?.BOOL,
+      entry: first!.entry?.S,
+      ch: first!.ch?.S,
+      routes: first!.views?.SS?.map((v) => parseSessionListView(v)?.route).toSorted(),
+    }).toEqual({
+      pages: '2',
+      events: '1',
+      replay: true,
+      entry: '/',
+      ch: 'direct',
+      routes: [routeHash('/'), routeHash('/b')].toSorted(),
+    });
+    const since = await ctx().clients.dynamodb.send(
+      new GetItemCommand({
+        TableName: platform.telemetryTable,
+        Key: { pk: { S: telemetryKeys.listedSince('sessions') }, sk: { S: LISTED_SINCE_SK } },
+      }),
+    );
+    expect(Number(since.Item?.since?.N)).toBeGreaterThan(0);
+
+    // Updates commute on DynamoDB as the ingest relies on: `last` keeps the newest, a later view's
+    // fields only fill in, counts and views add.
+    const store = dynamoIngestStore(ctx().clients.dynamodb, platform.telemetryTable);
+    const key = { app, stage, start: Date.parse(`${day}T01:00:00Z`), sid: '00000000000000cc' };
+    await store.listSession(key, {
+      fill: { start: 5, entry: '/late', ch: 'social' },
+      last: 900,
+      pages: 1,
+      views: ['a.0000000a'],
+      ttl: 1e10,
+    });
+    await store.listSession(key, {
+      first: { start: 1, entry: '/', ch: 'direct', ref: 'x.example' },
+      last: 100,
+      pages: 1,
+      views: ['a.0000000a', 'b.0000000b'],
+      ttl: 1e10,
+    });
+    await store.listSession(key, {
+      fill: { start: 7, entry: '/later', ch: 'ai' },
+      last: 50,
+      events: 2,
+      user: 'abcd1234',
+      more: true,
+      ttl: 1e10,
+    });
+    const [row] = await query(
+      telemetryKeys.sessionList(app, stage, day),
+      listKeys.between(key.start, key.start),
+    );
+    expect({
+      start: row?.start?.N,
+      last: row?.last?.N,
+      entry: row?.entry?.S,
+      ch: row?.ch?.S,
+      ref: row?.ref?.S,
+      pages: row?.pages?.N,
+      events: row?.events?.N,
+      user: row?.user?.S,
+      more: row?.more?.BOOL,
+      views: row?.views?.SS?.toSorted(),
+    }).toEqual({
+      start: '1',
+      last: '900',
+      entry: '/',
+      ch: 'direct',
+      ref: 'x.example',
+      pages: '2',
+      events: '2',
+      user: 'abcd1234',
+      more: true,
+      views: ['a.0000000a', 'b.0000000b'],
+    });
+    // A day the list may miss rows of, which reads of it look up by the day's range.
+    await store.markListGap(app, stage, day, 1e10);
+    const gaps = await query(telemetryKeys.listGaps('sessions', app, stage), [day, day]);
+    expect(gaps.map((g) => g.sk?.S)).toEqual([day]);
+  });
+
+  it('reads a list’s rows of a time range, both ends included, by its sort keys', async () => {
+    const pkOf = (ms: number) => telemetryKeys.traceList(app, stage, utcDay(ms));
+    const t0 = Date.parse('2026-11-28T23:59:59.998Z');
+    const times = [t0 - 1, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4];
+    const ids = ['00000000', 'ffffffff'];
+    await ctx().clients.dynamodb.send(
+      new BatchWriteItemCommand({
+        RequestItems: {
+          [platform.telemetryTable]: times.flatMap((ms) =>
+            ids.map((id) => ({
+              PutRequest: {
+                Item: { pk: { S: pkOf(ms) }, sk: { S: listKeys.sk(ms, id) }, ttl: { N: '9999999999' } },
+              },
+            })),
+          ),
+        },
+      }),
+    );
+    const read = async (from: number, to: number) => {
+      const out: string[] = [];
+      for (const day of listKeys.days(from, to)) {
+        const [a, b] = listKeys.between(from, to);
+        const res = await ctx().clients.dynamodb.send(
+          new QueryCommand({
+            TableName: platform.telemetryTable,
+            KeyConditionExpression: 'pk = :pk AND sk BETWEEN :a AND :b',
+            ExpressionAttributeValues: {
+              ':pk': { S: telemetryKeys.traceList(app, stage, day) },
+              ':a': { S: a },
+              ':b': { S: b },
+            },
+            ScanIndexForward: false,
+          }),
+        );
+        out.push(...(res.Items ?? []).map((i) => i.sk!.S!));
+      }
+      return out;
+    };
+    // Across midnight, newest first, every row of a millisecond at either end.
+    expect(await read(t0, t0 + 2)).toEqual(
+      [t0 + 2, t0 + 1, t0].flatMap((ms) => [listKeys.sk(ms, 'ffffffff'), listKeys.sk(ms, '00000000')]),
+    );
+    expect(listKeys.days(t0, t0 + 2)).toEqual(['2026-11-29', '2026-11-28']);
+    expect(await read(t0 + 4, t0 + 4)).toHaveLength(2);
+    expect(await read(t0 + 5, t0 + 9)).toEqual([]);
   });
 
   it('maps stacks with maps in the artifacts bucket', async () => {

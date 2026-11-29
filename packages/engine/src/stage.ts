@@ -29,6 +29,7 @@ import {
   isJobSchedule,
   JOB_MARKER,
   LOCAL_STAGE,
+  LOG_RETENTION_DAYS,
   NODE_RUNTIME,
   names,
   newId,
@@ -190,7 +191,7 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
   // if it has one. The route, and everything checking that a deploy is served, stay on `host`.
   const ownHost = appHost(platform, app, stage, host);
   const ownUrl = publicUrl(platform, ownHost);
-  const retention = input.logRetentionDays ?? (prod ? 30 : 7);
+  const retention = input.logRetentionDays ?? LOG_RETENTION_DAYS[prod ? 'prod' : 'other'];
   const hasWeb = Boolean(m.web?.server) && webMode === 'function';
   const hasWorker = Boolean(m.worker);
   const workerName = names.workerFunction(app, stage);
