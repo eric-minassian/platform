@@ -219,6 +219,8 @@ export const AppSummary = Schema.Struct({
   features: optional(Schema.Record(Schema.String, Schema.Array(Schema.Literals(STAGE_FEATURES)))),
   /** Hosts in platform.config.ts `hosts` that serve prod; the first is the app's public URL's. */
   hosts: optional(Schema.Array(Schema.String)),
+  /** The favicon of prod's live deployment, as a `data:` URL (absent when it has none, or none was read yet). */
+  icon: optional(Schema.String),
 });
 export type AppSummary = typeof AppSummary.Type;
 

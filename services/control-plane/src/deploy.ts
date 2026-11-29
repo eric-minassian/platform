@@ -9,6 +9,7 @@ import {
   type DeploymentEventEntry,
   ManifestError,
   type PlatformRuntimeConfig,
+  PROD_STAGE,
   parseManifest,
   type RealtimeEdgeEntry,
   type ResolvedManifest,
@@ -46,6 +47,7 @@ import { Aws, accountConcurrency } from './aws.ts';
 import { analyticsRetentionDays, logRetentionDays, Settings } from './config.ts';
 import { EDGE_TIMEOUT_SECONDS, waitForEdge } from './edge.ts';
 import { type DeclaredFlags, Flags, flagsDuring } from './flags.ts';
+import { SiteIcons } from './icons.ts';
 import { stageCompute } from './records.ts';
 import { type DeploymentItem, type StageItem, Store } from './store.ts';
 
@@ -153,7 +155,7 @@ export class Deployer extends Context.Service<
   static readonly layer: Layer.Layer<
     Deployer,
     never,
-    Artifacts | Aws | Flags | HttpClient.HttpClient | Settings | StageEngine | Store
+    Artifacts | Aws | Flags | HttpClient.HttpClient | Settings | SiteIcons | StageEngine | Store
   > = Layer.effect(
     Deployer,
     Effect.gen(function* () {
@@ -163,6 +165,7 @@ export class Deployer extends Context.Service<
       const http = yield* HttpClient.HttpClient;
       const settings = yield* Settings;
       const engine = yield* StageEngine;
+      const icons = yield* SiteIcons;
       const store = yield* Store;
 
       /**
@@ -445,6 +448,9 @@ export class Deployer extends Context.Service<
                 Effect.retry({ schedule: Schedule.exponential('200 millis'), times: 6 }),
                 Effect.orDie,
               );
+            // Prod's icon is the app's, in the console: read now, so it shows with the deploy.
+            if (stage === PROD_STAGE)
+              yield* icons.capture({ app, id, url: result.url, route: result.route });
             return;
           }
           yield* Effect.logError('deployment failed', outcome.cause);

@@ -34,6 +34,9 @@ const app = defineApp({
     // Prices each prod server's traffic in both compute modes, and switches those due.
     compute: '30 7 * * *',
     reaper: '0 8 * * *',
+    // The favicon of each live prod deployment the deployer didn't read: the platform's own
+    // (deployed by the foundation), ones live before icons were read, and failed reads.
+    icons: '20 * * * *',
     // Extends realtime's public subscribe key (AppSync keys last at most a year).
     'realtime-key': '0 9 * * *',
     // Deletes files of stores with `expireAfterDays`.

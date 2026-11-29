@@ -123,10 +123,14 @@ export const publicStage = ({
   ...stage
 }: StageItem): StageRecord => stage;
 
-/** What the API shows of a deployment: no route record (it holds the origin secret) or server build. */
+/**
+ * What the API shows of a deployment: no route record (it holds the origin secret), server build
+ * or icon (the app summary carries prod's).
+ */
 export const publicDeployment = ({
   route: _r,
   revisionId: _rv,
   version: _v,
+  icon: _i,
   ...deployment
 }: DeploymentItem): DeploymentRecord => deployment;
