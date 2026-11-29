@@ -32,6 +32,7 @@ import {
   PROD_STAGE,
   platformNames,
   TELEMETRY_FILTER_PATTERN,
+  UNSUBSCRIBED_LOG_GROUPS,
 } from '@ericminassian/platform-core';
 import {
   createEngine,
@@ -206,11 +207,12 @@ async function main(): Promise<void> {
     // The processor's own log group is excluded so it can't feed itself, and the router's access
     // log has a filter of its own: none of its lines are telemetry lines, and all of them count.
     // Stages' browser log groups (the analytics ingest's lines) are under it like their others.
+    // The trace list knows a stage with a group left out isn't listed (`UNSUBSCRIBED_LOG_GROUPS`).
     await ensureAccountSubscriptionFilter(ctx, {
       name: 'platform-telemetry',
       destinationArn: workerArn,
       filterPattern: TELEMETRY_FILTER_PATTERN,
-      excludeLogGroups: [names.logGroup(CONTROL_PLANE_APP, PROD_STAGE, 'worker'), platformNames.edgeLogGroup],
+      excludeLogGroups: [...UNSUBSCRIBED_LOG_GROUPS],
     });
     await ensureSubscriptionFilter(ctx, {
       name: platformNames.edgeLogDelivery,

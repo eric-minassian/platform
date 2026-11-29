@@ -14,17 +14,29 @@ export {
   ingestFromEnvironment,
   jwksTokenVerifier,
   parseFlagsDocument,
+  parseRetentionDays,
   s3MapSource,
   s3ReplaySink,
 } from './aws.ts';
 export {
   createIngest,
+  sessionListUpdate,
   type Ingest,
   type IngestOptions,
   type IngestRequest,
   type IngestResponse,
 } from './ingest.ts';
-export type { IngestStore, LogSink, ReplaySink, SessionKey, SessionRow, TokenVerifier } from './ports.ts';
+export type {
+  IngestStore,
+  LogSink,
+  ReplaySink,
+  SessionKey,
+  SessionListFirst,
+  SessionListKey,
+  SessionListUpdate,
+  SessionRow,
+  TokenVerifier,
+} from './ports.ts';
 export { browserFingerprint, formatStack, type MapSource, parseStack, StackMapper } from './stack.ts';
 export { isBot, parseUserAgent, type UserAgentInfo } from './ua.ts';
 export { clientNetwork } from './network.ts';

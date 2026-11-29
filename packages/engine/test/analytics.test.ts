@@ -9,8 +9,13 @@ import {
   type FlagsDocument,
   fingerprint,
   names,
+  LISTED_SINCE_MARGIN_MS,
   REPLAY_PATH,
+  parseSessionListView,
+  routeHash,
   SESSION_IDLE_MS,
+  SESSION_LIST_VIEWS,
+  sessionListView,
   SESSION_MAX_MS,
   TelemetryEvent,
   type ViewResponse,
@@ -25,13 +30,17 @@ import {
   functionUrlHandler,
   type IngestRequest,
   type IngestStore,
+  dynamoIngestStore,
   isBot,
   parseFlagsDocument,
+  parseRetentionDays,
   parseStack,
   parseUserAgent,
+  type SessionListKey,
+  type SessionListUpdate,
   type SessionRow,
 } from '../src/analytics/index.ts';
-import { REPLAY_SESSION_LIMITS } from '../src/analytics/ingest.ts';
+import { LIST_GAP_MS, LIST_WRITE_MS, REPLAY_SESSION_LIMITS } from '../src/analytics/ingest.ts';
 import { MAP_READS_PER_BEACON, MAPPED_FRAMES } from '../src/analytics/stack.ts';
 
 const SECRET = 'router-secret';
@@ -42,6 +51,24 @@ const CHROME =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const T0 = Date.parse('2026-11-28T12:00:00Z');
 
+/** A session list row in memory, as DynamoDB keeps it from `listSession`'s updates. */
+type ListRow = Record<string, unknown> & { views?: Set<string> };
+
+/** `listSession`'s update applied as its DynamoDB update (and `last`'s follow-up) applies it. */
+function applyListUpdate(row: ListRow | undefined, u: SessionListUpdate): ListRow {
+  const next: ListRow = { ...row, ...(row?.views ? { views: new Set(row.views) } : {}) };
+  next.last = Math.max(Number(row?.last ?? Number.NEGATIVE_INFINITY), u.last);
+  next.ttl = u.ttl;
+  if (u.first) Object.assign(next, u.first);
+  else if (u.fill) for (const [k, v] of Object.entries(u.fill)) next[k] ??= v;
+  for (const k of ['pages', 'events', 'errors'] as const) if (u[k]) next[k] = Number(next[k] ?? 0) + u[k];
+  if (u.views?.length) next.views = new Set([...(next.views ?? []), ...u.views]);
+  if (u.more) next.more = true;
+  if (u.user) next.user = u.user;
+  if (u.replay) next.replay = true;
+  return next;
+}
+
 /** The telemetry table's ingest rows in memory, with the same conditional writes. */
 function memoryStore() {
   const salts = new Map<string, string>();
@@ -50,6 +77,13 @@ function memoryStore() {
   const replays = new Map<string, number>();
   const recorded = new Map<string, { rb: number; rc: number }>();
   const flags = new Map<string, FlagsDocument>();
+  const listed = new Map<string, ListRow>();
+  const listCalls: Array<{ key: SessionListKey; update: SessionListUpdate }> = [];
+  const marks: number[] = [];
+  const gaps: Array<{ app: string; stage: string; day: string; ttl: number }> = [];
+  /** Writes that fail (`list`, `mark`), and `listSession`s that never finish (`hang`). */
+  const failures = { list: 0, mark: 0, hang: 0 };
+  const aborted: boolean[] = [];
   const k = (key: { app: string; stage: string; visitor: string }) =>
     `${key.app}/${key.stage}/${key.visitor}`;
   const store: IngestStore = {
@@ -102,8 +136,37 @@ function memoryStore() {
       return true;
     },
     flags: async (app, stage) => flags.get(`${app}/${stage}`),
+    async listSession(key, update, signal) {
+      if (failures.hang > 0) {
+        failures.hang--;
+        // A throttled table's retries, until the ingest gives up on them.
+        return new Promise<void>((_, reject) =>
+          signal?.addEventListener('abort', () => {
+            aborted.push(true);
+            reject(new Error('aborted'));
+          }),
+        );
+      }
+      if (failures.list > 0) {
+        failures.list--;
+        throw Object.assign(new Error('throttled'), { name: 'ProvisionedThroughputExceededException' });
+      }
+      listCalls.push({ key, update });
+      const id = `${key.app}/${key.stage}/${key.sid}`;
+      listed.set(id, applyListUpdate(listed.get(id), update));
+    },
+    async markListed(since) {
+      if (failures.mark > 0) {
+        failures.mark--;
+        throw new Error('unavailable');
+      }
+      marks.push(since);
+    },
+    async markListGap(app, stage, day, ttl) {
+      gaps.push({ app, stage, day, ttl });
+    },
   };
-  return { store, salts, sessions, replays, flags };
+  return { store, salts, sessions, replays, flags, listed, listCalls, marks, gaps, failures, aborted };
 }
 
 function setup(
@@ -115,6 +178,8 @@ function setup(
     budget?: number;
     networkBudget?: number;
     expiredToken?: boolean;
+    /** Failures that aren't the client's, which the ingest reports (by default, the test fails on them). */
+    onError?: (e: unknown) => void;
   } = {},
 ) {
   const mem = memoryStore();
@@ -152,9 +217,11 @@ function setup(
     ...(opts.budget ? { budgetPerMinute: opts.budget } : {}),
     ...(opts.networkBudget ? { networkBudgetPerMinute: opts.networkBudget } : {}),
     now: () => clock.t,
-    onError: (e) => {
-      throw e;
-    },
+    onError:
+      opts.onError ??
+      ((e) => {
+        throw e;
+      }),
   });
   const lines = () => written.flatMap((w) => w.lines);
   return { ingest, mem, clock, written, lines, chunks, mapReads };
@@ -691,6 +758,239 @@ describe('ingest: flags and replay', () => {
   });
 });
 
+describe('ingest: the session list', () => {
+  const DAY_S = 86_400;
+  const rowOf = (mem: ReturnType<typeof memoryStore>, sid: string, app = APP) =>
+    mem.listed.get(`${app}/${STAGE}/${sid}`);
+
+  it('keeps a row per session: its first view’s fields, and what each beacon adds, in one write each', async () => {
+    const { ingest, mem, clock, lines } = setup();
+    const first = JSON.parse(
+      (
+        await ingest(
+          post(beacon([view('/products/123', { ts: T0 - 2_000, ref: 'www.google.com', fcp: 900 })])),
+        )
+      ).body!,
+    ) as ViewResponse;
+    const v = lines()[0]!.view as string;
+    clock.t += 30_000;
+    await ingest(
+      post(
+        beacon(
+          [
+            { t: 'track', ts: clock.t - 3_000, view: v, name: 'signup' },
+            { t: 'track', ts: clock.t - 2_000, view: v, name: '$rage_click', props: { el: 'a' } },
+            {
+              t: 'err',
+              ts: clock.t - 1_000,
+              view: v,
+              path: '/products/123',
+              name: 'TypeError',
+              message: 'x',
+            },
+            { t: 'leave', ts: clock.t, view: v, path: '/products/123', ms: 25_000 },
+          ],
+          { sid: first.sid },
+        ),
+      ),
+    );
+    clock.t += 60_000;
+    // The next page of a multi-page site, signed in by now.
+    await ingest(post(beacon([view('/cart', { ts: clock.t })]), { cookie: `${AUTH_COOKIES.id}=good-token` }));
+    expect(mem.listCalls).toHaveLength(3);
+    expect(mem.listCalls[0]!.key).toEqual({ app: APP, stage: STAGE, start: T0, sid: first.sid });
+    expect(rowOf(mem, first.sid)).toEqual({
+      start: T0 - 2_000,
+      last: clock.t,
+      entry: '/products/:id',
+      ch: 'search',
+      ref: 'www.google.com',
+      country: 'DE',
+      dev: 'desktop',
+      br: 'Chrome',
+      os: 'macOS',
+      pages: 2,
+      events: 2,
+      errors: 1,
+      views: new Set([sessionListView(T0 - 2_000, '/products/:id'), sessionListView(clock.t, '/cart')]),
+      user: fingerprint(['user-1']),
+      // As long as prod's browser lines, from its start.
+      ttl: Math.floor(T0 / 1000) + 90 * DAY_S,
+    });
+  });
+
+  it('keeps rows of other stages as long as their browser lines, as platform.config.ts says', async () => {
+    const { ingest, mem } = setup();
+    const res = JSON.parse(
+      (await ingest(post(beacon([view('/')]), { [ANALYTICS_STAGE_HEADER]: 'pr-3' }))).body!,
+    ) as ViewResponse;
+    expect(mem.listed.get(`${APP}/pr-3/${res.sid}`)?.ttl).toBe(Math.floor(T0 / 1000) + 7 * DAY_S);
+    expect(parseRetentionDays('{"prod":30,"other":3}')).toEqual({ prod: 30, other: 3 });
+    expect(parseRetentionDays(undefined)).toEqual({ prod: 90, other: 7 });
+    expect(parseRetentionDays('{"prod":0,"other":3}')).toEqual({ prod: 90, other: 7 });
+  });
+
+  it('keeps the time and route of a session’s first views, and says when it had more', async () => {
+    const { ingest, mem, clock } = setup();
+    let sid = '';
+    const times: number[] = [];
+    for (let i = 1; i <= SESSION_LIST_VIEWS + 1; i++) {
+      clock.t += 1_000;
+      times.push(clock.t);
+      const res = JSON.parse(
+        (await ingest(post(beacon([view(`/p${i % 3}`, { ts: clock.t })])))).body!,
+      ) as ViewResponse;
+      sid = res.sid;
+    }
+    const row = rowOf(mem, sid);
+    expect(row?.views).toEqual(
+      new Set(times.slice(0, SESSION_LIST_VIEWS).map((t, i) => sessionListView(t, `/p${(i + 1) % 3}`))),
+    );
+    expect([row?.pages, row?.more]).toEqual([SESSION_LIST_VIEWS + 1, true]);
+    expect(parseSessionListView(sessionListView(T0, '/p1'))).toEqual({ ts: T0, route: routeHash('/p1') });
+    expect(parseSessionListView('not a view')).toBeUndefined();
+  });
+
+  it('gives up on a slow list write so the page gets its answer, and records the day as a gap', async () => {
+    const reported: unknown[] = [];
+    const { ingest, mem } = setup({ onError: (e) => reported.push(e) });
+    mem.failures.hang = 1;
+    const started = performance.now();
+    const res = await ingest(post(beacon([view('/')])));
+    const waited = performance.now() - started;
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.body!)).toMatchObject({ n: 1 });
+    expect(waited).toBeGreaterThanOrEqual(LIST_WRITE_MS - 5);
+    expect(waited).toBeLessThan(LIST_WRITE_MS + LIST_GAP_MS + 100);
+    // The write was stopped, not left to retry.
+    expect(mem.aborted).toEqual([true]);
+    expect(mem.gaps).toEqual([
+      { app: APP, stage: STAGE, day: '2026-11-28', ttl: Math.floor(T0 / 1000) + 91 * DAY_S },
+    ]);
+    expect(String(reported[0])).toMatch(/took over 300 ms/);
+  });
+
+  it('records a gap when a list write fails, and when the list’s start can’t be recorded', async () => {
+    const reported: unknown[] = [];
+    const { ingest, mem, clock } = setup({ onError: (e) => reported.push(e) });
+    mem.failures.mark = 1;
+    await ingest(post(beacon([view('/')])));
+    expect([mem.marks.length, mem.listCalls.length]).toEqual([0, 0]);
+    mem.failures.list = 1;
+    clock.t += DAY_S * 1000;
+    await ingest(post(beacon([view('/')]), { 'cloudfront-viewer-address': '198.51.100.8:1' }));
+    expect(mem.marks).toHaveLength(1);
+    expect(mem.gaps.map((g) => g.day)).toEqual(['2026-11-28', '2026-11-29']);
+    expect(reported).toHaveLength(2);
+    // A gap that can't be recorded either is reported, and the beacon still answers.
+    mem.failures.list = 1;
+    mem.store.markListGap = async () => {
+      throw new Error('unavailable');
+    };
+    const res = await ingest(post(beacon([view('/')]), { 'cloudfront-viewer-address': '198.51.100.9:1' }));
+    expect(res.status).toBe(200);
+    expect(reported).toHaveLength(4);
+  });
+
+  it('fills the first view’s fields from a later one when its write failed, and the page still gets its answer', async () => {
+    const reported: unknown[] = [];
+    const { ingest, mem, clock } = setup({ onError: (e) => reported.push(e) });
+    mem.failures.list = 1;
+    const res = await ingest(post(beacon([view('/a', { ts: T0, ref: 'news.example.org' })])));
+    expect(res.status).toBe(200);
+    const { sid } = JSON.parse(res.body!) as ViewResponse;
+    expect(reported).toHaveLength(1);
+    clock.t += 10_000;
+    await ingest(post(beacon([view('/b', { ts: clock.t })])));
+    expect(rowOf(mem, sid)).toMatchObject({ start: clock.t, entry: '/a', ch: 'referral', pages: 1 });
+    expect(rowOf(mem, sid)?.ref).toBeUndefined();
+    // The first view's own fields win over a later view's, whichever lands first.
+    expect(
+      applyListUpdate(rowOf(mem, sid), {
+        first: { start: T0, entry: '/a', ch: 'referral', ref: 'news.example.org' },
+        last: T0,
+        pages: 1,
+        ttl: 1,
+      }),
+    ).toMatchObject({ start: T0, ref: 'news.example.org', pages: 2, last: clock.t });
+  });
+
+  it('finds a beacon’s session by the visitor, once, and adds nothing for one the list doesn’t have', async () => {
+    const { ingest, mem, clock, lines } = setup();
+    const { sid } = JSON.parse((await ingest(post(beacon([view('/')])))).body!) as ViewResponse;
+    const v = lines()[0]!.view as string;
+    const reads: string[] = [];
+    const getSession = mem.store.getSession.bind(mem.store);
+    mem.store.getSession = async (key) => {
+      reads.push(key.visitor);
+      return getSession(key);
+    };
+    const leave = (s: string) =>
+      post(beacon([{ t: 'leave', ts: clock.t, view: v, path: '/', ms: 1_000 }], { sid: s }));
+    await ingest(leave(sid));
+    await ingest(leave(sid));
+    // The view's beacon told the ingest where the row is.
+    expect(reads).toEqual([]);
+    expect(rowOf(mem, sid)?.last).toBe(clock.t);
+    // Another visitor's id, and an id the visitor never had.
+    await ingest(leave('0123456789abcdef'));
+    await ingest(leave('0123456789abcdef'));
+    await ingest(leave(sid));
+    expect(reads.length).toBeGreaterThan(0);
+    const before = reads.length;
+    await ingest(leave('0123456789abcdef'));
+    expect(reads).toHaveLength(before);
+    expect(mem.listed.has(`${APP}/${STAGE}/0123456789abcdef`)).toBe(false);
+    // A session that started before the ingest kept a list has no row to add to.
+    const old = JSON.parse(
+      (await ingest(post(beacon([view('/')]), { 'cloudfront-viewer-address': '198.51.100.8:1' }))).body!,
+    ) as ViewResponse;
+    for (const [key, { ls: _, ...row }] of mem.sessions) if (row.sid === old.sid) mem.sessions.set(key, row);
+    const calls = mem.listCalls.length;
+    clock.t += 60_000;
+    await ingest(post(beacon([view('/next')]), { 'cloudfront-viewer-address': '198.51.100.8:1' }));
+    expect(mem.listCalls).toHaveLength(calls);
+  });
+
+  it('says once when the list started, a margin after its first row, and tries again after a failure', async () => {
+    const reported: unknown[] = [];
+    const { ingest, mem, clock } = setup({ onError: (e) => reported.push(e) });
+    mem.failures.mark = 1;
+    await ingest(post(beacon([view('/')])));
+    expect([mem.marks, mem.listCalls.length, reported.length]).toEqual([[], 0, 1]);
+    clock.t += 1_000;
+    await ingest(post(beacon([view('/')])));
+    await ingest(post(beacon([view('/')]), { 'cloudfront-viewer-address': '198.51.100.8:1' }));
+    expect(mem.marks).toEqual([T0 + 1_000 + LISTED_SINCE_MARGIN_MS]);
+    expect(mem.listCalls).toHaveLength(2);
+  });
+
+  it('marks a recorded session as having a replay from its chunks, a write a minute at most', async () => {
+    const { ingest, mem, clock } = setup();
+    const res = JSON.parse(
+      (await ingest(post(beacon([view('/')]), { [ANALYTICS_REPLAY_HEADER]: '1' }))).body!,
+    ) as ViewResponse;
+    const send = (seq: number) =>
+      ingest({
+        ...post('', {}, REPLAY_PATH),
+        query: `sid=${res.sid}&seq=${seq}&start=${clock.t - 1_000}`,
+        body: new Uint8Array([1, 2, 3]),
+      });
+    const calls = mem.listCalls.length;
+    clock.t += 10_000;
+    await send(1000);
+    clock.t += 10_000;
+    await send(1001);
+    expect(mem.listCalls.slice(calls).map((c) => c.update)).toEqual([
+      { last: T0 + 9_000, replay: true, ttl: Math.floor(T0 / 1000) + 90 * DAY_S },
+    ]);
+    clock.t += 60_000;
+    await send(1002);
+    expect(mem.listCalls.length - calls).toBe(2);
+    expect(rowOf(mem, res.sid)).toMatchObject({ replay: true, last: clock.t - 1_000 });
+  });
+});
+
 describe('ingest: lines', () => {
   it('writes every kind as core’s schemas have it, without query strings, in time order', async () => {
     const { ingest, lines } = setup();
@@ -1085,6 +1385,127 @@ describe('ingest: adapters', () => {
     });
     for (const raw of [undefined, '', '{', '{"v":2,"flags":{}}', 'null'])
       expect(parseFlagsDocument(raw)).toBeUndefined();
+  });
+
+  it('adds a beacon to its session’s list row in one update, and puts a newer `last` back', async () => {
+    const sent: Array<{ name: string; input: Record<string, unknown> }> = [];
+    let stored: number | undefined;
+    const client = {
+      send: async (cmd: { constructor: { name: string }; input: Record<string, unknown> }) => {
+        sent.push({ name: cmd.constructor.name, input: cmd.input });
+        if (cmd.input.ConditionExpression || stored === undefined) return {};
+        return { Attributes: { last: { N: String(stored) } } };
+      },
+    };
+    const store = dynamoIngestStore(client, 'platform-telemetry');
+    const sid = '0123456789abcdef';
+    const key = { app: APP, stage: STAGE, start: T0, sid };
+    const Key = { pk: { S: 'ss#shop#prod#2026-11-28' }, sk: { S: `${T0}#${sid}` } };
+    await store.listSession(key, {
+      first: { start: T0 - 5, entry: '/', ch: 'direct', country: 'DE' },
+      last: T0,
+      pages: 1,
+      views: ['mib1x8w0.0a1b2c3d'],
+      user: 'abcd1234',
+      ttl: 99,
+    });
+    expect(sent).toEqual([
+      {
+        name: 'UpdateItemCommand',
+        input: {
+          TableName: 'platform-telemetry',
+          Key,
+          UpdateExpression:
+            'SET #last = :last, #ttl = :ttl, #start = :start, #entry = :entry, #ch = :ch, #country = :country, #user = :user ADD #pages :pages, #views :views',
+          ExpressionAttributeNames: {
+            '#last': 'last',
+            '#ttl': 'ttl',
+            '#start': 'start',
+            '#entry': 'entry',
+            '#ch': 'ch',
+            '#country': 'country',
+            '#pages': 'pages',
+            '#views': 'views',
+            '#user': 'user',
+          },
+          ExpressionAttributeValues: {
+            ':last': { N: String(T0) },
+            ':ttl': { N: '99' },
+            ':start': { N: String(T0 - 5) },
+            ':entry': { S: '/' },
+            ':ch': { S: 'direct' },
+            ':country': { S: 'DE' },
+            ':pages': { N: '1' },
+            ':views': { SS: ['mib1x8w0.0a1b2c3d'] },
+            ':user': { S: 'abcd1234' },
+          },
+          ReturnValues: 'UPDATED_OLD',
+        },
+      },
+    ]);
+    // A later view's fields fill in only what's missing; a newer beacon landed first.
+    stored = T0 + 50;
+    sent.length = 0;
+    await store.listSession(key, {
+      fill: { start: T0 + 1, entry: '/', ch: 'direct' },
+      last: T0 + 10,
+      events: 2,
+      errors: 1,
+      more: true,
+      replay: true,
+      ttl: 99,
+    });
+    expect(sent[0]?.input.UpdateExpression).toBe(
+      'SET #last = :last, #ttl = :ttl, #start = if_not_exists(#start, :start), #entry = if_not_exists(#entry, :entry), #ch = if_not_exists(#ch, :ch), #more = :more, #replay = :replay ADD #events :events, #errors :errors',
+    );
+    expect(sent[1]).toEqual({
+      name: 'UpdateItemCommand',
+      input: {
+        TableName: 'platform-telemetry',
+        Key,
+        UpdateExpression: 'SET #last = :last',
+        ConditionExpression: '#last < :last',
+        ExpressionAttributeNames: { '#last': 'last' },
+        ExpressionAttributeValues: { ':last': { N: String(T0 + 50) } },
+      },
+    });
+    // An older `last` was there: nothing to put back.
+    stored = T0;
+    sent.length = 0;
+    await store.listSession(key, { last: T0 + 20, ttl: 99 });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('records when the session list started: a read, and a write only when none is there', async () => {
+    const sent: Array<{ name: string; input: Record<string, unknown> }> = [];
+    let item: Record<string, unknown> | undefined;
+    const client = {
+      send: async (cmd: { constructor: { name: string }; input: Record<string, unknown> }) => {
+        sent.push({ name: cmd.constructor.name, input: cmd.input });
+        if (cmd.constructor.name === 'PutItemCommand')
+          throw Object.assign(new Error('exists'), { name: 'ConditionalCheckFailedException' });
+        return { Item: item };
+      },
+    };
+    const store = dynamoIngestStore(client, 'platform-telemetry');
+    const Key = { pk: { S: 'ix#sessions' }, sk: { S: 'since' } };
+    // Another ingest wins the race: its time stands.
+    await store.markListed(T0);
+    expect(sent).toEqual([
+      { name: 'GetItemCommand', input: { TableName: 'platform-telemetry', Key } },
+      {
+        name: 'PutItemCommand',
+        input: {
+          TableName: 'platform-telemetry',
+          Item: { ...Key, since: { N: String(T0) } },
+          ConditionExpression: 'attribute_not_exists(pk)',
+        },
+      },
+    ]);
+    item = { ...Key, since: { N: '1' } };
+    sent.length = 0;
+    await store.markListed(T0);
+    expect(sent.map((c) => c.name)).toEqual(['GetItemCommand']);
   });
 
   it('writes one stream per instance and day, made on first use, and skips a group that doesn’t exist', async () => {

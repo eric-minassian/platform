@@ -316,9 +316,15 @@ export class PublicApi extends HttpApiGroup.make('public').add(
 /**
  * How long browsers and the router keep the public directory: a page that
  * fetches it live is a few minutes behind at most, and the control plane
- * answers each edge location at most every five minutes.
+ * answers each edge location at most every five minutes. Past that the edge
+ * still answers at once with what it has while it fetches a fresh copy
+ * (`stale-while-revalidate`), so a visitor never waits on the directory
+ * being built or on the control plane's cold start, and keeps answering for
+ * a day if the control plane fails (`stale-if-error`). Browsers would apply
+ * the same day to their own copy, so the site fetches with `no-cache`.
  */
-export const PUBLIC_CACHE_CONTROL = 'public, max-age=60, s-maxage=300';
+export const PUBLIC_CACHE_CONTROL =
+  'public, max-age=60, s-maxage=300, stale-while-revalidate=86400, stale-if-error=86400';
 
 export class AppsApi extends HttpApiGroup.make('apps')
   .add(

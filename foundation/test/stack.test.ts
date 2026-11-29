@@ -193,6 +193,8 @@ describe('foundation stack', () => {
               ],
             },
             [INGEST_ENV.replaySessionsPerDay]: '1000',
+            // How long its session list rows are kept: platform.config.ts's browser log retention.
+            [INGEST_ENV.analyticsRetentionDays]: '{"prod":90,"other":7}',
           },
         },
       });
@@ -250,7 +252,15 @@ describe('foundation stack', () => {
       ]);
       expect(of('dynamodb:PutItem')[0]?.Condition).toEqual({
         'ForAllValues:StringLike': {
-          'dynamodb:LeadingKeys': ['bs#*#*#*', 'bu#*#*#*', 'br#*#*', 'salt#analytics'],
+          'dynamodb:LeadingKeys': [
+            'bs#*#*#*',
+            'ss#*#*#*',
+            'ix#sessions',
+            'gap#sessions#*#*',
+            'bu#*#*#*',
+            'br#*#*',
+            'salt#analytics',
+          ],
         },
       });
       const flags = of('dynamodb:GetItem').find((s) => !of('dynamodb:PutItem').includes(s));

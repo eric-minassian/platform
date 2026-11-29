@@ -28,6 +28,7 @@ import { BaseLive } from './layers.ts';
 import { Store } from './store.ts';
 import { type Aggregation, aggregate, aggregateEdge, parseLogMessage } from './telemetry/aggregate.ts';
 import { DeclaredAnalytics } from './telemetry/declared.ts';
+import { type TraceListItem, traceListItems } from './telemetry/lists.ts';
 import { TelemetryQuery } from './telemetry/query.ts';
 import { TelemetryWriter } from './telemetry/write.ts';
 
@@ -145,18 +146,30 @@ export default defineWorker({
   },
   logs: (batch) =>
     Effect.gen(function* () {
-      const messages = batch.logEvents.map((e) => e.message);
+      const { platform } = yield* Settings;
       // The router's access log has a subscription of its own (foundation/src/deploy.ts).
       let aggregation: Aggregation;
+      let roots: ReadonlyArray<TraceListItem> = [];
       if (batch.logGroup === platformNames.edgeLogGroup) {
-        aggregation = aggregateEdge(messages, (yield* Settings).platform, yield* servedStages);
+        aggregation = aggregateEdge(
+          batch.logEvents.map((e) => e.message),
+          platform,
+          yield* servedStages,
+        );
       } else {
         // Browser, web and worker groups alike: server `track` and `exposure` lines are checked too.
-        const events = messages.flatMap((m) => parseLogMessage(m) ?? []);
+        const logged = batch.logEvents.flatMap((e) => {
+          const event = parseLogMessage(e.message);
+          return event ? [{ id: e.id, timestamp: e.timestamp, event }] : [];
+        });
+        const events = logged.map((l) => l.event);
         aggregation = aggregate(events, yield* DeclaredAnalytics.use((d) => d.lookup(events)));
+        roots = traceListItems(batch.logGroup, logged, platform);
       }
       if (aggregation.events === 0) return;
       const newGroups = yield* TelemetryWriter.use((w) => w.apply(aggregation));
+      // After the rollups, which never wait on them; it can't fail (a gap is recorded instead).
+      yield* TelemetryWriter.use((w) => w.list(roots));
       if (newGroups.length) {
         yield* Effect.logInfo('new error groups').pipe(
           Effect.annotateLogs({ count: newGroups.length, logGroup: batch.logGroup }),

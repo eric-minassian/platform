@@ -525,6 +525,20 @@ export function bucketStart(ts: number, res: Resolution): number {
  *                                                  it the day after
  * - `flags#<app>#<stage>` sk `rules`              the stage's `FlagsDocument` (`doc`, JSON), written by the
  *                                                  control plane; stage roles may read their own
+ *
+ * The console's trace and session lists, so a list is a key range rather than a Logs Insights query
+ * (`listKeys`; each is kept as long as the lines it stands for, and read only from its `ix#` row's
+ * `since`):
+ * - `tr#<app>#<stage>#<day>` sk `<ms>#<id>`      a root line (`req`, `job`, `view` with a trace), by its log
+ *                                                  event's time and a hash of the event's id: the line's
+ *                                                  fields the list shows and filters by. The telemetry
+ *                                                  processor writes them
+ * - `ss#<app>#<stage>#<day>` sk `<ms>#<sid>`     a session, by the ingest's time of its first view (the
+ *                                                  `bs#` row's start): `SessionListRow`. The ingest keeps it
+ * - `ix#traces`, `ix#sessions` sk `since`        `since`: the first time (epoch ms) from which the list
+ *                                                  has every row, written once by its first writer
+ * - `gap#<list>#<app>#<stage>` sk `<day>`        a day whose list may miss rows: a write of one failed
+ *                                                  or took too long. Reads of that day ask Logs Insights
  */
 export const telemetryKeys = {
   stage: (app: string, stage: string, res: Resolution) => `m#${app}#${stage}#${res}`,
@@ -551,8 +565,114 @@ export const telemetryKeys = {
   replays: (app: string, stage: string) => `br#${app}#${stage}`,
   salt: 'salt#analytics',
   flags: (app: string, stage: string) => `flags#${app}#${stage}`,
+  traceList: (app: string, stage: string, day: string) => `tr#${app}#${stage}#${day}`,
+  sessionList: (app: string, stage: string, day: string) => `ss#${app}#${stage}#${day}`,
+  listedSince: (list: ListName) => `ix#${list}`,
+  listGaps: (list: ListName, app: string, stage: string) => `gap#${list}#${app}#${stage}`,
   time: (ts: number) => new Date(ts).toISOString(),
 } as const;
+
+/** The trace and session lists (`telemetryKeys.traceList`, `sessionList`). */
+export type ListName = 'traces' | 'sessions';
+
+/** The `ix#` rows' sort key. */
+export const LISTED_SINCE_SK = 'since';
+
+/**
+ * How long after its first writer ran a list's `since` is. A Lambda function serves invocations
+ * from its previous code for up to a minute after an update, and those write no rows.
+ */
+export const LISTED_SINCE_MARGIN_MS = 2 * 60_000;
+
+/** Digits of the time in a list row's sort key: epoch ms, zero-padded so keys sort as times do. */
+const LIST_TIME_DIGITS = 13;
+const listTime = (ms: number) =>
+  String(Math.min(Math.max(0, Math.floor(ms)), 10 ** LIST_TIME_DIGITS - 1)).padStart(LIST_TIME_DIGITS, '0');
+
+/**
+ * Keys of the trace and session lists (`tr#`, `ss#`). A UTC day is one partition, and a sort key
+ * starts with the row's time, so a Query of a day's partition with `ScanIndexForward: false` reads
+ * its rows newest first.
+ */
+export const listKeys = {
+  /** A row's sort key: its time, then what tells rows of the same millisecond apart (hex, never `~`). */
+  sk: (ms: number, id: string) => `${listTime(ms)}#${id}`,
+  /** The time a sort key starts with. */
+  time: (sk: string) => Number(sk.slice(0, LIST_TIME_DIGITS)),
+  /** What a sort key names after its time. */
+  id: (sk: string) => sk.slice(LIST_TIME_DIGITS + 1),
+  /** `BETWEEN` bounds of the sort keys of rows from `from` to `to` (epoch ms, both included). */
+  between: (from: number, to: number): readonly [string, string] => [listTime(from), `${listTime(to)}#~`],
+  /** The UTC days `from` to `to` touch, newest first: a list's partitions in the order it reads them. */
+  days: (from: number, to: number): string[] => {
+    const days: string[] = [];
+    if (from > to) return days;
+    for (let t = Math.floor(to / 86_400_000) * 86_400_000; t >= from - 86_399_999 && t >= 0; t -= 86_400_000)
+      days.push(new Date(t).toISOString().slice(0, 10));
+    return days;
+  },
+} as const;
+
+/**
+ * A session's row in the session list (`telemetryKeys.sessionList`), kept by the analytics ingest as
+ * it writes the session's lines, with what the list shows and filters by: the same numbers the
+ * session's `browser` lines give (`start` and `last` are line times).
+ */
+export interface SessionListRow {
+  /** Its first view line's `ts`. */
+  readonly start: number;
+  /** Its newest line's `ts`. */
+  readonly last: number;
+  /** How many `view`, `track` and `err` lines it has. */
+  readonly pages: number;
+  readonly events: number;
+  readonly errors: number;
+  /** It has a `replay` line. */
+  readonly replay?: boolean;
+  /** Its first view's. */
+  readonly entry: string;
+  readonly ch?: string;
+  readonly ref?: string;
+  readonly country?: string;
+  readonly dev?: string;
+  readonly br?: string;
+  readonly os?: string;
+  /** Its latest view's signed-in user. */
+  readonly user?: string;
+  /**
+   * Its first `SESSION_LIST_VIEWS` views, each its time and route (`sessionListView`): which fall
+   * in a range, and so which sessions had a view there and when (a session can start before a
+   * range). Its route is a hash, as a route can be a thousand characters and the row stays under
+   * the 1 KB a write unit covers. `more` when it had views after those.
+   */
+  readonly views?: ReadonlySet<string>;
+  readonly more?: boolean;
+  /** Epoch seconds: its start plus the stage's browser log retention. */
+  readonly ttl: number;
+}
+
+/**
+ * How far before the analytics ingest's clock a beacon's line may be: older ones are moved up to it
+ * (client clocks are off by anything). So a session's first view line is at most this much before
+ * the ingest started the session, the time its list row is keyed by.
+ */
+export const BEACON_MAX_AGE_MS = 10 * 60_000;
+
+/** Views of a session its list row keeps (`SessionListRow.views`). */
+export const SESSION_LIST_VIEWS = 32;
+
+/** A route as `SessionListRow.views` keeps it. */
+export const routeHash = (route: string): string => fingerprint([route]);
+
+/** A view as `SessionListRow.views` keeps it: its line's time (base 36), a dot, `routeHash`. */
+export const sessionListView = (ts: number, route: string): string =>
+  `${Math.max(0, Math.round(ts)).toString(36)}.${routeHash(route)}`;
+
+/** A `SessionListRow.views` entry's time and route hash; undefined for one that isn't one. */
+export function parseSessionListView(v: string): { readonly ts: number; readonly route: string } | undefined {
+  const m = /^([0-9a-z]{1,12})\.([0-9a-f]{8})$/.exec(v);
+  return m ? { ts: Number.parseInt(m[1]!, 36), route: m[2]! } : undefined;
+}
 
 /** The `flags#` row's sort key. */
 export const FLAGS_SK = 'rules';

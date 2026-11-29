@@ -1,6 +1,6 @@
 /**
- * Telemetry processor I/O: applies an Aggregation to the telemetry table and
- * alerts on new (or regressed) error groups.
+ * Telemetry processor I/O: applies an Aggregation to the telemetry table,
+ * alerts on new (or regressed) error groups, and writes the trace list's rows.
  */
 import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { Cause, Context, Effect, Layer, Option } from 'effect';
@@ -9,6 +9,13 @@ import { Settings } from '../config.ts';
 import { GitHub } from '../github.ts';
 import { Store } from '../store.ts';
 import { type Aggregation, type ErrorGroupUpdate, maxFollowUps, rollupUpdateInput } from './aggregate.ts';
+import {
+  markTracesListed,
+  type TraceListItem,
+  traceListGaps,
+  writeListGaps,
+  writeTraceList,
+} from './lists.ts';
 
 /** Where the console shows an error group. */
 export function errorGroupUrl(consoleUrl: string, g: Pick<ErrorGroupUpdate, 'app' | 'stage' | 'sk'>): string {
@@ -20,6 +27,12 @@ export class TelemetryWriter extends Context.Service<
   {
     /** Writes the rollups and error groups; answers the groups that are new or came back after being resolved. */
     apply(aggregation: Aggregation): Effect.Effect<ReadonlyArray<ErrorGroupUpdate>>;
+    /**
+     * Puts a batch's trace list rows (`traceListItems`). Never fails, so it can't fail a batch
+     * (whose retry would add its rollups twice): rows it couldn't put make their days gaps
+     * (`traceListGaps`), whose reads ask Logs Insights, and a gap it couldn't record is logged.
+     */
+    list(items: ReadonlyArray<TraceListItem>): Effect.Effect<void>;
   }
 >()('@ericminassian/platform-control-plane/TelemetryWriter') {
   static readonly layer: Layer.Layer<TelemetryWriter, never, Aws | Settings | Store | GitHub> = Layer.effect(
@@ -169,7 +182,46 @@ export class TelemetryWriter extends Context.Service<
         return newGroups;
       });
 
-      return TelemetryWriter.of({ apply });
+      // Whether this instance knows the trace list's `since` is written.
+      let listed = false;
+      const list = Effect.fn('TelemetryWriter.list')(
+        function* (items: ReadonlyArray<TraceListItem>) {
+          if (items.length === 0) return;
+          const { telemetryTable } = yield* settings.runtime;
+          // Rows written before `since` is are harmless: a later batch tries again.
+          if (!listed)
+            listed = yield* markTracesListed(aws, telemetryTable).pipe(
+              Effect.as(true),
+              Effect.catchTag('AwsError', (e) =>
+                Effect.as(
+                  Effect.logWarning('the trace list’s start not recorded').pipe(
+                    Effect.annotateLogs({ code: e.code, err: e.message }),
+                  ),
+                  false,
+                ),
+              ),
+            );
+          const { unwritten, error } = yield* writeTraceList(aws, telemetryTable, items);
+          if (unwritten.length === 0) return;
+          const gaps = traceListGaps(unwritten);
+          yield* Effect.logWarning('trace list rows not written; their days read Logs Insights').pipe(
+            Effect.annotateLogs({ rows: unwritten.length, days: gaps.length, code: error?.code ?? '' }),
+          );
+          yield* writeListGaps(aws, telemetryTable, gaps).pipe(
+            Effect.catchTag('AwsError', (e) =>
+              Effect.logError('trace list gaps not recorded: those days of the list miss rows').pipe(
+                Effect.annotateLogs({ days: gaps.map((g) => `${g.pk} ${g.sk}`).join(', '), code: e.code }),
+              ),
+            ),
+          );
+        },
+        // Nor can anything else in it.
+        Effect.catchCause((cause) =>
+          Effect.logError('trace list write failed').pipe(Effect.annotateLogs({ cause: String(cause) })),
+        ),
+      );
+
+      return TelemetryWriter.of({ apply, list });
     }),
   );
 }

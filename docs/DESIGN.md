@@ -1009,8 +1009,15 @@ writing any instrumentation:
     the language is pinned and a query that names log groups (`SOURCE`,
     `logGroups(`) is refused. The control plane can read every log group, so
     this check is what keeps members to their apps.
-  - _Trace lists_ are root `req` and `job` lines (a trace and no parent). A
-    trace's spans were kept when its root line names its own span id.
+  - _Trace lists_ are the root lines (`req`, `job` and page `view` lines with
+    a trace). The processor also writes each one as a `tr#` row (by app,
+    stage and day, kept as long as its log group), and lists read those:
+    ~50 ms where a Logs Insights query took 1.1–1.3 s (November 2026).
+    Insights still answers a range from before the rows began, a day where
+    a row write failed, a stream the subscription leaves out (the control
+    plane's own worker), and a filter so narrow that a scan would read too
+    much. A trace's spans were kept when its root line names its own span
+    id; a trace's detail still comes from Insights.
 - **Alert rules** (`src/alerts/`): a rule watches one series query on one
   stage (requests, latency, cold starts, jobs, job duration, custom metrics
   or rate limits) and fires when it is above or below a threshold over 1 to
@@ -1192,7 +1199,11 @@ console   Analytics, Vitals, Events, Sessions, Flags; Errors, Logs, Traces, Metr
   within 30 minutes of the last continues the session, at most 24 hours;
   otherwise a new one starts. Multi-page sites (each page a new document)
   stitch the same way. A session in progress at midnight keeps the previous
-  day's hash for its idle window.
+  day's hash for its idle window. Each session is also an `ss#` row (by its
+  start day, kept as long as browser lines) that every beacon updates:
+  pages, events, errors, replay and the routes viewed. Session lists read
+  those (~50 ms where Logs Insights took 1.4–1.8 s), and fall back to
+  Insights as trace lists do.
 - **Users** come from the platform's own session: beacons are same-origin, so
   the HttpOnly id cookie rides along. The ingest verifies it against the
   pool's keys (an expired one up to 30 days old still attributes the lines,
@@ -1259,7 +1270,7 @@ console   Analytics, Vitals, Events, Sessions, Flags; Errors, Logs, Traces, Metr
 - **Logs Insights** over the stage's log groups answers what needs raw lines:
   any filter (clicking a row filters the page), the elements behind poor
   vitals, event props, funnels (within a session, or within a window per
-  signed-in user), retention (cohorts of signed-in users), session lists and
+  signed-in user), retention (cohorts of signed-in users), session
   timelines, and experiment results. Insights returns at most 10,000 rows:
   a funnel or retention query past that counts its units first and re-runs
   on a sample (sessions by their `sb` bucket, users by their hash's leading
@@ -1348,9 +1359,14 @@ contents or cost.
 Eric's personal site (eric-minassian/website) fetches it from visitors'
 browsers, so it answers any origin (`Access-Control-Allow-Origin: *`; it
 carries no credentials) with `Cache-Control: public, max-age=60,
-s-maxage=300`: a page is a few minutes behind at most, and the router
-answers repeat readers, waking the control plane at most every five minutes
-per edge location.
+s-maxage=300, stale-while-revalidate=86400, stale-if-error=86400`: a page is
+a few minutes behind at most, and the router answers repeat readers, waking
+the control plane at most every five minutes per edge location. Past that
+the edge answers with its copy while it fetches a fresh one, so a visitor
+never waits on the directory being built (140–370 ms) or on the control
+plane's cold start, and the directory stays up for a day if the control
+plane fails. The site fetches it with `cache: 'no-cache'`, so browsers ask
+the edge instead of reusing a day-old copy of their own.
 
 ## Identity
 

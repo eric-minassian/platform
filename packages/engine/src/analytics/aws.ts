@@ -21,10 +21,13 @@ import {
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { GetParameterCommand, SSMClient } from '@aws-sdk/client-ssm';
 import {
+  ANALYTICS_RETENTION_DAYS,
   CHANNELS,
   type Channel,
   FLAGS_SK,
   type FlagsDocument,
+  LISTED_SINCE_SK,
+  listKeys,
   REPLAY_SESSIONS_PER_DAY,
   type TelemetryEvent,
   telemetryKeys,
@@ -32,11 +35,24 @@ import {
 } from '@ericminassian/platform-core';
 import { createRemoteJWKSet, customFetch, type FetchImplementation, jwtVerify } from 'jose';
 import { createIngest, type Ingest, type IngestRequest } from './ingest.ts';
-import type { IngestStore, LogSink, ReplaySink, SessionKey, SessionRow, TokenVerifier } from './ports.ts';
+import type {
+  IngestStore,
+  LogSink,
+  ReplaySink,
+  SessionKey,
+  SessionListKey,
+  SessionRow,
+  TokenVerifier,
+} from './ports.ts';
 import type { MapSource } from './stack.ts';
 
 type Send = { send(command: never): Promise<unknown> };
-const sender = <T>(client: Send) => client.send.bind(client) as unknown as (command: unknown) => Promise<T>;
+/** The AWS SDK's `send`, with its options: an `abortSignal` stops a call (and its retries). */
+const sender = <T>(client: Send) =>
+  client.send.bind(client) as unknown as (
+    command: unknown,
+    options?: { readonly abortSignal?: AbortSignal },
+  ) => Promise<T>;
 
 const errorName = (e: unknown) => (e as { name?: string } | undefined)?.name ?? '';
 const conditionFailed = (e: unknown) => errorName(e) === 'ConditionalCheckFailedException';
@@ -53,6 +69,11 @@ const sessionKey = (k: SessionKey) => ({
   sk: S('-'),
 });
 
+const sessionListKey = (k: SessionListKey) => ({
+  pk: S(telemetryKeys.sessionList(k.app, k.stage, utcDay(k.start))),
+  sk: S(listKeys.sk(k.start, k.sid)),
+});
+
 function toSession(item: Record<string, AttributeValue> | undefined): SessionRow | undefined {
   if (!item?.sid?.S) return undefined;
   const ch = item.ch?.S as Channel | undefined;
@@ -67,6 +88,7 @@ function toSession(item: Record<string, AttributeValue> | undefined): SessionRow
     rev: item.rev?.S ?? '',
     ...(item.eng?.BOOL ? { eng: true } : {}),
     ...(item.rp?.BOOL ? { rp: true } : {}),
+    ...(item.ls?.BOOL ? { ls: true } : {}),
   };
 }
 
@@ -94,15 +116,18 @@ export function parseFlagsDocument(raw: string | undefined): FlagsDocument | und
   return { v: 1, updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : 0, flags };
 }
 
-/** The ingest's rows in the telemetry table (`telemetryKeys`: `bs#`, `bu#`, `br#`, `salt#analytics`, `flags#`). */
+/**
+ * The ingest's rows in the telemetry table (`telemetryKeys`: `bs#`, `bu#`, `br#`, `ss#`,
+ * `ix#sessions`, `gap#sessions#`, `salt#analytics`, `flags#`).
+ */
 export function dynamoIngestStore(client: Send, table: string, now: () => number = Date.now): IngestStore {
   const send = sender<{ Item?: Record<string, AttributeValue>; Attributes?: Record<string, AttributeValue> }>(
     client,
   );
   const ttl = (seconds: number) => N(Math.floor(now() / 1000) + seconds);
-  const conditional = async (command: unknown): Promise<boolean> => {
+  const conditional = async (command: unknown, signal?: AbortSignal): Promise<boolean> => {
     try {
-      await send(command);
+      await send(command, signal ? { abortSignal: signal } : undefined);
       return true;
     } catch (e) {
       if (conditionFailed(e)) return false;
@@ -153,6 +178,7 @@ export function dynamoIngestStore(client: Send, table: string, now: () => number
             rev: S(row.rev),
             ...(row.eng ? { eng: TRUE } : {}),
             ...(row.rp ? { rp: TRUE } : {}),
+            ...(row.ls ? { ls: TRUE } : {}),
             ttl: ttl(DAY_S + 3_600),
           },
           ...(expected
@@ -272,6 +298,85 @@ export function dynamoIngestStore(client: Send, table: string, now: () => number
         }),
       );
       return parseFlagsDocument(out.Item?.doc?.S);
+    },
+
+    async listSession(key, u, signal) {
+      const Key = sessionListKey(key);
+      const options = signal ? { abortSignal: signal } : undefined;
+      // Names throughout: `last`, `start`, `user` and `ttl` read like keywords.
+      const names: Record<string, string> = { '#last': 'last', '#ttl': 'ttl' };
+      const values: Record<string, AttributeValue> = { ':last': N(u.last), ':ttl': N(u.ttl) };
+      const sets = ['#last = :last', '#ttl = :ttl'];
+      const adds: string[] = [];
+      const set = (field: string, value: AttributeValue, ifMissing = false) => {
+        names[`#${field}`] = field;
+        values[`:${field}`] = value;
+        sets.push(ifMissing ? `#${field} = if_not_exists(#${field}, :${field})` : `#${field} = :${field}`);
+      };
+      const add = (field: string, value: AttributeValue) => {
+        names[`#${field}`] = field;
+        values[`:${field}`] = value;
+        adds.push(`#${field} :${field}`);
+      };
+      const fields: Record<string, string | number> = { ...(u.first ?? u.fill) };
+      for (const [field, value] of Object.entries(fields))
+        set(field, typeof value === 'number' ? N(value) : S(value), !u.first);
+      if (u.pages) add('pages', N(u.pages));
+      if (u.events) add('events', N(u.events));
+      if (u.errors) add('errors', N(u.errors));
+      if (u.views?.length) add('views', { SS: u.views });
+      if (u.more) set('more', TRUE);
+      if (u.user) set('user', S(u.user));
+      if (u.replay) set('replay', TRUE);
+      const out = await send(
+        new UpdateItemCommand({
+          TableName: table,
+          Key,
+          UpdateExpression: `SET ${sets.join(', ')}${adds.length ? ` ADD ${adds.join(', ')}` : ''}`,
+          ExpressionAttributeNames: names,
+          ExpressionAttributeValues: values,
+          ReturnValues: 'UPDATED_OLD',
+        }),
+        options,
+      );
+      // An update can't keep a maximum, and a beacon can land after a newer one: when this one set
+      // `last` back, the newer time goes back in, unless a still newer one is there by then.
+      const before = Number(out.Attributes?.last?.N);
+      if (before > u.last)
+        await conditional(
+          new UpdateItemCommand({
+            TableName: table,
+            Key,
+            UpdateExpression: 'SET #last = :last',
+            ConditionExpression: '#last < :last',
+            ExpressionAttributeNames: { '#last': 'last' },
+            ExpressionAttributeValues: { ':last': N(before) },
+          }),
+          signal,
+        );
+    },
+
+    async markListed(since) {
+      const Key = { pk: S(telemetryKeys.listedSince('sessions')), sk: S(LISTED_SINCE_SK) };
+      // Read first: each warm ingest asks once, and a read costs less of the table's capacity than
+      // a conditional write that fails.
+      if ((await send(new GetItemCommand({ TableName: table, Key }))).Item) return;
+      await conditional(
+        new PutItemCommand({
+          TableName: table,
+          Item: { ...Key, since: N(since) },
+          ConditionExpression: 'attribute_not_exists(pk)',
+        }),
+      );
+    },
+
+    async markListGap(app, stage, day, until) {
+      await send(
+        new PutItemCommand({
+          TableName: table,
+          Item: { pk: S(telemetryKeys.listGaps('sessions', app, stage)), sk: S(day), ttl: N(until) },
+        }),
+      );
     },
   };
 }
@@ -431,7 +536,21 @@ export const INGEST_ENV = {
   issuer: 'PLATFORM_USER_POOL_ISSUER',
   jwksUri: 'PLATFORM_USER_POOL_JWKS_URI',
   replaySessionsPerDay: 'PLATFORM_REPLAY_SESSIONS_PER_DAY',
+  /** JSON `{ "prod": days, "other": days }`: platform.config.ts `telemetry.analyticsRetentionDays`. */
+  analyticsRetentionDays: 'PLATFORM_ANALYTICS_RETENTION_DAYS',
 } as const;
+
+/** `INGEST_ENV.analyticsRetentionDays`'s value, or the default for a missing or broken one. */
+export function parseRetentionDays(raw: string | undefined): { prod: number; other: number } {
+  try {
+    const v = JSON.parse(raw ?? '') as { prod?: unknown; other?: unknown };
+    const days = (d: unknown) => typeof d === 'number' && Number.isInteger(d) && d > 0;
+    if (days(v.prod) && days(v.other)) return { prod: v.prod as number, other: v.other as number };
+  } catch {
+    // Not JSON: the default.
+  }
+  return { ...ANALYTICS_RETENTION_DAYS };
+}
 
 /** The ingest over AWS, configured from `INGEST_ENV`. */
 export function ingestFromEnvironment(env: Readonly<Record<string, string | undefined>>): Ingest {
@@ -460,6 +579,7 @@ export function ingestFromEnvironment(env: Readonly<Record<string, string | unde
       return value;
     },
     replaySessionsPerDay: Number.isInteger(perDay) && perDay >= 0 ? perDay : REPLAY_SESSIONS_PER_DAY,
+    retentionDays: parseRetentionDays(env[INGEST_ENV.analyticsRetentionDays]),
     onError: (e) => console.error(JSON.stringify({ level: 'error', msg: String((e as Error)?.stack ?? e) })),
   });
 }

@@ -10,6 +10,7 @@
  *   view                    continues the visitor's session or starts one; answers `ViewResponse`
  *   lines                   core's telemetry schemas, into the stage's `browser` log group
  *   replay chunk            stored when its session is recorded, with a `replay` line
+ *   session list            one write a beacon to its session's row (`SessionListUpdate`)
  *
  * Browser data is untrusted: everything is validated, capped and normalized,
  * and bad input is a 4xx, never a 5xx.
@@ -20,10 +21,12 @@ import {
   ANALYTICS_EVENT_PATTERN,
   ANALYTICS_ORIGIN_HEADER,
   ANALYTICS_REPLAY_HEADER,
+  ANALYTICS_RETENTION_DAYS,
   ANALYTICS_STAGE_HEADER,
   APP_NAME_PATTERN,
   AUTH_COOKIES,
   BEACON_LIMITS,
+  BEACON_MAX_AGE_MS,
   BEACON_PATH,
   type CallEvent,
   channelOf,
@@ -38,14 +41,18 @@ import {
   fingerprint,
   flagBucket,
   type LeaveEvent,
+  LISTED_SINCE_MARGIN_MS,
   names,
   normalizePath,
+  PROD_STAGE,
   REPLAY_PATH,
   type ReplayEvent,
   SAMPLE_BUCKETS,
   SESSION_ID_PATTERN,
   SESSION_IDLE_MS,
+  SESSION_LIST_VIEWS,
   SESSION_MAX_MS,
+  sessionListView,
   STAGE_NAME_PATTERN,
   SYSTEM_EVENTS,
   type TelemetryEvent,
@@ -60,7 +67,17 @@ import {
 } from '@ericminassian/platform-core';
 import { Lru } from './lru.ts';
 import { clientNetwork } from './network.ts';
-import type { IngestStore, LogSink, ReplaySink, SessionKey, SessionRow, TokenVerifier } from './ports.ts';
+import type {
+  IngestStore,
+  LogSink,
+  ReplaySink,
+  SessionKey,
+  SessionListFirst,
+  SessionListKey,
+  SessionListUpdate,
+  SessionRow,
+  TokenVerifier,
+} from './ports.ts';
 import {
   browserFingerprint,
   formatStack,
@@ -104,6 +121,11 @@ export interface IngestOptions {
   budgetPerMinute?: number;
   /** The same for a whole client network (an office behind one address has many visitors). */
   networkBudgetPerMinute?: number;
+  /**
+   * How long stages' browser lines are kept (platform.config.ts `telemetry.analyticsRetentionDays`),
+   * and so their sessions' list rows. Default `ANALYTICS_RETENTION_DAYS`.
+   */
+  retentionDays?: { readonly prod: number; readonly other: number };
   now?: () => number;
   /** Something failed that isn't the client's fault (the answer is a 500). */
   onError?: (e: unknown) => void;
@@ -111,13 +133,23 @@ export interface IngestOptions {
 
 export type Ingest = (req: IngestRequest) => Promise<IngestResponse>;
 
-/** A beacon's events may be this far in the past (client clocks); older ones are moved up to it. */
-const MAX_AGE_MS = 10 * 60_000;
 /** How long a warm ingest trusts what it read about a session, a user or a day's salt. */
 const REMEMBER_MS = 60_000;
 const DAY_MS = 86_400_000;
 /** What one recorded session may store in all, and how many chunks a minute (the agent sends one every 10 s). */
 export const REPLAY_SESSION_LIMITS = { bytes: 20_000_000, chunks: 720, perMinute: 30 } as const;
+/**
+ * How often a recorded session's chunks update its list row (at most): only its first says it has a
+ * replay, and its pages' `leave` lines come after their chunks, so the rest would mostly rewrite
+ * `last` six times a minute. This keeps `last` within a minute should a page's `leave` be lost.
+ */
+const CHUNK_LIST_MS = 60_000;
+/**
+ * How long a beacon waits for its session list write (a throttled table's retries take seconds),
+ * and then for the gap it records when that didn't finish: the page waits on the beacon's answer.
+ */
+export const LIST_WRITE_MS = 300;
+export const LIST_GAP_MS = 200;
 
 const VIEW_ID = /^[0-9a-f]{16}$/;
 const TRACE_ID = /^[0-9a-f]{32}$/;
@@ -157,6 +189,19 @@ export function createIngest(opts: IngestOptions): Ingest {
     now,
   );
   const errorsPerView = new Lru<string, number>(20_000, Number.POSITIVE_INFINITY, DAY_MS, now);
+  // A session's list row by its id, for beacons without a view: it never changes once the session
+  // row exists, which is before its page knows the id. Null (it has none, or isn't the visitor's)
+  // is trusted for `REMEMBER_MS`: a visitor back on their first network finds theirs again. And
+  // when a recorded session's chunk last updated its row.
+  const listed = new Lru<string, { key: SessionListKey | null; at: number }>(
+    20_000,
+    Number.POSITIVE_INFINITY,
+    DAY_MS,
+    now,
+  );
+  const chunkListed = new Lru<string, true>(5_000, Number.POSITIVE_INFINITY, CHUNK_LIST_MS, now);
+  const retention = opts.retentionDays ?? ANALYTICS_RETENTION_DAYS;
+  let marked: Promise<void> | undefined;
   const budgets = new Lru<string, { tokens: number; at: number }>(20_000);
   const chunkRates = new Lru<string, { tokens: number; at: number }>(5_000);
 
@@ -333,6 +378,7 @@ export function createIngest(opts: IngestOptions): Ingest {
         ch: channelOf(view.ref, view.utm),
         sb: Number.parseInt(sid.slice(0, 8), 16) % SAMPLE_BUCKETS,
         rev: view.rev,
+        ls: true,
         ...(rp && (await opts.store.countReplay(c.app, c.stage, utcDay(t), opts.replaySessionsPerDay))
           ? { rp: true }
           : {}),
@@ -370,6 +416,62 @@ export function createIngest(opts: IngestOptions): Ingest {
     return undefined;
   }
 
+  // ------------------------------------------------------------------ the session list
+
+  function listKeyOf(c: Client, row: SessionRow): SessionListKey | null {
+    return row.ls ? { app: c.app, stage: c.stage, start: row.start, sid: row.sid } : null;
+  }
+
+  /** The list row of `sid`, a session of the visitor's (by their keys, as replay chunks find theirs). */
+  async function listedSession(c: Client, sid: string, t: number): Promise<SessionListKey | undefined> {
+    const id = `${c.app}/${c.stage}/${sid}`;
+    const hit = listed.get(id);
+    if (hit && (hit.key || now() - hit.at <= REMEMBER_MS)) return hit.key ?? undefined;
+    const keys = await visitorKeys(c, t, false);
+    let found: SessionListKey | null = null;
+    for (const key of [keys.today, keys.yesterday]) {
+      const row = key ? await opts.store.getSession(key) : undefined;
+      if (row?.sid === sid) {
+        found = listKeyOf(c, row);
+        break;
+      }
+    }
+    listed.set(id, { key: found, at: now() });
+    return found ?? undefined;
+  }
+
+  /**
+   * Adds lines to their session's list row, waiting `LIST_WRITE_MS` at most. The lines are written
+   * by now, so a write that fails or is given up on is reported, and recorded as a gap in that day
+   * of the list (whose reads then ask Logs Insights): the page needs the beacon's answer more than
+   * the row does.
+   */
+  async function addToList(key: SessionListKey, update: SessionListUpdate): Promise<void> {
+    const abort = new AbortController();
+    const write = (async () => {
+      marked ??= opts.store.markListed(now() + LISTED_SINCE_MARGIN_MS).catch((e: unknown) => {
+        marked = undefined;
+        throw e;
+      });
+      await marked;
+      await opts.store.listSession(key, update, abort.signal);
+    })();
+    const wrote = await within(write, LIST_WRITE_MS);
+    if (wrote.done) return;
+    abort.abort();
+    opts.onError?.(wrote.error ?? new Error(`the session list write took over ${LIST_WRITE_MS} ms`));
+    const gap = opts.store
+      .markListGap(key.app, key.stage, utcDay(key.start), listTtl(key.stage, key.start) + 86_400)
+      .catch((e: unknown) => opts.onError?.(e));
+    // One that takes longer goes on after the answer.
+    await within(gap, LIST_GAP_MS);
+  }
+
+  /** A session list row's TTL: its stage's browser lines' retention after it started. */
+  function listTtl(stage: string, start: number): number {
+    return Math.floor(start / 1000) + retention[stage === PROD_STAGE ? 'prod' : 'other'] * 86_400;
+  }
+
   // ------------------------------------------------------------------ beacons
 
   async function beacon(req: IngestRequest, c: Client): Promise<IngestResponse> {
@@ -397,6 +499,7 @@ export function createIngest(opts: IngestOptions): Ingest {
     const lines: TelemetryEvent[] = [];
     let sid = parsed.sid;
     let sessionKey: SessionKey | undefined;
+    let listKey: SessionListKey | null | undefined;
     let response: ViewResponse | undefined;
     let doc: FlagsDocument | undefined;
     const base = (ts: number, s?: string) => commonFields(c, rev, ts, s, who?.user);
@@ -418,6 +521,8 @@ export function createIngest(opts: IngestOptions): Ingest {
       );
       sid = s.row.sid;
       sessionKey = s.key;
+      listKey = listKeyOf(c, s.row);
+      listed.set(`${c.app}/${c.stage}/${sid}`, { key: listKey, at: t });
       let nu = false;
       if (who) {
         const seen = `${c.app}/${c.stage}/${utcDay(t)}/${who.user}`;
@@ -478,6 +583,10 @@ export function createIngest(opts: IngestOptions): Ingest {
     if (lines.length) {
       lines.sort((a, b) => a.ts - b.ts);
       await opts.logs.write(names.logGroup(c.app, c.stage, 'browser'), lines);
+      const own = sid ? lines.filter((l) => 'sid' in l && l.sid === sid) : [];
+      const key =
+        sid && own.length > 0 ? (listKey === undefined ? await listedSession(c, sid, t) : listKey) : null;
+      if (key) await addToList(key, sessionListUpdate(own, listTtl(c.stage, key.start)));
     }
     return response
       ? {
@@ -663,14 +772,92 @@ export function createIngest(opts: IngestOptions): Ingest {
     if ((await opts.replays.put(key, body, { gzip })) === 'exists') return answer(204);
     const who = await signedIn(req.headers.cookie);
     const line: ReplayEvent = {
-      ...commonFields(c, found.row.rev, Math.min(Math.max(start, t - MAX_AGE_MS), t), sid, who?.user),
+      ...commonFields(c, found.row.rev, Math.min(Math.max(start, t - BEACON_MAX_AGE_MS), t), sid, who?.user),
       t: 'replay',
       seq,
       bytes: body.byteLength,
     };
     await opts.logs.write(names.logGroup(c.app, c.stage, 'browser'), [line]);
+    const listKey = listKeyOf(c, found.row);
+    if (listKey && !chunkListed.has(id)) {
+      chunkListed.set(id, true);
+      await addToList(listKey, { last: line.ts, replay: true, ttl: listTtl(c.stage, listKey.start) });
+    }
     return answer(204);
   }
+}
+
+/** Whether `work` settled within `ms`, and how it failed if it did. */
+async function within(work: Promise<unknown>, ms: number): Promise<{ done: boolean; error?: unknown }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<{ done: boolean }>((resolve) => {
+    timer = setTimeout(() => resolve({ done: false }), ms);
+  });
+  try {
+    return await Promise.race([
+      work.then(
+        () => ({ done: true }),
+        (error: unknown) => ({ done: false, error }),
+      ),
+      late,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * What a beacon's lines of one session (sorted by time) add to its list row: counts of views,
+ * events and errors, its newest time, each view's time and route, the latest view's user, and the first
+ * view's fields (or another view's, to fill in).
+ */
+export function sessionListUpdate(lines: readonly TelemetryEvent[], ttl: number): SessionListUpdate {
+  let last = 0;
+  let pages = 0;
+  let events = 0;
+  let errors = 0;
+  let replay = false;
+  let more = false;
+  let user: string | undefined;
+  let first: SessionListFirst | undefined;
+  let fill: SessionListFirst | undefined;
+  const views = new Set<string>();
+  for (const l of lines) {
+    last = Math.max(last, l.ts);
+    if (l.t === 'track') events++;
+    else if (l.t === 'err') errors++;
+    else if (l.t === 'replay') replay = true;
+    else if (l.t === 'view') {
+      pages++;
+      if (l.n <= SESSION_LIST_VIEWS) views.add(sessionListView(l.ts, l.route));
+      else more = true;
+      if (l.user) user = l.user;
+      const fields: SessionListFirst = {
+        start: l.ts,
+        entry: l.entry,
+        ch: l.ch,
+        ...(l.ref ? { ref: l.ref } : {}),
+        ...(l.country ? { country: l.country } : {}),
+        ...(l.dev ? { dev: l.dev } : {}),
+        ...(l.br ? { br: l.br } : {}),
+        ...(l.os ? { os: l.os } : {}),
+      };
+      if (l.n === 1) first = fields;
+      else fill ??= fields;
+    }
+  }
+  return {
+    ...(first ? { first } : fill ? { fill } : {}),
+    last,
+    ...(pages ? { pages } : {}),
+    ...(events ? { events } : {}),
+    ...(errors ? { errors } : {}),
+    ...(views.size ? { views: [...views] } : {}),
+    ...(more ? { more } : {}),
+    ...(user ? { user } : {}),
+    ...(replay ? { replay } : {}),
+    ttl,
+  };
 }
 
 /** A session a view at `t` continues: within the idle window of its last view and its longest life. */
@@ -769,7 +956,7 @@ function pageHost(headers: Readonly<Record<string, string | undefined>>): string
  * Client clocks are off by anything. A beacon is sent within seconds of its
  * newest event, so a newest event more than a minute off moves the whole
  * beacon to end now (keeping its events' spacing); then each is kept within
- * `MAX_AGE_MS` of now, as CloudWatch takes events only within a window too.
+ * `BEACON_MAX_AGE_MS` of now, as CloudWatch takes events only within a window too.
  */
 function clampTimes(events: Array<Record<string, unknown>>, t: number): Array<Record<string, unknown>> {
   const valid = events.filter((e) => typeof e.ts === 'number' && Number.isFinite(e.ts));
@@ -778,7 +965,7 @@ function clampTimes(events: Array<Record<string, unknown>>, t: number): Array<Re
   const shift = Math.abs(newest - t) > 60_000 ? t - newest : 0;
   return valid.map((e) => ({
     ...e,
-    ts: Math.round(Math.min(t, Math.max(t - MAX_AGE_MS, (e.ts as number) + shift))),
+    ts: Math.round(Math.min(t, Math.max(t - BEACON_MAX_AGE_MS, (e.ts as number) + shift))),
   }));
 }
 

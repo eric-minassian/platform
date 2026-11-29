@@ -79,6 +79,8 @@ export interface PlatformConfig {
 /** Defaults for the optional limits and retention above. */
 export const REPLAY_SESSIONS_PER_DAY = 1_000;
 export const ANALYTICS_RETENTION_DAYS = { prod: 90, other: 7 } as const;
+/** A stage's `web` and `worker` log groups' retention when the engine is given none. */
+export const LOG_RETENTION_DAYS = { prod: 30, other: 7 } as const;
 /** How long replay chunks are kept (the replay bucket's lifecycle rule). */
 export const REPLAY_RETENTION_DAYS = 30;
 
