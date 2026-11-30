@@ -1,38 +1,57 @@
 /**
- * An app's record: its description, the repository CI may deploy it from,
- * and the members who own it, each saved on its own; and whether the public
- * directory lists it, which plat.config.ts decides. Deleting the app
- * removes only that record, and only once no stage is left; it asks for the
- * app's name first.
+ * An app's record: its description and the repository CI may deploy it
+ * from, each saved on its own; the org whose members manage it, which its
+ * owners can move it out of; and whether the public directory lists it,
+ * which plat.config.ts decides. Deleting the app removes only that record,
+ * and only once no stage is left; it asks for the app's name first.
  */
-import { useAtom } from '@effect/atom-react';
-import { type AppSummary, REPO_PATTERN, type UpdateAppRequest } from '@ericminassian/platform-core';
+import { useAtom, useAtomValue } from '@effect/atom-react';
+import {
+  type AppSummary,
+  type OrgRecord,
+  REPO_PATTERN,
+  type UpdateAppRequest,
+} from '@ericminassian/platform-core';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { type ReactElement, type ReactNode, useState } from 'react';
+import { type ReactElement, useState } from 'react';
 import { ApiClient } from '../../client.ts';
 import { ConfirmAction } from '../../components/actions/confirm-action.tsx';
 import { report } from '../../components/actions/report.ts';
-import { Loading, Mono, PageHeader, Panel } from '../../components/page.tsx';
+import { MemberStack } from '../../components/members.tsx';
+import { Fact, Facts, Loading, Mono, PageHeader, Panel } from '../../components/page.tsx';
+import { dangerPanel, SettingCard } from '../../components/setting-card.tsx';
 import { Button } from '../../components/ui/button.tsx';
-import { Field, FieldDescription, FieldError, FieldLabel } from '../../components/ui/field.tsx';
+import { Field, FieldError, FieldLabel } from '../../components/ui/field.tsx';
 import { Input } from '../../components/ui/input.tsx';
-import { appChanged, appsChanged } from '../../data/atoms.ts';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '../../components/ui/select.tsx';
+import { Skeleton } from '../../components/ui/skeleton.tsx';
+import {
+  appChanged,
+  appMoved,
+  appsChanged,
+  meAtom,
+  orgsAtom,
+  platformMembersAtom,
+} from '../../data/atoms.ts';
 import { useAppSummary } from '../../data/hooks.ts';
+import { sameLogin } from '../../lib/orgs.ts';
 import { appRoute } from '../../router.tsx';
 
 const updateAppAtom = ApiClient.mutation('apps', 'update');
+// The same endpoint, apart: a move in flight doesn't make the other cards read "Saving…".
+const moveAppAtom = ApiClient.mutation('apps', 'update');
 const removeAppAtom = ApiClient.mutation('apps', 'remove');
 
 /** The server cuts longer descriptions to this length. */
 const DESCRIPTION_MAX = 200;
-
-const ownersOf = (text: string) =>
-  text
-    .split(/[\s,]+/)
-    .map((o) => o.trim().replace(/^@/, ''))
-    .filter(Boolean);
 
 export function SettingsPage(): ReactElement {
   const { app } = appRoute.useParams();
@@ -41,14 +60,14 @@ export function SettingsPage(): ReactElement {
     <>
       <PageHeader
         title="Settings"
-        description={`The record of ${app}: what it is, where it deploys from, who owns it.`}
+        description={`The record of ${app}: what it is, where it deploys from, which org manages it.`}
       />
       {summary ? (
         // Keyed by app: each form starts from the record once, not on every refetch.
         <div key={app} className="flex max-w-3xl flex-col gap-5">
           <DescriptionForm summary={summary} />
           <RepositoryForm summary={summary} />
-          <OwnersForm summary={summary} />
+          <OrgCard summary={summary} />
           <DirectoryPanel summary={summary} />
           <DangerZone summary={summary} />
         </div>
@@ -68,76 +87,6 @@ function useUpdate(app: string) {
       `Saved ${app}'s ${what}`,
     );
   return [save.waiting, update] as const;
-}
-
-/**
- * One setting as a card: its title and what it means above the field, and
- * a band below with a note and the setting's own Save, enabled once it changes.
- */
-function SettingCard({
-  title,
-  description,
-  note,
-  changed,
-  invalid,
-  saving,
-  onSave,
-  onDiscard,
-  children,
-}: {
-  title: string;
-  description: ReactNode;
-  note: ReactNode;
-  changed: boolean;
-  invalid: boolean;
-  saving: boolean;
-  onSave: () => void;
-  onDiscard: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <form
-      aria-label={title}
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (changed && !invalid) onSave();
-      }}
-    >
-      <Panel
-        footer={
-          <>
-            <span className="min-w-0 flex-1">{note}</span>
-            {changed && (
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-label={`Discard ${title.toLowerCase()} changes`}
-                onClick={onDiscard}
-              >
-                Discard
-              </Button>
-            )}
-            <Button
-              type="submit"
-              size="sm"
-              aria-label={`Save ${title.toLowerCase()}`}
-              disabled={saving || !changed || invalid}
-            >
-              {saving ? 'Saving…' : 'Save'}
-            </Button>
-          </>
-        }
-      >
-        <Field invalid={invalid} className="gap-0">
-          <h2>
-            <FieldLabel className="text-base font-semibold tracking-tight select-auto">{title}</FieldLabel>
-          </h2>
-          <FieldDescription className="mt-1.5 mb-4 text-sm">{description}</FieldDescription>
-          {children}
-        </Field>
-      </Panel>
-    </form>
-  );
 }
 
 function DescriptionForm({ summary }: { summary: AppSummary }) {
@@ -204,37 +153,156 @@ function RepositoryForm({ summary }: { summary: AppSummary }) {
   );
 }
 
-function OwnersForm({ summary }: { summary: AppSummary }) {
+const linkText = 'text-foreground underline-offset-4 hover:underline';
+
+/**
+ * The org whose members manage the app, and moving it to another org you're
+ * in. Only owners of its org (and admins) can move it: a move takes it away
+ * from the org's members, so the dialog names who loses access and who gains it.
+ */
+function OrgCard({ summary }: { summary: AppSummary }) {
   const record = summary.app;
-  const [saving, update] = useUpdate(record.name);
-  const [owners, setOwners] = useState(record.owners.join(', '));
-  const list = ownersOf(owners);
-  const none = list.length === 0;
+  const app = record.name;
+  const me = Option.getOrUndefined(AsyncResult.value(useAtomValue(meAtom)));
+  const orgs = Option.getOrUndefined(AsyncResult.value(useAtomValue(orgsAtom)));
+  const [moving, moveApp] = useAtom(moveAppAtom, { mode: 'promiseExit' });
+  const [target, setTarget] = useState<string | null>(null);
+  const current = orgs?.find((o) => o.name === record.org);
+  const choices = orgs?.filter((o) => o.name !== record.org) ?? [];
+  const to = choices.find((o) => o.name === target);
+  const isAdmin = me?.role === 'admin';
+  const owner = current?.members.some((m) => sameLogin(m.github, me?.github) && m.role === 'owner') ?? false;
+  const known = me !== undefined && orgs !== undefined;
+  const canMove = isAdmin || owner;
+  const note = !known ? (
+    <Skeleton className="h-3 w-56" />
+  ) : !canMove ? (
+    `Only owners of ${record.org} can move it to another org.`
+  ) : choices.length === 0 ? (
+    <>
+      You're in no other org.{' '}
+      <Link to="/orgs" className={linkText}>
+        Create one
+      </Link>{' '}
+      to move it there.
+    </>
+  ) : (
+    'Its stages, data and deployments stay as they are.'
+  );
   return (
-    <SettingCard
-      title="Owners"
-      description="Members who can manage the app. Admins can manage every app."
-      note="GitHub usernames, separated by commas."
-      changed={list.join(',') !== record.owners.join(',')}
-      invalid={none}
-      saving={saving}
-      onSave={() => void update({ owners: list }, 'owners')}
-      onDiscard={() => setOwners(record.owners.join(', '))}
+    <Panel
+      footer={
+        <>
+          <span className="flex min-w-0 flex-1 items-center">{note}</span>
+          <ConfirmAction
+            trigger={<Button size="sm" />}
+            destructive={false}
+            disabled={!known || !canMove || !to || moving.waiting}
+            title={`Move ${app} to ${target ?? ''}?`}
+            description={`Members of ${target ?? ''} will manage it instead of members of ${record.org}.`}
+            body={to && current ? <MoveSummary app={summary} from={current} to={to} /> : undefined}
+            confirmLabel={`Move to ${target ?? ''}`}
+            onConfirm={async () => {
+              if (!target) return false;
+              const done = await report(
+                moveApp({
+                  params: { app },
+                  payload: { org: target },
+                  reactivityKeys: appMoved(app, record.org, target),
+                }),
+                `Moved ${app} to ${target}`,
+              );
+              if (done) setTarget(null);
+              return done;
+            }}
+          >
+            {moving.waiting ? 'Moving…' : 'Move app'}
+          </ConfirmAction>
+        </>
+      }
     >
-      <Input
-        className="max-w-xl"
-        value={owners}
-        spellCheck={false}
-        autoComplete="off"
-        placeholder="octocat, hubot"
-        onValueChange={setOwners}
-      />
-      {none && (
-        <FieldError match className="mt-2">
-          An app needs at least one owner.
-        </FieldError>
+      <h2 className="text-base font-semibold tracking-tight">Org</h2>
+      <p className="mt-1.5 mb-4 text-sm text-pretty text-muted-foreground">
+        Every member of the app's org manages it: deploys, secrets, data and settings. Admins manage every
+        app.
+      </p>
+      <div className="flex flex-wrap items-end gap-x-8 gap-y-4">
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <span className="text-[13px] font-medium">Belongs to</span>
+          <div className="flex h-8 items-center gap-3">
+            <Link
+              to="/orgs/$org"
+              params={{ org: record.org }}
+              className="rounded-sm text-sm font-medium outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+            >
+              {record.org}
+            </Link>
+            <MemberStack members={record.owners} />
+          </div>
+        </div>
+        <Field className="min-w-0">
+          <FieldLabel>Move to</FieldLabel>
+          <Select
+            value={target}
+            onValueChange={(v) => setTarget(typeof v === 'string' ? v : null)}
+            disabled={!known || !canMove || choices.length === 0}
+          >
+            <SelectTrigger className="w-56">
+              <SelectValue placeholder="Choose an org" />
+            </SelectTrigger>
+            <SelectContent>
+              {choices.map((o) => (
+                <SelectItem key={o.name} value={o.name} label={o.name}>
+                  {o.name}
+                  <span className="ml-auto pl-3 text-xs text-subtle tabular">
+                    {o.members.length} {o.members.length === 1 ? 'member' : 'members'}
+                  </span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+      </div>
+    </Panel>
+  );
+}
+
+/**
+ * Who a move changes things for: the target org's members who gain the app,
+ * and the current org's who lose it (platform admins keep every app). CI's
+ * deploys stop being accepted when the repository's owner is only linked to
+ * the org it leaves.
+ */
+function MoveSummary({ app, from, to }: { app: AppSummary; from: OrgRecord; to: OrgRecord }) {
+  const platform = Option.getOrUndefined(AsyncResult.value(useAtomValue(platformMembersAtom)));
+  const admins = new Set(platform?.filter((m) => m.role === 'admin').map((m) => m.github));
+  const before = new Set(from.members.map((m) => m.github));
+  const after = new Set(to.members.map((m) => m.github));
+  const gain = [...after].filter((g) => !before.has(g));
+  const lose = [...before].filter((g) => !after.has(g) && !admins.has(g));
+  const keptByAdmins = [...before].filter((g) => !after.has(g) && admins.has(g));
+  const owner = app.app.repo.split('/')[0]?.toLowerCase();
+  const isMember = platform?.some((m) => m.github.toLowerCase() === owner) ?? true;
+  const ciStops = !isMember && from.github?.toLowerCase() === owner && to.github?.toLowerCase() !== owner;
+  const who = (list: readonly string[]) => (list.length ? list.join(', ') : 'Nobody');
+  return (
+    <div className="flex flex-col gap-3">
+      <Facts className="grid-cols-[minmax(6rem,auto)_1fr]">
+        <Fact label="Gain access">{who(gain)}</Fact>
+        <Fact label="Lose access">{who(lose)}</Fact>
+      </Facts>
+      {keptByAdmins.length > 0 && (
+        <p className="text-[13px] text-muted-foreground">
+          {keptByAdmins.join(', ')} {keptByAdmins.length === 1 ? 'keeps' : 'keep'} access as a platform admin.
+        </p>
       )}
-    </SettingCard>
+      {ciStops && (
+        <p className="text-[13px] text-warn">
+          CI deploys from <Mono>{app.app.repo}</Mono> stop being accepted: <Mono>{owner}</Mono> is the GitHub
+          account {from.name} links, and {to.name} {to.github ? `links ${to.github}` : 'links none'}.
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -279,7 +347,7 @@ function DangerZone({ summary }: { summary: AppSummary }) {
   const live = summary.stages.filter((s) => s.status !== 'destroyed');
   return (
     <Panel
-      className="border-bad-mark/40 [&>footer]:border-bad-mark/25 [&>footer]:bg-bad-mark/6"
+      className={dangerPanel}
       footer={
         <div className="ml-auto">
           <ConfirmAction

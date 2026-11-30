@@ -10,7 +10,7 @@ import { Option } from 'effect';
 import { AsyncResult, Atom } from 'effect/reactivity';
 import { isNotFound } from '../client.ts';
 import { useAppName } from '../lib/hooks.ts';
-import { alertRulesAtom, appAtom, deploymentAtom } from './atoms.ts';
+import { alertRulesAtom, appAtom, deploymentAtom, orgAtom } from './atoms.ts';
 
 /** Stands in for a query that has nothing to ask yet (no app, no live deployment). */
 const nothing = Atom.make(AsyncResult.initial());
@@ -66,6 +66,12 @@ export function useKnownApp(): string | undefined {
   const app = useAppName();
   const result = useAppSummary(app);
   return result._tag === 'Failure' && isNotFound(result.cause) ? undefined : app;
+}
+
+/** Whether the API answered that there's no such org (or none the viewer may see). */
+export function useMissingOrg(org: string | undefined): boolean {
+  const result = useAtomValue(org ? orgAtom(org) : nothing);
+  return result._tag === 'Failure' && isNotFound(result.cause);
 }
 
 /** A deployment by id, once loaded (nothing is fetched without an id). */

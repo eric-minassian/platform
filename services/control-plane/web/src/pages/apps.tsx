@@ -1,4 +1,8 @@
-/** Every app at a glance, trouble first: health, traffic, errors, latency, alerts, cost and last deploy. */
+/**
+ * Every app at a glance, trouble first: health, traffic, errors, latency,
+ * alerts, cost and last deploy. With apps in more than one org, each app's
+ * org, and the list narrows to one org (`?org=`).
+ */
 import { useAtomValue } from '@effect/atom-react';
 import {
   type AppSummary,
@@ -29,11 +33,13 @@ import {
   type Tone,
 } from '../components/page.tsx';
 import { InputGroup, InputGroupAddon, InputGroupInput } from '../components/ui/input.tsx';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select.tsx';
 import { Skeleton } from '../components/ui/skeleton.tsx';
 import { appsAtom, family, seriesAtom } from '../data/atoms.ts';
 import { fmtMs, fmtNum, fmtPct, fmtUsd, relTime } from '../format.ts';
 import { useAutoRefresh, useMediaQuery, useNow } from '../lib/hooks.ts';
 import { viewResolution } from '../lib/view.ts';
+import { appsRoute } from '../router.tsx';
 
 /** How an app is doing, as one word: firing alerts and a down prod come first. */
 export function appHealth(s: AppSummary): { tone: Tone; label: string; rank: number } {
@@ -83,7 +89,7 @@ const requestsOf = (s: SeriesResponse): number[] =>
 
 const col = columns<AppRow>();
 
-const appColumns = col.columns([
+const appColumn = [
   col.accessor((s) => s.app.name, {
     id: 'app',
     header: 'App',
@@ -111,6 +117,27 @@ const appColumns = col.columns([
     // app-2 before app-11.
     sortFn: 'alphanumeric',
   }),
+] as const;
+
+const orgColumn = [
+  col.accessor((s) => s.app.org, {
+    id: 'org',
+    header: 'Org',
+    sortFn: 'alphanumeric',
+    cell: ({ getValue }) => (
+      <Link
+        to="/orgs/$org"
+        params={{ org: getValue() }}
+        className="rounded-sm whitespace-nowrap text-muted-foreground outline-hidden hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {getValue()}
+      </Link>
+    ),
+  }),
+] as const;
+
+const figureColumns = [
   col.accessor((s) => appHealth(s).rank, {
     id: 'status',
     header: 'Status',
@@ -170,7 +197,13 @@ const appColumns = col.columns([
     header: 'Last deploy',
     cell: ({ row }) => <LastDeploy summary={row.original} />,
   }),
-]);
+] as const;
+
+/** The table's columns: with each app's org when the list holds more than one org's apps. */
+const appColumns = {
+  plain: col.columns([...appColumn, ...figureColumns]),
+  withOrg: col.columns([...appColumn, ...orgColumn, ...figureColumns]),
+};
 
 /** Prod's requests over the last 24 hours: the counts its sparkline draws, summed. */
 const dayTotal = (s: AppRow): number | undefined =>
@@ -192,7 +225,7 @@ function LastDeploy({ summary }: { summary: AppSummary }) {
 }
 
 /** The table's rows as stacked cards, for narrow screens. Each links to its app. */
-function AppCards({ apps }: { apps: readonly AppRow[] }) {
+function AppCards({ apps, showOrg }: { apps: readonly AppRow[]; showOrg: boolean }) {
   if (apps.length === 0) return <EmptyState title="No app matches">Try another name.</EmptyState>;
   return (
     <ul className="flex flex-col border-t">
@@ -211,7 +244,10 @@ function AppCards({ apps }: { apps: readonly AppRow[] }) {
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="truncate font-medium">{s.app.name}</div>
-                  <div className="truncate text-xs text-muted-foreground">{blurbOf(s, prod?.host)}</div>
+                  <div className="truncate text-xs text-muted-foreground">
+                    {showOrg && `${s.app.org} · `}
+                    {blurbOf(s, prod?.host)}
+                  </div>
                 </div>
                 <StatusPill tone={h.tone}>{h.label}</StatusPill>
               </div>
@@ -256,10 +292,14 @@ function CardFigure({ label, children }: { label: string; children: ReactNode })
   );
 }
 
+/** The org select's value for every org. Org names are letters, digits and hyphens, so it's none of them. */
+const ALL_ORGS = ':all';
+
 export function AppsPage() {
   const result = useAtomValue(appsAtom);
   useAutoRefresh(appsAtom, true);
   const navigate = useNavigate();
+  const { org } = appsRoute.useSearch();
   const [filter, setFilter] = useState('');
   return (
     <>
@@ -271,6 +311,10 @@ export function AppsPage() {
         {(apps) => (
           <AppsBody
             apps={apps}
+            org={org}
+            setOrg={(next) =>
+              void navigate({ to: '/', search: (prev) => ({ ...prev, org: next }), replace: true })
+            }
             filter={filter}
             setFilter={setFilter}
             onOpen={(app) => void navigate({ to: '/apps/$app', params: { app } })}
@@ -282,21 +326,34 @@ export function AppsPage() {
 }
 
 function AppsBody({
-  apps,
+  apps: every,
+  org,
+  setOrg,
   filter,
   setFilter,
   onOpen,
 }: {
   apps: readonly AppSummary[];
+  /** The one org whose apps are shown. */
+  org: string | undefined;
+  setOrg: (org: string | undefined) => void;
   filter: string;
   setFilter: (v: string) => void;
   onOpen: (app: string) => void;
 }) {
+  const orgs = useMemo(
+    () => [...new Set([...every.map((s) => s.app.org), ...(org ? [org] : [])])].toSorted(),
+    [every, org],
+  );
+  const apps = useMemo(() => (org ? every.filter((s) => s.app.org === org) : every), [every, org]);
+  // Each app's org is worth a column only when the list holds more than one org's apps.
+  const showOrg = orgs.length > 1 && !org;
   // Below lg the seven columns would scroll inside the card; a list of cards shows them all.
   const narrow = useMediaQuery('(max-width: 1023px)');
   const now = useNow(60_000);
   const res = viewResolution({}, now);
-  const prodApps = useMemo(() => apps.filter((s) => s.health).map((s) => s.app.name), [apps]);
+  // Every org's apps, so narrowing to one org reads nothing new.
+  const prodApps = useMemo(() => every.filter((s) => s.health).map((s) => s.app.name), [every]);
   const dayAtom = dayTrafficAtom({ apps: prodApps, res });
   useAutoRefresh(dayAtom, true);
   const days = useAtomValue(dayAtom);
@@ -329,7 +386,7 @@ function AppsBody({
     );
   }, [rows, filter]);
 
-  if (apps.length === 0) {
+  if (every.length === 0) {
     return (
       <Panel>
         <EmptyState title="No apps yet">
@@ -353,6 +410,26 @@ function AppsBody({
   ]
     .filter(Boolean)
     .join(', ');
+  const orgSelect = orgs.length > 1 && (
+    <Select
+      value={org ?? ALL_ORGS}
+      onValueChange={(v) => setOrg(v === ALL_ORGS || typeof v !== 'string' ? undefined : v)}
+    >
+      <SelectTrigger aria-label="Org filter" className="w-40">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value={ALL_ORGS} label="All orgs">
+          All orgs
+        </SelectItem>
+        {orgs.map((o) => (
+          <SelectItem key={o} value={o} label={o}>
+            {o}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
   const filterBox = (
     <InputGroup className="w-64">
       <InputGroupAddon>
@@ -383,15 +460,20 @@ function AppsBody({
       </Stats>
       <Panel
         flush
-        title={`${shown.length} ${shown.length === 1 ? 'app' : 'apps'}`}
-        actions={filterBox}
+        title={`${shown.length} ${shown.length === 1 ? 'app' : 'apps'}${org ? ` in ${org}` : ''}`}
+        actions={
+          <>
+            {orgSelect}
+            {filterBox}
+          </>
+        }
         actionsFill
       >
         {narrow ? (
-          <AppCards apps={shown} />
+          <AppCards apps={shown} showOrg={showOrg} />
         ) : (
           <DataTable
-            columns={appColumns}
+            columns={showOrg ? appColumns.withOrg : appColumns.plain}
             data={shown}
             getRowId={(s) => s.app.name}
             onRowClick={(s) => onOpen(s.app.name)}

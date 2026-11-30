@@ -209,7 +209,7 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
     --follow` and `plat traces <trace>` follow it.
   - A run that throws is tried twice more (Lambda's retries), then dead-lettered, so make the handler safe
     to run again. A name the worker has no handler for fails the same way and shows in `plat errors`.
-  - Owners and admins run it; CI tokens can't.
+  - Members of the app's org and platform admins run it; CI tokens can't.
 - **File store.** Add `avatars: {}` under `storage` (or `'avatars'` to a list), then use
   `storage.store('avatars')`. For browser uploads, return `uploadUrl(...)` from an endpoint and `PUT` the
   file to it.
@@ -507,6 +507,10 @@ Browser tests need Chromium once: `pnpm exec playwright install chromium`.
   `uploadUrl`, not through the server.
 - One-time per app: `plat apps create template-app --repo <owner>/<repo>` registers the repo with the
   platform. Without it, CI deploys are rejected.
+  - The app goes in your personal org unless you pass `--org <org>`. Every member of the app's org manages
+    it; `plat orgs --help` covers sharing it.
+  - CI deploys only from a repo owned by a platform member or by the org's linked GitHub account
+    (`plat orgs link <org> <account>`).
 - Prod is listed in the platform's public directory (`/v1/public/apps`, which ericminassian.com shows):
   its `description` from `plat.config.ts`, its address, daily page views, and its repository when that's
   public. `listed: false` in `plat.config.ts` keeps it out.

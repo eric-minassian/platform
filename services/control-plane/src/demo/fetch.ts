@@ -5,6 +5,7 @@
 import { toFetchHandler } from '@ericminassian/platform';
 import { BINDINGS_ENV, type Bindings, names } from '@ericminassian/platform-core';
 import { resetFlags } from './analytics.ts';
+import { signInAs } from './orgs.ts';
 import { DemoLive, resetServerState } from './server.ts';
 
 process.env[BINDINGS_ENV] ??= JSON.stringify({
@@ -25,9 +26,13 @@ process.env[BINDINGS_ENV] ??= JSON.stringify({
 
 export const demoFetch: (request: Request) => Promise<Response> = toFetchHandler(DemoLive).fetch;
 
+/** Signs the demo in as another of its members (`orgs.ts`), until `resetDemo`. */
+export { signInAs };
+
 /**
- * The demo as it starts: what its writes changed (rules, triage, flags, experiments, runs) put
- * back. Tests that share one demo call it so each file starts from the same state.
+ * The demo as it starts: what its writes changed (rules, triage, flags, experiments, runs, orgs)
+ * put back, signed in as its admin. Tests that share one demo call it so each file starts from
+ * the same state.
  */
 export function resetDemo(): void {
   resetServerState();

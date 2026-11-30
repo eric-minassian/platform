@@ -10,7 +10,7 @@ import { usePreference } from '@ui-sdk/react/preferences';
 import { useShortcutHint } from '@ui-sdk/react/shortcuts';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Boxes, Check, ChevronsUpDown, LogOut, PanelLeft, Search, Shield } from 'lucide-react';
+import { Boxes, Check, ChevronsUpDown, LogOut, PanelLeft, Search, Shield, Users } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { appsAtom } from '../../data/atoms.ts';
 import { stageOf, useAppSummary, useFiringAlerts, useKnownApp } from '../../data/hooks.ts';
@@ -267,6 +267,15 @@ function PlatformNav({ me, folded }: { me: MeResponse | undefined; folded: boole
       <li>
         <NavLink to="/" label="Apps" icon={Boxes} current={path === '/'} folded={folded} />
       </li>
+      <li>
+        <NavLink
+          to="/orgs"
+          label="Orgs"
+          icon={Users}
+          current={path === '/orgs' || path.startsWith('/orgs/')}
+          folded={folded}
+        />
+      </li>
       {me?.role === 'admin' && (
         <li className="animate-fade-in">
           <NavLink
@@ -374,6 +383,18 @@ function AppNav({ app, folded }: { app: string; folded: boolean }) {
   );
 }
 
+/**
+ * Apps by org, orgs by name, when they're in more than one; otherwise one
+ * group without a name. Always at least one group, for "All apps".
+ */
+export function groupByOrg<A extends { readonly app: { readonly org: string } }>(
+  apps: readonly A[],
+): Array<{ readonly org: string | undefined; readonly apps: readonly A[] }> {
+  const orgs = [...new Set(apps.map((a) => a.app.org))].toSorted((a, b) => a.localeCompare(b));
+  if (orgs.length <= 1) return [{ org: undefined, apps }];
+  return orgs.map((org) => ({ org, apps: apps.filter((a) => a.app.org === org) }));
+}
+
 /** Picks the app (any app, landing on the same page) and its stage. */
 function ScopeSwitcher({ app, folded }: { app: string; folded: boolean }) {
   const stage = useStage();
@@ -381,6 +402,13 @@ function ScopeSwitcher({ app, folded }: { app: string; folded: boolean }) {
   const [open, setOpen] = useState(false);
   const apps = Option.getOrElse(AsyncResult.value(useAtomValue(appsAtom)), () => []).toSorted((a, b) =>
     a.app.name.localeCompare(b.app.name, undefined, { numeric: true }),
+  );
+  const groups = groupByOrg(apps);
+  const allApps = (
+    <CommandItem value="all:apps" label="All apps">
+      <Boxes />
+      All apps
+    </CommandItem>
   );
   const summary = Option.getOrUndefined(AsyncResult.value(useAppSummary(app)));
   const current = stageOf(summary, stage);
@@ -466,20 +494,31 @@ function ScopeSwitcher({ app, folded }: { app: string; folded: boolean }) {
               </CommandGroup>
             )}
             <CommandSeparator />
-            <CommandGroup>
-              <CommandGroupLabel>Apps</CommandGroupLabel>
-              {apps.map((a) => (
-                <CommandItem key={a.app.name} value={`app:${a.app.name}`} label={a.app.name}>
-                  <AppMark name={a.app.name} className="size-4 text-[9px]" />
-                  {a.app.name}
-                  {a.app.name === app && <Check className="ml-auto text-foreground" />}
-                </CommandItem>
-              ))}
-              <CommandItem value="all:apps" label="All apps">
-                <Boxes />
-                All apps
-              </CommandItem>
-            </CommandGroup>
+            {/* With apps in more than one org, each org's apps under its name. */}
+            {groups.map((group) => (
+              <CommandGroup key={group.org ?? 'apps'}>
+                <CommandGroupLabel>{group.org ?? 'Apps'}</CommandGroupLabel>
+                {group.apps.map((a) => (
+                  <CommandItem
+                    key={a.app.name}
+                    value={`app:${a.app.name}`}
+                    label={a.app.name}
+                    keywords={group.org ? [group.org] : undefined}
+                  >
+                    <AppMark name={a.app.name} className="size-4 text-[9px]" />
+                    {a.app.name}
+                    {a.app.name === app && <Check className="ml-auto text-foreground" />}
+                  </CommandItem>
+                ))}
+                {!group.org && allApps}
+              </CommandGroup>
+            ))}
+            {groups[0]?.org !== undefined && (
+              <>
+                <CommandSeparator />
+                <CommandGroup>{allApps}</CommandGroup>
+              </>
+            )}
           </CommandList>
         </Command>
       </PopoverContent>
@@ -495,6 +534,7 @@ function UserMenu({ me, folded, onSignOut }: { me: MeResponse; folded: boolean; 
       onAction={(value) => {
         if (value === 'sign-out') onSignOut();
         else if (value === 'platform') void navigate({ to: '/platform' });
+        else if (value === 'orgs') void navigate({ to: '/orgs' });
         else if (value === 'apps') void navigate({ to: '/' });
       }}
     >
@@ -542,6 +582,10 @@ function UserMenu({ me, folded, onSignOut }: { me: MeResponse; folded: boolean; 
         <MenuItem value="apps">
           <Boxes />
           All apps
+        </MenuItem>
+        <MenuItem value="orgs">
+          <Users />
+          Orgs
         </MenuItem>
         {me.role === 'admin' && (
           <MenuItem value="platform">

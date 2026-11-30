@@ -2,7 +2,7 @@
 import { Link, useMatches, useParams } from '@tanstack/react-router';
 import { CloudOff, Menu, TriangleAlert } from 'lucide-react';
 import { Fragment } from 'react';
-import { useKnownApp } from '../../data/hooks.ts';
+import { useKnownApp, useMissingOrg } from '../../data/hooks.ts';
 import { shortId } from '../../format.ts';
 import { retryAll, useActivity } from '../../lib/activity.ts';
 import { useAppName, useStage } from '../../lib/hooks.ts';
@@ -22,17 +22,23 @@ interface Crumb {
     | '/apps/$app/deployments'
     | '/apps/$app/traces'
     | '/apps/$app/sessions'
-    | '/apps/$app/flags';
+    | '/apps/$app/flags'
+    | '/orgs';
   readonly mono?: boolean;
 }
 
-/** The one thing a detail page is about, as its breadcrumb names it: an id shortened, a flag by name. */
+/**
+ * The one thing a detail page is about, as its breadcrumb names it: an id
+ * shortened, a flag or an org by name.
+ */
 export function thingOf(params: {
   deployment?: string | undefined;
   trace?: string | undefined;
   sid?: string | undefined;
   flag?: string | undefined;
+  org?: string | undefined;
 }): string | undefined {
+  if (params.org) return params.org;
   if (params.deployment) return shortId(params.deployment);
   if (params.trace) return params.trace.slice(0, 8);
   // A session id is short enough to show whole, as its page does (only a long one is cut).
@@ -49,12 +55,14 @@ export function TopBar({ onMenu, notFound = false }: { onMenu: () => void; notFo
   const named = useAppName();
   const app = useKnownApp();
   const stage = useStage();
-  const params: { deployment?: string; trace?: string; sid?: string; flag?: string } = useParams({
-    strict: false,
-  });
+  const params: { deployment?: string; trace?: string; sid?: string; flag?: string; org?: string } =
+    useParams({ strict: false });
   const leaf = matches.findLast((m) => m.staticData.title)?.staticData;
-  // Not found: no route, an app that doesn't exist, or a path under an app no page answers.
-  const missing = notFound || (named !== undefined && (app === undefined || leaf === undefined));
+  const orgMissing = useMissingOrg(params.org);
+  // Not found: no route, an app or org that doesn't exist (or isn't yours), or a path under an app
+  // no page answers.
+  const missing =
+    notFound || orgMissing || (named !== undefined && (app === undefined || leaf === undefined));
   // A page for a part the stage lacks (no jobs…) has no data over time either.
   const absent = useAbsentPage(app, stage);
   const showsTime = !missing && !absent && matches.some((m) => m.staticData.time);
@@ -62,11 +70,15 @@ export function TopBar({ onMenu, notFound = false }: { onMenu: () => void; notFo
   const view = leafMatch?.staticData.view?.(leafMatch.search as Record<string, unknown>);
   // A page about one thing names it by its id, after the list it belongs to.
   const thing = thingOf(params);
+  // An app page's list belongs to the app; the orgs list stands alone.
+  const parent = leaf?.parent && (app || leaf.parent.to === '/orgs') ? leaf.parent : undefined;
   const crumbs: Crumb[] = [
     ...(app ? [{ key: 'app', label: app, to: '/apps/$app' as const }] : []),
     ...(app && stage !== 'prod' ? [{ key: 'stage', label: stage, mono: true }] : []),
-    ...(leaf?.parent && app ? [{ key: 'parent', label: leaf.parent.title, to: leaf.parent.to }] : []),
-    ...(leaf?.title ? [{ key: 'page', label: thing ?? leaf.title, mono: thing !== undefined }] : []),
+    ...(parent ? [{ key: 'parent', label: parent.title, to: parent.to }] : []),
+    ...(leaf?.title
+      ? [{ key: 'page', label: thing ?? leaf.title, mono: thing !== undefined && !params.org }]
+      : []),
   ];
   if (missing) {
     crumbs.splice(app && leaf === undefined ? 1 : 0, crumbs.length, { key: 'page', label: 'Not found' });
@@ -99,7 +111,11 @@ export function TopBar({ onMenu, notFound = false }: { onMenu: () => void; notFo
                     c.mono && 'font-mono text-[13px]',
                   )}
                 >
-                  {c.to && app && !last ? (
+                  {c.to === '/orgs' && !last ? (
+                    <Link to="/orgs" className={crumbLink}>
+                      {c.label}
+                    </Link>
+                  ) : c.to && c.to !== '/orgs' && app && !last ? (
                     <Link to={c.to} params={{ app }} className={crumbLink}>
                       {c.label}
                     </Link>

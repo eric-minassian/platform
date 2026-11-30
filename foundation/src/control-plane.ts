@@ -4,6 +4,7 @@ import {
   DynamoDBDocumentClient,
   GetCommand,
   PutCommand,
+  QueryCommand,
   TransactWriteCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
@@ -11,6 +12,12 @@ import {
   appItem,
   appKey,
   deploymentItems,
+  type LegacyApp,
+  type OrgItem,
+  orgItem,
+  orgKey,
+  type OrgsMigration,
+  orgsMigration,
   type StageItem,
   stageCompute,
   stageItem,
@@ -115,6 +122,8 @@ export async function deployControlPlane(opts: {
   // As the control plane's deployer does: the stage is marked before the route can change, and the
   // record written after the deploy clears it. A deploy that died in between leaves the mark, and the
   // next one reads the route store instead of the record.
+  // Before the control plane that needs every app in an org goes live.
+  await moveAppsIntoOrgs(documentClient(opts.ctx), runtime.stateTable);
   if (prev)
     await documentClient(opts.ctx).send(
       new UpdateCommand({
@@ -153,6 +162,122 @@ export async function deployControlPlane(opts: {
 const documentClient = (ctx: EngineContext) =>
   DynamoDBDocumentClient.from(ctx.clients.dynamodb, { marshallOptions: { removeUndefinedValues: true } });
 
+/** What a DynamoDB call rejected with, by name. */
+const failedWith = (err: unknown, name: string) => (err as { name?: string }).name === name;
+
+/**
+ * Makes an org with `owners` as its owners, or adds those it lacks to an
+ * org of that name, as `platform`.
+ */
+async function ensureOrg(
+  ddb: DynamoDBDocumentClient,
+  TableName: string,
+  name: string,
+  owners: ReadonlyArray<string>,
+  now: string,
+): Promise<void> {
+  const members = owners.map((github) => ({
+    github,
+    role: 'owner' as const,
+    addedAt: now,
+    addedBy: 'platform',
+  }));
+  const org: OrgItem = { name, members, apps: [], createdBy: 'platform', createdAt: now, version: 1 };
+  try {
+    await ddb.send(
+      new PutCommand({ TableName, Item: orgItem(org), ConditionExpression: 'attribute_not_exists(pk)' }),
+    );
+    return;
+  } catch (err) {
+    if (!failedWith(err, 'ConditionalCheckFailedException')) throw err;
+  }
+  const { Item } = await ddb.send(new GetCommand({ TableName, Key: orgKey(name), ConsistentRead: true }));
+  const read = Item as Partial<Pick<OrgItem, 'members' | 'version'>> | undefined;
+  const current = read?.members ?? [];
+  const missing = members.filter(
+    (m) => !current.some((c) => c.github.toLowerCase() === m.github.toLowerCase()),
+  );
+  if (missing.length === 0) return;
+  await ddb.send(
+    new UpdateCommand({
+      TableName,
+      Key: orgKey(name),
+      UpdateExpression: 'SET members = :members, version = :next',
+      ConditionExpression: 'version = :version',
+      ExpressionAttributeValues: {
+        ':members': [...current, ...missing],
+        ':version': read?.version,
+        ':next': (read?.version ?? 0) + 1,
+      },
+    }),
+  );
+}
+
+/** Registers `app` in `org` (which must exist), with the org's apps; nothing if it's registered already. */
+async function addAppToOrg(ddb: DynamoDBDocumentClient, TableName: string, app: string, org: string) {
+  try {
+    await ddb.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            Update: {
+              TableName,
+              Key: appKey(app),
+              UpdateExpression: 'SET org = :org',
+              ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(org)',
+              ExpressionAttributeValues: { ':org': org },
+            },
+          },
+          {
+            Update: {
+              TableName,
+              Key: orgKey(org),
+              UpdateExpression: 'ADD apps :app',
+              ConditionExpression: 'attribute_exists(pk)',
+              ExpressionAttributeValues: { ':app': new Set([app]) },
+            },
+          },
+        ],
+      }),
+    );
+  } catch (err) {
+    // Moved by another deploy meanwhile.
+    if (!failedWith(err, 'TransactionCanceledException')) throw err;
+  }
+}
+
+/**
+ * Puts apps registered before orgs into orgs (`orgsMigration`): run before
+ * each control plane deploy, since the control plane needs every app in an
+ * org. It only adds (`org`, the orgs): the control plane it replaces reads
+ * the apps' `owners`, which stay. A query once every app has an org.
+ */
+export async function moveAppsIntoOrgs(
+  ddb: DynamoDBDocumentClient,
+  TableName: string,
+  now = new Date().toISOString(),
+): Promise<OrgsMigration> {
+  const apps: LegacyApp[] = [];
+  let ExclusiveStartKey: Record<string, unknown> | undefined;
+  do {
+    const res = await ddb.send(
+      new QueryCommand({
+        TableName,
+        IndexName: 'gsi1',
+        KeyConditionExpression: 'gsi1pk = :p',
+        ExpressionAttributeValues: { ':p': 'APPS' },
+        ExclusiveStartKey,
+      }),
+    );
+    apps.push(...((res.Items ?? []) as LegacyApp[]));
+    ExclusiveStartKey = res.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+  const plan = orgsMigration(apps);
+  for (const org of plan.orgs) await ensureOrg(ddb, TableName, org.name, org.owners, now);
+  for (const move of plan.moves) await addAppToOrg(ddb, TableName, move.app, move.org);
+  return plan;
+}
+
 async function getStage(ctx: EngineContext, runtime: PlatformRuntimeConfig, app: string) {
   const res = await documentClient(ctx).send(
     new GetCommand({ TableName: runtime.stateTable, Key: stageKey(app, PROD_STAGE) }),
@@ -180,24 +305,46 @@ async function registerControlPlane(
   const admins = config.members.filter((m) => m.role === 'admin').map((m) => m.github);
   const app = manifest.name;
 
-  await ddb
-    .send(
-      new PutCommand({
-        TableName,
-        Item: appItem({
-          name: app,
-          repo: `${config.github.owner}/${config.github.repo}`,
-          description: 'The platform control plane: console, API, deployer and telemetry.',
-          owners: admins,
-          createdBy: 'foundation',
-          createdAt: now,
-        }),
-        ConditionExpression: 'attribute_not_exists(pk)',
-      }),
-    )
-    .catch((err: { name?: string }) => {
-      if (err.name !== 'ConditionalCheckFailedException') throw err;
-    });
+  // The first deploy registers the app, in the org apps from before orgs with these owners would go to.
+  const [org] = orgsMigration([{ name: app, owners: admins }]).orgs;
+  if (org) {
+    const { Item } = await ddb.send(new GetCommand({ TableName, Key: appKey(app) }));
+    if (!Item) {
+      await ensureOrg(ddb, TableName, org.name, org.owners, now);
+      await ddb
+        .send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                Put: {
+                  TableName,
+                  Item: appItem({
+                    name: app,
+                    repo: `${config.github.owner}/${config.github.repo}`,
+                    description: 'The platform control plane: console, API, deployer and telemetry.',
+                    org: org.name,
+                    createdBy: 'foundation',
+                    createdAt: now,
+                  }),
+                  ConditionExpression: 'attribute_not_exists(pk)',
+                },
+              },
+              {
+                Update: {
+                  TableName,
+                  Key: orgKey(org.name),
+                  UpdateExpression: 'ADD apps :app',
+                  ExpressionAttributeValues: { ':app': new Set([app]) },
+                },
+              },
+            ],
+          }),
+        )
+        .catch((err: unknown) => {
+          if (!failedWith(err, 'TransactionCanceledException')) throw err;
+        });
+    }
+  }
   const repoVisibility = actionsRepoVisibility();
   if (repoVisibility) {
     await ddb.send(

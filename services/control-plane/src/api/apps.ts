@@ -5,6 +5,7 @@ import {
   type AppSummary,
   hostLabels,
   hostsOf,
+  personalOrgName,
   PROD_STAGE,
   stageFeatures,
   stageHost,
@@ -15,17 +16,29 @@ import {
   Conflict,
   Forbidden,
   LimitReached,
+  type MemberPrincipal,
+  NotFound,
   PlatformApi,
 } from '@ericminassian/platform-core/platform-api';
 import { DateTime, Effect, Option } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
 import { AlertRules } from '../alerts/rules.ts';
-import { canAccessApp, canAdoptAppName, canCreateApp, canSetOwners } from '../authz.ts';
+import {
+  canAccessApp,
+  canAdoptAppName,
+  canCreateApp,
+  canCreateAppIn,
+  canCreateOrg,
+  canMoveApp,
+  canSeeOrg,
+  refusal,
+} from '../authz.ts';
 import { Settings } from '../config.ts';
 import { Dns } from '../dns.ts';
-import { type Patch, Store } from '../store.ts';
+import { type AppItem, type OrgItem, type Patch, Store } from '../store.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
-import { Access, publicStage, publicSummary } from './access.ts';
+import { Access, appRecordOf, publicStage, publicSummary } from './access.ts';
+import { newOrg } from './orgs.ts';
 
 /** Telemetry a view shows if it can read it; the view is still useful without. */
 export const ifAvailable = <A>(what: string, effect: Effect.Effect<A>): Effect.Effect<Option.Option<A>> =>
@@ -127,18 +140,59 @@ export const AppsLive = HttpApiBuilder.group(
 
     const noAlerts: AlertCounts = { total: 0, alarm: 0 };
 
+    /**
+     * The org a new app is registered in: the one named, which the caller
+     * must be a member of, or else their personal org, made the first time.
+     */
+    const orgForNewApp = Effect.fn('orgForNewApp')(function* (
+      me: MemberPrincipal,
+      named: string | undefined,
+    ) {
+      if (named !== undefined) {
+        const org = yield* store.getOrg(named);
+        if (Option.isNone(org) || !canSeeOrg(me, org.value)) return yield* NotFound.of(`org ${named}`);
+        return org.value;
+      }
+      const name = personalOrgName(me.github);
+      const found = yield* store.getOrg(name);
+      if (Option.isSome(found)) return found.value;
+      const may = canCreateOrg(me, name, settings.platform);
+      if (!may.ok) return yield* BadRequest.of(`${may.reason}; name an org to register the app in`);
+      const org = newOrg(name, me.github, DateTime.formatIso(yield* DateTime.now));
+      // Made since the read by another request: that one stands.
+      return yield* store.createOrg(org).pipe(
+        Effect.as(org),
+        Effect.catchTag('AlreadyExists', (e) =>
+          Effect.flatMap(
+            store.getOrg(name, true),
+            Option.match({ onNone: () => Effect.die(e), onSome: (o) => Effect.succeed<OrgItem>(o) }),
+          ),
+        ),
+      );
+    });
+
     return handlers.handleAll({
       list: () =>
         Effect.gen(function* () {
-          // One read of every app's rules rather than one per app, beside the apps'.
-          const [me, apps, counts] = yield* Effect.all(
-            [access.member, store.listApps, ifAvailable('alerts', Effect.map(alerts.listAll, alertCounts))],
+          // One read of every app's rules rather than one per app, beside the apps' and orgs'.
+          const [me, apps, orgs, counts] = yield* Effect.all(
+            [
+              access.member,
+              store.listApps,
+              store.listOrgs,
+              ifAvailable('alerts', Effect.map(alerts.listAll, alertCounts)),
+            ],
             { concurrency: 'unbounded' },
           );
-          const visible = apps.filter((a) => canAccessApp(me, a));
+          const orgOf = new Map(orgs.map((o) => [o.name, o]));
+          const visible = apps.filter((a) => canAccessApp(me, orgOf.get(a.org)));
           const summaries = yield* Effect.forEach(
             visible,
-            (app) => summarize(app, Effect.succeed(Option.map(counts, (c) => c.get(app.name) ?? noAlerts))),
+            (app) =>
+              summarize(
+                appRecordOf(app, Option.fromNullishOr(orgOf.get(app.org))),
+                Effect.succeed(Option.map(counts, (c) => c.get(app.name) ?? noAlerts)),
+              ),
             { concurrency: 8 },
           );
           return summaries.toSorted((x, y) => x.app.name.localeCompare(y.app.name));
@@ -167,6 +221,9 @@ export const AppsLive = HttpApiBuilder.group(
           ).length;
           const allowed = canCreateApp(me, mine, settings.platform);
           if (!allowed.ok) return yield* LimitReached.of(allowed.reason);
+          const org = yield* orgForNewApp(me, payload.org);
+          const member = canCreateAppIn(me, org);
+          if (!member.ok) return yield* refusal(member);
           // Adopted, the name answering elsewhere is expected: its prod deploys skip the edge checks
           // until it points at the edge (`servedElsewhere`).
           if (!adopt) {
@@ -177,50 +234,68 @@ export const AppsLive = HttpApiBuilder.group(
             if (Option.isSome(conflict))
               return yield* new Conflict({ code: 'dns_conflict', message: conflict.value });
           }
-          const record: AppRecord = {
+          const record: AppItem = {
             name,
             repo,
             ...(payload.description ? { description: payload.description } : {}),
-            owners: [me.github],
+            org: org.name,
             createdBy: me.github,
             createdAt: DateTime.formatIso(yield* DateTime.now),
             ...(adopt ? { adopted: true } : {}),
           };
-          // Another request may have registered the name since the check above.
-          yield* store
-            .createApp(record)
-            .pipe(Effect.catchTag('AlreadyExists', () => Effect.fail(exists(name))));
-          return record;
+          // Another request may have registered the name, or deleted the org, since the checks above.
+          yield* store.createApp(record).pipe(
+            Effect.catchTags({
+              AlreadyExists: () => Effect.fail(exists(name)),
+              OrgGone: () => Effect.fail(NotFound.of(`org ${org.name}`)),
+            }),
+          );
+          return appRecordOf(record, Option.some(org));
         }),
 
       get: ({ params }) =>
         Effect.gen(function* () {
-          const { app } = yield* access.memberApp(params.app);
+          const { app, org } = yield* access.memberApp(params.app);
           const counts = ifAvailable(
             'alerts',
             Effect.map(alerts.list(app.name), (rules) => alertCounts(rules).get(app.name) ?? noAlerts),
           );
-          return yield* summarize(app, counts, true);
+          return yield* summarize(appRecordOf(app, org), counts, true);
         }),
 
       update: ({ params, payload }) =>
         Effect.gen(function* () {
-          const { app, member } = yield* access.memberApp(params.app);
-          if (payload.owners !== undefined) {
-            const decision = canSetOwners(member, app.owners, payload.owners, settings.platform);
-            if (!decision.ok) return yield* new Forbidden({ code: 'admins_only', message: decision.reason });
+          const found = yield* access.memberApp(params.app);
+          const { member } = found;
+          let { app, org } = found;
+          if (payload.org !== undefined && payload.org !== app.org) {
+            const to = yield* store.getOrg(payload.org);
+            if (Option.isNone(to) || !canSeeOrg(member, to.value))
+              return yield* NotFound.of(`org ${payload.org}`);
+            // An app whose org is gone (admins alone see it) has nobody to take it from.
+            const decision = Option.isSome(org)
+              ? canMoveApp(member, org.value, to.value)
+              : { ok: true as const };
+            if (!decision.ok) return yield* refusal(decision);
+            if (!(yield* store.moveApp(app.name, app.org, to.value.name))) {
+              return yield* new Conflict({
+                code: 'changed',
+                message: `${app.name} or ${to.value.name} changed meanwhile; try again`,
+              });
+            }
+            app = { ...app, org: to.value.name };
+            org = to;
           }
-          const patch: Patch<AppRecord> = {
+          const patch: Patch<Omit<AppItem, 'name' | 'org'>> = {
             ...(payload.description !== undefined ? { description: payload.description } : {}),
             ...(payload.repo !== undefined ? { repo: payload.repo } : {}),
             // Another repo's visibility is unknown until its first CI deploy.
             ...(payload.repo !== undefined && payload.repo.toLowerCase() !== app.repo.toLowerCase()
               ? { repoVisibility: undefined }
               : {}),
-            ...(payload.owners !== undefined ? { owners: [...new Set(payload.owners)] } : {}),
           };
-          if (Object.keys(patch).length === 0) return app;
-          return yield* store.updateApp(app.name, patch);
+          if (Object.keys(patch).length) app = yield* store.updateApp(app.name, patch);
+          return appRecordOf(app, org);
         }),
 
       remove: ({ params }) =>
@@ -236,7 +311,7 @@ export const AppsLive = HttpApiBuilder.group(
           // Its rules first: an app registered again under the name starts without them,
           // and removing them again is harmless where orphans aren't.
           yield* alerts.removeAll(app.name);
-          return yield* store.deleteApp(app.name);
+          return yield* store.deleteApp(app);
         }),
     });
   }),

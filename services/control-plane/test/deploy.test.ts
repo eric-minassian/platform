@@ -1,7 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { assert, describe, it } from '@effect/vitest';
 import {
-  type AppRecord,
   type ArtifactFile,
   DEPLOYMENT_HEADER,
   type DeploymentRecord,
@@ -18,9 +17,16 @@ import { Deployer, DeployFailed, StageEngine } from '../src/deploy.ts';
 import { Dns, type Resolver } from '../src/dns.ts';
 import { Flags } from '../src/flags.ts';
 import { type DeploymentItem, type FlagItem, type StageItem, Store } from '../src/store.ts';
-import { awsLayer, dnsResolver, memoryStore, settingsLayer, telemetryTable } from './support.ts';
+import {
+  awsLayer,
+  dnsResolver,
+  memoryStore,
+  settingsLayer,
+  telemetryTable,
+  type SeedApp,
+} from './support.ts';
 
-const shop: AppRecord = {
+const shop: SeedApp = {
   name: 'shop',
   repo: 'bob/shop',
   owners: ['bob'],
@@ -85,7 +91,7 @@ const deployer = (options: {
   /** Receives what the deployer writes to the telemetry table (the flags document). */
   readonly telemetryWrites?: Array<Record<string, unknown>>;
   /** The app's record (default: `shop`, registered the usual way). */
-  readonly app?: AppRecord;
+  readonly app?: SeedApp;
   /** DNS answers (default: no records). */
   readonly dns?: Partial<Resolver>;
 }) =>
@@ -201,7 +207,7 @@ describe('Deployer.run', () => {
   );
 
   describe('an adopted app', () => {
-    const adopted: AppRecord = { ...shop, adopted: true };
+    const adopted: SeedApp = { ...shop, adopted: true };
     const delegated = 'shop.example.com is delegated to other name servers';
     // Its name is still delegated to the account it's moving from.
     const elsewhere = { resolveNs: async () => ['ns-1.awsdns-01.org'] };
@@ -358,13 +364,13 @@ describe('Deployer.run', () => {
     ),
   );
 
-  it.effect('fails an `auth.account` deployment of an app no platform admin owns', () =>
+  it.effect('fails an `auth.account` deployment of an app in an org without a platform admin', () =>
     Effect.gen(function* () {
       yield* Deployer.use((d) => d.run('d1'));
       const { dep } = yield* read;
       assert.strictEqual(dep.status, 'failed');
       // The uploaded manifest.json is what's deployed, whatever the deployment was created with.
-      assert.match(dep.error ?? '', /^auth\.account needs shop to be owned by a platform admin/);
+      assert.match(dep.error ?? '', /^auth\.account needs shop to belong to an org a platform admin is in/);
     }).pipe(
       Effect.provide(
         deployer({

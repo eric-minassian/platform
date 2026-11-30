@@ -34,7 +34,12 @@ export const AppRecord = Schema.Struct({
    */
   repoVisibility: optional(RepoVisibility),
   description: optional(Schema.String),
-  /** GitHub usernames who can manage the app (admins can manage everything). */
+  /** The org it belongs to: the org's members manage it (`OrgRecord`). */
+  org: Schema.String,
+  /**
+   * GitHub usernames who can manage the app: its org's members (admins can
+   * manage everything). Read from the org, for clients from before orgs.
+   */
   owners: Schema.Array(Schema.String),
   createdBy: Schema.String,
   createdAt: Schema.String,
@@ -47,6 +52,49 @@ export const AppRecord = Schema.Struct({
   adopted: optional(Schema.Boolean),
 });
 export type AppRecord = typeof AppRecord.Type;
+
+/** What a member may do in an org: an owner also manages the org itself (`OrgRecord`). */
+export const OrgRole = Schema.Literals(['owner', 'member']);
+export type OrgRole = typeof OrgRole.Type;
+
+export const OrgMember = Schema.Struct({
+  /** A platform member's GitHub username. */
+  github: Schema.String,
+  role: OrgRole,
+  addedAt: Schema.String,
+  /** Who added them: a member, or `platform` for the orgs apps moved into when orgs arrived. */
+  addedBy: Schema.String,
+});
+export type OrgMember = typeof OrgMember.Type;
+
+/**
+ * A group of platform members that owns apps. Every app belongs to exactly
+ * one org, and every member of an org manages all of its apps: deploys,
+ * secrets, data, settings. Owners also add and remove members, change roles,
+ * link a GitHub account, move apps out and delete the org; an org always
+ * keeps an owner. Platform admins act as owners of every org.
+ */
+export const OrgRecord = Schema.Struct({
+  name: Schema.String,
+  description: optional(Schema.String),
+  /**
+   * A GitHub account (a user or an organization) whose repositories CI may
+   * deploy the org's apps from, beside platform members' own: whoever can
+   * push to such a repo's `main` can deploy its app's prod, as with a
+   * member's own repositories.
+   */
+  github: optional(Schema.String),
+  members: Schema.Array(OrgMember),
+  /** Its apps' names, sorted. */
+  apps: Schema.Array(Schema.String),
+  createdBy: Schema.String,
+  createdAt: Schema.String,
+});
+export type OrgRecord = typeof OrgRecord.Type;
+
+/** A platform member, from `platform.config.ts`: who can be added to an org. */
+export const PlatformMember = Schema.Struct({ github: Schema.String, role: MemberRole });
+export type PlatformMember = typeof PlatformMember.Type;
 
 export const StageStatus = Schema.Literals(['active', 'deploying', 'failed', 'destroying', 'destroyed']);
 export type StageStatus = typeof StageStatus.Type;
@@ -213,18 +261,50 @@ export const CreateAppRequest = Schema.Struct({
    * platform itself or `hosts` use stay refused.
    */
   adopt: optional(Schema.Boolean),
+  /**
+   * The org to register it in, one the caller belongs to. Absent: the
+   * caller's personal org (`personalOrgName`), made for them if it's new.
+   */
+  org: optional(Schema.Trim),
 });
 export type CreateAppRequest = typeof CreateAppRequest.Type;
 
 export const UpdateAppRequest = Schema.Struct({
   description: optional(Description),
   repo: optional(Repo),
-  /** The server removes duplicates. */
-  owners: optional(
-    Schema.Array(Schema.String).check(Schema.isMinLength(1, { message: 'owners must be a non-empty list' })),
-  ),
+  /**
+   * Moves the app to another org: an owner of its org (it leaves that org's
+   * members) who belongs to the other one (whose members it reaches).
+   */
+  org: optional(Schema.Trim),
 });
 export type UpdateAppRequest = typeof UpdateAppRequest.Type;
+
+/** A GitHub username or organization name. */
+export const GITHUB_LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+const GithubLogin = Schema.Trim.check(
+  Schema.isPattern(GITHUB_LOGIN_PATTERN, {
+    message: 'a GitHub account is up to 39 letters, digits and hyphens',
+  }),
+);
+
+export const CreateOrgRequest = Schema.Struct({
+  /** Checked against the naming rules by the server (`validateOrgName`). */
+  name: Schema.Trim,
+  description: optional(Description),
+});
+export type CreateOrgRequest = typeof CreateOrgRequest.Type;
+
+export const UpdateOrgRequest = Schema.Struct({
+  description: optional(Description),
+  /** The GitHub account CI may deploy the org's apps from (`OrgRecord.github`); null unlinks it. */
+  github: optional(Schema.NullOr(GithubLogin)),
+});
+export type UpdateOrgRequest = typeof UpdateOrgRequest.Type;
+
+/** Adds a platform member to an org, or changes their role. */
+export const SetOrgMemberRequest = Schema.Struct({ role: OrgRole });
+export type SetOrgMemberRequest = typeof SetOrgMemberRequest.Type;
 
 export const AppHealth = Schema.Struct({
   up: Schema.NullOr(Schema.Boolean),

@@ -407,8 +407,9 @@ export class Deployer extends Context.Service<
         // What's deployed is the uploaded manifest.json, which the deployment's creation never saw.
         if (manifest.auth.account) {
           const record = yield* store.getApp(app);
+          const org = Option.isSome(record) ? yield* store.getOrg(record.value.org) : Option.none();
           const decision = Option.isSome(record)
-            ? canDeclareAccountRoutes(record.value, settings.platform)
+            ? canDeclareAccountRoutes(record.value, Option.getOrUndefined(org), settings.platform)
             : { ok: false as const, reason: `app ${app} is not registered` };
           if (!decision.ok) return yield* new DeployFailed({ message: decision.reason });
         }

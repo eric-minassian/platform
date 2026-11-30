@@ -55,6 +55,7 @@ import {
   CostResponse,
   CreateAppRequest,
   CreateDeploymentRequest,
+  CreateOrgRequest,
   CreateDeploymentResponse,
   CronRunResponse,
   InvokeJobRequest,
@@ -82,6 +83,8 @@ import {
   LogStatsResponse,
   MeResponse,
   MetricsResponse,
+  OrgRecord,
+  PlatformMember,
   PublicAppsResponse,
   PutSecretRequest,
   QueueStats,
@@ -92,6 +95,7 @@ import {
   RouteStats,
   SecretsResponse,
   SeriesResponse,
+  SetOrgMemberRequest,
   StageDestroyed,
   StageDestroying,
   StageRecord,
@@ -101,6 +105,7 @@ import {
   TracesResponse,
   UpdateAppRequest,
   UpdateErrorRequest,
+  UpdateOrgRequest,
   UptimePoint,
   UrlResponse,
 } from './api.ts';
@@ -138,7 +143,10 @@ const onTheWire = <
     HttpApiSchema.status(status),
   );
 
-/** 400 `bad_request` (also every request that fails its schema). */
+/**
+ * 400 `bad_request` (also every request that fails its schema), or for orgs
+ * `invalid_name`, `not_a_platform_member` and `not_an_org_member`.
+ */
 export class BadRequest extends Schema.TaggedError<BadRequest, { readonly brand: unique symbol }>()(
   'BadRequest',
   errorFields,
@@ -154,7 +162,10 @@ export class Unauthenticated extends Schema.TaggedError<Unauthenticated, { reado
   static readonly of = (message: string) => new Unauthenticated({ code: 'unauthenticated', message });
 }
 
-/** 403: `forbidden`, `members_only`, `admins_only`, `not_a_member`, `csrf`. */
+/**
+ * 403: `forbidden`, `members_only`, `admins_only`, `not_a_member`, `csrf`, and for orgs
+ * `owners_only`, `reserved` (another member's personal org name) and `not_in_org`.
+ */
 export class Forbidden extends Schema.TaggedError<Forbidden, { readonly brand: unique symbol }>()(
   'Forbidden',
   errorFields,
@@ -169,7 +180,7 @@ export class NotFound extends Schema.TaggedError<NotFound, { readonly brand: uni
 }
 
 /**
- * 409: `exists`, `dns_conflict`, `has_stages`, `already_started`, `rollback_failed`,
+ * 409: `exists`, `dns_conflict`, `has_stages`, `has_apps`, `last_owner`, `changed`, `already_started`, `rollback_failed`,
  * `redrive_failed`, `discard_failed`, `paused_by_aws`, and for flags `changed`,
  * `declared`, `undeclared`, `experiment_running`, `stopped`.
  */
@@ -346,6 +357,53 @@ export class AppsApi extends HttpApiGroup.make('apps')
     /** Refused (409 `has_stages`) while any stage exists. */
     HttpApiEndpoint.delete('remove', '/apps/:app', {
       params: app,
+      success: HttpApiSchema.NoContent,
+      error: errors,
+    }),
+  )
+  .middleware(Authenticated) {}
+
+const org = { org: Schema.String };
+const orgMember = { org: Schema.String, github: Schema.String };
+
+/**
+ * Orgs: who manages which apps. Members see the orgs they belong to, admins
+ * every org; the rules are in the control plane's authz.ts.
+ */
+export class OrgsApi extends HttpApiGroup.make('orgs')
+  .add(
+    /** The platform's members (`platform.config.ts`): who can be added to an org. */
+    HttpApiEndpoint.get('members', '/members', { success: Schema.Array(PlatformMember), error: errors }),
+    HttpApiEndpoint.get('list', '/orgs', { success: Schema.Array(OrgRecord), error: errors }),
+    /** The caller becomes its owner. */
+    HttpApiEndpoint.post('create', '/orgs', {
+      payload: CreateOrgRequest,
+      success: OrgRecord.pipe(HttpApiSchema.status(201)),
+      error: errors,
+    }),
+    HttpApiEndpoint.get('get', '/orgs/:org', { params: org, success: OrgRecord, error: errors }),
+    HttpApiEndpoint.patch('update', '/orgs/:org', {
+      params: org,
+      payload: UpdateOrgRequest,
+      success: OrgRecord,
+      error: errors,
+    }),
+    /** Refused (409 `has_apps`) while any app belongs to it. */
+    HttpApiEndpoint.delete('remove', '/orgs/:org', {
+      params: org,
+      success: HttpApiSchema.NoContent,
+      error: errors,
+    }),
+    /** Adds a platform member, or changes a member's role; 409 `last_owner` would leave no owner. */
+    HttpApiEndpoint.put('setMember', '/orgs/:org/members/:github', {
+      params: orgMember,
+      payload: SetOrgMemberRequest,
+      success: OrgRecord,
+      error: errors,
+    }),
+    /** An owner removes a member, or a member leaves; 409 `last_owner` would leave no owner. */
+    HttpApiEndpoint.delete('removeMember', '/orgs/:org/members/:github', {
+      params: orgMember,
       success: HttpApiSchema.NoContent,
       error: errors,
     }),
@@ -924,6 +982,7 @@ export class PlatformApi extends HttpApi.make('platform')
   .add(SessionApi)
   .add(PublicApi)
   .add(AppsApi)
+  .add(OrgsApi)
   .add(StagesApi)
   .add(DeploymentsApi)
   .add(ObserveApi)

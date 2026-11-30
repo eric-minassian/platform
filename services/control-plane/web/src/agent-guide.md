@@ -32,6 +32,8 @@ git init && git add -A && git commit -m "Initial commit"
 gh repo create <owner>/<name> --private --source . --push
 ```
 
+The app goes in your personal org unless you pass `--org <org>` (see "Share an app" below). CI deploys only from repositories owned by a platform member or by the app's org's linked GitHub account, so a repo in a GitHub organization needs that organization linked to the app's org first.
+
 Then read `AGENTS.md` in the new app before you change anything. It covers `plat.config.ts`, the `@ericminassian/platform` SDK, recipes, local development and debugging.
 
 ## 3. Ship
@@ -48,6 +50,22 @@ plat apps show <name>
 ```
 
 Clone the app's repo and read its `AGENTS.md`.
+
+## Share an app
+
+Every app belongs to an org, and every member of an org manages its apps: deploys, secrets, data and settings. The org's owners also add and remove members, link a GitHub account and move apps out.
+
+```sh
+plat members                                  # platform members: who can be added
+plat orgs create <org> [--description <text>]
+plat orgs add <org> <github> [--role owner]
+plat apps move <app> --org <org>
+plat orgs link <org> <github-account>
+plat orgs list
+plat orgs show <org>
+```
+
+`plat orgs link` lets CI deploy the org's apps from repositories that GitHub account (a user or a GitHub organization) owns. Whoever can push to such a repository's `main` can deploy its app's prod.
 
 ## Observe and operate
 

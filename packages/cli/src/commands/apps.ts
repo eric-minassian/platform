@@ -1,10 +1,12 @@
-import { PROD_STAGE, type StageRecord, validateAppName } from '@ericminassian/platform-core';
+import { PROD_STAGE, type StageRecord, validateAppName, validateOrgName } from '@ericminassian/platform-core';
 import type { Command } from 'commander';
 import pc from 'picocolors';
 import { CliError, EXIT, result, table } from '../util/output.ts';
 import { confirmByTyping } from '../util/prompt.ts';
 import { shortTime } from '../util/time.ts';
-import { action, apiFor, type CommonOpts, withCommon } from './common.ts';
+import { action, apiFor, type CommonOpts, withCommon, withHints } from './common.ts';
+
+const ORGS_HINT = 'plat orgs list shows the orgs you belong to';
 
 const usd = (n: number) => (n > 0 && n < 0.01 ? '<$0.01' : `$${n.toFixed(2)}`);
 
@@ -28,29 +30,37 @@ export function registerApps(program: Command): void {
       .description('register an app with the platform')
       .requiredOption('--repo <owner/name>', 'GitHub repository whose CI may deploy this app')
       .option('--description <text>', 'one-line description')
+      .option('--org <org>', 'the org whose members manage it (default: your personal org)')
       .option(
         '--adopt',
         'admins: take a name reservedAppNames holds or DNS answers elsewhere (an app moving onto the platform)',
       ),
   ).action(
     action(
-      async (name: string, opts: CommonOpts & { repo: string; description?: string; adopt?: boolean }) => {
-        const err = validateAppName(name);
+      async (
+        name: string,
+        opts: CommonOpts & { repo: string; description?: string; org?: string; adopt?: boolean },
+      ) => {
+        const err = validateAppName(name) ?? (opts.org === undefined ? null : validateOrgName(opts.org));
         if (err) throw new CliError(err, { exitCode: EXIT.usage });
         if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo)) {
           throw new CliError(`--repo must look like owner/name, got "${opts.repo}"`, {
             exitCode: EXIT.usage,
           });
         }
-        const app = await apiFor(opts).createApp({
-          name,
-          repo: opts.repo,
-          ...(opts.description ? { description: opts.description } : {}),
-          ...(opts.adopt ? { adopt: true } : {}),
-        });
+        const app = await withHints(
+          apiFor(opts).createApp({
+            name,
+            repo: opts.repo,
+            ...(opts.description ? { description: opts.description } : {}),
+            ...(opts.org ? { org: opts.org } : {}),
+            ...(opts.adopt ? { adopt: true } : {}),
+          }),
+          { not_in_org: ORGS_HINT },
+        );
         result(app, (a) =>
           [
-            `${pc.green('✓')} ${a.adopted ? 'adopted' : 'registered'} ${pc.bold(a.name)} (deploys from ${a.repo})`,
+            `${pc.green('✓')} ${a.adopted ? 'adopted' : 'registered'} ${pc.bold(a.name)} (deploys from ${a.repo}) in ${opts.org ? 'the org' : 'your personal org'} ${pc.bold(a.org)}`,
             '',
             '  next:',
             '    1. push the repo with the platform workflow (.github/workflows/platform.yml)',
@@ -75,6 +85,7 @@ export function registerApps(program: Command): void {
         table(
           l.map((s) => ({
             app: s.app.name,
+            org: s.app.org,
             repo: s.app.repo,
             stages: s.stages.map((st) => st.stage).join(','),
             up:
@@ -99,7 +110,7 @@ export function registerApps(program: Command): void {
       result(s, (v) =>
         [
           `${pc.bold(v.app.name)}  ${pc.dim(v.app.description ?? '')}`,
-          `repo: ${v.app.repo}   owners: ${v.app.owners.join(', ')}   created: ${shortTime(v.app.createdAt)}${v.app.adopted ? '   (adopted name)' : ''}`,
+          `repo: ${v.app.repo}   org: ${v.app.org} (${v.app.owners.join(', ')})   created: ${shortTime(v.app.createdAt)}${v.app.adopted ? '   (adopted name)' : ''}`,
           ...(v.listed === undefined
             ? []
             : [`public directory: ${v.listed ? 'listed' : 'not listed (listed: false in plat.config.ts)'}`]),
@@ -126,6 +137,30 @@ export function registerApps(program: Command): void {
           ),
         ].join('\n'),
       );
+    }),
+  );
+
+  withCommon(
+    apps
+      .command('move <name>')
+      .description("move an app to another org: that org's members manage it from then on")
+      .requiredOption('--org <org>', 'the org to move it to (one you belong to)')
+      .option('--yes', 'skip the confirmation prompt'),
+  ).action(
+    action(async (name: string, opts: CommonOpts & { org: string; yes?: boolean }) => {
+      const err = validateOrgName(opts.org);
+      if (err) throw new CliError(err, { exitCode: EXIT.usage });
+      await confirmByTyping(
+        `move ${name} to ${opts.org}? only ${opts.org}'s members (and admins) will manage it.`,
+        name,
+        opts.yes,
+      );
+      const app = await withHints(apiFor(opts).updateApp(name, { org: opts.org }), {
+        not_in_org: ORGS_HINT,
+        owners_only: `plat apps show ${name} names its org, and plat orgs show <org> its owners`,
+        '404': 'plat apps list and plat orgs list show the apps and orgs you can see',
+      });
+      result(app, (a) => `${pc.green('✓')} moved ${a.name} to ${pc.bold(a.org)}; its members manage it now`);
     }),
   );
 

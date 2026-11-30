@@ -1,12 +1,6 @@
 import type { PublishCommandInput } from '@aws-sdk/client-sns';
 import { assert, it as effect } from '@effect/vitest';
-import type {
-  AlertEvent,
-  AlertRule,
-  AlertRuleInput,
-  AppRecord,
-  SeriesQuery,
-} from '@ericminassian/platform-core';
+import type { AlertEvent, AlertRule, AlertRuleInput, SeriesQuery } from '@ericminassian/platform-core';
 import { captureTelemetry, resetPlatform, useTestBindings } from '@ericminassian/platform/testing';
 import { Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
@@ -31,6 +25,7 @@ import {
   type TestServices,
   testServices,
   wallClockAt,
+  type SeedApp,
 } from './support.ts';
 
 const NOW = Date.parse('2026-11-16T14:05:30.000Z');
@@ -366,7 +361,7 @@ afterEach(() => {
   resetPlatform();
 });
 
-const atlas: AppRecord = {
+const atlas: SeedApp = {
   name: 'atlas',
   repo: 'bob/atlas',
   owners: ['bob'],
@@ -469,7 +464,7 @@ describe('alerts API', () => {
       const full = Array.from({ length: 25 }, (_, i) => ({
         ...rule({ id: `a${String(i).padStart(2, '0')}` }),
       }));
-      const blog: AppRecord = { ...atlas, name: 'blog', repo: 'ada/blog', owners: ['ada'], createdBy: 'ada' };
+      const blog: SeedApp = { ...atlas, name: 'blog', repo: 'ada/blog', owners: ['ada'], createdBy: 'ada' };
       const { request, bob, signIn } = yield* setup({ store: memoryStore({ apps: [atlas, blog] }) });
       const post = (body: unknown, headers = bob, app = 'atlas') =>
         request(`/v1/apps/${app}/alerts`, { method: 'POST', headers, json: body });

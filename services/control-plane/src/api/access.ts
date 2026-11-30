@@ -5,6 +5,7 @@
 import {
   type AppRecord,
   type DeploymentRecord,
+  type OrgRecord,
   PROD_STAGE,
   type ResolvedManifest,
   type StageRecord,
@@ -18,9 +19,16 @@ import {
   NotFound,
 } from '@ericminassian/platform-core/platform-api';
 import { Context, Effect, Layer, Option } from 'effect';
-import { canAccessApp, checkStageAccess, type StageAction } from '../authz.ts';
+import { canAccessApp, canSeeOrg, checkStageAccess, type StageAction } from '../authz.ts';
 import { Settings } from '../config.ts';
-import { type DeploymentItem, type DeploymentSummary, type StageItem, Store } from '../store.ts';
+import {
+  type AppItem,
+  type DeploymentItem,
+  type DeploymentSummary,
+  type OrgItem,
+  type StageItem,
+  Store,
+} from '../store.ts';
 
 export class Access extends Context.Service<
   Access,
@@ -29,11 +37,17 @@ export class Access extends Context.Service<
     readonly member: Effect.Effect<MemberPrincipal, Forbidden, CurrentPrincipal>;
     /** The caller, who must be a platform admin. */
     readonly admin: Effect.Effect<MemberPrincipal, Forbidden, CurrentPrincipal>;
-    /** An app the (member) caller may manage. Apps they can't see are "not found". */
-    memberApp(
-      name: string,
-    ): Effect.Effect<
-      { readonly app: AppRecord; readonly member: MemberPrincipal },
+    /**
+     * An app the (member) caller may manage, and its org (none only if it
+     * was deleted from under the app, when admins alone see it). Apps they
+     * can't see are "not found".
+     */
+    memberApp(name: string): Effect.Effect<
+      {
+        readonly app: AppItem;
+        readonly org: Option.Option<OrgItem>;
+        readonly member: MemberPrincipal;
+      },
       Forbidden | NotFound,
       CurrentPrincipal
     >;
@@ -42,7 +56,16 @@ export class Access extends Context.Service<
       name: string,
       stage: string,
       action?: StageAction,
-    ): Effect.Effect<AppRecord, Forbidden | NotFound, CurrentPrincipal>;
+    ): Effect.Effect<AppItem, Forbidden | NotFound, CurrentPrincipal>;
+    /** An org the (member) caller may see. Orgs they can't see are "not found". */
+    memberOrg(
+      name: string,
+      consistent?: boolean,
+    ): Effect.Effect<
+      { readonly org: OrgItem; readonly member: MemberPrincipal },
+      Forbidden | NotFound,
+      CurrentPrincipal
+    >;
     /** The manifest of the deployment live on a stage, if any. */
     liveManifest(app: string, stage: string): Effect.Effect<Option.Option<ResolvedManifest>>;
   }
@@ -67,11 +90,19 @@ export class Access extends Context.Service<
         ),
       );
 
+      const appAndOrg = Effect.fnUntraced(function* (name: string) {
+        const app = yield* store.getApp(name);
+        if (Option.isNone(app)) return Option.none();
+        const org = yield* store.getOrg(app.value.org);
+        return Option.some({ app: app.value, org });
+      });
+
       const memberApp = Effect.fn('Access.memberApp')(function* (name: string) {
         const me = yield* member;
-        const app = yield* store.getApp(name);
-        if (Option.isNone(app) || !canAccessApp(me, app.value)) return yield* NotFound.of(`app ${name}`);
-        return { app: app.value, member: me };
+        const found = yield* appAndOrg(name);
+        if (Option.isNone(found) || !canAccessApp(me, Option.getOrUndefined(found.value.org)))
+          return yield* NotFound.of(`app ${name}`);
+        return { ...found.value, member: me };
       });
 
       const stageApp = Effect.fn('Access.stageApp')(function* (
@@ -79,16 +110,24 @@ export class Access extends Context.Service<
         stage: string,
         action: StageAction = 'deploy',
       ) {
-        const found = yield* store.getApp(name);
+        const found = yield* appAndOrg(name);
         if (Option.isNone(found)) return yield* NotFound.of(`app ${name}`);
-        const app = found.value;
+        const { app } = found.value;
+        const org = Option.getOrUndefined(found.value.org);
         const p = yield* CurrentPrincipal;
-        const decision = checkStageAccess(p, app, stage, settings.platform, action);
+        const decision = checkStageAccess(p, app, org, stage, settings.platform, action);
         if (!decision.ok) {
-          if (p.kind === 'member' && !canAccessApp(p, app)) return yield* NotFound.of(`app ${name}`);
+          if (p.kind === 'member' && !canAccessApp(p, org)) return yield* NotFound.of(`app ${name}`);
           return yield* new Forbidden({ code: 'forbidden', message: decision.reason });
         }
         return app;
+      });
+
+      const memberOrg = Effect.fn('Access.memberOrg')(function* (name: string, consistent?: boolean) {
+        const me = yield* member;
+        const org = yield* store.getOrg(name, consistent);
+        if (Option.isNone(org) || !canSeeOrg(me, org.value)) return yield* NotFound.of(`org ${name}`);
+        return { org: org.value, member: me };
       });
 
       const liveManifest = Effect.fn('Access.liveManifest')(function* (app: string, stage: string) {
@@ -99,10 +138,19 @@ export class Access extends Context.Service<
         return Option.flatMapNullishOr(deployment, (d) => d.manifest);
       });
 
-      return Access.of({ member, admin, memberApp, stageApp, liveManifest });
+      return Access.of({ member, admin, memberApp, stageApp, memberOrg, liveManifest });
     }),
   );
 }
+
+/** An app as the API shows it: `owners` are its org's members, for clients from before orgs. */
+export const appRecordOf = (app: AppItem, org: Option.Option<Pick<OrgRecord, 'members'>>): AppRecord => ({
+  ...app,
+  owners: Option.match(org, { onNone: () => [], onSome: (o) => o.members.map((m) => m.github) }),
+});
+
+/** An org as the API shows it: without the version its writes check. */
+export const publicOrg = ({ version: _v, ...org }: OrgItem): OrgRecord => org;
 
 /** `?stage=` (default prod), validated. */
 export const stageParam = (stage: string | undefined): Effect.Effect<string, BadRequest> => {

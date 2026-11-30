@@ -13,11 +13,12 @@ import {
   TransactWriteCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
-import { AppRecord, DeploymentEventEntry, type DeploymentStatus } from '@ericminassian/platform-core';
+import { DeploymentEventEntry, type DeploymentStatus } from '@ericminassian/platform-core';
 import { Clock, Context, DateTime, Duration, Effect, Exit, Layer, Option, Predicate, Schema } from 'effect';
 import { Aws, AwsError, tryAws } from './aws.ts';
 import { Settings } from './config.ts';
 import {
+  AppItem,
   appItem,
   appKey,
   DEPLOYMENT_LOG_MAX,
@@ -43,6 +44,9 @@ import {
   flagKey,
   flagPrefix,
   layoutKey,
+  OrgItem,
+  orgItem,
+  orgKey,
   StageItem,
   stageDeploymentsKey,
   stageItem,
@@ -50,20 +54,31 @@ import {
 } from './records.ts';
 
 export {
+  AppItem,
   DeploymentItem,
   DeploymentSummary,
   type DeploymentWithManifest,
   EdgeFloorItem,
   ExperimentItem,
   FlagItem,
+  OrgItem,
   StageItem,
 } from './records.ts';
 
-/** `createApp` found an app with that name. */
+/** `createApp` or `createOrg` found one with that name. */
 export class AlreadyExists extends Schema.TaggedError<AlreadyExists, { readonly brand: unique symbol }>()(
   'AlreadyExists',
   {},
 ) {}
+
+/** `createApp` found no org of the name it was given (deleted since it was read). */
+export class OrgGone extends Schema.TaggedError<OrgGone, { readonly brand: unique symbol }>()(
+  'OrgGone',
+  {},
+) {}
+
+/** What an org's own writes change: never its apps, which move with them. */
+export type OrgPatch = Patch<Pick<OrgItem, 'description' | 'github' | 'members'>>;
 
 /** Fields to change; an `undefined` value removes the attribute. */
 export type Patch<T> = { readonly [K in keyof T]?: T[K] | undefined };
@@ -90,11 +105,31 @@ const nextLogSeq = () =>
 export class Store extends Context.Service<
   Store,
   {
-    getApp(name: string): Effect.Effect<Option.Option<AppRecord>>;
-    readonly listApps: Effect.Effect<ReadonlyArray<AppRecord>>;
-    createApp(app: AppRecord): Effect.Effect<void, AlreadyExists>;
-    updateApp(name: string, patch: Patch<AppRecord>): Effect.Effect<AppRecord>;
-    deleteApp(name: string): Effect.Effect<void>;
+    getApp(name: string): Effect.Effect<Option.Option<AppItem>>;
+    readonly listApps: Effect.Effect<ReadonlyArray<AppItem>>;
+    /** Registers the app and adds it to its org's apps, together. */
+    createApp(app: AppItem): Effect.Effect<void, AlreadyExists | OrgGone>;
+    /** Its org changes only by `moveApp`. */
+    updateApp(name: string, patch: Patch<Omit<AppItem, 'name' | 'org'>>): Effect.Effect<AppItem>;
+    /**
+     * Moves an app from one org to another, with both orgs' apps. Answers
+     * false, changing nothing, when it's no longer in `from` or `to` is gone.
+     */
+    moveApp(name: string, from: string, to: string): Effect.Effect<boolean>;
+    /** Removes the app and takes it out of its org's apps. */
+    deleteApp(app: Pick<AppItem, 'name' | 'org'>): Effect.Effect<void>;
+
+    /** With `consistent`, a strongly consistent read (before a change made from it). */
+    getOrg(name: string, consistent?: boolean): Effect.Effect<Option.Option<OrgItem>>;
+    readonly listOrgs: Effect.Effect<ReadonlyArray<OrgItem>>;
+    createOrg(org: OrgItem): Effect.Effect<void, AlreadyExists>;
+    /**
+     * Changes an org if it's still at `ifVersion`, moving its version; none
+     * when it changed meanwhile or is gone (read it again and decide again).
+     */
+    updateOrg(name: string, ifVersion: number, patch: OrgPatch): Effect.Effect<Option.Option<OrgItem>>;
+    /** Deletes an org still at `ifVersion` with no apps; false when it changed, has apps or is gone. */
+    deleteOrg(name: string, ifVersion: number): Effect.Effect<boolean>;
 
     getStage(app: string, stage: string): Effect.Effect<Option.Option<StageItem>>;
     listStages(app: string): Effect.Effect<ReadonlyArray<StageItem>>;
@@ -172,7 +207,14 @@ export class Store extends Context.Service<
       const settings = yield* Settings;
       const table = Effect.map(settings.runtime, (r) => r.stateTable);
 
-      const decodeApp = Schema.decodeUnknownEffect(AppRecord);
+      const decodeApp = Schema.decodeUnknownEffect(AppItem);
+      const decodeOrgItem = Schema.decodeUnknownEffect(OrgItem);
+      // The item holds its apps as a string set, which the document client reads as a `Set`.
+      const decodeOrg = (item: Record<string, unknown>) =>
+        decodeOrgItem({
+          ...item,
+          apps: item.apps instanceof Set ? Array.from(item.apps, String).toSorted() : [],
+        });
       const decodeStage = Schema.decodeUnknownEffect(StageItem);
       const decodeEdgeFloor = Schema.decodeUnknownEffect(EdgeFloorItem);
       const decodeFlag = Schema.decodeUnknownEffect(FlagItem);
@@ -218,23 +260,74 @@ export class Store extends Context.Service<
         Effect.withSpan('Store.listApps'),
       );
 
-      const createApp = Effect.fn('Store.createApp')(function* (app: AppRecord) {
+      /**
+       * Adds `app` to (or with `DELETE`, takes it out of) an org's apps. The org must exist: an
+       * update would otherwise make an item of its key alone.
+       */
+      const orgApps = (TableName: string, org: string, op: 'ADD' | 'DELETE', app: string) => ({
+        Update: {
+          TableName,
+          Key: orgKey(org),
+          UpdateExpression: `${op} apps :app`,
+          ConditionExpression: 'attribute_exists(pk)',
+          ExpressionAttributeValues: { ':app': new Set([app]) },
+        },
+      });
+
+      const createApp = Effect.fn('Store.createApp')(function* (app: AppItem) {
         const TableName = yield* table;
         yield* tryAws(() =>
           aws.ddb().send(
-            new PutCommand({
-              TableName,
-              Item: appItem(app),
-              ConditionExpression: 'attribute_not_exists(pk)',
+            new TransactWriteCommand({
+              TransactItems: [
+                { Put: { TableName, Item: appItem(app), ConditionExpression: 'attribute_not_exists(pk)' } },
+                orgApps(TableName, app.org, 'ADD', app.name),
+              ],
             }),
           ),
         ).pipe(
-          Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => new AlreadyExists()),
+          Effect.catchIf(
+            (e) => e.code === 'TransactionCanceledException' && cancelledByCondition(e.cause),
+            (e): Effect.Effect<never, AlreadyExists | OrgGone> =>
+              Effect.fail(cancelledByCondition(e.cause, 0) ? new AlreadyExists() : new OrgGone()),
+          ),
           Effect.catchTag('AwsError', Effect.die),
         );
       });
 
-      const updateApp = Effect.fn('Store.updateApp')(function* (name: string, patch: Patch<AppRecord>) {
+      const moveApp = Effect.fn('Store.moveApp')(function* (name: string, from: string, to: string) {
+        const TableName = yield* table;
+        return yield* tryAws(() =>
+          aws.ddb().send(
+            new TransactWriteCommand({
+              TransactItems: [
+                {
+                  Update: {
+                    TableName,
+                    Key: appKey(name),
+                    UpdateExpression: 'SET org = :to',
+                    ConditionExpression: 'org = :from',
+                    ExpressionAttributeValues: { ':from': from, ':to': to },
+                  },
+                },
+                orgApps(TableName, from, 'DELETE', name),
+                orgApps(TableName, to, 'ADD', name),
+              ],
+            }),
+          ),
+        ).pipe(
+          Effect.as(true),
+          Effect.catchIf(
+            (e) => e.code === 'TransactionCanceledException' && cancelledByCondition(e.cause),
+            () => Effect.succeed(false),
+          ),
+        );
+      }, Effect.orDie);
+
+      const updateApp = Effect.fn('Store.updateApp')(function* (
+        name: string,
+        patch: Patch<Omit<AppItem, 'name' | 'org'>>,
+      ) {
         const TableName = yield* table;
         const { expr, names, values } = setExpression(patch);
         const res = yield* tryAws(() =>
@@ -253,9 +346,100 @@ export class Store extends Context.Service<
         return yield* decodeApp(res.Attributes);
       }, Effect.orDie);
 
-      const deleteApp = Effect.fn('Store.deleteApp')(function* (name: string) {
+      const deleteApp = Effect.fn('Store.deleteApp')(function* (app: Pick<AppItem, 'name' | 'org'>) {
         const TableName = yield* table;
-        yield* tryAws(() => aws.ddb().send(new DeleteCommand({ TableName, Key: appKey(name) })));
+        yield* tryAws(() =>
+          aws.ddb().send(
+            new TransactWriteCommand({
+              TransactItems: [
+                { Delete: { TableName, Key: appKey(app.name) } },
+                orgApps(TableName, app.org, 'DELETE', app.name),
+              ],
+            }),
+          ),
+        ).pipe(
+          // Its org is gone (nothing deletes an org with apps, so only by hand): the app alone.
+          Effect.catchIf(
+            (e) => e.code === 'TransactionCanceledException' && cancelledByCondition(e.cause, 1),
+            () => tryAws(() => aws.ddb().send(new DeleteCommand({ TableName, Key: appKey(app.name) }))),
+          ),
+        );
+      }, Effect.orDie);
+
+      const getOrg = Effect.fn('Store.getOrg')(function* (name: string, consistent?: boolean) {
+        const item = yield* getItem(orgKey(name), consistent);
+        return Option.isSome(item) ? Option.some(yield* decodeOrg(item.value)) : Option.none();
+      }, Effect.orDie);
+
+      const listOrgs = queryAll({
+        IndexName: 'gsi1',
+        KeyConditionExpression: 'gsi1pk = :p',
+        ExpressionAttributeValues: { ':p': 'ORGS' },
+      }).pipe(
+        Effect.flatMap((items) => Effect.forEach(items, decodeOrg)),
+        Effect.orDie,
+        Effect.withSpan('Store.listOrgs'),
+      );
+
+      const createOrg = Effect.fn('Store.createOrg')(function* (org: OrgItem) {
+        const TableName = yield* table;
+        yield* tryAws(() =>
+          aws.ddb().send(
+            new PutCommand({
+              TableName,
+              Item: orgItem(org),
+              ConditionExpression: 'attribute_not_exists(pk)',
+            }),
+          ),
+        ).pipe(
+          Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => new AlreadyExists()),
+          Effect.catchTag('AwsError', Effect.die),
+        );
+      });
+
+      const updateOrg = Effect.fn('Store.updateOrg')(function* (
+        name: string,
+        ifVersion: number,
+        patch: OrgPatch,
+      ) {
+        const TableName = yield* table;
+        const { expr, names, values } = setExpression({ ...patch, version: ifVersion + 1 });
+        const updated = yield* tryAws(() =>
+          aws.ddb().send(
+            new UpdateCommand({
+              TableName,
+              Key: orgKey(name),
+              UpdateExpression: expr,
+              ConditionExpression: '#version = :version',
+              ExpressionAttributeNames: { ...names, '#version': 'version' },
+              ExpressionAttributeValues: { ...values, ':version': ifVersion },
+              ReturnValues: 'ALL_NEW',
+            }),
+          ),
+        ).pipe(
+          Effect.map((res) => res.Attributes),
+          Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.succeed(undefined)),
+        );
+        return updated ? Option.some(yield* decodeOrg(updated)) : Option.none<OrgItem>();
+      }, Effect.orDie);
+
+      const deleteOrg = Effect.fn('Store.deleteOrg')(function* (name: string, ifVersion: number) {
+        const TableName = yield* table;
+        return yield* tryAws(() =>
+          aws.ddb().send(
+            new DeleteCommand({
+              TableName,
+              Key: orgKey(name),
+              // An app added to it meanwhile adds to `apps`, which then exists.
+              ConditionExpression: '#version = :version AND attribute_not_exists(apps)',
+              ExpressionAttributeNames: { '#version': 'version' },
+              ExpressionAttributeValues: { ':version': ifVersion },
+            }),
+          ),
+        ).pipe(
+          Effect.as(true),
+          Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.succeed(false)),
+        );
       }, Effect.orDie);
 
       const getStage = Effect.fn('Store.getStage')(function* (app: string, stage: string) {
@@ -754,7 +938,13 @@ export class Store extends Context.Service<
         listApps,
         createApp,
         updateApp,
+        moveApp,
         deleteApp,
+        getOrg,
+        listOrgs,
+        createOrg,
+        updateOrg,
+        deleteOrg,
         getStage,
         listStages,
         listAllStages,
@@ -782,13 +972,12 @@ export class Store extends Context.Service<
   );
 }
 
-/** Whether a transaction was cancelled because one of its conditions failed. */
-function cancelledByCondition(cause: unknown): boolean {
+/** Whether a transaction was cancelled because one of its conditions (or the one at `index`) failed. */
+function cancelledByCondition(cause: unknown, index?: number): boolean {
   const reasons = Predicate.hasProperty(cause, 'CancellationReasons') ? cause.CancellationReasons : undefined;
-  return (
-    Array.isArray(reasons) &&
-    reasons.some((r: unknown) => Predicate.hasProperty(r, 'Code') && r.Code === 'ConditionalCheckFailed')
-  );
+  if (!Array.isArray(reasons)) return false;
+  const failed = (r: unknown) => Predicate.hasProperty(r, 'Code') && r.Code === 'ConditionalCheckFailed';
+  return index === undefined ? reasons.some(failed) : failed(reasons[index]);
 }
 
 /** Builds `SET #k0 = :v0, ... REMOVE #k1` for a partial update. */

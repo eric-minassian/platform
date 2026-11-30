@@ -2,9 +2,9 @@
  * A demo of the control plane API for working on the console without AWS:
  * `pnpm web:demo` serves `PlatformApi` on http://127.0.0.1:8787 with the
  * sample apps and telemetry of `data.ts`, signed in as an admin, and the
- * console's dev server (`pnpm web:dev`) proxies to it. Alert rules are kept
- * in memory; other writes answer as the real API would without changing
- * anything. Also what `pnpm web:shots` photographs, so screenshots never show
+ * console's dev server (`pnpm web:dev`) proxies to it. Alert rules, orgs
+ * and which org each app is in are kept in memory; other writes answer as
+ * the real API would without changing anything. Also what `pnpm web:shots` photographs, so screenshots never show
  * real data.
  */
 import { toFetchHandler } from '@ericminassian/platform';
@@ -81,6 +81,16 @@ import {
   traceSummaries,
   type Window,
 } from './observe.ts';
+import {
+  canSeeApp,
+  currentCaller,
+  DEMO_PLATFORM,
+  moveApp,
+  orgOfApp,
+  OrgsDemo,
+  ownersOfApp,
+  resetOrgs,
+} from './orgs.ts';
 import { demoApp, resOf, storedRes, windowOf } from './window.ts';
 
 const MIN = 60_000;
@@ -231,8 +241,9 @@ const alertRules = new Map<string, AlertRule>(DEMO_RULES.map((r) => [r.id, r]));
 
 const errorStatus = new Map<string, 'open' | 'resolved' | 'ignored'>();
 
-/** Rules, their history, triage and runs by hand as the demo starts, undoing its writes. */
+/** Rules, their history, triage, runs by hand and orgs as the demo starts, undoing its writes. */
 export function resetServerState(): void {
+  resetOrgs();
   alertRules.clear();
   for (const r of DEMO_RULES) {
     alertRules.set(r.id, r);
@@ -248,6 +259,17 @@ export function resetServerState(): void {
 // Summaries
 // ---------------------------------------------------------------------------
 
+/** An app's record with its org as it is now, and that org's members as its owners. */
+const recordOf = (app: DemoApp) => ({
+  ...app.record,
+  org: orgOfApp(app.record.name),
+  owners: ownersOfApp(app.record.name),
+});
+
+/** An app the caller can see: others are as good as missing. */
+const visibleApp = (name: string): Effect.Effect<DemoApp, NotFound> =>
+  canSeeApp(name) ? demoApp(name) : Effect.fail(NotFound.of(`app ${name}`));
+
 function summary(app: DemoApp): AppSummary {
   const stages = stagesOf(app);
   const now = nowMinute();
@@ -261,7 +283,7 @@ function summary(app: DemoApp): AppSummary {
   const rules = [...alertRules.values()].filter((r) => r.app === app.record.name).map(current);
   const last = deploymentsOf(app.record.name)[0];
   return {
-    app: app.record,
+    app: recordOf(app),
     stages,
     health: {
       up: true,
@@ -334,7 +356,11 @@ const SessionDemo = HttpApiBuilder.group(PlatformApi, 'session', (h) =>
   Effect.succeed(
     h.handleAll({
       cliLogin: () => readOnly('sign in the CLI'),
-      me: () => Effect.succeed({ github: 'demo', role: 'admin' as const }),
+      me: () =>
+        Effect.sync(() => {
+          const { github, role } = currentCaller();
+          return { github, role };
+        }),
     }),
   ),
 );
@@ -369,10 +395,19 @@ const PublicDemo = HttpApiBuilder.group(PlatformApi, 'public', (h) =>
 const AppsDemo = HttpApiBuilder.group(PlatformApi, 'apps', (h) =>
   Effect.succeed(
     h.handleAll({
-      list: () => Effect.succeed(APPS.map(summary)),
+      list: () => Effect.sync(() => APPS.filter((a) => canSeeApp(a.record.name)).map(summary)),
       create: () => readOnly('create apps'),
-      get: ({ params }) => Effect.map(demoApp(params.app), summary),
-      update: () => readOnly('change apps'),
+      get: ({ params }) => Effect.map(visibleApp(params.app), summary),
+      // Moving an app to another org changes it in memory; its other fields stay as they are.
+      update: ({ params, payload }) => {
+        const to = payload.org;
+        if (to === undefined || payload.description !== undefined || payload.repo !== undefined)
+          return readOnly('change apps');
+        return visibleApp(params.app).pipe(
+          Effect.tap((a) => moveApp(a.record.name, to)),
+          Effect.map(recordOf),
+        );
+      },
       remove: () => readOnly('remove apps'),
     }),
   ),
@@ -1202,14 +1237,8 @@ const AdminDemo = HttpApiBuilder.group(PlatformApi, 'admin', (h) =>
     h.handleAll({
       overview: () =>
         Effect.succeed({
-          members: [{ github: 'demo', role: 'admin' as const }],
-          limits: {
-            appsPerMember: 20,
-            stagesPerApp: 5,
-            emailsPerDay: 2000,
-            edgeRequestsPerMinute: 600,
-            edgeFloorAt: 3000,
-          },
+          members: DEMO_PLATFORM.members.map(({ github, role }) => ({ github, role })),
+          limits: DEMO_PLATFORM.limits,
           apps: APPS.length,
           stages: APPS.reduce((n, a) => n + a.stages.length, 0),
           previews: APPS.reduce((n, a) => n + a.stages.filter((s) => s !== 'prod').length, 0),
@@ -1270,11 +1299,11 @@ const AdminDemo = HttpApiBuilder.group(PlatformApi, 'admin', (h) =>
   ),
 );
 
-/** Everyone is the demo admin. */
+/** Everyone is the demo admin (or whom a test signed in as, `signInAs`). */
 const AuthenticatedDemo = Layer.succeed(
   Authenticated,
   Authenticated.of((httpEffect) =>
-    Effect.provideService(httpEffect, CurrentPrincipal, { kind: 'member', github: 'demo', role: 'admin' }),
+    Effect.suspend(() => Effect.provideService(httpEffect, CurrentPrincipal, currentCaller())),
   ),
 );
 
@@ -1287,6 +1316,7 @@ export const DemoLive = Layer.mergeAll(
     SessionDemo,
     PublicDemo,
     AppsDemo,
+    OrgsDemo,
     StagesDemo,
     DeploymentsDemo,
     ObserveDemo,

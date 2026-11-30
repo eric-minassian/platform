@@ -4,7 +4,8 @@
  * keys the store reads.
  *
  *   pk              sk                gsi1pk                gsi1sk           what
- *   APP#<name>      META              APPS                  <name>           AppRecord
+ *   APP#<name>      META              APPS                  <name>           AppItem
+ *   ORG#<name>      META              ORGS                  <name>           OrgItem
  *   APP#<name>      STAGE#<stage>     STAGES                <name>#<stage>   StageItem
  *   APP#<name>      DEP#<id>          DEPS#<name>#<stage>   <id>             DeploymentSummary
  *   DEP#<id>        MANIFEST          -                     -                its manifest, and its app
@@ -26,20 +27,40 @@
  * `DEP#<id>`/`DEP`; the store reads them as they are until
  * `migrateDeployments` has moved them, which `LAYOUT` records.
  *
+ * An app's `org` names the org whose members manage it, and the org's
+ * `apps` (a string set, absent when empty) names it back; the two change
+ * together in one transaction. Apps registered before orgs also keep the
+ * `owners` list they had, which nothing reads.
+ *
  * Required table schema (created by the foundation): string keys `pk`/`sk`,
  * GSI `gsi1` on `gsi1pk`/`gsi1sk` projecting ALL.
  */
 import {
   type AlertRule,
-  type AppRecord,
+  AppRecord,
   DeploymentRecord,
   Experiment,
   FlagState,
+  OrgRecord,
+  personalOrgName,
   RouteRecordSchema,
   StageRecord,
+  validateOrgName,
   type WebCompute,
 } from '@ericminassian/platform-core';
 import { Schema, Struct } from 'effect';
+
+/** An app as the table keeps it: who manages it is its org's, so the API adds `owners` from the org. */
+export const AppItem = AppRecord.mapFields(Struct.omit(['owners']));
+export type AppItem = typeof AppItem.Type;
+
+/**
+ * An org as the store reads it: `apps` from the item's string set, and the
+ * `version` each change to its members, description or GitHub account
+ * moves, so two changes made at once can't undo each other.
+ */
+export const OrgItem = Schema.Struct({ ...OrgRecord.fields, version: Schema.Finite });
+export type OrgItem = typeof OrgItem.Type;
 
 /**
  * A route record as the store keeps it, for rollbacks: all of it, since a
@@ -134,6 +155,7 @@ export function stageCompute(stage: Pick<StageItem, 'compute' | 'route'>): WebCo
 }
 
 export const appKey = (name: string) => ({ pk: `APP#${name}`, sk: 'META' });
+export const orgKey = (name: string) => ({ pk: `ORG#${name}`, sk: 'META' });
 export const stageKey = (app: string, stage: string) => ({ pk: `APP#${app}`, sk: `STAGE#${stage}` });
 export const deploymentKey = (app: string, id: string) => ({ pk: `APP#${app}`, sk: `DEP#${id}` });
 /** A stage's deployments in `gsi1`, sorted by id (time-sortable). */
@@ -169,8 +191,56 @@ export const experimentKey = (app: string, stage: string, id: string) => ({
 });
 export const experimentPrefix = (stage: string) => `EXP#${stage}#`;
 
-export function appItem(app: AppRecord) {
+export function appItem(app: AppItem) {
   return { ...appKey(app.name), gsi1pk: 'APPS', gsi1sk: app.name, ...app };
+}
+
+/** An org's item; its apps as a string set, which DynamoDB keeps only while it has any. */
+export function orgItem({ apps, ...org }: OrgItem) {
+  return {
+    ...orgKey(org.name),
+    gsi1pk: 'ORGS',
+    gsi1sk: org.name,
+    ...org,
+    ...(apps.length ? { apps: new Set(apps) } : {}),
+  };
+}
+
+/** An app item from before orgs: its `owners`, and no `org`. */
+export interface LegacyApp {
+  readonly name: string;
+  readonly owners?: ReadonlyArray<string> | undefined;
+  readonly org?: string | undefined;
+}
+
+/** Where apps from before orgs go: the orgs to make (or add their owners to), and each app's org. */
+export interface OrgsMigration {
+  readonly orgs: ReadonlyArray<{ readonly name: string; readonly owners: ReadonlyArray<string> }>;
+  readonly moves: ReadonlyArray<{ readonly app: string; readonly org: string }>;
+}
+
+/**
+ * The orgs that keep who manages each app from before orgs (pure): an app
+ * with one owner goes to that owner's personal org, and one with several to
+ * an org named after it with all of them as owners, so nobody loses an app
+ * or gains another's. Apps already in an org stay put.
+ */
+export function orgsMigration(apps: ReadonlyArray<LegacyApp>): OrgsMigration {
+  // Each org's owners by their login lowercased: GitHub logins are case-insensitive.
+  const orgs = new Map<string, Map<string, string>>();
+  const moves: Array<{ app: string; org: string }> = [];
+  for (const app of apps) {
+    if (app.org) continue;
+    const owners = new Map((app.owners ?? []).map((o) => [o.toLowerCase(), o]));
+    const [only] = owners.size === 1 ? owners.values() : [];
+    const personal = only === undefined ? undefined : personalOrgName(only);
+    const org = personal && validateOrgName(personal) === null ? personal : app.name;
+    const members = orgs.get(org) ?? new Map<string, string>();
+    for (const [k, o] of owners) if (!members.has(k)) members.set(k, o);
+    orgs.set(org, members);
+    moves.push({ app: app.name, org });
+  }
+  return { orgs: [...orgs].map(([name, owners]) => ({ name, owners: [...owners.values()] })), moves };
 }
 
 export function stageItem(stage: StageItem) {

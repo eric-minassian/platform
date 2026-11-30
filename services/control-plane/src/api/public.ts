@@ -6,7 +6,6 @@
  * and the router caches it.
  */
 import {
-  type AppRecord,
   bucketStart,
   hostsOf,
   type PlatformConfig,
@@ -20,7 +19,7 @@ import { Clock, Effect, Option } from 'effect';
 import { HttpEffect, HttpServerResponse } from 'effect/http';
 import { HttpApiBuilder } from 'effect/http-api';
 import { Settings } from '../config.ts';
-import type { DeploymentWithManifest, StageItem } from '../records.ts';
+import type { AppItem, DeploymentWithManifest, StageItem } from '../records.ts';
 import { Store } from '../store.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
 
@@ -50,7 +49,7 @@ export const prodUrl = (platform: Pick<PlatformConfig, 'hosts'>, prod: StageItem
  * made that deployment, so it isn't when the app last changed.
  */
 export function publicApp(
-  app: AppRecord,
+  app: AppItem,
   prod: StageItem,
   live: DeploymentWithManifest,
   built: DeploymentWithManifest,
@@ -79,7 +78,7 @@ export const PublicLive = HttpApiBuilder.group(
     const telemetry = yield* TelemetryQuery;
     const settings = yield* Settings;
 
-    const entry = Effect.fn('directoryEntry')(function* (app: AppRecord, prod: StageItem, days: number[]) {
+    const entry = Effect.fn('directoryEntry')(function* (app: AppItem, prod: StageItem, days: number[]) {
       const live = yield* store.getAppDeployment(app.name, prod.currentDeployment!);
       if (Option.isNone(live) || live.value.manifest?.listed === false) return Option.none<PublicApp>();
       const built = live.value.computeSwitchOf
