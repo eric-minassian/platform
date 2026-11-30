@@ -1,3 +1,4 @@
+import * as nodeCrypto from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { Schema } from 'effect';
 import { describe, expect, it } from 'vitest';
@@ -17,6 +18,9 @@ import {
   appHost,
   BEACON_PATH,
   bucketPercentile,
+  DEPLOYMENT_COOKIE,
+  DEPLOYMENT_HEADER,
+  DEPLOYMENT_PIN_SECONDS,
   decide,
   definePlatformConfig,
   errorFingerprint,
@@ -37,6 +41,8 @@ import {
   ownFunctionHandlers,
   parseManifest,
   parseStageHost,
+  pinnedRoute,
+  pinnable,
   durationPercentile,
   percentile,
   percentileMinRequests,
@@ -50,6 +56,7 @@ import {
   ResolvedManifest,
   resolveHost,
   type RouteRecord,
+  signDeploymentPin,
   STORAGE_CACHE_HOST,
   STORAGE_PATH,
   stageHost,
@@ -480,9 +487,14 @@ describe('router decide', () => {
         originGroups.push(g);
       },
     };
-    const code = buildRouterFunctionCode({ kvsId: 'kvs-123' }).replace("import cf from 'cloudfront';", '');
-    // Its own global scope like the CloudFront runtime, with `cf` standing in for the import.
-    const handler = runInNewContext(`${code}\nhandler`, { cf }) as (event: unknown) => Promise<{
+    const code = buildRouterFunctionCode({ kvsId: 'kvs-123' })
+      .replace("import cf from 'cloudfront';", '')
+      .replace("import crypto from 'crypto';", '');
+    // Its own global scope like the CloudFront runtime, with `cf` and `crypto` standing in for the
+    // imports (the runtime's crypto module is a subset of Node's).
+    const handler = runInNewContext(`${code}\nhandler`, { cf, crypto: nodeCrypto }) as (
+      event: unknown,
+    ) => Promise<{
       statusCode?: number;
       headers: Record<string, { value: string }>;
       body?: string;
@@ -820,6 +832,283 @@ describe('router decide', () => {
     await request('shop.example.com', '/api/todos', {}, { method: 'GET' });
     await request('shop.example.com', `${STORAGE_PATH}public/a.png`, {}, { method: 'GET' });
     expect(originGroups).toHaveLength(2);
+  });
+
+  describe('deployment pins', () => {
+    const key = 'pin-key-for-tests';
+    const live: RouteRecord = {
+      v: 1,
+      app: 'shop',
+      stage: 'prod',
+      d: 'd1',
+      o: 'live.lambda-url.example',
+      c: 'r',
+      k: 'secret-1',
+      s: 'shop/prod/d1',
+      r: ['/api/'],
+      spa: 1,
+      rt: { n: 'shop--prod', m: 'p' },
+      p: ['public'],
+      an: {},
+      pk: key,
+    };
+    const later = Math.floor(Date.now() / 1000) + DEPLOYMENT_PIN_SECONDS;
+    const signed = (over: { deployment?: string; server?: string; expires?: number; key?: string } = {}) =>
+      signDeploymentPin(over.key ?? key, {
+        deployment: over.deployment ?? 'd2',
+        server: 'server' in over ? over.server : 'next.lambda-url.example',
+        expires: over.expires ?? later,
+      });
+    const header = (value: string) => ({ [DEPLOYMENT_HEADER]: { value } });
+    const routes = {
+      'shop.example.com': live,
+      'www.example.com': { v: 1 as const, a: 'shop.example.com' },
+      [REALTIME_KVS_KEY]: { v: 1 as const, o: 'rt.appsync.example', h: 'http.appsync.example', k: 'da2-key' },
+      [ANALYTICS_KVS_KEY]: { o: 'ingest.lambda-url.example', k: 'ingest-secret' },
+    };
+
+    it('signs `<deployment>.<expires>.<server>.<signature>`', async () => {
+      const value = await signed();
+      expect(value).toMatch(/^d2\.\d{10}\.next\.lambda-url\.example\.[A-Za-z0-9_-]{43}$/);
+      const body = value.slice(0, value.lastIndexOf('.'));
+      expect(value.slice(value.lastIndexOf('.') + 1)).toBe(
+        nodeCrypto.createHmac('sha256', key).update(body).digest('base64url'),
+      );
+      expect(await signed({ server: undefined })).toMatch(/^d2\.\d{10}\.\.[A-Za-z0-9_-]{43}$/);
+    });
+
+    it('serves a pinned request the deployment’s files and server, the rest as the live route has it', async () => {
+      const pinValue = await signed();
+      const { request, origins, originConfigs } = edge(routes);
+      const file = await request('shop.example.com', '/assets/app.js', header(pinValue));
+      expect(file.uri).toBe('/shop/prod/d2/assets/app.js');
+      // The same cache key the public route will use once it switches.
+      expect(file.headers[HOST_HEADER]?.value).toBe('shop.example.com');
+      expect(file.headers[DEPLOYMENT_HEADER]).toBeUndefined();
+      expect((await request('shop.example.com', '/settings', header(pinValue))).uri).toBe(
+        '/shop/prod/d2/index.html',
+      );
+
+      const api = await request('shop.example.com', '/api/todos', header(pinValue));
+      expect(api.headers[DEPLOYMENT_HEADER]).toBeUndefined();
+      expect(origins).toEqual(['next.lambda-url.example']);
+      // The live route's mode and origin secret.
+      expect(originConfigs[0]).toMatchObject({
+        originAccessControlConfig: { enabled: false },
+        customHeaders: { [ORIGIN_HEADER]: 'secret-1' },
+      });
+      await request('shop.example.com', HEALTH_PATH, header(pinValue));
+      expect(origins).toEqual(['next.lambda-url.example', 'next.lambda-url.example']);
+
+      // Stores, realtime and analytics are the router's own, from the live route.
+      const file2 = await request('shop.example.com', `${STORAGE_PATH}public/a.png`, header(pinValue));
+      expect(file2.uri).toBe('/shop/prod/public/a.png');
+      expect(file2.headers[DEPLOYMENT_HEADER]).toBeUndefined();
+      const rt = await request('shop.example.com', REALTIME_PATH, header(pinValue));
+      expect(JSON.parse(rt.body!)).toMatchObject({ namespace: 'shop--prod', subscribe: 'public' });
+      const ws = await request('shop.example.com', REALTIME_PATH, {
+        ...header(pinValue),
+        'sec-websocket-key': { value: 'abc==' },
+      });
+      expect(ws.headers[DEPLOYMENT_HEADER]).toBeUndefined();
+      const agent = await request('shop.example.com', agentPath('3f9a0c1d'), header(pinValue), {
+        method: 'GET',
+      });
+      expect(agent.uri).toBe('/_platform/page.3f9a0c1d.js');
+      expect(agent.headers[DEPLOYMENT_HEADER]).toBeUndefined();
+      const beacon = await request('shop.example.com', BEACON_PATH, header(pinValue), { method: 'POST' });
+      expect(beacon.headers[DEPLOYMENT_HEADER]).toBeUndefined();
+      expect(originConfigs.at(-1)).toMatchObject({
+        customHeaders: { [ANALYTICS_APP_HEADER]: 'shop', [ANALYTICS_STAGE_HEADER]: 'prod' },
+      });
+
+      // Without the header: the live deployment.
+      expect((await request('shop.example.com', '/assets/app.js')).uri).toBe('/shop/prod/d1/assets/app.js');
+      await request('shop.example.com', '/api/todos');
+      expect(origins.at(-1)).toBe('live.lambda-url.example');
+    });
+
+    it('pins through an alias, and a stage without a server answers health with the pinned deployment', async () => {
+      const site: RouteRecord = {
+        v: 1,
+        app: 'docs',
+        stage: 'prod',
+        d: 'd7',
+        s: 'docs/prod/d7',
+        spa: 1,
+        pk: key,
+      };
+      const { request, origins } = edge({ ...routes, 'docs.example.com': site });
+      const pinValue = await signed();
+      const www = await request('www.example.com', '/assets/app.js', header(pinValue));
+      expect(www.uri).toBe('/shop/prod/d2/assets/app.js');
+      await request('www.example.com', '/api/todos', header(pinValue));
+      expect(origins).toEqual(['next.lambda-url.example']);
+
+      const docs = header(await signed({ deployment: 'd8', server: undefined }));
+      const health = await request('docs.example.com', HEALTH_PATH, docs);
+      expect(JSON.parse(health.body!)).toEqual({ ok: true, app: 'docs', stage: 'prod', revision: 'd8' });
+      expect((await request('docs.example.com', '/about', docs)).uri).toBe('/docs/prod/d8/index.html');
+      const unpinned = JSON.parse((await request('docs.example.com', HEALTH_PATH)).body!) as {
+        revision: string;
+      };
+      expect(unpinned.revision).toBe('d7');
+    });
+
+    it('keeps a pinned build’s server responses and the public route’s apart in the cache', async () => {
+      const pinValue = await signed();
+      const { request } = edge(routes);
+      // CloudFront keys on the URI, the query and x-platform-host.
+      const pinned = await request('shop.example.com', '/api/todos', header(pinValue));
+      const publicApi = await request('shop.example.com', '/api/todos');
+      expect(pinned.uri).toBe(publicApi.uri);
+      expect(publicApi.headers[HOST_HEADER]?.value).toBe('shop.example.com');
+      expect(pinned.headers[HOST_HEADER]?.value).toBe(`shop.example.com:${later}`);
+      // The SDK reads the host without a port (`publicRequest`), so the server sees the same one.
+      expect(pinned.headers[HOST_HEADER]?.value.replace(/:\d+$/, '')).toBe('shop.example.com');
+      const alias = await request('www.example.com', '/api/todos', header(pinValue));
+      expect(alias.headers[HOST_HEADER]?.value).toBe(`www.example.com:${later}`);
+      // A pin of another build has entries of its own too.
+      const other = await signed({ deployment: 'd3', expires: later + 60 });
+      const third = await request('shop.example.com', '/api/todos', header(other));
+      expect(third.headers[HOST_HEADER]?.value).toBe(`shop.example.com:${later + 60}`);
+      // Files keep the key the public route will use: it names the deployment already.
+      const file = await request('shop.example.com', '/assets/app.js', header(pinValue));
+      expect([file.uri, file.headers[HOST_HEADER]?.value]).toEqual([
+        '/shop/prod/d2/assets/app.js',
+        'shop.example.com',
+      ]);
+      // An invalid pin is the public route's request, cache entry and all.
+      const forged = await request('shop.example.com', '/api/todos', header(`${pinValue}x`));
+      expect(forged.headers[HOST_HEADER]?.value).toBe('shop.example.com');
+    });
+
+    it('takes a browser’s pin from its cookie, which no origin sees', async () => {
+      const pinValue = await signed();
+      const { request, origins } = edge(routes);
+      // A fresh object each time: the router deletes the pin from what it's given.
+      const cookies = () => ({ [DEPLOYMENT_COOKIE]: { value: pinValue }, __plat_id: { value: 'jwt' } });
+      const api = await request('shop.example.com', '/api/todos', {}, { cookies: cookies() });
+      expect(origins).toEqual(['next.lambda-url.example']);
+      expect(api.headers[HOST_HEADER]?.value).toBe(`shop.example.com:${later}`);
+      // The app's own cookies go on as they came.
+      expect(api.cookies).toEqual({ __plat_id: { value: 'jwt' } });
+      expect((await request('shop.example.com', '/settings', {}, { cookies: cookies() })).uri).toBe(
+        '/shop/prod/d2/index.html',
+      );
+      const beacon = await request(
+        'shop.example.com',
+        BEACON_PATH,
+        {},
+        { method: 'POST', cookies: cookies() },
+      );
+      expect(beacon.cookies).toEqual({ __plat_id: { value: 'jwt' } });
+
+      const stale = { [DEPLOYMENT_COOKIE]: { value: await signed({ expires: 1 }) } };
+      const ignored = await request('shop.example.com', '/api/todos', {}, { cookies: stale });
+      expect(origins.at(-1)).toBe('live.lambda-url.example');
+      expect(ignored.cookies).toEqual({});
+    });
+
+    it('calls a pinned instance-mode server with OAC, as the live route does', async () => {
+      const instance: RouteRecord = { ...live, o: 'live.web.example', c: undefined, k: undefined };
+      const { request, origins, originConfigs } = edge({ 'shop.example.com': instance });
+      await request('shop.example.com', '/api/todos', header(await signed({ server: 'next.web.example' })));
+      expect(origins).toEqual(['next.web.example']);
+      expect(originConfigs[0]).toMatchObject({
+        originAccessControlConfig: { enabled: true, originType: 'lambda' },
+      });
+      expect(originConfigs[0]).not.toHaveProperty('customHeaders');
+    });
+
+    it('ignores an expired, forged or malformed pin, and passes none on', async () => {
+      const valid = await signed();
+      const [d, exp, ...rest] = valid.split('.');
+      const sig = rest.at(-1)!;
+      const invalid = [
+        await signed({ expires: Math.floor(Date.now() / 1000) - 1 }),
+        await signed({ key: 'another-stage' }),
+        // Tampered with: another deployment, server or expiry under the same signature.
+        `d3.${exp}.${rest.slice(0, -1).join('.')}.${sig}`,
+        `${d}.${exp}.evil.example.${sig}`,
+        `${d}.${Number(exp) + 60}.${rest.join('.')}`,
+        `${valid.slice(0, -1)}${valid.endsWith('A') ? 'B' : 'A'}`,
+        `${valid}x`,
+        '',
+        'd2',
+        `d2.${exp}`,
+        `d2.${exp}.${sig}`,
+        `.${exp}.next.lambda-url.example.${sig}`,
+        `d2.soon.next.lambda-url.example.${sig}`,
+      ];
+      const { request, origins } = edge(routes);
+      for (const value of invalid) {
+        const file = await request('shop.example.com', '/assets/app.js', header(value));
+        expect(file.uri, value).toBe('/shop/prod/d1/assets/app.js');
+        expect(file.headers[DEPLOYMENT_HEADER], value).toBeUndefined();
+        const api = await request('shop.example.com', '/api/todos', header(value));
+        expect(api.headers[DEPLOYMENT_HEADER], value).toBeUndefined();
+      }
+      expect(new Set(origins)).toEqual(new Set(['live.lambda-url.example']));
+
+      // A route without a key takes no pins at all.
+      const { request: keyless } = edge({ 'shop.example.com': { ...live, pk: undefined } });
+      const file = await keyless('shop.example.com', '/assets/app.js', header(valid));
+      expect(file.uri).toBe('/shop/prod/d1/assets/app.js');
+      expect(file.headers[DEPLOYMENT_HEADER]).toBeUndefined();
+    });
+
+    describe('pinnable', () => {
+      const next = pinnedRoute(live, 'd2', 'next.lambda-url.example');
+
+      it('pins a deployment whose route differs from what edges hold only in its build', () => {
+        expect(next).toMatchObject({
+          d: 'd2',
+          s: 'shop/prod/d2',
+          o: 'next.lambda-url.example',
+          k: 'secret-1',
+        });
+        expect(pinnable([live], next)).toBe(true);
+        // The route before it too, which edges may still hold.
+        expect(pinnable([live, { ...live, d: 'd0', s: 'shop/prod/d0' }], next)).toBe(true);
+        // A server on the live route's own place (the same build again).
+        expect(pinnable([live], { ...next, o: live.o })).toBe(true);
+        // Records read back from DynamoDB keep no key order.
+        const reordered = Object.fromEntries(Object.entries(live).toReversed()) as RouteRecord;
+        expect(pinnable([reordered], next)).toBe(true);
+        const site: RouteRecord = {
+          v: 1,
+          app: 'docs',
+          stage: 'prod',
+          d: 'd7',
+          s: 'docs/prod/d7',
+          spa: 1,
+          pk: key,
+        };
+        expect(pinnable([site], { ...site, d: 'd8', s: 'docs/prod/d8' })).toBe(true);
+      });
+
+      it('waits for the route otherwise', () => {
+        const cases: Array<[string, ReadonlyArray<RouteRecord>, RouteRecord]> = [
+          ['first deploy', [], next],
+          ['no key', [live], { ...next, pk: undefined }],
+          ['the live route has no key', [{ ...live, pk: undefined }], next],
+          ['new key (a rollback)', [{ ...live, pk: 'other' }], next],
+          ['server routes', [live], { ...next, r: ['/api/', '/rpc/'] }],
+          ['spa', [live], { ...next, spa: 0 }],
+          ['public stores', [live], { ...next, p: ['public', 'media'] }],
+          ['realtime', [live], { ...next, rt: { n: 'shop--prod', m: 's' } }],
+          ['analytics', [live], { ...next, an: { r: 0.1 } }],
+          ['compute mode', [live], { ...next, c: undefined, k: undefined }],
+          ['server added', [{ ...live, o: undefined, c: undefined, k: undefined }], next],
+          ['server dropped', [live], { ...next, o: undefined, c: undefined, k: undefined, r: undefined }],
+          ['files dropped', [live], { ...next, s: undefined, spa: undefined }],
+          ['files elsewhere', [live], { ...next, s: 'shop/prod/other' }],
+          ['the route before it differs', [live, { ...live, d: 'd0', s: 'shop/prod/d0', spa: 0 }], next],
+        ];
+        for (const [what, served, record] of cases) expect(pinnable(served, record), what).toBe(false);
+      });
+    });
   });
 });
 

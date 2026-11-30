@@ -15,3 +15,5 @@ export declare function decide(
   uri: string,
   method?: string,
 ): RouteDecision;
+
+export declare function pin(rec: RouteRecord, d: string, o: string): RouteRecord;

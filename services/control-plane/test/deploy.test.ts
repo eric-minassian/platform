@@ -1,9 +1,13 @@
+import { createHmac } from 'node:crypto';
 import { assert, describe, it } from '@effect/vitest';
 import {
   type AppRecord,
   type ArtifactFile,
+  DEPLOYMENT_HEADER,
   type DeploymentRecord,
   parseManifest,
+  pinnedRoute,
+  type RouteRecord,
 } from '@ericminassian/platform-core';
 import type { DeployStageInput, DeployStageResult, RollbackStageInput } from '@ericminassian/platform-engine';
 import { Effect, Exit, Fiber, Layer, Option } from 'effect';
@@ -68,7 +72,8 @@ const deployer = (options: {
   readonly files?: ReadonlyArray<ArtifactFile>;
   readonly deploy?: StageEngine['Service']['deploy'];
   readonly rollback?: (input: RollbackStageInput) => void;
-  readonly served?: string;
+  /** The deployment the edge serves: always the same one, or as the test has it at each request. */
+  readonly served?: string | (() => string);
   /** Called on each request to the edge. */
   readonly onFetch?: () => void;
   /** Wraps the in-memory store, e.g. to make some writes fail. */
@@ -123,7 +128,8 @@ const deployer = (options: {
         Layer.provide(
           Layer.succeed(FetchHttpClient.Fetch, (async () => {
             options.onFetch?.();
-            return Response.json({ revision: options.served ?? 'd1' });
+            const served = options.served;
+            return Response.json({ revision: (typeof served === 'function' ? served() : served) ?? 'd1' });
           }) as unknown as typeof globalThis.fetch),
         ),
       ),
@@ -172,7 +178,7 @@ describe('Deployer.run', () => {
         'the server runs in instance mode',
         'table shop--prod',
         'waiting for the edge to serve this deployment',
-        'edge is serving this deployment',
+        'edge is serving this deployment (0.0s after the route write)',
         'live at https://shop.example.com',
       ]);
       assert.deepStrictEqual(
@@ -473,7 +479,7 @@ describe('Deployer.run', () => {
         messages.indexOf('waiting for the edge to serve this deployment'),
         messages.indexOf('deleted old version 3'),
       );
-      assert.strictEqual(messages.at(-2), 'edge is serving this deployment');
+      assert.strictEqual(messages.at(-2), 'edge is serving this deployment (0.0s after the route write)');
     }).pipe(
       Effect.provide(
         deployer({
@@ -773,6 +779,215 @@ describe('recording what the edge serves', () => {
       );
     },
   );
+});
+
+describe('pinned deployments', () => {
+  const key = 'stage-pin-key';
+  const keyed = (d: string, over: Partial<RouteRecord> = {}): RouteRecord => ({
+    ...route(d),
+    s: `shop/prod/${d}`,
+    spa: 1,
+    pk: key,
+    ...over,
+  });
+  // The new build is on the endpoint the live route doesn't use: its route differs only in its build.
+  const next = pinnedRoute(keyed('d0'), 'd1', 'fn-b.example');
+  const pinnedStage: StageItem = { ...liveStage, route: keyed('d0') };
+  const engineWrites = (written: RouteRecord) => (input: DeployStageInput) =>
+    Effect.sync(() => {
+      const result = { ...deployed, route: written };
+      input.onRouteWritten?.(result);
+      return result;
+    });
+
+  it.effect('calls a deployment that changed only its build done before the edge serves it', () => {
+    let edge = 'd0';
+    return Effect.gen(function* () {
+      const store = yield* Store;
+      const run = yield* Deployer.use((d) => d.run('d1')).pipe(Effect.forkChild);
+      // Signing the pin is real work (Web Crypto), which the test clock doesn't move: wait for it.
+      for (let i = 0; i < 2_000; i++) {
+        const dep = Option.getOrThrow(yield* store.getDeployment('d1'));
+        if (dep.status === 'succeeded') break;
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1)));
+      }
+      const { dep, messages } = yield* read;
+      assert.strictEqual(dep.status, 'succeeded');
+      assert.isUndefined(dep.servedAt);
+      assert.include(
+        messages,
+        `serving this deployment to requests with its ${DEPLOYMENT_HEADER} header; the public route reaches the edge in the background`,
+      );
+      assert.notInclude(messages, 'waiting for the edge to serve this deployment');
+      assert.strictEqual(messages.at(-1), 'live at https://shop.example.com as each edge picks up the route');
+      // Signed with the route's key for the new build's server, for an hour.
+      const [pinnedId, expires, ...rest] = dep.pin!.split('.');
+      const signature = rest.pop()!;
+      assert.deepStrictEqual([pinnedId, Number(expires), rest.join('.')], ['d1', 3600, 'fn-b.example']);
+      assert.strictEqual(
+        signature,
+        createHmac('sha256', key)
+          .update(dep.pin!.slice(0, dep.pin!.lastIndexOf('.')))
+          .digest('base64url'),
+      );
+
+      // The deployer keeps checking the public route, and records when the edge serves it.
+      yield* TestClock.adjust('5 seconds');
+      edge = 'd1';
+      yield* TestClock.adjust('1 second');
+      yield* Fiber.join(run);
+      const after = yield* read;
+      assert.strictEqual(after.dep.servedAt, '1970-01-01T00:00:06.000Z');
+      assert.strictEqual(
+        after.messages.at(-1),
+        'edge is serving this deployment (6.0s after the route write)',
+      );
+      assert.strictEqual(after.stage.route?.d, 'd1');
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [deployment('d1')],
+          stages: [pinnedStage],
+          served: () => edge,
+          deploy: (input, log) =>
+            Effect.gen(function* () {
+              yield* engineWrites(next)(input);
+              log({ level: 'info', msg: 'table shop--prod', resource: 'table shop--prod' });
+              return { ...deployed, route: next };
+            }),
+        }),
+      ),
+    );
+  });
+
+  it.effect('records the pin with the URL, the moment the route is written', () => {
+    const urls: Array<Patch> = [];
+    type Patch = { url?: string; pin?: string };
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      assert.lengthOf(urls, 1);
+      assert.match(urls[0]!.pin ?? '', /^d1\.3600\.fn-b\.example\.[A-Za-z0-9_-]{43}$/);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [deployment('d1')],
+          stages: [pinnedStage],
+          deploy: engineWrites(next),
+          store: (store) =>
+            Store.of({
+              ...store,
+              updateDeployment: (app, id, patch, ifStatus) =>
+                Effect.suspend(() => {
+                  if (patch.url && !patch.status) urls.push({ url: patch.url, pin: patch.pin });
+                  return store.updateDeployment(app, id, patch, ifStatus);
+                }),
+            }),
+        }),
+      ),
+    );
+  });
+
+  it.effect('waits for the edge, with no pin, whenever a pinned request could be served otherwise', () => {
+    const cases: Array<[string, StageItem, RouteRecord]> = [
+      ['a first deploy', { ...liveStage, currentDeployment: undefined, route: undefined }, next],
+      ['a routing change', pinnedStage, { ...next, r: ['/api/', '/rpc/'] }],
+      ['a compute switch', pinnedStage, { ...next, c: 'r', k: 'secret' }],
+      ['a route before the pin key', { ...liveStage, route: keyed('d0', { pk: undefined }) }, next],
+      [
+        'edges may still hold an older route',
+        { ...pinnedStage, previousRoute: keyed('dz', { spa: 0 }) },
+        next,
+      ],
+      ['a route write pending', { ...pinnedStage, routePending: 'dx' }, next],
+    ];
+    return Effect.forEach(
+      cases,
+      ([what, stage, written]) =>
+        Effect.gen(function* () {
+          yield* Deployer.use((d) => d.run('d1'));
+          const { dep, messages } = yield* read;
+          assert.strictEqual(dep.status, 'succeeded', what);
+          assert.isUndefined(dep.pin, what);
+          assert.strictEqual(dep.servedAt, '1970-01-01T00:00:00.000Z', what);
+          assert.include(messages, 'waiting for the edge to serve this deployment', what);
+          assert.strictEqual(messages.at(-1), 'live at https://shop.example.com', what);
+        }).pipe(
+          Effect.provide(
+            deployer({ deployments: [deployment('d1')], stages: [stage], deploy: engineWrites(written) }),
+          ),
+        ),
+      { discard: true },
+    );
+  });
+
+  it.effect('makes the next deployment wait until the edge serves a pinned one', () => {
+    const calls: string[] = [];
+    return Effect.gen(function* () {
+      const store = yield* Store;
+      const run = yield* Deployer.use((d) => d.run('d2')).pipe(Effect.forkChild);
+      yield* TestClock.adjust('10 seconds');
+      // d1's route may not be at every edge yet: d2's server would replace the one they serve.
+      assert.deepStrictEqual(calls, []);
+      yield* store.updateDeployment('shop', 'd1', { servedAt: '1970-01-01T00:00:10.000Z' });
+      yield* TestClock.adjust('2 seconds');
+      yield* Fiber.join(run);
+      assert.deepStrictEqual(calls, ['d2']);
+      const dep = Option.getOrThrow(yield* store.getDeployment('d2'));
+      assert.include(
+        dep.events.map((e) => e.msg),
+        'waiting for the edge to serve d1, an earlier deployment of prod',
+      );
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [
+            deployment('d1', {
+              status: 'succeeded',
+              pin: 'd1.3600..sig',
+              finishedAt: '1970-01-01T00:00:00.000Z',
+            }),
+            deployment('d2'),
+          ],
+          stages: [{ ...pinnedStage, currentDeployment: 'd1', route: next }],
+          served: 'd2',
+          deploy: (input) =>
+            Effect.sync(() => {
+              calls.push(input.deploymentId);
+              return { ...deployed, route: pinnedRoute(next, input.deploymentId, 'fn.example') };
+            }),
+        }),
+      ),
+    );
+  });
+
+  it.effect('stops waiting on a pinned one once the deployer would have stopped looking for it', () => {
+    const calls: string[] = [];
+    return Effect.gen(function* () {
+      yield* TestClock.adjust('181 seconds');
+      yield* Deployer.use((d) => d.run('d2'));
+      assert.deepStrictEqual(calls, ['d2']);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [
+            deployment('d1', {
+              status: 'succeeded',
+              pin: 'd1.3600..sig',
+              finishedAt: '1970-01-01T00:00:00.000Z',
+            }),
+            deployment('d2'),
+          ],
+          stages: [{ ...pinnedStage, currentDeployment: 'd1', route: next }],
+          served: 'd2',
+          deploy: (input) =>
+            Effect.sync(() => {
+              calls.push(input.deploymentId);
+              return { ...deployed, route: pinnedRoute(next, input.deploymentId, 'fn.example') };
+            }),
+        }),
+      ),
+    );
+  });
 });
 
 describe('Deployer.rollback', () => {

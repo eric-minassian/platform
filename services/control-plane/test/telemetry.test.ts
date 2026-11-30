@@ -549,9 +549,8 @@ describe('telemetry processor', () => {
       Layer.provide([awsLayer({ ddb: () => ddb }), settingsLayer(), memoryStore(), Layer.mock(GitHub, {})]),
     );
     return Effect.gen(function* () {
-      yield* TelemetryWriter.use((w) =>
-        w.apply(aggregate([{ ...base, t: 'metric', ts: T, name: 'cart', value: 90 }], undeclared)),
-      );
+      const { rollups } = aggregate([{ ...base, t: 'metric', ts: T, name: 'cart', value: 90 }], undeclared);
+      yield* TelemetryWriter.use((w) => Effect.forEach(rollups, (u) => w.rollup(u), { discard: true }));
       const raised = updates.filter((u) => u.ConditionExpression === '#m < :m');
       assert.deepStrictEqual(
         raised.map((u) => (u.Key as { pk: string }).pk),
@@ -571,7 +570,7 @@ describe('telemetry processor', () => {
     fingerprint,
   });
 
-  effect.effect('writes rollups and groups, and alerts on new and regressed groups only', () => {
+  effect.effect('adds to groups, answers the new and regressed ones, and alerts on them', () => {
     const updates: Array<Record<string, unknown>> = [];
     const published: string[] = [];
     const issues: string[] = [];
@@ -611,7 +610,11 @@ describe('telemetry processor', () => {
     );
     return Effect.gen(function* () {
       const agg = aggregate([req(), err('fp-new'), err('fp-back'), err('fp-known')], undeclared);
-      const fresh = yield* TelemetryWriter.use((w) => w.apply(agg));
+      const fresh = yield* TelemetryWriter.use((w) =>
+        Effect.filter(agg.errors, (g) =>
+          Effect.tap(w.group(g), (isNew) => (isNew ? w.alert(g) : Effect.void)),
+        ),
+      );
       assert.deepStrictEqual(
         fresh.map((g) => g.sk),
         ['fp-new', 'fp-back'],

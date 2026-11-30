@@ -146,7 +146,7 @@ export class Aws extends Context.Service<
       ddb: once(() =>
         // The telemetry table is provisioned (foundation/src/stack.ts): a burst past its units is
         // throttled, and more attempts (with the SDK's backoff) wait it out instead of failing a
-        // log batch, whose retry would count its rollups twice.
+        // telemetry batch, whose retry comes a minute or more later.
         DynamoDBDocumentClient.from(new DynamoDBClient({ region, maxAttempts: 8 }), {
           marshallOptions: { removeUndefinedValues: true },
         }),

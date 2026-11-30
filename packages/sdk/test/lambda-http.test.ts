@@ -1,7 +1,8 @@
+import { randomBytes } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { brotliDecompressSync, constants, gunzipSync } from 'node:zlib';
 import { ORIGIN_HEADER, originSecret } from '@ericminassian/platform-core';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FunctionUrlEvent, LambdaStreaming, ResponsePrelude } from '../src/runtime/lambda-http.ts';
 import { requestModeHandler } from '../src/runtime/server.ts';
 import { captureTelemetry, resetPlatform, useTestBindings } from '../src/testing.ts';
@@ -146,6 +147,42 @@ describe('request mode', () => {
 
     await handler(event({ headers: fromEdge() }), new Writable(), {});
     expect(called).toBe(true);
+  });
+
+  it('derives the origin secret while the function starts, and once', async () => {
+    const stageKey = randomBytes(32).toString('base64url');
+    useTestBindings({ url: 'https://todo.example.com', host: 'todo.example.com', stageKey });
+    const own = await originSecret(stageKey);
+    const derive = vi.spyOn(globalThis.crypto.subtle, 'importKey');
+    try {
+      const { streaming, sent } = fakeStreaming();
+      const handler = requestModeHandler(() => new Response('ok'), streaming);
+      expect(derive).toHaveBeenCalledTimes(1);
+      await handler(event({ headers: fromEdge({ [ORIGIN_HEADER]: own }) }), new Writable(), {});
+      await handler(event({ headers: fromEdge({ [ORIGIN_HEADER]: own }) }), new Writable(), {});
+      expect(derive).toHaveBeenCalledTimes(1);
+      expect(sent.map((r) => r.prelude?.statusCode)).toEqual([200, 200]);
+    } finally {
+      derive.mockRestore();
+    }
+  });
+
+  it('fails only a request, not the start, when the secret can’t be derived', async () => {
+    useTestBindings({ stageKey: randomBytes(32).toString('base64url') });
+    const derive = vi
+      .spyOn(globalThis.crypto.subtle, 'importKey')
+      .mockRejectedValueOnce(new Error('no HKDF here'));
+    try {
+      const { streaming } = fakeStreaming();
+      const handler = requestModeHandler(() => new Response('ok'), streaming);
+      // Nothing awaits the derivation until a request comes: no unhandled rejection meanwhile.
+      await new Promise((r) => setTimeout(r, 10));
+      await expect(handler(event({ headers: fromEdge() }), new Writable(), {})).rejects.toThrow(
+        'no HKDF here',
+      );
+    } finally {
+      derive.mockRestore();
+    }
   });
 
   it('reports its start, and its first request as cold', async () => {

@@ -11,6 +11,7 @@ import {
   type ResolvedManifest,
   telemetryKeys,
 } from '@ericminassian/platform-core';
+import { COMPILE_CACHE_FUNCTION } from './compile-cache/build.ts';
 import { type PolicyDocument, type PolicyStatement, policy } from './util.ts';
 
 export interface StagePolicyInput {
@@ -475,6 +476,14 @@ export function controlPlanePolicy(input: {
         `arn:aws:lambda:${region}:${acct}:web-function/*--*/*`,
         `arn:aws:lambda:${region}:${acct}:event-source-mapping:*`,
       ],
+    },
+    {
+      // The builder that compiles each deploy's bundles (foundation stack), and its runtime
+      // version, which names the cache.
+      Sid: 'CompileCache',
+      Effect: 'Allow',
+      Action: ['lambda:InvokeFunction', 'lambda:GetFunctionConfiguration'],
+      Resource: `arn:aws:lambda:${region}:${acct}:function:${COMPILE_CACHE_FUNCTION}`,
     },
     {
       Sid: 'StageComputeList',

@@ -4,10 +4,23 @@
  * change seconds later, so `plat deploy` waits until the edge nearest to this
  * machine serves it too. Whatever runs next (smoke or e2e checks in CI) then
  * tests the new version, not the previous one.
+ *
+ * A deployment whose route changed nothing but its build has a pin instead
+ * (`DEPLOYMENT_HEADER`): the platform calls it live at once, and requests
+ * carrying the pin are served it at every edge. When the caller says the
+ * steps after it send the pin (`plat deploy --pin`), and the browser tests do
+ * (`browserTestsIgnorePin`), `plat deploy` checks the pinned deployment is
+ * served here and returns without waiting for the route.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { AGENT_PATH_PREFIX, decide, HEALTH_PATH, type ResolvedManifest } from '@ericminassian/platform-core';
+import {
+  AGENT_PATH_PREFIX,
+  DEPLOYMENT_HEADER,
+  decide,
+  HEALTH_PATH,
+  type ResolvedManifest,
+} from '@ericminassian/platform-core';
 import pc from 'picocolors';
 import { localRouteRecord } from './dev/router.ts';
 import { CliError, EXIT, info, step } from './util/output.ts';
@@ -62,6 +75,39 @@ export function hasEdgeChecks(checks: EdgeChecks): boolean {
   return checks.health || checks.indexHtml !== undefined;
 }
 
+/** Where Playwright looks for its config when `test:e2e` names none. */
+const PLAYWRIGHT_CONFIGS = ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs'].map((ext) => `playwright.config.${ext}`);
+
+/**
+ * Whether the app's browser tests (its `test:e2e` script) would test the
+ * public route rather than the deployment's pin: their Playwright config
+ * doesn't set every `storageState` through `deploymentState()` from
+ * `@ericminassian/platform/e2e` (a project with a state of its own, unpinned,
+ * would). False for an app without browser tests.
+ */
+export function browserTestsIgnorePin(root: string): boolean {
+  try {
+    const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
+      scripts?: Record<string, unknown>;
+    };
+    const script = pkg.scripts?.['test:e2e'];
+    if (typeof script !== 'string') return false;
+    const named = /(?:^|\s)(?:-c|--config)(?:=|\s+)(['"]?)([^\s'"]+)\1/.exec(script)?.[2];
+    const config = (named ? [resolve(root, named)] : PLAYWRIGHT_CONFIGS.map((f) => join(root, f))).find((f) =>
+      existsSync(f),
+    );
+    if (!config) return true;
+    const code = readFileSync(config, 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/^\s*\/\/.*$/gm, '');
+    const states = code.match(/\bstorageState\s*:/g)?.length ?? 0;
+    const pinned = code.match(/\bstorageState\s*:\s*deploymentState\s*\(/g)?.length ?? 0;
+    return !(/from\s+['"]@ericminassian\/platform\/e2e['"]/.test(code) && pinned > 0 && pinned === states);
+  } catch {
+    return true;
+  }
+}
+
 export interface EdgeWaitResult {
   ok: boolean;
   /** Time from the first request until every check passed (or the deadline). */
@@ -92,14 +138,22 @@ export function startEdgeCheck(
   url: string,
   deploymentId: string,
   checks: EdgeChecks,
-  opts: { fetch?: typeof fetch; intervalMs?: number } = {},
+  opts: {
+    fetch?: typeof fetch;
+    intervalMs?: number;
+    /** The deployment's pin: check what requests carrying it are served. */
+    pin?: string;
+  } = {},
 ): EdgeCheck {
   if (!hasEdgeChecks(checks)) return { confirm: async () => {}, stop: () => {} };
-  step(`waiting for ${url} to serve ${deploymentId} to this machine`);
+  const { pin, ...rest } = opts;
+  const asked = pin ? `requests with its ${DEPLOYMENT_HEADER} header` : 'this machine';
+  step(`waiting for ${url} to serve ${deploymentId} to ${asked}`);
   const stop = new AbortController();
   // `confirm` sets the deadline; this one only bounds a check nobody confirms or stops.
   const result = waitForEdge(url, deploymentId, checks, {
-    ...opts,
+    ...rest,
+    ...(pin ? { headers: { [DEPLOYMENT_HEADER]: pin } } : {}),
     timeoutMs: 60 * 60_000,
     signal: stop.signal,
   });
@@ -109,7 +163,7 @@ export function startEdgeCheck(
       const r = await result.finally(() => clearTimeout(timer));
       if (!r.ok) {
         throw new CliError(
-          `the platform reports ${deploymentId} live, but ${url} did not serve it to this machine within ${Math.round(r.ms / 1000)}s`,
+          `the platform reports ${deploymentId} live, but ${url} did not serve it to ${asked} within ${Math.round(r.ms / 1000)}s`,
           { hint: `last seen: ${r.pending.join('; ')}`, exitCode: EXIT.deployFailed },
         );
       }
@@ -140,7 +194,14 @@ export async function waitForEdge(
   url: string,
   deploymentId: string,
   checks: EdgeChecks,
-  opts: { timeoutMs?: number; intervalMs?: number; fetch?: typeof fetch; signal?: AbortSignal } = {},
+  opts: {
+    timeoutMs?: number;
+    intervalMs?: number;
+    fetch?: typeof fetch;
+    signal?: AbortSignal;
+    /** Sent with every request, e.g. the deployment's pin. */
+    headers?: Record<string, string>;
+  } = {},
 ): Promise<EdgeWaitResult> {
   const doFetch = opts.fetch ?? fetch;
   const start = performance.now();
@@ -148,7 +209,7 @@ export async function waitForEdge(
   const signal = opts.signal;
   const get = (path: string) =>
     doFetch(new URL(path, url), {
-      headers: { 'cache-control': 'no-cache' },
+      headers: { ...opts.headers, 'cache-control': 'no-cache' },
       signal: AbortSignal.any([
         AbortSignal.timeout(Math.max(1_000, Math.min(10_000, deadline - performance.now()))),
         ...(signal ? [signal] : []),

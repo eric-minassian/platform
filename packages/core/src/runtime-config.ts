@@ -42,7 +42,7 @@ export interface PlatformRuntimeConfig {
   jwksBaseUrl?: string;
   /** SNS topic for platform alerts. */
   alertsTopicArn?: string;
-  /** Telemetry processor (account-level log subscription target). */
+  /** Telemetry processor: the worker the telemetry buffers' rule invokes (foundation stack). */
   telemetryFunctionArn?: string;
   /** The AppSync Event API stages' channel namespaces live in (absent on platforms that predate it). */
   realtime?: RealtimeRuntimeConfig;

@@ -294,8 +294,11 @@ describe('rollbackStage in request mode', () => {
       aliases: { live: '1', 'live-b': '2' },
       route: routeTo('d2', 'live-b'),
     });
-    const route = await rollback(aws, routeTo('d1', 'stale'), '1');
-    expect(route).toEqual(routeTo('d1', 'live'));
+    const route = await rollback(aws, { ...routeTo('d1', 'stale'), pk: 'old-key' }, '1');
+    // With a new pin key: pins issued before the rollback stop working.
+    expect(route).toEqual({ ...routeTo('d1', 'live'), pk: route.pk });
+    expect(route.pk).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(route.pk).not.toBe('old-key');
     expect(aws.state.route).toEqual(route);
     expect(aws.sent('UpdateAliasCommand')).toEqual([]);
   });

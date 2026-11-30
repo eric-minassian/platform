@@ -14,6 +14,7 @@
 //   rt  - realtime: { n: channel namespace, m: 'p' | 's' }, optional
 //   p   - public store names, optional
 //   an  - browser analytics: { r: replay share }, optional
+//   pk  - the key the router checks a deployment's pin with (the edge only), optional
 // method: the request's (GET when absent)
 // returns { t: 'server' } | { t: 'static', key: '/<prefix>/<path>' } | { t: 'health' } | { t: 'realtime' }
 //         | { t: 'storage', key: '/<app>/<stage>/<store>/<key>' } | { t: 'agent', key: '/_platform/page.<hash>.js' }
@@ -61,6 +62,17 @@ export function decide(rec, uri, method) {
   if (rec.o) return { t: 'server' };
   var dir = uri.charAt(uri.length - 1) === '/' ? uri : uri + '/';
   return { t: 'static', key: '/' + rec.s + dir + 'index.html' };
+}
+
+// The record a request pinned to deployment d (DEPLOYMENT_HEADER), with its server at o, is served
+// by: the edge's own, with d's files and server in place of its deployment's. The deployer pins only
+// when that is exactly the record d wrote (`pinnable` in router.ts).
+export function pin(rec, d, o) {
+  var r = Object.assign({}, rec);
+  r.d = d;
+  if (r.s) r.s = r.app + '/' + r.stage + '/' + d;
+  if (r.o && o) r.o = o;
+  return r;
 }
 
 function analytics(rec, uri, method) {

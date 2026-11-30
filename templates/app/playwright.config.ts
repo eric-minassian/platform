@@ -1,3 +1,4 @@
+import { deploymentState } from '@ericminassian/platform/e2e';
 import { defineConfig, devices } from '@playwright/test';
 
 // Browser tests (`pnpm test:e2e`). CI runs them with BASE_URL set: against each
@@ -11,6 +12,11 @@ export default defineConfig({
   reporter: process.env.CI ? [['github'], ['list']] : 'list',
   use: {
     baseURL,
+    // In CI, a cookie on the stage's host with the pin that serves these tests the deployment just
+    // made before its route reaches the edge: `plat deploy` returns without waiting when every
+    // `storageState` goes through it. A project with a state of its own (signed in by a setup
+    // project) passes it: `storageState: deploymentState('playwright/.auth/user.json')`.
+    storageState: deploymentState(),
     // CI uploads test-results/ (traces included) when a run fails.
     trace: 'retain-on-failure',
   },

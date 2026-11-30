@@ -1,7 +1,13 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { builtinModules, isBuiltin } from 'node:module';
 import { delimiter, join, resolve } from 'node:path';
 import type { ArtifactFile, ResolvedManifest } from '@ericminassian/platform-core';
+import {
+  BUNDLE_MAIN,
+  RUNTIME_CACHE_DIR,
+  SHIPPED_CACHE_DIR,
+} from '@ericminassian/platform-engine/compile-cache';
 import { type BuildOptions as EsbuildOptions, build as esbuild, type Metafile, type Plugin } from 'esbuild';
 import { cliVersion, loadProject, type Project } from './project.ts';
 import { buildFailureList } from './util/esbuild.ts';
@@ -42,9 +48,11 @@ export interface BuildResult {
 
 /**
  * Builds an app into deployable artifacts:
- *  - `server.zip`  → `index.mjs` (+ chunks and maps): the app's fetch handler wrapped by the SDK
- *                    server; it listens as a Web Function and exports `handler` for request mode
- *  - `worker.zip`  → `index.mjs` (+ chunks and maps): `export const handler` for the worker Lambda
+ *  - `server.zip`  → `index.mjs` loading `main.mjs` (+ chunks and maps): the app's fetch handler
+ *                    wrapped by the SDK server; it listens as a Web Function and exports `handler`
+ *                    for request mode
+ *  - `worker.zip`  → `index.mjs` loading `main.mjs` (+ chunks and maps): `export const handler` for
+ *                    the worker Lambda
  *  - `static.zip`  → the built frontend
  *  - `manifest.json` → `{ manifest, resolved, build }` (`manifest` is plat.config.ts evaluated to JSON)
  *
@@ -145,7 +153,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
 /** The order artifacts are listed in, whichever finished building first. */
 const ARTIFACT_ORDER: readonly ArtifactFile[] = ['server.zip', 'worker.zip', 'static.zip', 'manifest.json'];
 
-/** Bundle just the worker into `outDir/index.mjs`, with its chunks (used by build and `plat dev`). */
+/** Bundle just the worker into `outDir`: entry, bundle and chunks (used by build and `plat dev`). */
 export async function bundleWorker(
   root: string,
   manifest: ResolvedManifest,
@@ -197,7 +205,8 @@ function describeWorkerNeeds(m: ResolvedManifest): string {
 }
 
 /**
- * Bundles `contents` into `outDir/index.mjs`. With `splitting`, each dynamic
+ * Bundles `contents` into `outDir/main.mjs`, which `index.mjs` (`ENTRY_SHIM`)
+ * loads. With `splitting`, each dynamic
  * `import()` becomes a chunk of its own next to it (`<name>-<hash>.mjs`),
  * which Node loads only when that import runs: a cold start reads and
  * compiles what the first request needs, not the whole app. Chunks sit in
@@ -223,7 +232,7 @@ async function bundle(o: {
   const options = {
     stdin: { contents: o.contents, resolveDir: o.root, sourcefile: 'platform-entry.ts', loader: 'ts' },
     outdir: o.outDir,
-    entryNames: 'index',
+    entryNames: BUNDLE_MAIN.replace(/\.mjs$/, ''),
     chunkNames: '[name]-[hash]',
     outExtension: { '.js': '.mjs' },
     bundle: true,
@@ -243,7 +252,7 @@ async function bundle(o: {
     banner: {
       js: "const require = globalThis.process?.getBuiltinModule?.('module')?.createRequire(import.meta.url);",
     },
-    plugins: o.plugins,
+    plugins: [...o.plugins, builtinsPlugin()],
     absWorkingDir: o.root,
   } satisfies EsbuildOptions;
   const run = async (splitting: boolean) => {
@@ -262,7 +271,63 @@ async function bundle(o: {
     await run(false);
     o.log?.(`bundled without code splitting: import() of CommonJS ${commonJs.join(', ')}`);
   }
+  writeFileSync(join(o.outDir, 'index.mjs'), ENTRY_SHIM);
   return o.outDir;
+}
+
+/**
+ * The function's entry (`index.handler`; a Web Function's entrypoint). A deploy ships a V8 compile
+ * cache of the bundle's modules beside it when it can (engine `compile-cache/`), made by the Node
+ * build the function runs, and Node then reads their compiled code instead of compiling them. It
+ * has to be on before the bundle loads, hence a module of its own, and in a directory Node can
+ * write (the task's is read-only): the shipped files are linked into one in the temp directory.
+ * Nothing shipped for this Node build (a runtime update since the deploy, `plat dev`) loads the
+ * bundle as before, and Node checks each file it reads (the source's checksum and its own, then
+ * V8's version and flags), compiling what it rejects.
+ */
+export const ENTRY_SHIM = `const p = globalThis.process;
+try {
+  const fs = p.getBuiltinModule('fs');
+  const shipped = import.meta.dirname + '/${SHIPPED_CACHE_DIR}/';
+  if (fs.existsSync(shipped)) {
+    const m = p.getBuiltinModule('module');
+    m.enableCompileCache({ directory: p.getBuiltinModule('os').tmpdir() + '/${RUNTIME_CACHE_DIR}', portable: true });
+    const dir = m.getCompileCacheDir();
+    const from = shipped + dir.slice(dir.lastIndexOf('/') + 1) + '/';
+    if (fs.existsSync(from))
+      for (const f of fs.readdirSync(from))
+        try {
+          fs.symlinkSync(from + f, dir + '/' + f);
+        } catch {}
+  }
+} catch {}
+export const { handler } = await import('./${BUNDLE_MAIN}');
+`;
+
+/**
+ * Reads a static `import` of a Node built-in through `process.getBuiltinModule`, as a CommonJS
+ * module, instead of Node's ES module facade, which copies every export when it loads and so runs
+ * the lazy ones: `node:http`'s `WebSocket`, `CloseEvent` and `MessageEvent` load undici (~20 ms),
+ * `node:process`'s `stdin`, `stdout` and `stderr` open them. esbuild reads a CommonJS module's
+ * named imports where they're used. `import()` of one stays Node's, as a split chunk of a
+ * CommonJS module would export only `default` (see `bundle`).
+ */
+export function builtinsPlugin(): Plugin {
+  const names = builtinModules.map((m) => m.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')).join('|');
+  return {
+    name: 'plat-builtins',
+    setup(b) {
+      b.onResolve({ filter: new RegExp(`^(?:node:.+|${names})$`) }, (args) =>
+        args.kind === 'import-statement' && isBuiltin(args.path)
+          ? { path: args.path, namespace: 'plat-builtin' }
+          : undefined,
+      );
+      b.onLoad({ filter: /.*/, namespace: 'plat-builtin' }, (args) => ({
+        contents: `module.exports = process.getBuiltinModule(${JSON.stringify(args.path)});`,
+        loader: 'js',
+      }));
+    },
+  };
 }
 
 /** Packages (or files) a bundle `import()`s that esbuild read as CommonJS. */

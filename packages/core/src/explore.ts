@@ -551,8 +551,13 @@ export type AlertState = typeof AlertState.Type;
 
 /** Minutes an alert rule's window can cover. */
 export const ALERT_WINDOWS = [1, 5, 10, 15, 30, 60] as const;
-/** How long the evaluator waits for a minute's telemetry to arrive before reading it. */
-export const ALERT_LAG_MINUTES = 2;
+/**
+ * How long the evaluator waits for a minute's telemetry to arrive before reading it. A line reaches
+ * its rollups about 80 s after it's written (the log subscription, `TELEMETRY_BUFFER_SECONDS` in
+ * Firehose, whose interval is a hint it can overrun, then the processor), so 2 minutes would leave a
+ * window's last lines some 40 s to spare.
+ */
+export const ALERT_LAG_MINUTES = 3;
 export const MAX_ALERT_RULES_PER_APP = 25;
 /** How long alert state changes are kept. */
 export const ALERT_HISTORY_DAYS = 90;

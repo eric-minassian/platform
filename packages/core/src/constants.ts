@@ -35,6 +35,23 @@ export interface HealthResponse {
 /** Header the router sets so apps (and the cache key) see the public host. */
 export const HOST_HEADER = 'x-platform-host';
 /**
+ * A deployment's pin: the router serves a request carrying it that
+ * deployment's files and server, whether or not its route has reached the
+ * edge yet (`signDeploymentPin`). The deployer issues one to the deploy's
+ * caller, so CI tests the new build without waiting for the route. The router
+ * takes it off every request before an origin sees it.
+ */
+export const DEPLOYMENT_HEADER = 'x-platform-deployment';
+/**
+ * The pin as a cookie, which the router takes as it does `DEPLOYMENT_HEADER`:
+ * how browser tests send it (`deploymentState()` from
+ * `@ericminassian/platform/e2e`), since a browser sends a host's cookies to
+ * that host alone, where a header would go to every origin a page calls.
+ */
+export const DEPLOYMENT_COOKIE = '__plat_deployment';
+/** Where `plat deploy --pin` leaves the pin for the job's later steps. */
+export const DEPLOYMENT_HEADER_ENV = 'PLATFORM_DEPLOYMENT_HEADER';
+/**
  * The router distribution's origins a static request's origin group pairs:
  * the sites bucket, then the function that answers a build's missing file
  * with its `404.html` (`NOT_FOUND_FILE`).

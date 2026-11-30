@@ -102,14 +102,36 @@ export async function streamResponse(
 
 let expected: { stageKey: string; secret: Promise<Buffer> } | undefined;
 
+/** The stage's origin secret, derived (an HKDF) once per stage key. */
+function expectedSecret(stageKey: string): Promise<Buffer> {
+  if (expected?.stageKey !== stageKey) {
+    const secret = originSecret(stageKey).then((s) => Buffer.from(s));
+    // Derived ahead of a request (`prepareRequestPath`), a failure surfaces in the request that awaits it.
+    secret.catch(() => {});
+    expected = { stageKey, secret };
+  }
+  return expected.secret;
+}
+
+/**
+ * What every request needs, done while the function starts rather than in its first request:
+ * Lambda runs a function's INIT at full speed whatever its memory, where an invocation at 1 GB
+ * gets ~60% of that CPU and at 512 MB ~30%. Node loads undici, behind `Headers`, `Request` and
+ * `Response`, when one of them is first read (~80 ms, the most a first request pays), and the
+ * origin check needs the secret.
+ */
+export function prepareRequestPath(): void {
+  void globalThis.Headers;
+  const stageKey = tryBindings()?.stageKey;
+  if (stageKey) void expectedSecret(stageKey);
+}
+
 /** Whether the request carries the stage's origin secret (compared in constant time). */
 export async function fromEdge(event: FunctionUrlEvent): Promise<boolean> {
   const given = event.headers?.[ORIGIN_HEADER];
   const stageKey = tryBindings()?.stageKey;
   if (!given || !stageKey) return false;
-  if (expected?.stageKey !== stageKey)
-    expected = { stageKey, secret: originSecret(stageKey).then((s) => Buffer.from(s)) };
-  const secret = await expected.secret;
+  const secret = await expectedSecret(stageKey);
   const candidate = Buffer.from(given);
   // The secret's length is fixed and public; only its bytes need a constant-time compare.
   return candidate.length === secret.length && timingSafeEqual(candidate, secret);

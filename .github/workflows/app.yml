@@ -5,14 +5,20 @@
 #     platform:
 #       uses: eric-minassian/platform/.github/workflows/app.yml@main
 #
-# Pull requests → test and deploy a preview (pr-<n>) at the same time, comment
-#                the URL, then run the browser tests against it once both pass.
+# Pull requests → test and deploy a preview (pr-<n>) at the same time, then run
+#                the browser tests against it once both pass, and comment the
+#                URL once the public route serves it.
 # Closed PRs   → destroy the preview.
 # Push to main → test, deploy prod (GitHub environment `production`), run the
 #                browser tests against it as a smoke check.
 #
 # Browser tests run when package.json has a `test:e2e` script: a Playwright
-# suite that reads the stage's URL from BASE_URL.
+# suite that reads the stage's URL from BASE_URL. A config that sets
+# `storageState: deploymentState()` (@ericminassian/platform/e2e) tests the new
+# build through its pin as soon as it's in place, while the public route
+# reaches the edge; `plat deploy --pin` sees whether the config does, and
+# otherwise waits for the public route first, as before. Whatever shows the
+# URL (the PR comment, the end of the prod job) waits for the public route.
 #
 # No AWS credentials anywhere: `plat` exchanges GitHub's OIDC token with the
 # platform API, which checks the repo is registered for the app.
@@ -150,6 +156,8 @@ jobs:
     outputs:
       url: ${{ steps.deploy.outputs.url }}
       deployment: ${{ steps.deploy.outputs.deployment }}
+      # Set when `plat deploy` returned on the deployment's pin, which the browser tests send.
+      deployment-header: ${{ steps.deploy.outputs.deployment-header }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -178,13 +186,45 @@ jobs:
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+      # Only the browser tests, which send the pin when their config does, test the preview before
+      # `preview-url` sees the public route serve it. PLAT_DEPLOY_PIN rather than --pin: a CLI from
+      # before it ignores the variable.
       - name: Deploy preview
         id: deploy
-        run: pnpm exec plat deploy
+        run: |
+          if jq -e '.scripts["test:e2e"]' package.json > /dev/null; then export PLAT_DEPLOY_PIN=1; fi
+          pnpm exec plat deploy
+
+  # The PR comment links the public URL, so it waits for that to serve the deployment: at once
+  # unless `plat deploy` returned on the pin, while the browser tests run on it.
+  preview-url:
+    needs: deploy-preview
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: preview-url-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Wait for the public route
+        if: needs.deploy-preview.outputs.deployment-header != ''
+        env:
+          BASE_URL: ${{ needs.deploy-preview.outputs.url }}
+          DEPLOYMENT: ${{ needs.deploy-preview.outputs.deployment }}
+        run: |
+          deadline=$((SECONDS + 180))
+          until curl -fsS --max-time 10 "$BASE_URL/__platform/health" | jq -e --arg d "$DEPLOYMENT" '.revision == $d' > /dev/null; do
+            if (( SECONDS >= deadline )); then
+              echo "::error::$BASE_URL did not serve $DEPLOYMENT to this runner within 180s"
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "served $DEPLOYMENT after ${SECONDS}s"
       - name: Comment the preview URL
         uses: actions/github-script@v9
         env:
-          URL: ${{ steps.deploy.outputs.url }}
+          URL: ${{ needs.deploy-preview.outputs.url }}
           SHA: ${{ github.event.pull_request.head.sha }}
         with:
           script: |
@@ -274,9 +314,13 @@ jobs:
             pnpm exec playwright install --with-deps chromium
             echo $? > "$RUNNER_TEMP/chromium.exit"
           ) > "$RUNNER_TEMP/chromium.log" 2>&1 < /dev/null &
+      # Only the smoke check, which sends the pin when its config does, tests the stage before the
+      # job's last step. PLAT_DEPLOY_PIN rather than --pin: a CLI from before it ignores the variable.
       - name: Deploy prod
         id: deploy
-        run: pnpm exec plat deploy --stage prod
+        run: |
+          if [ "$E2E" = true ]; then export PLAT_DEPLOY_PIN=1; fi
+          pnpm exec plat deploy --stage prod
       - name: Wait for Chromium
         if: env.E2E == 'true'
         run: |
@@ -291,11 +335,29 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.chromium.outputs.cache-primary-key }}
+      # With PLATFORM_DEPLOYMENT_HEADER from `plat deploy` when it returned on the pin.
       - name: Browser tests (smoke check)
         if: env.E2E == 'true'
         env:
           BASE_URL: ${{ steps.deploy.outputs.url }}
         run: pnpm run test:e2e
+      # `plat deploy` returned on the pin: what comes after this job (the environment's link, jobs
+      # of the app's own) sees the public route, so the job ends once that serves the deployment.
+      - name: Wait for the public route
+        if: steps.deploy.outputs.deployment-header != ''
+        env:
+          BASE_URL: ${{ steps.deploy.outputs.url }}
+          DEPLOYMENT: ${{ steps.deploy.outputs.deployment }}
+        run: |
+          deadline=$((SECONDS + 180))
+          until curl -fsS --max-time 10 "$BASE_URL/__platform/health" | jq -e --arg d "$DEPLOYMENT" '.revision == $d' > /dev/null; do
+            if (( SECONDS >= deadline )); then
+              echo "::error::$BASE_URL did not serve $DEPLOYMENT to this runner within 180s"
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "served $DEPLOYMENT after ${SECONDS}s"
       - name: Upload traces
         if: failure() && env.E2E == 'true'
         uses: actions/upload-artifact@v7
@@ -376,15 +438,18 @@ jobs:
             pnpm exec playwright install --with-deps chromium
             echo $? > "$RUNNER_TEMP/chromium.exit"
           ) > "$RUNNER_TEMP/chromium.log" 2>&1 < /dev/null &
-      # `plat deploy` returned once its own runner was served the deployment;
-      # this runner can reach a different CloudFront edge, which may lag.
+      # `plat deploy` returned once its own runner was served the deployment (with a pin, to requests
+      # carrying it); this runner can reach a different CloudFront edge, which may lag.
       - name: Wait until this runner is served the deployment
         env:
           BASE_URL: ${{ needs.deploy-preview.outputs.url }}
           DEPLOYMENT: ${{ needs.deploy-preview.outputs.deployment }}
+          PIN: ${{ needs.deploy-preview.outputs.deployment-header }}
         run: |
+          pinned=()
+          if [ -n "$PIN" ]; then pinned=(-H "x-platform-deployment: $PIN"); fi
           deadline=$((SECONDS + 180))
-          until curl -fsS --max-time 10 "$BASE_URL/__platform/health" | jq -e --arg d "$DEPLOYMENT" '.revision == $d' > /dev/null; do
+          until curl -fsS --max-time 10 "${pinned[@]}" "$BASE_URL/__platform/health" | jq -e --arg d "$DEPLOYMENT" '.revision == $d' > /dev/null; do
             if (( SECONDS >= deadline )); then
               echo "::error::$BASE_URL did not serve $DEPLOYMENT to this runner within 180s"
               exit 1
@@ -408,6 +473,7 @@ jobs:
       - name: Browser tests
         env:
           BASE_URL: ${{ needs.deploy-preview.outputs.url }}
+          PLATFORM_DEPLOYMENT_HEADER: ${{ needs.deploy-preview.outputs.deployment-header }}
         run: pnpm run test:e2e
       - name: Upload traces
         if: failure()

@@ -33,6 +33,7 @@ import {
   NODE_RUNTIME,
   names,
   newId,
+  newPinKey,
   originSecret,
   ownFunctionHandlers,
   type PlatformRuntimeConfig,
@@ -52,6 +53,7 @@ import {
   webMaxEnvironments,
 } from '@ericminassian/platform-core';
 import { agentBundle } from './agent-bundle.ts';
+import { type CompileCacheJob, compileCacheJob } from './compile-cache/deploy.ts';
 import {
   deleteChannelNamespace,
   ensureChannelNamespace,
@@ -93,7 +95,6 @@ import {
   hasObjects,
   listChildPrefixes,
   objectExists,
-  objectSha256,
   publishStaticZip,
   putObject,
 } from './drivers/s3.ts';
@@ -296,13 +297,20 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
   // (the ones that still hold messages drain through their event source mappings).
   const existingFunctions = listWorkerFunctions(ctx, app, stage, 'tagged');
   const legacyQueues = listLegacyQueues(ctx, { app, stage, manifest: m, region, accountId: acct });
-  // The bundles' hashes, to leave alone a function that already runs one: a redeploy that changed
-  // only the server, or only the files, skips the worker's code update (seconds per function). Only
-  // a cache: unreadable, the code is updated.
-  const codeSha = (loc: S3Location | undefined) =>
-    loc ? objectSha256(ctx, loc).catch(() => undefined) : Promise.resolve(undefined);
-  const workerCode = codeSha(hasWorker ? input.artifacts.worker : undefined);
-  const serverCode = codeSha(hasWeb && input.webCompute === 'request' ? input.artifacts.server : undefined);
+  // The bundles, each with its V8 compile cache when that's ready in time, and their hashes, to leave
+  // alone a function that already runs one: a redeploy that changed only the server, or only the
+  // files, skips the worker's code update (seconds per function).
+  const workerCode = compileCacheJob(ctx, {
+    artifact: hasWorker ? input.artifacts.worker : undefined,
+    resource: `function ${workerName}`,
+  });
+  const serverCode = compileCacheJob(ctx, {
+    artifact: hasWeb ? input.artifacts.server : undefined,
+    resource:
+      input.webCompute === 'request'
+        ? `function ${names.requestFunction(app, stage)}`
+        : `web-function ${names.webFunction(app, stage)}`,
+  });
 
   const built = (async () => {
     const s = await setUpStage(ctx, {
@@ -401,7 +409,7 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
         manifest: m,
         deploymentId,
         code: input.artifacts.worker,
-        codeSha256: workerCode,
+        shipped: workerCode,
         roleArn: s.roleArn,
         env,
         logGroup: workerLogGroup,
@@ -421,7 +429,7 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
         deploymentId,
         compute: input.webCompute ?? 'instance',
         code: hasWeb ? input.artifacts.server : undefined,
-        codeSha256: serverCode,
+        shipped: serverCode,
         roleArn: s.roleArn,
         env,
         logGroup: webLogGroup,
@@ -432,6 +440,12 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
     ]);
     return { ...s, bindings, worker, server };
   })();
+  // A cache nothing took (a deploy that failed first, a function it didn't deploy) isn't waited for.
+  const untaken = () => {
+    workerCode.cancel();
+    serverCode.cancel();
+  };
+  void built.then(untaken, untaken);
 
   const [table, , , , , , , , b] = await settleAll([
     tableReady,
@@ -440,8 +454,8 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
     scheduleGroupReady,
     existingFunctions,
     legacyQueues,
-    workerCode,
-    serverCode,
+    workerCode.settled,
+    serverCode.settled,
     built,
   ]);
 
@@ -465,7 +479,7 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
   let route: RouteRecord | undefined;
   let routeWritten = false;
   if (webMode === 'function' && (server || staticPrefix || servedStores.length)) {
-    route = {
+    const routed: RouteRecord = {
       v: 1,
       app,
       stage,
@@ -485,6 +499,9 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
       ...(servedStores.length ? { p: servedStores } : {}),
       ...(m.analytics ? { an: m.analytics.replay > 0 ? { r: m.analytics.replay } : {} } : {}),
     };
+    // The pin key goes from route to route: the deployer signs this deployment's pin with it, and
+    // edges check the pin against the route they still hold.
+    route = withPinKey(routed, liveRoute?.pk ?? newPinKey());
     if (platform.kvsArn) {
       await putRoute(ctx, platform.kvsArn, host, route);
       routeWritten = true;
@@ -797,7 +814,8 @@ async function deployWorker(
     manifest: ResolvedManifest;
     deploymentId: string;
     code: S3Location | undefined;
-    codeSha256: Promise<string | undefined>;
+    /** `code` to deploy, with its compile cache when it gets one. */
+    shipped: CompileCacheJob;
     roleArn: string;
     env: Record<string, string>;
     logGroup: string;
@@ -820,8 +838,7 @@ async function deployWorker(
     await retireLegacyQueues(ctx, { app, stage, legacy: await p.legacy, deadLetters });
     return { stale: [], resources: [] };
   }
-  const code = p.code;
-  const codeSha256 = await p.codeSha256;
+  const { code, codeSha256 } = (await p.shipped.take()) ?? { code: p.code };
   const deployFunction = (name: string, settings: { memoryMb: number; timeoutSeconds: number }, of: string) =>
     ensureFunction(ctx, {
       name,
@@ -865,6 +882,7 @@ async function deployWorker(
     }),
   );
   const resources: ResourceRef[] = functions.map((f) => ({ type: 'function', name: f.name, arn: f.arn }));
+  await p.shipped.checkRuntime(functions[0]!.name);
   await p.triggersAfter;
   const legacy = await p.legacy;
   const stale = await reconcileWorkerTriggers(ctx, {
@@ -902,7 +920,8 @@ async function deployServer(
     compute: WebCompute;
     /** None: the stage has no server (or `plat dev` runs it). */
     code: S3Location | undefined;
-    codeSha256: Promise<string | undefined>;
+    /** `code` to deploy, with its compile cache when it gets one. */
+    shipped: CompileCacheJob;
     roleArn: string;
     env: Record<string, string>;
     logGroup: string;
@@ -919,12 +938,13 @@ async function deployServer(
   const { app, stage, manifest: m, liveRoute } = p;
   const web = m.web;
   if (!web || !p.code) return { resources: [], prune: async () => {} };
+  const { code, codeSha256 } = (await p.shipped.take()) ?? { code: p.code };
   if (p.compute === 'request') {
     const fnName = names.requestFunction(app, stage);
     const fn = await publishRequestFunction(ctx, {
       name: fnName,
       roleArn: p.roleArn,
-      code: p.code,
+      code,
       env: p.env,
       memoryMb: web.memoryMb,
       timeoutSeconds: web.timeoutSeconds,
@@ -932,7 +952,7 @@ async function deployServer(
       deploymentId: p.deploymentId,
       description: `${app}/${stage} server (${p.deploymentId})`,
       tags: p.tags,
-      codeSha256: await p.codeSha256,
+      codeSha256,
     });
     const [alias] = await settleAll([
       aliasForVersion(ctx, {
@@ -945,6 +965,7 @@ async function deployServer(
       // concurrency; reserving some keeps the server answering while workers or other apps use the
       // rest. Unset, any reservation goes.
       ensureReservedConcurrency(ctx, fnName, web.reservedConcurrency, '`web.reservedConcurrency`'),
+      p.shipped.checkRuntime(fnName),
     ]);
     return {
       requestFunction: { name: fnName, urlDomain: alias.domainName, version: fn.version },
@@ -955,7 +976,7 @@ async function deployServer(
   const fnName = names.webFunction(app, stage);
   const revision = {
     functionName: fnName,
-    code: p.code,
+    code,
     runtime: NODE_RUNTIME,
     roleArn: p.roleArn,
     env: { ...p.env, AWS_LAMBDA_NODEJS_ENTRYPOINT: 'index.mjs' },
@@ -1460,6 +1481,17 @@ async function assertCanRollBack(ctx: EngineContext, input: RollbackStageInput):
 }
 
 /**
+ * `rec` with the stage's pin key (`pk`), when the route store's 1 KB leaves
+ * room for it; without one, the stage's deploys wait for their route to reach
+ * the edge.
+ */
+function withPinKey(rec: RouteRecord, pk: string): RouteRecord {
+  const { pk: _old, ...rest } = rec;
+  const keyed = { ...rest, pk };
+  return new TextEncoder().encode(JSON.stringify(keyed)).length <= 1024 ? keyed : rest;
+}
+
+/**
  * Point the stage back at an earlier deployment, in the compute mode it ran
  * in. Its server build usually still has an endpoint or alias pinned to it
  * (always for the previous deployment in the same mode), so the route write
@@ -1514,6 +1546,9 @@ export async function rollbackStage(ctx: EngineContext, input: RollbackStageInpu
   };
   if (route.o && route.c === 'r' && input.reservedConcurrency !== undefined)
     await reserve(input.reservedConcurrency ?? undefined);
+  // A new pin key: pins issued for the deployments rolled back from stop working at each edge as the
+  // route reaches it.
+  route = withPinKey(route, newPinKey());
   if (platform.kvsArn) await putRoute(ctx, platform.kvsArn, host, route);
   if (route.o && route.c !== 'r') await reserve(undefined);
   ctx.log('info', `rolled back ${app}/${stage} to ${route.d}`);

@@ -184,7 +184,12 @@ export const DeploymentsLive = HttpApiBuilder.group(
         Effect.gen(function* () {
           const dep = yield* findDeployment(params.id);
           yield* access.stageApp(dep.app, dep.stage);
-          return publicDeployment(dep);
+          // The pin goes to whoever deployed it alone: CI's next steps test the new build with it.
+          const caller = actorOf(yield* CurrentPrincipal);
+          return {
+            ...publicDeployment(dep),
+            ...(dep.pin && caller === dep.actor ? { pin: dep.pin } : {}),
+          };
         }),
 
       start: ({ params }) =>

@@ -1,15 +1,14 @@
 /**
  * Control plane worker: scheduled jobs, rollbacks, and the telemetry processor
- * (target of the account-level log subscription). Deploys and destroys are
- * the `stages` queue's, which runs in a function of its own (plat.config.ts).
+ * (each buffer of the log subscriptions' Firehose stream). Deploys and destroys
+ * are the `stages` queue's, which runs in a function of its own (plat.config.ts).
  */
 import { defineWorker, Queues } from '@ericminassian/platform';
-import { EDGE_FLOOR_JOB, names, platformNames } from '@ericminassian/platform-core';
+import { EDGE_FLOOR_JOB, TELEMETRY_BATCH_JOB } from '@ericminassian/platform-core';
 import { Effect, Exit, Layer, Schema } from 'effect';
 import { AlertEvaluator } from './alerts/evaluator.ts';
 import { AlertRules } from './alerts/rules.ts';
 import { Artifacts } from './artifacts.ts';
-import { Settings } from './config.ts';
 import { Deployer, StageEngine } from './deploy.ts';
 import { EdgeFloor } from './edge-floor.ts';
 import { AppEmail } from './email.ts';
@@ -26,9 +25,9 @@ import { StorageExpiry } from './jobs/storage.ts';
 import { Watchdog } from './jobs/watchdog.ts';
 import { BaseLive } from './layers.ts';
 import { Store } from './store.ts';
-import { type Aggregation, aggregate, aggregateEdge, parseLogMessage } from './telemetry/aggregate.ts';
+import { TelemetryProcessor } from './telemetry/batch.ts';
 import { DeclaredAnalytics } from './telemetry/declared.ts';
-import { type TraceListItem, traceListItems } from './telemetry/lists.ts';
+import { BatchLedger } from './telemetry/ledger.ts';
 import { TelemetryQuery } from './telemetry/query.ts';
 import { TelemetryWriter } from './telemetry/write.ts';
 
@@ -37,14 +36,15 @@ const WorkerLive = Layer.mergeAll(
   AnalyticsSalt.layer,
   ComputeChooser.layer,
   CostCollector.layer,
-  DeclaredAnalytics.layer,
   Deployer.layer,
   EdgeFloor.layer,
   Pinger.layer,
   RealtimeKey.layer,
   Reaper.layer,
   StorageExpiry.layer,
-  TelemetryWriter.layer,
+  TelemetryProcessor.layer.pipe(
+    Layer.provide([BatchLedger.layer, DeclaredAnalytics.layer, TelemetryWriter.layer]),
+  ),
   Watchdog.layer,
 ).pipe(
   Layer.provide(
@@ -62,22 +62,15 @@ const WorkerLive = Layer.mergeAll(
   Layer.provideMerge(BaseLive),
 );
 
-/** Whether the platform serves a stage (it hasn't been destroyed): the hosts the router's access log counts. */
-const servedStages = Store.use((s) => s.listAllStages).pipe(
-  Effect.map((stages) => {
-    const served = new Set(
-      stages.filter((s) => s.status !== 'destroyed').map((s) => names.base(s.app, s.stage)),
-    );
-    return (app: string, stage: string) => served.has(names.base(app, stage));
-  }),
-);
-
 /** What the API sends for a rollback (see jobs/call.ts). */
 const RollbackJob = Schema.Struct({
   app: Schema.String,
   stage: Schema.String,
   deploymentId: Schema.optional(Schema.String),
 });
+
+/** What the telemetry bucket's rule sends for each buffer Firehose writes (foundation/src/stack.ts). */
+const TelemetryBatchJob = Schema.Struct({ bucket: Schema.String, key: Schema.String });
 
 export default defineWorker({
   layer: WorkerLive,
@@ -97,6 +90,12 @@ export default defineWorker({
       ),
     // The edge floor's alarm went off (an EventBridge rule in the foundation stack).
     [EDGE_FLOOR_JOB]: () => EdgeFloor.use((f) => f.reconcile({ alarming: true })),
+    // Firehose wrote a buffer of the log subscriptions' lines (an EventBridge rule in the foundation
+    // stack). A failure is retried by Lambda, then dead-lettered, whose redrive processes it again.
+    [TELEMETRY_BATCH_JOB]: (payload, ctx) =>
+      Effect.flatMap(Schema.decodeUnknownEffect(TelemetryBatchJob)(payload), (ref) =>
+        TelemetryProcessor.use((p) => p.buffer(ref, ctx)),
+      ),
   },
   crons: {
     pinger: () => Pinger.use((p) => p.run),
@@ -144,36 +143,7 @@ export default defineWorker({
         ),
       ),
   },
-  logs: (batch) =>
-    Effect.gen(function* () {
-      const { platform } = yield* Settings;
-      // The router's access log has a subscription of its own (foundation/src/deploy.ts).
-      let aggregation: Aggregation;
-      let roots: ReadonlyArray<TraceListItem> = [];
-      if (batch.logGroup === platformNames.edgeLogGroup) {
-        aggregation = aggregateEdge(
-          batch.logEvents.map((e) => e.message),
-          platform,
-          yield* servedStages,
-        );
-      } else {
-        // Browser, web and worker groups alike: server `track` and `exposure` lines are checked too.
-        const logged = batch.logEvents.flatMap((e) => {
-          const event = parseLogMessage(e.message);
-          return event ? [{ id: e.id, timestamp: e.timestamp, event }] : [];
-        });
-        const events = logged.map((l) => l.event);
-        aggregation = aggregate(events, yield* DeclaredAnalytics.use((d) => d.lookup(events)));
-        roots = traceListItems(batch.logGroup, logged, platform);
-      }
-      if (aggregation.events === 0) return;
-      const newGroups = yield* TelemetryWriter.use((w) => w.apply(aggregation));
-      // After the rollups, which never wait on them; it can't fail (a gap is recorded instead).
-      yield* TelemetryWriter.use((w) => w.list(roots));
-      if (newGroups.length) {
-        yield* Effect.logInfo('new error groups').pipe(
-          Effect.annotateLogs({ count: newGroups.length, logGroup: batch.logGroup }),
-        );
-      }
-    }),
+  // A subscription's payload delivered to the worker itself: what the subscriptions sent before they
+  // went to Firehose, and what's still being retried from then.
+  logs: (batch, ctx) => TelemetryProcessor.use((p) => p.payload(batch, ctx)),
 });

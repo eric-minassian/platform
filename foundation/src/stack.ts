@@ -25,11 +25,17 @@ import {
   STORAGE_DEFAULT_CACHE_CONTROL,
   STORAGE_PATH,
   STORAGE_RESPONSE_HEADERS,
+  TELEMETRY_BATCH_JOB,
+  TELEMETRY_BATCH_PREFIX,
+  TELEMETRY_BATCH_RETENTION_DAYS,
+  TELEMETRY_BUFFER_SECONDS,
+  TELEMETRY_FAILED_PREFIX,
   telemetryKeys,
 } from '@ericminassian/platform-core';
 import { buildRouterFunctionCode } from '@ericminassian/platform-core/cloudfront-function';
 import { platformTags, policies } from '@ericminassian/platform-engine';
 import { INGEST_ENV } from '@ericminassian/platform-engine/analytics';
+import { COMPILE_CACHE_FUNCTION } from '@ericminassian/platform-engine/compile-cache';
 import {
   ArnFormat,
   aws_certificatemanager as acm,
@@ -42,6 +48,7 @@ import {
   aws_dynamodb as dynamodb,
   aws_events as events,
   aws_iam as iam,
+  aws_kinesisfirehose as firehose,
   aws_lambda as lambda,
   aws_logs as logs,
   RemovalPolicy,
@@ -62,6 +69,15 @@ import type { Construct, IConstruct } from 'constructs';
 export const FOUNDATION_STACK = 'platform-foundation';
 /** The stack output holding the analytics ingest's function URL. */
 export const ANALYTICS_URL_OUTPUT = 'AnalyticsUrl';
+/**
+ * The stack outputs the deploy points the log subscriptions with: the telemetry stream, the role
+ * CloudWatch Logs puts records with, and the rule whose invocations of the worker it permits.
+ */
+export const TELEMETRY_OUTPUTS = {
+  stream: 'TelemetryStreamArn',
+  logsRole: 'TelemetryLogsRoleArn',
+  trigger: 'TelemetryTriggerArn',
+} as const;
 /** The control plane is deployed by the engine as an ordinary app, after this stack. */
 export const CONTROL_PLANE_APP = platformNames.controlPlaneApp;
 
@@ -880,6 +896,42 @@ export class FoundationStack extends Stack {
     // Anyone can call it; it answers only requests carrying the router's secret.
     const ingestUrl = ingest.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.NONE });
 
+    // -------------------------------------------------------- compile cache
+    // The engine's compile cache builder (src/compile-cache.ts): each deploy has it compile the
+    // server and worker bundles on the runtime their functions run (nodejs24.x on arm64; a cache
+    // only works for the Node build that made it), and ships the V8 code cache in their zips. It
+    // compiles code it doesn't trust into code other functions will run, so it can do nothing but
+    // write its own logs: the deploy presigns the one bundle it reads and the one zip it writes. The
+    // build is CPU-bound, and Lambda's CPU grows with memory.
+    const compileCacheLogs = new logs.LogGroup(this, 'CompileCacheLogs', {
+      logGroupName: `/aws/lambda/${COMPILE_CACHE_FUNCTION}`,
+      retention: logs.RetentionDays.ONE_WEEK,
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    const compileCacheRole = new iam.Role(this, 'CompileCacheRole', {
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+      description: 'Compile cache builder: writes its own logs, nothing else',
+    });
+    compileCacheLogs.grantWrite(compileCacheRole);
+    const compileCache = new NodejsFunction(this, 'CompileCache', {
+      functionName: COMPILE_CACHE_FUNCTION,
+      description: "Compiles deploys' server and worker bundles into the V8 code cache they ship with",
+      entry: fileURLToPath(new URL('./compile-cache.ts', import.meta.url)),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_24_X,
+      architecture: lambda.Architecture.ARM_64,
+      memorySize: 2048,
+      timeout: Duration.seconds(30),
+      role: compileCacheRole,
+      logGroup: compileCacheLogs,
+      loggingFormat: lambda.LoggingFormat.JSON,
+      systemLogLevelV2: lambda.SystemLogLevel.WARN,
+      // Node's flags, not V8's: the cache's tag, and so which functions take it, stays the same.
+      environment: { NODE_OPTIONS: '--experimental-vm-modules --disable-warning=ExperimentalWarning' },
+      bundling: { format: OutputFormat.ESM, target: 'node24', minify: true },
+    });
+    tag(compileCache, 'compile-cache');
+
     // ---------------------------------------------------------------- alerts
     const alerts = new sns.Topic(this, 'Alerts', { topicName: platformNames.alertsTopic });
     // A fixed construct id: the default one would spell the address into the
@@ -971,6 +1023,163 @@ export class FoundationStack extends Stack {
     });
     tag(ciRole, 'ci');
 
+    // ------------------------------------------------------------ telemetry
+    // The log subscriptions (the account's and the router access log's, src/deploy.ts) put their
+    // lines into a Firehose stream, which writes what it got every TELEMETRY_BUFFER_SECONDS as one
+    // object, and the object's event runs the control plane worker's TELEMETRY_BATCH_JOB on it: one
+    // processor run per buffer, every log group's lines of it merged, so its rollup writes follow
+    // the series written to, not the lines. Nothing here bills at rest: Firehose and S3 bill by the
+    // GB and request, and only buffers with lines are written.
+    const telemetryBuffers = new s3.Bucket(this, 'TelemetryBucket', {
+      bucketName: platformNames.telemetryBucket(this.account, this.region),
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      // As long as the worker's dead letters: a buffer dead-lettered and redriven is still here.
+      lifecycleRules: [
+        {
+          id: 'expire-buffers',
+          expiration: Duration.days(TELEMETRY_BATCH_RETENTION_DAYS),
+          abortIncompleteMultipartUploadAfter: Duration.days(1),
+        },
+      ],
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+    // Set on the bucket itself: the `eventBridgeEnabled` prop does it with a custom resource and a
+    // function of its own.
+    (telemetryBuffers.node.defaultChild as s3.CfnBucket).notificationConfiguration = {
+      eventBridgeConfiguration: { eventBridgeEnabled: true },
+    };
+    tag(telemetryBuffers, 'telemetry');
+
+    // What Firehose couldn't deliver (it retries S3 for a day first).
+    const deliveryLogs = new logs.LogGroup(this, 'TelemetryDeliveryLogs', {
+      logGroupName: `/aws/kinesisfirehose/${platformNames.telemetryStream}`,
+      retention: logs.RetentionDays.ONE_WEEK,
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    const deliveryLogStream = new logs.LogStream(this, 'TelemetryDeliveryLogStream', {
+      logGroup: deliveryLogs,
+      logStreamName: 'DestinationDelivery',
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    const deliveryRole = new iam.Role(this, 'TelemetryDeliveryRole', {
+      path: '/platform/',
+      description: 'Firehose writes telemetry buffers to their bucket',
+      assumedBy: new iam.ServicePrincipal('firehose.amazonaws.com', {
+        conditions: { StringEquals: { 'sts:ExternalId': this.account } },
+      }),
+    });
+    deliveryRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ['s3:GetBucketLocation', 's3:ListBucket', 's3:ListBucketMultipartUploads'],
+        resources: [telemetryBuffers.bucketArn],
+      }),
+    );
+    deliveryRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ['s3:PutObject', 's3:GetObject', 's3:AbortMultipartUpload'],
+        resources: [
+          telemetryBuffers.arnForObjects(`${TELEMETRY_BATCH_PREFIX}*`),
+          telemetryBuffers.arnForObjects(`${TELEMETRY_FAILED_PREFIX}*`),
+        ],
+      }),
+    );
+    deliveryRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ['logs:PutLogEvents'],
+        resources: [`${deliveryLogs.logGroupArn}:log-stream:${deliveryLogStream.logStreamName}`],
+      }),
+    );
+    tag(deliveryLogs, 'telemetry');
+    tag(deliveryRole, 'telemetry');
+    const telemetryStream = new firehose.CfnDeliveryStream(this, 'TelemetryStream', {
+      deliveryStreamName: platformNames.telemetryStream,
+      deliveryStreamType: 'DirectPut',
+      extendedS3DestinationConfiguration: {
+        bucketArn: telemetryBuffers.bucketArn,
+        roleArn: deliveryRole.roleArn,
+        prefix: `${TELEMETRY_BATCH_PREFIX}!{timestamp:yyyy/MM/dd}/`,
+        errorOutputPrefix: `${TELEMETRY_FAILED_PREFIX}!{firehose:error-output-type}/!{timestamp:yyyy/MM/dd}/`,
+        // The interval decides, far past today's traffic (a minute of it is a few KB of gzip); the
+        // size bounds what one run reads, unzips and holds: 4 MiB is ~30k lines, ~12 MB unzipped,
+        // which took ~1 s and ~20 MB of the worker's 512 MB (measured on real lines, November 2026).
+        bufferingHints: { intervalInSeconds: TELEMETRY_BUFFER_SECONDS, sizeInMBs: 4 },
+        // Each record is a subscription payload CloudWatch Logs gzipped already; the processor
+        // unzips the object as one gzip stream.
+        compressionFormat: 'UNCOMPRESSED',
+        cloudWatchLoggingOptions: {
+          enabled: true,
+          logGroupName: deliveryLogs.logGroupName,
+          logStreamName: deliveryLogStream.logStreamName,
+        },
+      },
+    });
+    // Firehose checks its role can write when the stream is created.
+    telemetryStream.node.addDependency(deliveryRole);
+    tag(telemetryStream, 'telemetry');
+
+    // The role the deploy gives both subscriptions (they name it with the stream).
+    const telemetryLogsRole = new iam.Role(this, 'TelemetryLogsRole', {
+      roleName: platformNames.telemetryLogsRole,
+      path: '/platform/',
+      description: "CloudWatch Logs puts the log subscriptions' lines into the telemetry stream",
+      assumedBy: new iam.ServicePrincipal('logs.amazonaws.com', {
+        conditions: { StringLike: { 'aws:SourceArn': this.formatArn({ service: 'logs', resource: '*' }) } },
+      }),
+    });
+    telemetryLogsRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ['firehose:PutRecord', 'firehose:PutRecordBatch'],
+        resources: [telemetryStream.attrArn],
+      }),
+    );
+    tag(telemetryLogsRole, 'telemetry');
+
+    // As the edge floor's trigger: the worker by ARN, its permission from the deploy (src/deploy.ts).
+    const telemetryTrigger = new events.Rule(this, 'TelemetryTrigger', {
+      ruleName: platformNames.telemetryStream,
+      description: 'Runs the telemetry processor on each buffer Firehose writes',
+      eventPattern: {
+        source: ['aws.s3'],
+        detailType: ['Object Created'],
+        detail: {
+          bucket: { name: [telemetryBuffers.bucketName] },
+          object: { key: [{ prefix: TELEMETRY_BATCH_PREFIX }] },
+        },
+      },
+    });
+    telemetryTrigger.addTarget({
+      bind: () => ({
+        arn: controlPlaneWorkerArn,
+        input: events.RuleTargetInput.fromObject({
+          __platform: 'invoke',
+          name: TELEMETRY_BATCH_JOB,
+          payload: {
+            bucket: events.EventField.fromPath('$.detail.bucket.name'),
+            key: events.EventField.fromPath('$.detail.object.key'),
+          },
+        }),
+        // A day of tries (EventBridge's default, spelled out) while the worker can't be reached:
+        // throttled, or between a fresh platform's stack and its first control plane deploy.
+        retryPolicy: { maximumEventAgeInSeconds: Duration.days(1).toSeconds(), maximumRetryAttempts: 185 },
+      }),
+    });
+    tag(telemetryTrigger, 'telemetry');
+
+    // The worker reads buffers. List lets a buffer that expired read as missing rather than denied.
+    new iam.Policy(this, 'ControlPlaneTelemetryBuffers', {
+      policyName: 'telemetry-buffers',
+      roles: [controlPlaneRole],
+      statements: [
+        new iam.PolicyStatement({
+          actions: ['s3:GetObject'],
+          resources: [telemetryBuffers.arnForObjects(`${TELEMETRY_BATCH_PREFIX}*`)],
+        }),
+        new iam.PolicyStatement({ actions: ['s3:ListBucket'], resources: [telemetryBuffers.bucketArn] }),
+      ],
+    });
+
     // ------------------------------------------------------- runtime config
     // What every stage deploy needs, read by the control plane and the CLI.
     const runtime: PlatformRuntimeConfig = {
@@ -1015,6 +1224,9 @@ export class FoundationStack extends Stack {
     new CfnOutput(this, 'RealtimeApiId', { value: realtimeApi.attrApiId });
     // The deploy writes the router's entry for the ingest from it (src/deploy.ts).
     new CfnOutput(this, ANALYTICS_URL_OUTPUT, { value: ingestUrl.url });
+    new CfnOutput(this, TELEMETRY_OUTPUTS.stream, { value: telemetryStream.attrArn });
+    new CfnOutput(this, TELEMETRY_OUTPUTS.logsRole, { value: telemetryLogsRole.roleArn });
+    new CfnOutput(this, TELEMETRY_OUTPUTS.trigger, { value: telemetryTrigger.ruleArn });
   }
 }
 

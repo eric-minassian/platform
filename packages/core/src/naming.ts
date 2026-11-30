@@ -252,6 +252,13 @@ export const platformNames = {
    */
   edgeLogGroup: '/platform/edge',
   edgeLogDelivery: 'platform-edge',
+  /**
+   * Telemetry buffers: the Firehose stream both log subscriptions deliver to, the bucket it writes
+   * a buffer at a time to (`TELEMETRY_BATCH_PREFIX`), and the role CloudWatch Logs puts records with.
+   */
+  telemetryStream: 'platform-telemetry',
+  telemetryBucket: (accountId: string, region: string) => `platform-${accountId}-${region}-telemetry`,
+  telemetryLogsRole: 'platform-telemetry-logs',
   runtimeConfigParameter: '/platform/config/runtime',
   sessionKeyParameter: '/platform/config/session-key',
   githubAppParameterPrefix: '/platform/config/github-app/',

@@ -58,10 +58,10 @@ const rule = (over: Partial<AlertRule> = {}): AlertRule => ({
 });
 
 describe('alert decisions', () => {
-  it('reads the whole minutes that end two minutes before the current one', () => {
+  it('reads the whole minutes that end three minutes before the current one', () => {
     expect(alertWindow(NOW, 5)).toEqual({
-      from: Date.parse('2026-11-16T13:58:00.000Z'),
-      to: Date.parse('2026-11-16T14:03:00.000Z'),
+      from: Date.parse('2026-11-16T13:57:00.000Z'),
+      to: Date.parse('2026-11-16T14:02:00.000Z'),
     });
   });
 
@@ -85,7 +85,7 @@ describe('alert decisions', () => {
       message: [
         'Errors is firing.',
         '',
-        '5xx rate, 5 min to 14:03 UTC: 3.42%',
+        '5xx rate, 5 min to 14:02 UTC: 3.42%',
         'Fires when above 2%.',
         '',
         'https://platform.example.com/apps/atlas/alerts?stage=prod',
@@ -101,7 +101,7 @@ describe('alert decisions', () => {
     ]);
     const silent = rule({ state: 'alarm', missing: 'ok' });
     expect(decideAlert(silent, null, NOW, CONSOLE).notification?.message).toMatch(
-      /^Errors is back to normal\.\n\n5xx rate, 5 min to 14:03 UTC: no data/,
+      /^Errors is back to normal\.\n\n5xx rate, 5 min to 14:02 UTC: no data/,
     );
     // A new rule's first value: a change worth a history row, not an email.
     const first = decideAlert(
@@ -143,7 +143,7 @@ describe('alert decisions', () => {
     const n = alertNotification(slow, 'ok', 'alarm', 1000, alertWindow(NOW, 15), CONSOLE);
     expect(n.subject).toHaveLength(100);
     expect(n.subject.startsWith('[ALARM] atlas/prod: p95 latency of GET /api/xxx')).toBe(true);
-    expect(n.message).toContain(', 15 min to 14:03 UTC: 1000 ms\nFires when above 800 ms.');
+    expect(n.message).toContain(', 15 min to 14:02 UTC: 1000 ms\nFires when above 800 ms.');
     const denials = rule({
       query: { metric: 'rate_limit', stat: 'count' },
       condition: { op: 'below', threshold: 1, minutes: 60 },
@@ -301,8 +301,8 @@ describe('alert evaluator', () => {
       assert.deepStrictEqual(
         windows.toSorted(([a], [b]) => a.localeCompare(b)),
         [
-          ['2026-11-16T13:03:00.000Z', 60],
-          ['2026-11-16T13:58:00.000Z', 5],
+          ['2026-11-16T13:02:00.000Z', 60],
+          ['2026-11-16T13:57:00.000Z', 5],
         ],
       );
       assert.deepStrictEqual(
