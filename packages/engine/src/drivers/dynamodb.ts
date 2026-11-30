@@ -11,7 +11,7 @@ import {
   UpdateTableCommand,
   UpdateTimeToLiveCommand,
 } from '@aws-sdk/client-dynamodb';
-import { type EngineContext, ignoreNotFound, tagList, waitFor } from '../util.ts';
+import { type EngineContext, errorName, ignoreNotFound, retry, tagList, waitFor } from '../util.ts';
 
 export interface TableSpec {
   name: string;
@@ -158,11 +158,15 @@ export async function ensureTable(ctx: EngineContext, spec: TableSpec): Promise<
       backups.ContinuousBackupsDescription?.PointInTimeRecoveryDescription?.PointInTimeRecoveryStatus ===
       'ENABLED';
     if (enabled !== spec.pointInTimeRecovery) {
-      await ddb.send(
-        new UpdateContinuousBackupsCommand({
-          TableName: spec.name,
-          PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: spec.pointInTimeRecovery },
-        }),
+      await retry(
+        () =>
+          ddb.send(
+            new UpdateContinuousBackupsCommand({
+              TableName: spec.name,
+              PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: spec.pointInTimeRecovery },
+            }),
+          ),
+        BACKUPS_SETTLING,
       );
     }
   }
@@ -173,6 +177,19 @@ export async function ensureTable(ctx: EngineContext, spec: TableSpec): Promise<
   }
   return { name: spec.name, arn, created };
 }
+
+/**
+ * Changing point-in-time recovery on a table created moments ago: DynamoDB
+ * turns on the table's backups itself once it's ACTIVE, and until they're on
+ * refuses the change ("Backups are being enabled for the table"), which
+ * failed orbit's first prod deploy. Retried for up to ~2 minutes.
+ */
+export const BACKUPS_SETTLING = {
+  when: (e: unknown) => errorName(e) === 'ContinuousBackupsUnavailableException',
+  attempts: 30,
+  delayMs: 1_000,
+  maxDelayMs: 5_000,
+} as const;
 
 async function waitActive(ctx: EngineContext, name: string): Promise<void> {
   await waitFor(`table ${name} ACTIVE`, async () => {
