@@ -32,8 +32,13 @@ export interface CompileCacheJob {
   readonly settled: Promise<unknown>;
 }
 
-/** How much longer a deploy waits for a function's code when its cache is still being made. */
-export const CACHE_GRACE_MS = 2_000;
+/**
+ * How much longer a deploy waits for a function's code when its cache is still being made. The
+ * builder takes ~0.9–1 s, but a deploy's code update usually comes ~2–3 s after its start, before
+ * the bundle's download, hash, builder lookup and invocation are all done: at 2 s atlas's first
+ * 0.8.0 deploy (2026-11-30) missed by half a second for both its functions.
+ */
+export const CACHE_GRACE_MS = 5_000;
 /** The builder's invocation, whoever waits for it. */
 const INVOKE_TIMEOUT_MS = 15_000;
 const URL_EXPIRY_SECONDS = 300;
