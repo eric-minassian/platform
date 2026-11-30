@@ -15,9 +15,10 @@ import { FetchHttpClient } from 'effect/http';
 import { TestClock } from 'effect/testing';
 import { Artifacts } from '../src/artifacts.ts';
 import { Deployer, DeployFailed, StageEngine } from '../src/deploy.ts';
+import { Dns, type Resolver } from '../src/dns.ts';
 import { Flags } from '../src/flags.ts';
 import { type DeploymentItem, type FlagItem, type StageItem, Store } from '../src/store.ts';
-import { awsLayer, memoryStore, settingsLayer, telemetryTable } from './support.ts';
+import { awsLayer, dnsResolver, memoryStore, settingsLayer, telemetryTable } from './support.ts';
 
 const shop: AppRecord = {
   name: 'shop',
@@ -83,9 +84,14 @@ const deployer = (options: {
   readonly flags?: ReadonlyArray<FlagItem>;
   /** Receives what the deployer writes to the telemetry table (the flags document). */
   readonly telemetryWrites?: Array<Record<string, unknown>>;
+  /** The app's record (default: `shop`, registered the usual way). */
+  readonly app?: AppRecord;
+  /** DNS answers (default: no records). */
+  readonly dns?: Partial<Resolver>;
 }) =>
   Deployer.layer.pipe(
     Layer.provide([
+      Dns.layerWith(dnsResolver(options.dns)),
       Flags.layer.pipe(Layer.provide([telemetryTable(options.telemetryWrites), settingsLayer()])),
       awsLayer({
         lambda: () => ({
@@ -145,7 +151,7 @@ const deployer = (options: {
       ).pipe(
         Layer.provide(
           memoryStore({
-            apps: [shop],
+            apps: [options.app ?? shop],
             deployments: options.deployments,
             stages: options.stages ?? [],
             flags: options.flags ?? [],
@@ -193,6 +199,98 @@ describe('Deployer.run', () => {
       );
     }).pipe(Effect.provide(deployer({ deployments: [deployment('d1')], stages: [liveStage] }))),
   );
+
+  describe('an adopted app', () => {
+    const adopted: AppRecord = { ...shop, adopted: true };
+    const delegated = 'shop.example.com is delegated to other name servers';
+    // Its name is still delegated to the account it's moving from.
+    const elsewhere = { resolveNs: async () => ['ns-1.awsdns-01.org'] };
+
+    it.effect(
+      'goes live in prod without the edge checks while the root zone answers its name elsewhere',
+      () => {
+        let edgeAsked = 0;
+        return Effect.gen(function* () {
+          yield* Deployer.use((d) => d.run('d1'));
+          const { dep, stage, messages } = yield* read;
+          assert.deepStrictEqual(
+            [dep.status, dep.url, dep.servedElsewhere, stage.currentDeployment, stage.servedElsewhere],
+            ['succeeded', 'https://shop.example.com', delegated, 'd1', delegated],
+          );
+          assert.deepStrictEqual(messages, [
+            'deploying shop to prod',
+            'the server runs in instance mode',
+            'table shop--prod',
+            `live on the platform; shop.example.com is still answered elsewhere (${delegated}), so nothing checks the edge until the name points here`,
+            'live at https://shop.example.com',
+          ]);
+          assert.strictEqual(edgeAsked, 0);
+        }).pipe(
+          Effect.provide(
+            deployer({
+              app: adopted,
+              dns: elsewhere,
+              deployments: [deployment('d1')],
+              stages: [liveStage],
+              onFetch: () => edgeAsked++,
+            }),
+          ),
+        );
+      },
+    );
+
+    it.effect('checks the edge again once the name points at it', () =>
+      Effect.gen(function* () {
+        yield* Deployer.use((d) => d.run('d1'));
+        const { dep, stage, messages } = yield* read;
+        assert.deepStrictEqual([dep.servedElsewhere, stage.servedElsewhere], [undefined, undefined]);
+        assert.include(messages, 'edge is serving this deployment (0.0s after the route write)');
+      }).pipe(
+        Effect.provide(
+          deployer({
+            app: adopted,
+            // The delegation is gone: the wildcard sends the name to the edge.
+            dns: { resolveCname: async () => ['edge.platform.example.com.'] },
+            deployments: [deployment('d1')],
+            stages: [{ ...liveStage, servedElsewhere: delegated }],
+          }),
+        ),
+      ),
+    );
+
+    it.effect('rolls back in prod, saying the name is still answered elsewhere', () =>
+      Effect.gen(function* () {
+        const live = yield* Deployer.use((d) => d.rollback('shop', 'prod'));
+        assert.deepStrictEqual(live, {
+          currentDeployment: 'd0',
+          url: 'https://shop.example.com',
+          servedElsewhere: delegated,
+        });
+        const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'prod'));
+        assert.strictEqual(stage.servedElsewhere, delegated);
+      }).pipe(
+        Effect.provide(
+          deployer({
+            app: adopted,
+            dns: elsewhere,
+            deployments: [
+              deployment('d0', { status: 'succeeded', route: route('d0') }),
+              deployment('d1', { status: 'succeeded', route: route('d1') }),
+            ],
+            stages: [
+              {
+                ...liveStage,
+                status: 'active',
+                currentDeployment: 'd1',
+                previousDeployment: 'd0',
+                route: route('d1'),
+              },
+            ],
+          }),
+        ),
+      ),
+    );
+  });
 
   it.live('rides out transient failures recording success, since the stage already serves it', () => {
     let throttled = 0;
@@ -255,6 +353,42 @@ describe('Deployer.run', () => {
           deployments: [deployment('d1')],
           stages: [{ ...liveStage, currentDeployment: undefined, route: undefined }],
           manifest: { name: 'blog' },
+        }),
+      ),
+    ),
+  );
+
+  it.effect('fails an `auth.account` deployment of an app no platform admin owns', () =>
+    Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      const { dep } = yield* read;
+      assert.strictEqual(dep.status, 'failed');
+      // The uploaded manifest.json is what's deployed, whatever the deployment was created with.
+      assert.match(dep.error ?? '', /^auth\.account needs shop to be owned by a platform admin/);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [deployment('d1')],
+          stages: [liveStage],
+          manifest: { name: 'shop', web: { server: 'src/server.ts' }, auth: { account: true } },
+          files: ['server.zip'],
+        }),
+      ),
+    ),
+  );
+
+  it.effect('deploys `auth.account` for an app a platform admin owns', () =>
+    Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      assert.strictEqual((yield* read).dep.status, 'succeeded');
+    }).pipe(
+      Effect.provide(
+        deployer({
+          app: { ...shop, owners: ['bob', 'ada'] },
+          deployments: [deployment('d1')],
+          stages: [liveStage],
+          manifest: { name: 'shop', web: { server: 'src/server.ts' }, auth: { account: true } },
+          files: ['server.zip'],
         }),
       ),
     ),
@@ -920,6 +1054,37 @@ describe('pinned deployments', () => {
     );
   });
 
+  it.effect('signs no pin while an adopted name is answered elsewhere, and leaves nothing watching', () => {
+    let edgeAsked = 0;
+    const delegated = 'shop.example.com is delegated to other name servers';
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      const { dep, stage, messages } = yield* read;
+      // A pinned request would reach the distribution that answers the name, not the platform's.
+      assert.deepStrictEqual(
+        [dep.status, dep.pin, dep.servedAt, dep.servedElsewhere, stage.servedElsewhere],
+        ['succeeded', undefined, undefined, delegated, delegated],
+      );
+      assert.notInclude(
+        messages,
+        `serving this deployment to requests with its ${DEPLOYMENT_HEADER} header; the public route reaches the edge in the background`,
+      );
+      assert.strictEqual(messages.at(-1), 'live at https://shop.example.com');
+      assert.strictEqual(edgeAsked, 0);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          app: { ...shop, adopted: true },
+          dns: { resolveNs: async () => ['ns-1.awsdns-01.org'] },
+          deployments: [deployment('d1')],
+          stages: [pinnedStage],
+          deploy: engineWrites(next),
+          onFetch: () => edgeAsked++,
+        }),
+      ),
+    );
+  });
+
   it.effect('makes the next deployment wait until the edge serves a pinned one', () => {
     const calls: string[] = [];
     return Effect.gen(function* () {
@@ -1033,6 +1198,29 @@ describe('Deployer.rollback', () => {
       ),
     ),
   );
+
+  it.effect('records a deployment’s response headers, and hands them to a rollback to it', () => {
+    const inputs: RollbackStageInput[] = [];
+    const headers = { 'permissions-policy': 'camera=()' };
+    return Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      const store = yield* Store;
+      assert.deepStrictEqual(Option.getOrThrow(yield* store.getDeployment('d1')).responseHeaders, headers);
+      // A later deployment without any goes live; rolling back brings d1's back.
+      yield* store.updateStage('shop', 'prod', { currentDeployment: 'd9', previousDeployment: 'd1' });
+      yield* Deployer.use((d) => d.rollback('shop', 'prod'));
+      assert.deepStrictEqual(inputs[0]?.responseHeaders, headers);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [deployment('d1'), deployment('d9', { status: 'succeeded', route: route('d9') })],
+          stages: [liveStage],
+          deploy: () => Effect.succeed({ ...deployed, responseHeaders: headers }),
+          rollback: (input) => inputs.push(input),
+        }),
+      ),
+    );
+  });
 
   it.effect('restores the target’s compute mode, with its version', () => {
     const inputs: RollbackStageInput[] = [];

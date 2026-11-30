@@ -17,8 +17,8 @@ import { HttpLive } from '../src/http.ts';
 // validation, sign-in and handlers) on the in-memory platform: no emulator, no
 // AWS. `plat test` runs `*.integration.test.ts` against the AWS Emulator instead.
 
-const alice: User = { id: 'alice', email: 'alice@example.com', groups: [] };
-const bob: User = { id: 'bob', groups: [] };
+const alice: User = { id: 'alice', email: 'alice@example.com', groups: [], mfa: false };
+const bob: User = { id: 'bob', groups: [], mfa: false };
 
 /** The app on a fresh in-memory platform, where `Authorization: Bearer <id>` signs in as that user. */
 const setup = Effect.gen(function* () {

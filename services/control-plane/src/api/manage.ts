@@ -2,7 +2,16 @@
  * Data browser, storage, secrets, job controls (run cron, redrive DLQ), and email's suppression
  * list and pauses.
  */
-import { ENV_NAME_PATTERN, isEmailAddress, publicStores } from '@ericminassian/platform-core';
+import {
+  ENV_NAME_PATTERN,
+  INVOKE_NAME_PATTERN,
+  invokePayload,
+  isEmailAddress,
+  JOB_PAYLOAD_MAX_BYTES,
+  jobPayloadBytes,
+  newTraceId,
+  publicStores,
+} from '@ericminassian/platform-core';
 import { BadRequest, Conflict, NotFound, PlatformApi } from '@ericminassian/platform-core/platform-api';
 import { Effect, Option } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
@@ -141,6 +150,37 @@ export const ManageLive = HttpApiBuilder.group(
             return yield* NotFound.of(`cron ${params.name} on ${stage}`);
           yield* queues.runCron(app, stage, manifest.value, params.name);
           return { started: params.name };
+        }),
+
+      invokeJob: ({ params, query, payload }) =>
+        Effect.gen(function* () {
+          const { app: record, member } = yield* access.memberApp(params.app);
+          const app = record.name;
+          const stage = yield* stageParam(query.stage);
+          const name = params.name;
+          if (!INVOKE_NAME_PATTERN.test(name))
+            return yield* BadRequest.of(`"${name}" isn't an invoke handler's name`);
+          const manifest = yield* access.liveManifest(app, stage);
+          if (Option.isNone(manifest)) return yield* NotFound.of(`a deployment of ${app} on ${stage}`);
+          if (!manifest.value.worker)
+            return yield* new NotFound({
+              code: 'not_found',
+              message: `${app}/${stage} has no worker: its live deployment declares no worker, queues, events or crons in plat.config.ts`,
+            });
+          // Exactly what `Jobs.invoke` sends, with a trace of its own to follow the run by.
+          const job = invokePayload(name, payload.payload, newTraceId());
+          const bytes = jobPayloadBytes(job);
+          if (bytes > JOB_PAYLOAD_MAX_BYTES)
+            return yield* new BadRequest({
+              code: 'payload_too_large',
+              message: `the job is ${Math.ceil(bytes / 1024)} KB of JSON as the worker gets it, and a job is at most ${JOB_PAYLOAD_MAX_BYTES / 1024} KB: put a large payload in a store and pass its key`,
+            });
+          yield* queues.invokeJob(app, stage, job);
+          // Operator actions have no store of their own: this line is the record (the platform's logs).
+          yield* Effect.logInfo('invoked a job').pipe(
+            Effect.annotateLogs({ app, stage, job: name, actor: member.github, trace: job.trace, bytes }),
+          );
+          return { invoked: name, stage, trace: job.trace!, bytes };
         }),
 
       redrive: ({ params, query, payload }) =>

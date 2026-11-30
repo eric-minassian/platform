@@ -1,4 +1,12 @@
-import { ENV_NAME_PATTERN, PROD_STAGE } from '@ericminassian/platform-core';
+import { readFileSync } from 'node:fs';
+import {
+  ENV_NAME_PATTERN,
+  INVOKE_NAME_PATTERN,
+  invokePayload,
+  JOB_PAYLOAD_MAX_BYTES,
+  jobPayloadBytes,
+  PROD_STAGE,
+} from '@ericminassian/platform-core';
 import type { Command } from 'commander';
 import pc from 'picocolors';
 import { CliError, EXIT, result, table } from '../util/output.ts';
@@ -120,12 +128,20 @@ export function registerManage(program: Command): void {
   ).action(
     action(async (opts: TargetOpts & { to?: string; wait: boolean }) => {
       const r = await apiFor(opts).rollback(await appFor(opts), opts.stage, opts.to);
-      if (opts.wait) {
+      // Not while the name is answered elsewhere (an adopted app's prod before its DNS moves).
+      if (opts.wait && r.servedElsewhere === undefined) {
         const { confirmServedHere } = await import('../edge.ts');
         // Every routed stage answers health (its server or the edge), with the deployment id.
         await confirmServedHere(r.url, r.currentDeployment, { health: true });
       }
-      result(r, (v) => `${pc.green('✓')} rolled back ${opts.stage} to ${v.currentDeployment}: ${v.url}`);
+      result(r, (v) =>
+        [
+          `${pc.green('✓')} rolled back ${opts.stage} to ${v.currentDeployment}: ${v.url}`,
+          ...(v.servedElsewhere
+            ? [pc.yellow(`  ${new URL(v.url).host} is still answered elsewhere (${v.servedElsewhere})`)]
+            : []),
+        ].join('\n'),
+      );
     }),
   );
 
@@ -155,10 +171,47 @@ export function registerManage(program: Command): void {
     }),
   );
 
-  // ------------------------------------------------------------ dead letters
+  // ------------------------------------------------------------ jobs: invoke handlers, dead letters
   const jobs = program
     .command('jobs')
-    .description('dead letters: queue messages, events and cron runs that failed every attempt');
+    .description(
+      "the worker's jobs: run an invoke handler, and dead letters (runs that failed every attempt)",
+    );
+  withTarget(
+    jobs
+      .command('invoke <name>')
+      .description(
+        "run the worker's invoke.<name> handler on a deployed stage, as Jobs.invoke does from app code; " +
+          'the payload is JSON from --payload, --payload-file or stdin (none: no payload)',
+      )
+      .option('--payload <json>', 'the payload, as JSON')
+      .option('--payload-file <path>', 'a file holding the payload as JSON (`-` for stdin)'),
+  ).action(
+    action(async (name: string, opts: TargetOpts & { payload?: string; payloadFile?: string }) => {
+      if (!INVOKE_NAME_PATTERN.test(name))
+        throw new CliError(`"${name}" isn't an invoke handler's name`, { exitCode: EXIT.usage });
+      const payload = invokeJobInput(opts);
+      // The control plane checks it too; this answers before anything is sent.
+      const bytes = jobPayloadBytes(invokePayload(name, payload, '0'.repeat(32)));
+      if (bytes > JOB_PAYLOAD_MAX_BYTES)
+        throw new CliError(
+          `the job is ${Math.ceil(bytes / 1024)} KB of JSON as the worker gets it, and a job is at most ${JOB_PAYLOAD_MAX_BYTES / 1024} KB`,
+          { hint: 'put a large payload in a store and pass its key', exitCode: EXIT.usage },
+        );
+      const app = await appFor(opts);
+      const r = await apiFor(opts).invokeJob(app, name, opts.stage, payload);
+      const target = `${opts.app ? ` --app ${app}` : ''} --stage ${r.stage}`;
+      result({ app, job: r.invoked, stage: r.stage, trace: r.trace, bytes: r.bytes }, () =>
+        [
+          `${pc.green('✓')} invoked ${r.invoked} on ${r.stage}`,
+          `  trace   ${r.trace}`,
+          `  follow  plat logs${target} --trace ${r.trace} --follow`,
+          `          plat traces ${r.trace}${target}`,
+          pc.dim(`  a name the worker has no handler for fails there: plat errors${target}`),
+        ].join('\n'),
+      );
+    }),
+  );
   withTarget(jobs.command('dead').description('list the stage’s dead letters')).action(
     action(async (opts: TargetOpts) => {
       const res = await apiFor(opts).deadLetters(await appFor(opts), opts.stage);
@@ -216,6 +269,44 @@ export function registerManage(program: Command): void {
       );
     }),
   );
+}
+
+/** `plat jobs invoke`'s payload: `--payload`, `--payload-file` (`-`: stdin), or piped stdin; undefined for none. */
+function invokeJobInput(opts: { payload?: string; payloadFile?: string }): unknown {
+  if (opts.payload !== undefined && opts.payloadFile !== undefined)
+    throw new CliError('pass --payload or --payload-file, not both', { exitCode: EXIT.usage });
+  let text: string;
+  let from: string;
+  if (opts.payload !== undefined) {
+    text = opts.payload;
+    from = '--payload';
+  } else if (opts.payloadFile !== undefined) {
+    from = opts.payloadFile === '-' ? 'stdin' : opts.payloadFile;
+    try {
+      text = opts.payloadFile === '-' ? readStdin() : readFileSync(opts.payloadFile, 'utf8');
+    } catch (err) {
+      throw new CliError(`can't read ${opts.payloadFile}: ${(err as Error).message}`, {
+        exitCode: EXIT.usage,
+      });
+    }
+  } else {
+    if (process.stdin.isTTY) return undefined;
+    text = readStdin();
+    from = 'stdin';
+  }
+  if (!text.trim()) {
+    if (from === '--payload' || opts.payloadFile !== undefined)
+      throw new CliError(`${from} is empty`, {
+        hint: 'leave it out to send no payload',
+        exitCode: EXIT.usage,
+      });
+    return undefined;
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new CliError(`${from} is not JSON`, { exitCode: EXIT.usage });
+  }
 }
 
 function checkSecretName(name: string): void {

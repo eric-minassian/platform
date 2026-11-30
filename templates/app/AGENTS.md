@@ -86,7 +86,16 @@ import {
   Secrets,
   Storage,
 } from '@ericminassian/platform';
-import { Authentication, RateLimited, User, loginUrl, logoutUrl } from '@ericminassian/platform/api'; // browser-safe
+import {
+  AccountClient,
+  addPasskeyUrl,
+  Authentication,
+  RateLimited,
+  User,
+  loginUrl,
+  logoutUrl,
+  reauthUrl,
+} from '@ericminassian/platform/api'; // browser-safe
 import { captureError, flag, RealtimeClient, track } from '@ericminassian/platform/client'; // browser only
 ```
 
@@ -103,7 +112,8 @@ import { captureError, flag, RealtimeClient, track } from '@ericminassian/platfo
 | `Queues`                         | `yield* queues.send('emails', { to, subject, body }, { delay: '10 minutes' })`, `sendBatch`               |
 | `Events`                         | `yield* events.publish('todo.created', { userId, id, title })`                                            |
 | `Storage`                        | `const uploads = storage.store('uploads')`: `put`, `get`, `getText` (`Option`), `list(prefix)`, `delete`  |
-|                                  | `yield* uploads.uploadUrl(key, { contentType })`: browser-direct upload URL (HTTP PUT); `downloadUrl`     |
+|                                  | `yield* uploads.uploadUrl(key, { contentType, contentLength })`: browser-direct upload URL (HTTP PUT)     |
+|                                  | for exactly that `Content-Type` and size (S3 refuses others); `downloadUrl`                               |
 |                                  | `put(key, body, { cacheControl })`; a public store's `yield* store.publicUrl(key)` → its edge URL         |
 | `Secrets`                        | `yield* secrets.get('STRIPE_KEY')` → `Redacted` (a defect naming the fix if unset), `getOptional`         |
 | `Realtime`                       | `yield* realtime.publish('boards/b1', event)`, `publishMany`: to browsers subscribed right now            |
@@ -117,7 +127,10 @@ import { captureError, flag, RealtimeClient, track } from '@ericminassian/platfo
 | `Flags`                          | `yield* flags.get('open-count')` for the request's user or session; a worker passes `{ key: user.id }`    |
 | `Authentication`, `CurrentUser`  | `.middleware(Authentication)` on a group, then `yield* CurrentUser` in its handlers; signed out → 401     |
 | `Auth`                           | `yield* auth.currentUser` → `Option<User>` for endpoints that work signed in or out                       |
+| `user.mfa`                       | `true` when the user has an authenticator app on (two-step sign-in)                                       |
 | `loginUrl/logoutUrl`             | `loginUrl('/dashboard')` → `/__platform/auth/login?redirect=...`                                          |
+| `reauthUrl/addPasskeyUrl`        | `reauthUrl('/settings')`: sign in again; `addPasskeyUrl('/settings')`: managed login adds a passkey       |
+| `AccountClient` (browser)        | `yield* AccountClient.status`, `beginAuthenticator`, `confirmAuthenticator(code)`, `deletePasskey(id)`    |
 | `clientInfo`                     | `const client = yield* clientInfo`: `client.network` to rate-limit by, `client.ip`, `client.country`      |
 | `RateLimits`                     | `yield* limits.enforce('signups', { max: 5, per: '1 hour' })`: per client network; fails `RateLimited`    |
 | `RateLimits.middleware`          | `RateLimits.middleware(WriteLimit, { max: 120, per: '1 minute' })`: 429 for every request behind it       |
@@ -186,9 +199,32 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
 - **Cron.** Add `digest: '0 8 * * 1-5'` under `crons` (5-field cron, UTC; or
   `{ schedule: '...', timezone: 'America/Los_Angeles' }`, or `'rate(15 minutes)'`), then a `crons.digest`
   handler.
+- **One-off job.** For work run by hand on a deployed stage (an import, a backfill): add an `invoke.import`
+  handler to `defineWorker` (an app without queues, events or crons declares `worker: {}`), deploy, then
+  `plat jobs invoke import --stage prod --payload '{"key":"export.json"}'` (or `--payload-file`, or JSON
+  on stdin).
+  - The handler gets the payload exactly as from `jobs.invoke('import', payload)`: at most 240 KB of
+    JSON, so pass a store key for anything bigger.
+  - It runs asynchronously. The command prints the run's trace: `plat logs --trace <trace>
+    --follow` and `plat traces <trace>` follow it.
+  - A run that throws is tried twice more (Lambda's retries), then dead-lettered, so make the handler safe
+    to run again. A name the worker has no handler for fails the same way and shows in `plat errors`.
+  - Owners and admins run it; CI tokens can't.
 - **File store.** Add `avatars: {}` under `storage` (or `'avatars'` to a list), then use
   `storage.store('avatars')`. For browser uploads, return `uploadUrl(...)` from an endpoint and `PUT` the
   file to it.
+- **Upload size limits.** Bound every browser upload: the browser sends the file's size and type when it
+  asks for a URL, the endpoint's payload schema caps the size
+  (`size: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10_000_000 }))` for 10 MB) and allows
+  the types it takes (`Schema.Literals(['application/pdf', 'image/jpeg'])`), and the handler passes both on:
+  `uploads.uploadUrl(key, { contentType, contentLength: size })`.
+  - The URL is signed for exactly that many bytes and that `Content-Type`, so S3 answers any other file
+    with a 403, whatever the browser claimed.
+  - `PUT` the `File` itself with `fetch`, setting the `Content-Type` header to exactly the type the URL was
+    signed for (`headers: { 'content-type': type }`): leaving it to the browser sends the file's own type,
+    or none, and a string body is `text/plain;charset=UTF-8`. The browser sends the real length.
+  - Treat a 403 as a file that changed size or type. Without `contentType` the browser's type is stored as
+    it sends it: always give one for a public store, whose files are served on the app's origin.
 - **Public files.** For large, read-mostly files browsers fetch (feed snapshots, exports, images), declare
   `exports: { public: true }` under `storage`. The edge serves them at
   `/__platform/storage/exports/<key>` on the app's host, to anyone with the URL, with no server in the
@@ -211,6 +247,47 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
   4. Read it in a layer or handler: `Redacted.value(yield* secrets.get('STRIPE_KEY'))`.
 - **Protected endpoints.** Add `.middleware(Authentication)` to the group and read `yield* CurrentUser`.
   To require sign-in for everything, including pages, set `auth: { required: true }`.
+- **Two-step sign-in (`user.mfa`).** Every account signs in with a password or a passkey, and can turn on
+  an authenticator app as a second step. `user.mfa` is `true` once it's on: signing in then takes a
+  passkey, or a password and a code. To require it, check it where it matters and fail with a tagged
+  error of your own that the web app answers by sending the user to its security settings (below):
+  `if (!user.mfa) return yield* new TwoStepRequired({ message: '…' })`. `mfa` comes with the session's
+  tokens; turning the app on or off through the account routes changes it at once.
+- **Account security settings.** Set `auth: { account: true }` (needs `web.server`). The platform deploys
+  it only for an app a platform admin owns: its sign-ins hold tokens that act on the user's account on
+  every app. The platform serves the routes under `/__platform/auth/account`; a page calls them with
+  `AccountClient` from
+  `@ericminassian/platform/api` (needs an `HttpClient`: `FetchHttpClient.layer`), or a client generated
+  from its `AccountApi`.
+  1. `yield* AccountClient.status` → `{ email, mfa, passkeys: [{ id, name, createdAt, attachment }], recentSignIn }`.
+  2. Passkeys: navigate to `addPasskeyUrl('/settings')` (managed login's page, which comes back signed in);
+     `AccountClient.deletePasskey(id)` removes one.
+  3. Authenticator app: `const { secret, uri } = yield* AccountClient.beginAuthenticator`, then show `uri`
+     as a QR code and `secret` to type in. `AccountClient.confirmAuthenticator(code)` with its 6-digit code
+     turns it on (a wrong code fails `InvalidCode`); `AccountClient.disableAuthenticator` turns it off.
+  4. Changes need a sign-in within the last 15 minutes and fail `ReauthRequired` otherwise, as they do for
+     a session from before `auth.account`. Send the browser to its `loginUrl` (`reauthUrl('/settings')`),
+     which comes back once the user has signed in again; `status.recentSignIn` says so ahead of time.
+  5. Other refusals are typed too: `Unauthorized` (signed out), `CrossOriginRequest` (a change from another
+     site), `AccountRoutesOff` (no `auth.account` on this stage), `RateLimited`.
+
+  Locally the authenticator app works against the emulator; adding a passkey needs a deployed stage.
+
+- **Native sign-in (iPhone, Android).** Declare where sign-in returns to the app:
+  `auth: { native: { callbacks: ['com.example.todo:/callback'] } }`, a private-use scheme in reverse-domain
+  form, or a path (`'/native/callback'`) for universal or app links on the app's own host; up to 5.
+  1. The app reads `GET /__platform/auth/config` → `{ issuer, authorizationEndpoint, tokenEndpoint,
+     endSessionEndpoint, revocationEndpoint, clientId, scopes, redirectUris }`.
+  2. It runs the authorization code flow with PKCE in the system browser (`ASWebAuthenticationSession`,
+     Custom Tabs; RFC 8252) with those `scopes`, and refreshes at `tokenEndpoint`.
+  3. It sends the ID or access token as `Authorization: Bearer <token>`: `Authentication` and `Auth` take
+     either. With `auth.account`, a bearer access token can call the account routes too.
+
+  Native sign-in needs a deployed stage: `plat dev` has no managed login.
+
+- **Bearer tokens.** `Authorization` reaches the server as the client sent it, whichever way the platform
+  runs the server, so an app can take its own tokens too (API keys, an OAuth server's access tokens): read
+  `request.headers.authorization` in a handler or middleware and check it there.
 - **Rate limits.** Limit public and no-auth endpoints: signups per network, writes per client per
   minute, sends per user per day. Counts live in the stage's table, so `db: true` must be set.
   - Whole endpoints, per client: declare a middleware in `src/api.ts`,
@@ -244,6 +321,24 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
   - Unit test requests need the address: `headers: clientHeaders('203.0.113.7')` from
     `@ericminassian/platform/testing`. Without it, `clientInfo` (and a rate limit keyed by it) is a defect
     (500).
+- **Response headers.** Every response already carries `Strict-Transport-Security`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin` and
+  `Content-Security-Policy: frame-ancestors 'self'` (no other site can frame the app). Add headers, or replace
+  those, under `web.headers` in `plat.config.ts`:
+  `headers: { 'Content-Security-Policy': "default-src 'self'; img-src 'self' data:", 'Permissions-Policy': 'camera=()' }`.
+  - They go on every response: files, the SPA's `index.html`, the 404 page, and server responses that don't
+    set the header themselves (the server's own wins). Public files keep theirs.
+  - Write a CSP for the app's own needs only. The platform adds what its parts need (the analytics agent and
+    its beacons, realtime, the session, public files, `uploadUrl`/`downloadUrl` URLs, sign-in) to the
+    directives that govern them, as exact URLs (never `'self'`), and `frame-ancestors 'self'` when there's none.
+  - To show stored files in a frame (a PDF preview from `downloadUrl`), name the storage origin in
+    `frame-src`: `frame-src 'self' platform-storage:`. The platform replaces `platform-storage:` with it (the
+    app can't name it), and doesn't add it unasked.
+  - No nonce in it (a fixed header repeats it: set a CSP with a fresh nonce from the server instead, and the
+    agent's tag gets it) and, with `analytics`, no `'strict-dynamic'`. Headers of one response or of the
+    connection (`Set-Cookie`, `Content-Type`, `Cache-Control`, ...) are refused: set those in the server.
+  - `plat dev` sends them too, but not the CSP on the frontend dev server's pages, whose hot-reload scripts
+    a build doesn't have. A preview runs the browser tests under it.
 - **Plain config.** Use `env: { FEATURE_X: 'on' }` and read it with `yield* Config.String('FEATURE_X')`.
   Not for secrets.
 - **Custom metric.** `yield* metrics.count('name')` or `metrics.value('name', n)`. It appears in the
@@ -350,11 +445,15 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
   platform's server wrapper, routing, validation, sign-in and handlers, with no emulator. In memory,
   `Authorization: Bearer <id>` signs a request in as the user with that id (`layerMemory({ users })`).
   `Platform.Memory` returns what was sent (queue messages and `emails`), published (events and realtime)
-  and counted. `layerMemory({ email: { dailyLimit: 1 } })` or `{ email: { paused: true } }` makes
+  and counted; its `upload(url, body, { contentType })` answers a browser's `PUT` to an `uploadUrl` as S3
+  does (200 with the file stored, or 403 for another size or type).
+  `layerMemory({ email: { dailyLimit: 1 } })` or `{ email: { paused: true } }` makes
   `Email.send` fail as a deployed stage would. The in-memory `Db` follows DynamoDB's key, index, ordering
   and cursor rules. `layerMemory({ flags: { 'open-count': true } })` sets what `Flags.get` reads (an
   unset flag is a defect); `Platform.Memory`'s `tracked` and `exposures` list `Analytics.track` events
-  and flag reads.
+  and flag reads. A user in `users` takes `mfa`, `passkeys` and `recentSignIn: false`, and the account
+  routes answer for them once the layer is built (as `test/server.test.ts` builds it); the authenticator
+  app takes `totpCode(secret)` from `@ericminassian/platform/testing`.
 - **Browser code** needs no setup: without the agent, `track()` and `captureError()` do nothing and
   `flag()` resolves `undefined`. `overrideFlags({ 'open-count': true })` fixes values for a test or story.
 - **Worker tests** run the handlers as Lambda does (`createWorkerHandler`), fed `queueJob('emails', body)`.
@@ -386,7 +485,8 @@ plat dev run-cron cleanup    # fire a cron in the running `plat dev`
 - Email is never sent: it appears at `/__platform/mail` on the app's local URL.
 - The worker runs as a real Lambda inside the emulator.
 - The server and the worker restart when you edit.
-- Sign-in uses a local page where any email works.
+- Sign-in uses a local page where any email works; a user with an authenticator app on is asked for its
+  code.
 - State is in memory and is gone when it stops.
 - Pages get the analytics agent; browser errors and poor vitals print in the terminal.
 - It needs the `aws-emulator` binary (see the hint it prints).
@@ -428,6 +528,7 @@ plat sessions [--errors] | plat sessions <sid>   # a session's pages, events, er
 plat errors --source browser
 plat flags                          # each flag's rules on the stage
 plat experiments                    # running and past experiments with their results
+plat jobs invoke import --payload-file export.json   # run invoke.import now (JSON from --payload or stdin too)
 plat jobs dead                      # queue messages, events and cron runs that failed every attempt
 plat jobs redrive <id>... | --all   # run them again from the first attempt; `plat jobs discard` drops them
 plat data todos --partition userId=<id>

@@ -22,6 +22,7 @@ export {
   type FlagExposure,
   type InvokedJob,
   type MemoryOptions,
+  type MemoryUser,
   PlatformMemory as Memory,
   type PublishedEvent,
   type RealtimePublish,

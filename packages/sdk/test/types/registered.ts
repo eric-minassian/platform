@@ -55,6 +55,7 @@ export const usage = Effect.gen(function* () {
   const storage = yield* Storage;
   const uploads = storage.store('uploads');
   yield* uploads.uploadUrl('a.png', { contentType: 'image/png', cacheControl: 'no-cache' });
+  yield* uploads.uploadUrl('r.pdf', { contentType: 'application/pdf', contentLength: 1024 });
   // A private store isn't served from the edge.
   const privateHasNoUrl: 'publicUrl' extends keyof typeof uploads ? false : true = true;
   // @ts-expect-error undeclared store

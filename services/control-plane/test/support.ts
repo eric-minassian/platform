@@ -25,7 +25,7 @@ import type { GithubOidcClaims } from '../src/authz.ts';
 import { Aws } from '../src/aws.ts';
 import { type GithubAppSettings, Settings } from '../src/config.ts';
 import { DataBrowser } from '../src/data.ts';
-import { Dns } from '../src/dns.ts';
+import { Dns, type Resolver } from '../src/dns.ts';
 import { EdgeFloor } from '../src/edge-floor.ts';
 import { AppEmail } from '../src/email.ts';
 import { Flags } from '../src/flags.ts';
@@ -356,7 +356,19 @@ export interface TestServices {
   readonly call?: WorkerJobs['Service']['call'];
   /** Records the jobs the API runs on the worker. */
   readonly jobs?: Ref.Ref<ReadonlyArray<{ readonly name: string; readonly payload: unknown }>>;
+  /** DNS answers; every lookup finds nothing (every name is free) unless a test says otherwise. */
+  readonly dns?: Partial<Resolver>;
 }
+
+const noRecord = () => Promise.reject(Object.assign(new Error('no data'), { code: 'ENODATA' }));
+
+/** A resolver that finds nothing but what `answers` gives. */
+export const dnsResolver = (answers: Partial<Resolver> = {}): Resolver => ({
+  resolveNs: noRecord,
+  resolveCname: noRecord,
+  resolve4: noRecord,
+  ...answers,
+});
 
 /**
  * Every service the API calls. GitHub accepts any token as its own login,
@@ -374,11 +386,7 @@ export const testServices = (options: TestServices = {}) => {
       exchangeCode: (_app, code) => Effect.succeed(code),
       ...options.github,
     }),
-    Dns.layerWith({
-      resolveNs: () => Promise.reject(Object.assign(new Error('no data'), { code: 'ENODATA' })),
-      resolveCname: () => Promise.reject(Object.assign(new Error('no data'), { code: 'ENODATA' })),
-      resolve4: () => Promise.reject(Object.assign(new Error('no data'), { code: 'ENODATA' })),
-    }),
+    Dns.layerWith(dnsResolver(options.dns)),
     Layer.mock(TelemetryQuery, options.telemetry ?? {}),
     Layer.mock(Logs, options.logs ?? {}),
     Layer.mock(DataBrowser, options.data ?? {}),

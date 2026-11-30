@@ -1172,6 +1172,13 @@ const ManageDemo = HttpApiBuilder.group(PlatformApi, 'manage', (h) =>
         }),
       putSecret: () => Effect.void,
       deleteSecret: () => Effect.void,
+      invokeJob: ({ params, query }) =>
+        Effect.succeed({
+          invoked: params.name,
+          stage: query.stage ?? 'prod',
+          trace: '0af7651916cd43dd8448eb211c80319c',
+          bytes: 0,
+        }),
       runCron: ({ params, query }) =>
         Effect.sync(() => {
           // The run finishes a few seconds later, as a real one would: the jobs read then shows it.

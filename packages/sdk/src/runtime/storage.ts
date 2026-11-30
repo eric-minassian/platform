@@ -5,6 +5,7 @@ import {
   DEV_UPLOAD_PATH,
   DEV_UPLOAD_RELAY_ENV,
   storagePath,
+  uploadLengthError,
 } from '@ericminassian/platform-core';
 import type { StoreName } from '../register.ts';
 import { getBindings } from './bindings.ts';
@@ -33,10 +34,14 @@ export interface Store {
     prefix?: string,
     opts?: { cursor?: string; limit?: number },
   ): Promise<{ objects: StoredObject[]; cursor?: string }>;
-  /** Browser-direct upload URL (HTTP PUT). The browser sends the same `Content-Type` and `Cache-Control`. */
+  /**
+   * Browser-direct upload URL (HTTP PUT). With `contentType`, the URL is signed for exactly that
+   * `Content-Type`, and S3 refuses another (or none); with `contentLength`, for a body of exactly
+   * that many bytes. The browser sends the same `Cache-Control`.
+   */
   uploadUrl(
     key: string,
-    opts?: { contentType?: string; cacheControl?: string; expiresInSeconds?: number },
+    opts?: { contentType?: string; cacheControl?: string; contentLength?: number; expiresInSeconds?: number },
   ): Promise<string>;
   downloadUrl(key: string, opts?: { expiresInSeconds?: number; filename?: string }): Promise<string>;
   /** Where the edge serves a public store's file, on the app's host. */
@@ -65,9 +70,17 @@ async function s3() {
   return { c, m };
 }
 
-async function sign(command: GetObjectCommand | PutObjectCommand, expiresIn: number): Promise<string> {
+/** `signed`: headers the presigner doesn't sign by itself, which the request must then carry as they are. */
+async function sign(
+  command: GetObjectCommand | PutObjectCommand,
+  expiresIn: number,
+  signed?: ReadonlySet<string>,
+): Promise<string> {
   const [{ getSignedUrl }, c] = await Promise.all([import('@aws-sdk/s3-request-presigner'), client('s3')]);
-  return getSignedUrl(c, command, { expiresIn });
+  return getSignedUrl(c, command, {
+    expiresIn,
+    ...(signed?.size ? { signableHeaders: new Set(signed) } : {}),
+  });
 }
 
 /** Under `plat dev`, the router's upload relay for a presigned PUT (see `DEV_UPLOAD_PATH`); elsewhere the URL itself. */
@@ -151,14 +164,25 @@ export function storage(name: StoreName): Store {
     uploadUrl: (key, opts) =>
       span('storage.sign', name, async () => {
         const { bucket, prefix } = location(name);
+        const lengthError =
+          opts?.contentLength === undefined ? undefined : uploadLengthError(opts.contentLength);
+        if (lengthError) throw new Error(lengthError);
         const { m } = await s3();
+        // The presigner signs `content-length` when it's given, and a browser always sends the
+        // body's real length (scripts can't set it), so a body of another size doesn't match the
+        // signature: S3 answers 403 SignatureDoesNotMatch. `content-type` it signs only when told
+        // to: signed, a file can't arrive as another type (a public store's `text/javascript`, which
+        // `nosniff` would let run as a script on the app's origin).
         const cmd = new m.PutObjectCommand({
           Bucket: bucket,
           Key: objectKey(prefix, key),
           ...(opts?.contentType ? { ContentType: opts.contentType } : {}),
           ...(opts?.cacheControl ? { CacheControl: opts.cacheControl } : {}),
+          ...(opts?.contentLength !== undefined ? { ContentLength: opts.contentLength } : {}),
         });
-        return forBrowser(await sign(cmd, opts?.expiresInSeconds ?? 900));
+        return forBrowser(
+          await sign(cmd, opts?.expiresInSeconds ?? 900, new Set(opts?.contentType ? ['content-type'] : [])),
+        );
       }),
     downloadUrl: (key, opts) =>
       span('storage.sign', name, async () => {

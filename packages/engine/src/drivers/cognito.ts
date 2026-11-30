@@ -10,27 +10,49 @@ import {
   type ExplicitAuthFlowsType,
   ListUserPoolClientsCommand,
   ListUserPoolsCommand,
+  SetUserPoolMfaConfigCommand,
   UpdateManagedLoginBrandingCommand,
   UpdateUserPoolClientCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
-import { AUTH_SCOPES } from '@ericminassian/platform-core';
+import { authScopes, CLIENT_WRITE_ATTRIBUTES } from '@ericminassian/platform-core';
 import type { LoginBranding } from '../login-branding.ts';
 import { type EngineContext, ignoreNotFound } from '../util.ts';
 
-/** Shared user pool for app end users: email sign-in, self sign-up, Essentials tier (managed login). */
+/**
+ * Shared user pool for app end users: email sign-in, self sign-up, Essentials
+ * tier (managed login), and an authenticator app as an optional second step,
+ * as the foundation's pool. `plat dev`'s, in the emulator: in AWS the
+ * foundation stack owns the pool.
+ */
 export async function ensureUserPool(
   ctx: EngineContext,
   spec: { name: string; tags?: Record<string, string> },
 ): Promise<string> {
   const cognito = ctx.clients.cognito;
+  let id: string | undefined;
   let NextToken: string | undefined;
   do {
     const res = await cognito.send(new ListUserPoolsCommand({ MaxResults: 60, NextToken }));
-    const found = (res.UserPools ?? []).find((p) => p.Name === spec.name);
-    if (found?.Id) return found.Id;
-    NextToken = res.NextToken;
+    id = (res.UserPools ?? []).find((p) => p.Name === spec.name)?.Id;
+    NextToken = id ? undefined : res.NextToken;
   } while (NextToken);
-  const res = await cognito.send(
+  id ??= await createUserPool(ctx, spec);
+  // Every run: a long-lived emulator (PLAT_EMULATOR_ENDPOINT) may hold a pool from before.
+  await cognito.send(
+    new SetUserPoolMfaConfigCommand({
+      UserPoolId: id,
+      MfaConfiguration: 'OPTIONAL',
+      SoftwareTokenMfaConfiguration: { Enabled: true },
+    }),
+  );
+  return id;
+}
+
+async function createUserPool(
+  ctx: EngineContext,
+  spec: { name: string; tags?: Record<string, string> },
+): Promise<string> {
+  const res = await ctx.clients.cognito.send(
     new CreateUserPoolCommand({
       PoolName: spec.name,
       UsernameAttributes: ['email'],
@@ -59,9 +81,11 @@ export async function ensureUserPool(
 export interface UserPoolClientSpec {
   userPoolId: string;
   name: string;
-  /** Where managed login returns after sign-in and sign-out (AWS only). */
+  /** Where managed login returns after sign-in and sign-out (AWS only), the app's native callbacks too. */
   callbackUrls: string[];
   logoutUrls: string[];
+  /** `auth.account`: the client may issue `ACCOUNT_SCOPE` (AWS only). */
+  account: boolean;
 }
 
 export async function findUserPoolClient(
@@ -86,24 +110,33 @@ export async function findUserPoolClient(
 
 /**
  * Public app client (no secret). On AWS it signs in through managed login
- * (authorization code + PKCE). The emulator has no managed login, and `plat
- * dev`'s own sign-in page uses password flows instead, so its client has no
- * OAuth settings. It couldn't have them anyway: like Cognito, the emulator
- * (1.0.610 at least) refuses http callback URLs other than localhost's, and a
- * local app is on `http://<app>.localhost`.
+ * (authorization code + PKCE), which needs `ALLOW_USER_AUTH` to offer
+ * passkeys. The emulator has no managed login, and `plat dev`'s own sign-in
+ * page uses password flows instead, so its client has no OAuth settings. It
+ * couldn't have them anyway: like Cognito, the emulator (1.0.610 at least)
+ * refuses http callback URLs other than localhost's, and a local app is on
+ * `http://<app>.localhost`.
+ *
+ * Only an `auth.account` client may issue `ACCOUNT_SCOPE` through managed
+ * login: the pool is shared, so a token with it acts on the user's account
+ * everywhere. `ALLOW_USER_AUTH` also lets the API's own sign-in issue it on
+ * any client, with the user's password or passkey (core's `ACCOUNT_SCOPE`
+ * says what bounds that). No client may write `email`.
  */
 export async function ensureUserPoolClient(ctx: EngineContext, spec: UserPoolClientSpec): Promise<string> {
   const cognito = ctx.clients.cognito;
   const flows: ExplicitAuthFlowsType[] = ['ALLOW_REFRESH_TOKEN_AUTH'];
-  if (ctx.target !== 'aws') flows.push('ALLOW_USER_PASSWORD_AUTH', 'ALLOW_ADMIN_USER_PASSWORD_AUTH');
+  if (ctx.target === 'aws') flows.push('ALLOW_USER_AUTH');
+  else flows.push('ALLOW_USER_PASSWORD_AUTH', 'ALLOW_ADMIN_USER_PASSWORD_AUTH');
   const config = {
     UserPoolId: spec.userPoolId,
     ClientName: spec.name,
     ExplicitAuthFlows: flows,
+    WriteAttributes: [...CLIENT_WRITE_ATTRIBUTES],
     ...(ctx.target === 'aws'
       ? {
           AllowedOAuthFlows: ['code' as const],
-          AllowedOAuthScopes: [...AUTH_SCOPES],
+          AllowedOAuthScopes: authScopes(spec.account),
           AllowedOAuthFlowsUserPoolClient: true,
           CallbackURLs: spec.callbackUrls,
           LogoutURLs: spec.logoutUrls,

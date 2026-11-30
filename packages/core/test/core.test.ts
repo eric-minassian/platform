@@ -4,6 +4,14 @@ import { Schema } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { buildRouterFunctionCode, ORIGIN_KEEPALIVE_SECONDS } from '../src/cloudfront-function.ts';
 import {
+  ACCOUNT_SCOPE,
+  addPasskeyPath,
+  authScopes,
+  nativeCallbackIssue,
+  nativeCallbackUrl,
+  otpauthUri,
+  reauthPath,
+  reauthRequiredBody,
   AGENT_CACHE_HOST,
   AGENT_PATH_PREFIX,
   AGENT_SITES_PREFIX,
@@ -29,6 +37,7 @@ import {
   handlerFunctionName,
   handlerSettings,
   type HostRecord,
+  type ManifestError,
   hostLabels,
   hostRecords,
   hostsOf,
@@ -63,6 +72,7 @@ import {
   toSchedulerExpression,
   validateAppName,
   validateStageName,
+  VIEWER_AUTHORIZATION_HEADER,
 } from '../src/index.ts';
 
 describe('naming', () => {
@@ -136,6 +146,31 @@ describe('cron', () => {
   });
 });
 
+describe('auth contract', () => {
+  it('builds the account paths and an otpauth URI for the shared account', () => {
+    expect(reauthPath('/settings?tab=security')).toBe(
+      '/__platform/auth/reauth?redirect=%2Fsettings%3Ftab%3Dsecurity',
+    );
+    expect(addPasskeyPath('https://evil.example')).toBe('/__platform/auth/account/add-passkey?redirect=%2F');
+    expect(reauthRequiredBody('/settings').loginUrl).toBe('/__platform/auth/reauth?redirect=%2Fsettings');
+    expect(otpauthUri({ secret: 'ABC234', issuer: 'ericminassian.com', account: 'eric+1@example.com' })).toBe(
+      'otpauth://totp/ericminassian.com:eric%2B1%40example.com?secret=ABC234&issuer=ericminassian.com',
+    );
+    expect(authScopes(false)).toEqual(['openid', 'email', 'profile']);
+    expect(authScopes(true)).toEqual(['openid', 'email', 'profile', ACCOUNT_SCOPE]);
+  });
+
+  it('makes path callbacks https on the stage’s own host', () => {
+    expect(nativeCallbackUrl('https://orbit.example.com', '/native/callback')).toBe(
+      'https://orbit.example.com/native/callback',
+    );
+    expect(nativeCallbackUrl('https://orbit.example.com', 'com.example.orbit:/cb')).toBe(
+      'com.example.orbit:/cb',
+    );
+    expect(nativeCallbackIssue('com.example.orbit://callback')).toBeUndefined();
+  });
+});
+
 describe('manifest', () => {
   it('applies defaults and derives the worker', () => {
     const m = parseManifest({
@@ -146,10 +181,66 @@ describe('manifest', () => {
     });
     expect(m.worker?.entry).toBe('src/worker.ts');
     expect(m.queues.emails).toEqual({ maxAttempts: 5 });
-    expect(m.auth).toEqual({ enabled: false, required: false });
+    expect(m.auth).toEqual({ enabled: false, required: false, account: false, native: [] });
     expect(m.web?.serverRoutes).toEqual(['/api/']);
     expect(m.web).toMatchObject({ compute: 'auto', memoryMb: 1024 });
     expect(m.web?.maxEnvironments).toBeUndefined();
+  });
+
+  it('takes auth with account routes and native callbacks, which need a server', () => {
+    const server = { server: 'src/server.ts' };
+    expect(parseManifest({ name: 'todo', web: server, auth: true }).auth).toEqual({
+      enabled: true,
+      required: false,
+      account: false,
+      native: [],
+    });
+    const callbacks = ['com.example.orbit:/callback', '/native/callback'];
+    expect(
+      parseManifest({ name: 'orbit', web: server, auth: { account: true, native: { callbacks } } }).auth,
+    ).toEqual({ enabled: true, required: false, account: true, native: callbacks });
+
+    const issues = (auth: unknown, web: unknown = server) => {
+      try {
+        parseManifest({ name: 'orbit', web, auth });
+        return [];
+      } catch (e) {
+        return (e as ManifestError).issues;
+      }
+    };
+    expect(issues({ account: true }, { static: 'dist' })).toEqual([
+      "auth.account: needs web.server: the platform serves it from the app's server",
+    ]);
+    expect(issues({ native: { callbacks: ['com.example.orbit:/cb'] } }, { static: 'dist' })).toHaveLength(1);
+    for (const bad of [
+      'https://orbit.example.com/callback',
+      'http://localhost/callback',
+      'javascript:alert(1)',
+      'data:text/html,x',
+      'file:///etc/passwd',
+      'orbit://callback',
+      'com.example.*:/callback',
+      'com.example.orbit:/callback#x',
+      'com.example.orbit:',
+      '//evil.example/callback',
+      '/callback with space',
+      'com..orbit:/x',
+      `com.example.orbit:/${'x'.repeat(200)}`,
+    ])
+      expect(issues({ native: { callbacks: [bad] } }), bad).toHaveLength(1);
+    expect(issues({ native: { callbacks: [] } })).toEqual(['auth.native.callbacks: must list 1-5 callbacks']);
+    expect(issues({ native: { callbacks: ['/a', '/a'] } })).toEqual([
+      'auth.native.callbacks: must not repeat a callback',
+    ]);
+    expect(issues({ native: { callbacks: ['/a', '/b', '/c', '/d', '/e', '/f'] } })).toHaveLength(1);
+  });
+
+  it('decodes stored manifests from before account routes and native callbacks', () => {
+    const stored = Schema.decodeUnknownSync(ResolvedManifest)({
+      ...parseManifest({ name: 'todo', auth: { required: true } }),
+      auth: { enabled: true, required: true },
+    });
+    expect(stored.auth).toEqual({ enabled: true, required: true, account: false, native: [] });
   });
 
   it('takes how the server runs', () => {
@@ -650,6 +741,38 @@ describe('router decide', () => {
     expect(originConfigs[1]).not.toHaveProperty('customHeaders');
   });
 
+  it('hands every server request the viewer’s Authorization in its own header, in both modes', async () => {
+    const quiet: RouteRecord = { ...both, app: 'quiet', o: 'abc.lambda-url.example', c: 'r', k: 'secret-1' };
+    const { request, originConfigs } = edge({ 'quiet.example.com': quiet, 'shop.example.com': both });
+    const bearer = { authorization: { value: 'Bearer orbit_at_123' } };
+    for (const host of ['quiet.example.com', 'shop.example.com']) {
+      const res = await request(host, '/api/todos', {
+        ...bearer,
+        [VIEWER_AUTHORIZATION_HEADER]: { value: 'Bearer forged' },
+      });
+      // OAC signs into Authorization; the copy is what the server reads. It stays in
+      // Authorization too, for servers on an SDK from before the copy, and for the cache key.
+      expect(res.headers[VIEWER_AUTHORIZATION_HEADER]?.value).toBe('Bearer orbit_at_123');
+      expect(res.headers.authorization?.value).toBe('Bearer orbit_at_123');
+      // A viewer's own copy without an Authorization never reaches a server.
+      const forged = await request(host, '/__platform/realtime/token', {
+        [VIEWER_AUTHORIZATION_HEADER]: { value: 'Bearer forged' },
+      });
+      expect(forged.headers[VIEWER_AUTHORIZATION_HEADER]).toBeUndefined();
+      expect(forged.headers.authorization).toBeUndefined();
+    }
+    expect(originConfigs.map((c) => (c.originAccessControlConfig as { enabled: boolean }).enabled)).toEqual([
+      false,
+      false,
+      true,
+      true,
+    ]);
+    // Files never get it.
+    const file = await request('shop.example.com', '/index.html', bearer);
+    expect(file.headers.authorization).toBeUndefined();
+    expect(file.headers[VIEWER_AUTHORIZATION_HEADER]).toBeUndefined();
+  });
+
   it('answers 404 for realtime until the platform entry exists', async () => {
     const { request } = edge({ 'draw.example.com': { ...both, rt: { n: 'draw--prod', m: 'p' } } });
     expect((await request('draw.example.com', REALTIME_PATH)).statusCode).toBe(404);
@@ -1086,6 +1209,9 @@ describe('router decide', () => {
           pk: key,
         };
         expect(pinnable([site], { ...site, d: 'd8', s: 'docs/prod/d8' })).toBe(true);
+        // The same response headers: the edge reads them by host, so the live route's are the same set.
+        const headed = { h: 2, hs: 'set1' };
+        expect(pinnable([{ ...live, ...headed }], { ...next, ...headed })).toBe(true);
       });
 
       it('waits for the route otherwise', () => {
@@ -1105,6 +1231,9 @@ describe('router decide', () => {
           ['files dropped', [live], { ...next, s: undefined, spa: undefined }],
           ['files elsewhere', [live], { ...next, s: 'shop/prod/other' }],
           ['the route before it differs', [live, { ...live, d: 'd0', s: 'shop/prod/d0', spa: 0 }], next],
+          // A pinned request gets the header set of the route its edge holds.
+          ['response headers added', [live], { ...next, h: 1, hs: 'set1' }],
+          ['response headers changed', [{ ...live, h: 1, hs: 'set1' }], { ...next, h: 1, hs: 'set2' }],
         ];
         for (const [what, served, record] of cases) expect(pinnable(served, record), what).toBe(false);
       });

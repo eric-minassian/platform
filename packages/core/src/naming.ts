@@ -219,6 +219,8 @@ export const platformNames = {
   /** The secret the router sends it (`ANALYTICS_ORIGIN_HEADER`), a SecureString. */
   analyticsSecretParameter: '/platform/config/analytics-secret',
   userPool: 'platform-users',
+  /** The user pool's pre-token-generation trigger, which adds `MFA_CLAIM` to tokens. */
+  tokenClaims: 'platform-token-claims',
   boundaryPolicy: 'platform-app-boundary',
   /** The AppSync Event API every stage's channel namespace lives in. */
   realtimeApi: 'platform-realtime',

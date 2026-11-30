@@ -1,5 +1,6 @@
 import { Effect, Schema } from 'effect';
 import { ANALYTICS_EVENT_MESSAGE, ANALYTICS_EVENT_PATTERN, type TrackProps } from './analytics.ts';
+import { MAX_NATIVE_CALLBACKS, nativeCallbackIssue } from './auth.ts';
 import { validateCron } from './cron.ts';
 import { EMAIL_DEFAULT_DAILY_LIMIT, EMAIL_NAME_MESSAGE, EMAIL_NAME_PATTERN } from './email.ts';
 import {
@@ -10,6 +11,12 @@ import {
   VARIANT_MESSAGE,
   VARIANT_PATTERN,
 } from './flags.ts';
+import {
+  cspIssues,
+  MAX_RESPONSE_HEADER_BYTES,
+  responseHeaderNameError,
+  responseHeaderValueError,
+} from './headers.ts';
 import { DEFAULT_ATTEMPTS, MAX_ATTEMPTS } from './jobs.ts';
 import {
   APP_NAME_PATTERN,
@@ -64,6 +71,30 @@ const orElse =
   (schema: S) =>
     schema.pipe(Schema.withDecodingDefault(Effect.succeed(value)));
 
+/** `web.headers`: names CloudFront and the platform let an app set, printable values, a bounded total. */
+const ResponseHeadersSchema = Schema.Record(Schema.String, Schema.String).check(
+  Schema.makeFilter((headers) => {
+    const seen = new Set<string>();
+    const issues: Array<{ path: [string]; issue: string }> = [];
+    let bytes = 0;
+    for (const [name, value] of Object.entries(headers)) {
+      const issue =
+        responseHeaderNameError(name) ??
+        (seen.has(name.toLowerCase()) ? 'is set twice (names are case-insensitive)' : undefined) ??
+        responseHeaderValueError(value);
+      seen.add(name.toLowerCase());
+      bytes += name.length + value.length;
+      if (issue) issues.push({ path: [name], issue });
+    }
+    if (bytes > MAX_RESPONSE_HEADER_BYTES)
+      issues.push({
+        path: [Object.keys(headers).at(-1)!],
+        issue: `headers take ${bytes} characters, more than the ${MAX_RESPONSE_HEADER_BYTES} the edge carries`,
+      });
+    return issues;
+  }),
+);
+
 const WebSchema = Schema.Struct({
   server: Schema.optional(Schema.String),
   static: Schema.optional(Schema.String),
@@ -79,6 +110,7 @@ const WebSchema = Schema.Struct({
   memoryMb: intBetween(128, 10240).pipe(orElse(WEB_REQUEST_MEMORY_MB)),
   maxEnvironments: Schema.optional(intBetween(2, 10000)),
   reservedConcurrency: Schema.optional(intBetween(1, 1000)),
+  headers: Schema.optional(ResponseHeadersSchema),
 })
   .check(
     Schema.makeFilter((w) =>
@@ -149,9 +181,25 @@ const CronSchema = Schema.Union([Schema.String, CronScheduleSchema]).check(
   Schema.makeFilter((cron) => validateCron(typeof cron === 'string' ? cron : cron.schedule) ?? undefined),
 );
 
+const NativeSchema = Schema.Struct({
+  callbacks: Schema.Array(Schema.String.check(Schema.makeFilter(nativeCallbackIssue))).check(
+    Schema.makeFilter((c) =>
+      c.length === 0 || c.length > MAX_NATIVE_CALLBACKS
+        ? `must list 1-${MAX_NATIVE_CALLBACKS} callbacks`
+        : new Set(c).size !== c.length
+          ? 'must not repeat a callback'
+          : undefined,
+    ),
+  ),
+});
+
 const AuthSchema = Schema.Union([
   Schema.Boolean,
-  Schema.Struct({ required: Schema.Boolean.pipe(orElse(false)) }),
+  Schema.Struct({
+    required: Schema.Boolean.pipe(orElse(false)),
+    account: Schema.Boolean.pipe(orElse(false)),
+    native: Schema.optional(NativeSchema),
+  }),
 ]);
 
 const StoreSchema = Schema.Struct({
@@ -271,6 +319,29 @@ export const ManifestSchema = Schema.Struct({
       ? [{ path: ['analytics'], issue: 'analytics needs `web`: it measures the pages the app serves' }]
       : undefined,
   ),
+  // A CSP the platform's own parts can work under (`mergeCsp` adds what they need to it).
+  Schema.makeFilter((m) =>
+    Object.entries(m.web?.headers ?? {}).flatMap(([name, value]) =>
+      /^content-security-policy(-report-only)?$/i.test(name)
+        ? cspIssues(value, {
+            analytics: m.analytics !== false,
+            storage: (Array.isArray(m.storage) ? m.storage.length : Object.keys(m.storage).length) > 0,
+          }).map((issue) => ({
+            path: ['web', 'headers', name],
+            issue,
+          }))
+        : [],
+    ),
+  ),
+  // The SDK's server wrapper serves the account routes and the native sign-in config.
+  Schema.makeFilter((m) => {
+    if (typeof m.auth !== 'object' || m.web?.server) return undefined;
+    const needs = [...(m.auth.account ? ['account'] : []), ...(m.auth.native ? ['native'] : [])];
+    return needs.map((k) => ({
+      path: ['auth', k],
+      issue: "needs web.server: the platform serves it from the app's server",
+    }));
+  }),
 );
 
 /** The evaluated config as JSON: what the CLI sends and deployments store. */
@@ -323,6 +394,29 @@ export interface WebConfig {
   memoryMb?: number;
   /** Most environments prod's Web Function (instance mode) runs at once, 2-10000. Default 10; previews 2. */
   maxEnvironments?: number;
+  /**
+   * Response headers for every response on the app's hosts: its files, the
+   * SPA's `index.html`, its 404 page, and its server's responses that don't
+   * set the header themselves (public stores keep their own). Each replaces
+   * its default; every app gets `Strict-Transport-Security: max-age=63072000`,
+   * `X-Content-Type-Options: nosniff`, `Referrer-Policy:
+   * strict-origin-when-cross-origin` and `Content-Security-Policy:
+   * frame-ancestors 'self'`.
+   *
+   * A `Content-Security-Policy` needs nothing for the platform's own parts:
+   * the platform adds the analytics agent, its beacons, realtime, the session,
+   * public stores, presigned storage URLs and the sign-in redirects to the
+   * directives that govern them, as exact URLs where they restrict them, and
+   * `frame-ancestors 'self'` when it has none. `platform-storage:` stands for
+   * the storage origin (`frame-src 'self' platform-storage:` frames stored
+   * files). It can't hold a nonce (a fixed header repeats it), nor
+   * `'strict-dynamic'` with `analytics`.
+   *
+   * Headers that describe one response or the connection (`Set-Cookie`,
+   * `Content-Type`, `Cache-Control`, hop-by-hop ones) are refused. At most
+   * 6,000 characters in all.
+   */
+  headers?: { readonly [name: string]: string };
   /**
    * Lambda concurrency kept for the server in request mode alone, 1-1000:
    * it never runs more requests at once than this, and the account's other
@@ -471,6 +565,39 @@ export interface AnalyticsConfig {
   replay?: boolean | number;
 }
 
+/**
+ * Sign-in with the platform's shared user pool (one account on every app):
+ * passwords, passkeys, and an authenticator app as a second step.
+ */
+export interface AuthConfig {
+  /** Guard every non-platform route: signed-out pages go to sign-in, everything else gets a 401. Default `false`. */
+  required?: boolean;
+  /**
+   * The account routes under `/__platform/auth/account`, for the app's own
+   * account security settings: list and remove passkeys, add one through
+   * managed login, turn an authenticator app on or off. Sign-ins request the
+   * scope that lets the platform make those changes for the user, which acts
+   * on the user's account on every app, so the platform deploys this only for
+   * an app a platform admin owns. Needs `web.server`. Default `false`.
+   */
+  account?: boolean;
+  /**
+   * Native apps (iPhone, Android, desktop) that sign in in the system browser
+   * with the authorization code flow and PKCE (RFC 8252), against the
+   * endpoints `GET /__platform/auth/config` names, and send the tokens as
+   * `Authorization: Bearer`. Needs `web.server`.
+   */
+  native?: {
+    /**
+     * Where sign-in returns to the app, 1-5: a private-use scheme in
+     * reverse-domain form (`com.example.app:/callback`), or a path, which is
+     * https on each stage's own host (`/native/callback`, for universal or
+     * app links). Each is also a sign-out URL.
+     */
+    callbacks: readonly string[];
+  };
+}
+
 /** Declare one with `flag()` (on or off) or `flag({ variants: ['control', 'b'] })` (the first is the default). */
 export interface FlagConfig<Variant extends string = string> {
   readonly variants?: readonly Variant[];
@@ -489,8 +616,8 @@ export interface AppConfig {
   web?: WebConfig;
   /** Present automatically when any queue, event or cron exists. */
   worker?: WorkerConfig;
-  /** Sign-in with the shared user pool. `{ required: true }` guards every non-platform route. */
-  auth?: boolean | { required?: boolean };
+  /** Sign-in with the shared user pool: `true`, or `{ required, account, native }`. */
+  auth?: boolean | AuthConfig;
   /** One document database per stage; collections are declared in code. */
   db?: boolean;
   /** Keys are 1-20 chars of a-z, 0-9 and hyphens. Each needs a handler in the worker. */
@@ -596,7 +723,13 @@ export const ResolvedManifest = Schema.Struct({
   web: Schema.optional(WebSchema),
   /** Present when any queue, event subscription or cron exists. */
   worker: Schema.optional(WorkerSchema),
-  auth: Schema.Struct({ enabled: Schema.Boolean, required: Schema.Boolean }),
+  /** `account` and `native` are absent from deployments recorded before them: off, and none. */
+  auth: Schema.Struct({
+    enabled: Schema.Boolean,
+    required: Schema.Boolean,
+    account: Schema.Boolean.pipe(orElse(false)),
+    native: Schema.Array(Schema.String).pipe(orElse([])),
+  }),
   db: Schema.Boolean,
   queues: Schema.Record(Schema.String, Schema.Struct(QueueFields)),
   events: Schema.Array(Schema.String),
@@ -692,10 +825,15 @@ export function resolveManifest(m: Manifest): ResolvedManifest {
   const needsWorker =
     Object.keys(m.queues).length > 0 || events.length > 0 || Object.keys(m.crons).length > 0;
   const worker = m.worker ?? (needsWorker ? Schema.decodeUnknownSync(WorkerSchema)({}) : undefined);
-  const auth =
+  const auth: ResolvedManifest['auth'] =
     typeof m.auth === 'boolean'
-      ? { enabled: m.auth, required: false }
-      : { enabled: true, required: m.auth.required };
+      ? { enabled: m.auth, required: false, account: false, native: [] }
+      : {
+          enabled: true,
+          required: m.auth.required,
+          account: m.auth.account,
+          native: [...(m.auth.native?.callbacks ?? [])],
+        };
   // Validation refused the removed queue settings, so only the current ones remain.
   const queues: ResolvedManifest['queues'] = Object.fromEntries(
     Object.entries(m.queues).map(([key, q]) => [

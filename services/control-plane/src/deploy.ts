@@ -14,10 +14,12 @@ import {
   parseManifest,
   pinnable,
   type RealtimeEdgeEntry,
+  PROD_STAGE,
   type ResolvedManifest,
   type RollbackResponse,
   type RouteRecord,
   signDeploymentPin,
+  stageHost,
   webComputeFor,
 } from '@ericminassian/platform-core';
 import type {
@@ -48,8 +50,10 @@ import {
 } from 'effect';
 import { HttpClient } from 'effect/http';
 import { type ArtifactRef, Artifacts } from './artifacts.ts';
+import { canDeclareAccountRoutes } from './authz.ts';
 import { Aws, accountConcurrency } from './aws.ts';
 import { analyticsRetentionDays, logRetentionDays, Settings } from './config.ts';
+import { Dns, servedElsewhere } from './dns.ts';
 import { EDGE_TIMEOUT_SECONDS, waitForEdge } from './edge.ts';
 import { type DeclaredFlags, Flags, flagsDuring } from './flags.ts';
 import { stageCompute } from './records.ts';
@@ -214,12 +218,13 @@ export class Deployer extends Context.Service<
   static readonly layer: Layer.Layer<
     Deployer,
     never,
-    Artifacts | Aws | Flags | HttpClient.HttpClient | Settings | StageEngine | Store
+    Artifacts | Aws | Dns | Flags | HttpClient.HttpClient | Settings | StageEngine | Store
   > = Layer.effect(
     Deployer,
     Effect.gen(function* () {
       const aws = yield* Aws;
       const artifacts = yield* Artifacts;
+      const dns = yield* Dns;
       const flags = yield* Flags;
       const http = yield* HttpClient.HttpClient;
       const settings = yield* Settings;
@@ -350,9 +355,27 @@ export class Deployer extends Context.Service<
           );
 
       /**
+       * Why the edge isn't answering the stage's host yet (`servedElsewhere`): prod of an adopted
+       * app whose name the root zone still answers elsewhere. Read from DNS each time, so the
+       * first deploy or rollback after the name moves here checks the edge again.
+       */
+      const elsewhereFor = (app: string, stage: string) =>
+        Effect.gen(function* () {
+          if (stage !== PROD_STAGE) return undefined;
+          const record = Option.getOrUndefined(yield* store.getApp(app));
+          const url = `https://${stageHost(app, stage, settings.platform.domain)}`;
+          return Option.getOrUndefined(
+            yield* servedElsewhere(record, stage, url).pipe(
+              Effect.provideService(Dns, dns),
+              Effect.provideService(Settings, settings),
+            ),
+          );
+        });
+
+      /**
        * Everything up to the route flip and the edge check; the caller records the outcome. A
        * pinned deployment is done once the engine is: its `edge` check goes on in `observing`, for
-       * the caller to record once it ends.
+       * the caller to record once it ends. One whose host is answered elsewhere has neither.
        */
       const deployStage = Effect.fnUntraced(function* (
         dep: DeploymentItem,
@@ -381,6 +404,14 @@ export class Deployer extends Context.Service<
           return yield* new DeployFailed({
             message: `plat.config.ts name "${manifest.name}" does not match app "${app}"`,
           });
+        // What's deployed is the uploaded manifest.json, which the deployment's creation never saw.
+        if (manifest.auth.account) {
+          const record = yield* store.getApp(app);
+          const decision = Option.isSome(record)
+            ? canDeclareAccountRoutes(record.value, settings.platform)
+            : { ok: false as const, reason: `app ${app} is not registered` };
+          if (!decision.ok) return yield* new DeployFailed({ message: decision.reason });
+        }
         const located = yield* findArtifacts(ref);
         if (manifest.web?.server && !located.server)
           return yield* new DeployFailed({
@@ -425,6 +456,7 @@ export class Deployer extends Context.Service<
         // Before the engine can write the route, the stage is marked as having one pending: until it
         // records what it wrote, its `route` may not be what the edge serves.
         yield* recordStage(app, stage, { routePending: id });
+        const elsewhere = yield* elsewhereFor(app, stage);
 
         // Once the route is written: the stage records it at once (not after the engine's cleanup),
         // and the edge check starts. The deployment's URL goes on its record then too: `plat deploy`
@@ -438,7 +470,9 @@ export class Deployer extends Context.Service<
         const pin = yield* Deferred.await(routed).pipe(
           Effect.flatMap((r) => {
             const route = r.route;
-            if (!route?.pk || !pinnable(served, route)) return Effect.succeed(undefined);
+            // None while the host is answered elsewhere: a request carrying it would reach the
+            // distribution that answers the name, never this router.
+            if (elsewhere || !route?.pk || !pinnable(served, route)) return Effect.succeed(undefined);
             const key = route.pk;
             return Effect.flatMap(Clock.currentTimeMillis, (now) =>
               Effect.promise(() =>
@@ -468,6 +502,7 @@ export class Deployer extends Context.Service<
               route: r.route,
               previousRoute: previous?.route,
               routePending: undefined,
+              servedElsewhere: elsewhere,
             }),
           ),
           Effect.forkScoped,
@@ -480,21 +515,34 @@ export class Deployer extends Context.Service<
               ? Effect.gen(function* () {
                   const pinned = yield* pin;
                   push(
-                    pinned
+                    elsewhere
                       ? {
                           level: 'info',
-                          msg: `serving this deployment to requests with its ${DEPLOYMENT_HEADER} header; the public route reaches the edge in the background`,
+                          msg: `live on the platform; ${new URL(r.url).host} is still answered elsewhere (${elsewhere}), so nothing checks the edge until the name points here`,
                         }
-                      : { level: 'info', msg: 'waiting for the edge to serve this deployment' },
+                      : pinned
+                        ? {
+                            level: 'info',
+                            msg: `serving this deployment to requests with its ${DEPLOYMENT_HEADER} header; the public route reaches the edge in the background`,
+                          }
+                        : { level: 'info', msg: 'waiting for the edge to serve this deployment' },
                   );
+                  // The pin, or why the host is answered elsewhere, goes with the URL: `plat
+                  // deploy` starts its check from that record, and none on an edge that isn't the
+                  // one answering it.
                   yield* store
-                    .updateDeployment(app, id, { url: r.url, ...(pinned ? { pin: pinned } : {}) })
+                    .updateDeployment(app, id, {
+                      url: r.url,
+                      ...(pinned ? { pin: pinned } : {}),
+                      ...(elsewhere ? { servedElsewhere: elsewhere } : {}),
+                    })
                     .pipe(
                       Effect.catchCause((cause) =>
                         Effect.logWarning("could not record the deployment's URL", cause),
                       ),
                     );
                   Deferred.doneUnsafe(announced, Effect.void);
+                  if (elsewhere) return undefined;
                   const start = yield* Clock.currentTimeMillis;
                   const ok = yield* waitForEdge(r.url, id).pipe(
                     Effect.provideService(HttpClient.HttpClient, http),
@@ -662,6 +710,7 @@ export class Deployer extends Context.Service<
                 compute: result.compute,
                 revisionId: result.webFunction?.revisionId,
                 version: result.requestFunction?.version,
+                responseHeaders: result.responseHeaders,
                 ...(done.pin ? { pin: done.pin } : { servedAt: done.servedAt }),
               })
               .pipe(
@@ -712,8 +761,13 @@ export class Deployer extends Context.Service<
           const destroyed = yield* Effect.scoped(
             Effect.gen(function* () {
               const push = yield* progress();
+              // Its route as recorded names the response header pieces the destroy deletes with it.
+              const live = Option.getOrUndefined(yield* store.getStage(app, stage));
               return yield* Effect.exit(
-                engine.destroy({ app, stage, platform, keepData: stage === 'prod' }, push),
+                engine.destroy(
+                  { app, stage, platform, keepData: stage === 'prod', ...liveRouteOf(live) },
+                  push,
+                ),
               );
             }),
           );
@@ -789,10 +843,12 @@ export class Deployer extends Context.Service<
               : {}),
             ...(target.revisionId ? { revisionId: target.revisionId } : {}),
             ...(target.version ? { version: target.version } : {}),
+            ...(target.responseHeaders ? { responseHeaders: target.responseHeaders } : {}),
           })
           .pipe(Effect.catchTag('DeployFailed', (e) => refuse(e.message)));
         // Rolling back restores the target's mode too.
         const compute = stageCompute(target);
+        const elsewhere = yield* elsewhereFor(app, stage);
         yield* recordStage(app, stage, {
           status: 'active',
           currentDeployment: targetId,
@@ -804,6 +860,7 @@ export class Deployer extends Context.Service<
           route,
           previousRoute: current.route,
           routePending: undefined,
+          servedElsewhere: elsewhere,
           ...(target.url ? { url: target.url } : {}),
         });
         yield* store.updateDeployment(app, current.currentDeployment, { status: 'rolled_back' });
@@ -816,7 +873,11 @@ export class Deployer extends Context.Service<
                 Effect.logWarning("could not update the stage's flags after a rollback", cause),
               ),
             );
-        return { currentDeployment: targetId, url: target.url ?? current.url };
+        return {
+          currentDeployment: targetId,
+          url: target.url ?? current.url,
+          ...(elsewhere ? { servedElsewhere: elsewhere } : {}),
+        };
       });
 
       return Deployer.of({ run, destroy, rollback });

@@ -38,6 +38,13 @@ export const AppRecord = Schema.Struct({
   owners: Schema.Array(Schema.String),
   createdBy: Schema.String,
   createdAt: Schema.String,
+  /**
+   * An admin registered it under a name `reservedAppNames` holds or the root
+   * zone answers elsewhere (`CreateAppRequest.adopt`): until `<app>.<domain>`
+   * points at the edge, prod deploys go live on the platform without its edge
+   * checks (`servedElsewhere`).
+   */
+  adopted: optional(Schema.Boolean),
 });
 export type AppRecord = typeof AppRecord.Type;
 
@@ -83,6 +90,13 @@ export const StageRecord = Schema.Struct({
   computeEstimate: optional(ComputeEstimate),
   /** Set while the other mode is cheaper enough; at three days the platform switches. */
   computeStreak: optional(ComputeStreakSchema),
+  /**
+   * Prod of an adopted app whose host the root zone still answers elsewhere:
+   * why (a delegation, a record of its own). The platform serves the stage,
+   * but nothing checks its edge (deploys, rollbacks, uptime) until the name
+   * points at the edge, when the next check clears it.
+   */
+  servedElsewhere: optional(Schema.String),
   createdAt: Schema.String,
   updatedAt: Schema.String,
 });
@@ -131,12 +145,19 @@ export const DeploymentRecord = Schema.Struct({
   /**
    * Its pin, for `DEPLOYMENT_HEADER` (`signDeploymentPin`): set once its
    * route is written, when that route differs from the ones edges may hold
-   * only in its build. The deployer then calls it succeeded without waiting
-   * for the route to reach the edge. Only its deploy's caller is shown it.
+   * only in its build, and its host isn't answered elsewhere. The deployer
+   * then calls it succeeded without waiting for the route to reach the edge.
+   * Only its deploy's caller is shown it.
    */
   pin: optional(Schema.String),
   /** When the edge nearest the control plane first served its route. */
   servedAt: optional(Schema.String),
+  /**
+   * Recorded with `url` when its host answers elsewhere
+   * (`StageRecord.servedElsewhere`): nothing checks the edge, and it has no
+   * pin.
+   */
+  servedElsewhere: optional(Schema.String),
   error: optional(Schema.String),
   events: Schema.Array(DeploymentEventEntry),
   createdAt: Schema.String,
@@ -186,6 +207,12 @@ export const CreateAppRequest = Schema.Struct({
   name: Schema.Trim,
   repo: Repo,
   description: optional(Description),
+  /**
+   * Admins only: take a name that `reservedAppNames` holds, or that the root
+   * zone answers elsewhere (an app moving onto the platform). Names the
+   * platform itself or `hosts` use stay refused.
+   */
+  adopt: optional(Schema.Boolean),
 });
 export type CreateAppRequest = typeof CreateAppRequest.Type;
 
@@ -326,6 +353,8 @@ export const RollbackResponse = Schema.Struct({
   /** The deployment the stage routes to now. */
   currentDeployment: Schema.String,
   url: Schema.String,
+  /** As `StageRecord.servedElsewhere`: the edge isn't the one answering `url` yet. */
+  servedElsewhere: optional(Schema.String),
 });
 export type RollbackResponse = typeof RollbackResponse.Type;
 
@@ -892,6 +921,21 @@ export type UrlResponse = typeof UrlResponse.Type;
 
 export const CronRunResponse = Schema.Struct({ started: Schema.String });
 export type CronRunResponse = typeof CronRunResponse.Type;
+
+/** `payload` is the JSON the `invoke` handler gets, as `Jobs.invoke(name, payload)` would pass it. */
+export const InvokeJobRequest = Schema.Struct({ payload: optional(Schema.Unknown) });
+export type InvokeJobRequest = typeof InvokeJobRequest.Type;
+
+export const InvokeJobResponse = Schema.Struct({
+  /** The handler's name. */
+  invoked: Schema.String,
+  stage: Schema.String,
+  /** The run's trace (`plat traces <trace>`, `plat logs --trace <trace>`). */
+  trace: Schema.String,
+  /** The payload's size as the worker gets it. */
+  bytes: Schema.Number,
+});
+export type InvokeJobResponse = typeof InvokeJobResponse.Type;
 
 // ---------------------------------------------------------------------------
 // Admin

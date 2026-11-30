@@ -79,6 +79,8 @@ export const DeploymentItem = Schema.Struct({
   /** Its server build: a Web Function revision (instance mode) or a function version (request mode). */
   revisionId: Schema.optional(Schema.String),
   version: Schema.optional(Schema.String),
+  /** The response headers its route's pieces held (engine `DeployStageResult.responseHeaders`), for a rollback. */
+  responseHeaders: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
 export type DeploymentItem = typeof DeploymentItem.Type;
 

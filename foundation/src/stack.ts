@@ -33,6 +33,8 @@ import {
   telemetryKeys,
 } from '@ericminassian/platform-core';
 import { buildRouterFunctionCode } from '@ericminassian/platform-core/cloudfront-function';
+import { DEFAULT_RESPONSE_HEADERS, HEADERS_FILE } from '@ericminassian/platform-core/headers';
+import { buildHeadersFunctionCode, HEADERS_FUNCTION } from '@ericminassian/platform-core/headers-function';
 import { platformTags, policies } from '@ericminassian/platform-engine';
 import { INGEST_ENV } from '@ericminassian/platform-engine/analytics';
 import { COMPILE_CACHE_FUNCTION } from '@ericminassian/platform-engine/compile-cache';
@@ -323,16 +325,53 @@ export class FoundationStack extends Stack {
           contentSecurityPolicy: STORAGE_RESPONSE_HEADERS['content-security-policy'],
           override: true,
         },
+        strictTransportSecurity: { accessControlMaxAge: HSTS_MAX_AGE, override: true },
       },
       customHeadersBehavior: {
         customHeaders: [{ header: 'Cache-Control', value: STORAGE_DEFAULT_CACHE_CONTROL, override: false }],
       },
     });
 
+    // Response headers (`web.headers`, core headers.ts) on every other behavior. This policy adds the
+    // defaults to every response, errors and the router's own answers included, unless the origin
+    // sent its own (a server's); the viewer-response function then puts a stage's own headers in
+    // their place, reading them from the route store next to its route. CloudFront runs that
+    // function only on responses under 400, so the not-found origin and the SDK's server wrapper
+    // apply a stage's headers to their 4xx and 5xx themselves.
+    const appHeaders = new cloudfront.ResponseHeadersPolicy(this, 'AppHeaders', {
+      responseHeadersPolicyName: 'platform-apps',
+      comment: "platform apps: HSTS, nosniff, referrer policy, frame-ancestors 'self' (servers' own win)",
+      securityHeadersBehavior: {
+        strictTransportSecurity: { accessControlMaxAge: HSTS_MAX_AGE, override: false },
+        contentTypeOptions: { override: false },
+        referrerPolicy: {
+          referrerPolicy: cloudfront.HeadersReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN,
+          override: false,
+        },
+        contentSecurityPolicy: {
+          contentSecurityPolicy: DEFAULT_RESPONSE_HEADERS['content-security-policy']!,
+          override: false,
+        },
+      },
+    });
+    const headers = new cloudfront.Function(this, 'Headers', {
+      functionName: headersFunctionName(),
+      comment: 'platform response headers',
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+      keyValueStore: routes,
+      code: cloudfront.FunctionCode.fromInline(buildHeadersFunctionCode({ kvsId: routes.keyValueStoreId })),
+      autoPublish: true,
+    });
+    const appFunctions = [
+      { function: router, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
+      { function: headers, eventType: cloudfront.FunctionEventType.VIEWER_RESPONSE },
+    ];
+
     // The not-found origin, the second of each static request's origin group
     // (the router makes it with `createRequestOriginGroup`): a file the build
-    // doesn't have gets the build's 404 page (src/not-found.ts). It runs only
-    // for those misses, and reads only 404 pages.
+    // doesn't have gets the build's 404 page (src/not-found.ts), with its
+    // deployment's response headers. It runs only for those misses, and reads
+    // only those two files.
     const notFoundLogs = new logs.LogGroup(this, 'NotFoundLogs', {
       logGroupName: `/aws/lambda/${platformNames.notFoundFunction}`,
       retention: logs.RetentionDays.ONE_WEEK,
@@ -365,7 +404,7 @@ export class FoundationStack extends Stack {
     notFound.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['s3:GetObject'],
-        resources: [sites.arnForObjects(`*/${NOT_FOUND_FILE}`)],
+        resources: [sites.arnForObjects(`*/${NOT_FOUND_FILE}`), sites.arnForObjects(`*/${HEADERS_FILE}`)],
       }),
     );
     tag(notFound, 'edge');
@@ -398,7 +437,8 @@ export class FoundationStack extends Stack {
         cachePolicy,
         // Web Function origins reject a forwarded Host header.
         originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
-        functionAssociations: [{ function: router, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
+        responseHeadersPolicy: appHeaders,
+        functionAssociations: appFunctions,
       },
       additionalBehaviors: {
         // The router rewrites a public store's file to `/<app>/<stage>/<store>/<key>`, or answers 404.
@@ -428,9 +468,8 @@ export class FoundationStack extends Stack {
           compress: true,
           cachePolicy,
           originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
-          functionAssociations: [
-            { function: router, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
-          ],
+          responseHeadersPolicy: appHeaders,
+          functionAssociations: appFunctions,
         },
       },
     });
@@ -641,10 +680,18 @@ export class FoundationStack extends Stack {
     // ------------------------------------------------------------ identity
     // App end users, shared by every app (SSO across apps). Apps get their
     // own clients, which the engine creates per stage.
+    //
+    // Every change to this pool must be an in-place update: a replacement
+    // would make a new, empty pool and lose every user (deletionProtection
+    // would refuse it, and the old pool is retained). test/stack.test.ts pins
+    // its logical id and the properties CloudFormation can't change in place.
     const users = new cognito.UserPool(this, 'Users', {
       userPoolName: platformNames.userPool,
       signInAliases: { email: true },
       autoVerify: { email: true },
+      // A new address takes over only once it's verified; until then the user signs in and resets
+      // their password with the one they had.
+      keepOriginal: { email: true },
       signInCaseSensitive: false,
       selfSignUpEnabled: true,
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
@@ -655,7 +702,16 @@ export class FoundationStack extends Stack {
         requireDigits: false,
         requireSymbols: false,
       },
-      mfa: cognito.Mfa.OFF,
+      // Sign in with a password or a passkey (managed login offers both). A
+      // user who turns on an authenticator app (the account routes) then
+      // needs a passkey, or a password plus its code; SMS and email codes are
+      // off, so there's no SMS role.
+      signInPolicy: { allowedFirstAuthFactors: { password: true, passkey: true } },
+      passkeyRelyingPartyId: config.loginHost,
+      passkeyUserVerification: cognito.PasskeyUserVerification.REQUIRED,
+      mfa: cognito.Mfa.OPTIONAL,
+      mfaSecondFactor: { otp: true, sms: false, email: false },
+      enableSmsRole: false,
       featurePlan: cognito.FeaturePlan.ESSENTIALS,
       deletionProtection: true,
       removalPolicy: RemovalPolicy.RETAIN,
@@ -679,6 +735,63 @@ export class FoundationStack extends Stack {
     tag(users, 'identity');
     // The pool names the identity by ARN, which CloudFormation can't see as a reference.
     users.node.addDependency(mail);
+    // A passkey verified with the device's lock (user verification) counts as two steps on its own,
+    // so a user with an authenticator app on isn't asked for its code after one. Not in the L2 yet
+    // (https://github.com/aws/aws-cdk/issues/37895).
+    const usersCfn = users.node.defaultChild as cognito.CfnUserPool;
+    usersCfn.webAuthnFactorConfiguration = 'MULTI_FACTOR_WITH_USER_VERIFICATION';
+
+    // Adds `MFA_CLAIM` to tokens of users with an authenticator app on (src/token-claims.ts).
+    const tokenClaimsLogs = new logs.LogGroup(this, 'TokenClaimsLogs', {
+      logGroupName: `/aws/lambda/${platformNames.tokenClaims}`,
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    const tokenClaims = new NodejsFunction(this, 'TokenClaims', {
+      functionName: platformNames.tokenClaims,
+      description: "Adds whether a user has an authenticator app on to the user pool's tokens",
+      entry: fileURLToPath(new URL('./token-claims.ts', import.meta.url)),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_24_X,
+      architecture: lambda.Architecture.ARM_64,
+      // It runs on every sign-in and refresh of every app: one AdminGetUser call.
+      memorySize: 256,
+      // Cognito gives a trigger 5 s; the handler answers within its own 3 s deadline.
+      timeout: Duration.seconds(5),
+      // Cognito fails a sign-in or refresh it can't run the trigger for, so apps' functions using
+      // up the account's concurrency mustn't take its share (up to ~200 token issues a second).
+      reservedConcurrentExecutions: 20,
+      logGroup: tokenClaimsLogs,
+      loggingFormat: lambda.LoggingFormat.JSON,
+      systemLogLevelV2: lambda.SystemLogLevel.WARN,
+      bundling: {
+        format: OutputFormat.ESM,
+        target: 'node24',
+        minify: true,
+        // The Node.js runtime ships the AWS SDK v3.
+        externalModules: ['@aws-sdk/*'],
+      },
+    });
+    // The pool names the function, so neither the role's policy nor Cognito's permission to invoke
+    // it can name the pool (a cycle): any pool in this account and region. The permission exists
+    // before the pool points at the function, or sign-ins in between would fail.
+    const poolsHere = this.formatArn({ service: 'cognito-idp', resource: 'userpool', resourceName: '*' });
+    tokenClaims.addToRolePolicy(
+      new iam.PolicyStatement({ actions: ['cognito-idp:AdminGetUser'], resources: [poolsHere] }),
+    );
+    const tokenClaimsInvoke = new lambda.CfnPermission(this, 'TokenClaimsInvoke', {
+      action: 'lambda:InvokeFunction',
+      functionName: tokenClaims.functionArn,
+      principal: 'cognito-idp.amazonaws.com',
+      sourceAccount: this.account,
+      sourceArn: poolsHere,
+    });
+    usersCfn.addResourceDependency(tokenClaimsInvoke);
+    usersCfn.addPropertyOverride('LambdaConfig.PreTokenGenerationConfig', {
+      LambdaArn: tokenClaims.functionArn,
+      LambdaVersion: 'V2_0',
+    });
+    tag(tokenClaims, 'identity');
     const login = users.addDomain('Login', {
       customDomain: { domainName: config.loginHost, certificate: zoneCertificate },
       managedLoginVersion: cognito.ManagedLoginVersion.NEWER_MANAGED_LOGIN,
@@ -1259,6 +1372,17 @@ export function routerFunctionName(): string {
   const code = buildRouterFunctionCode({ kvsId: 'routes' });
   return `${platformNames.routerFunction}-${createHash('sha256').update(code).digest('hex').slice(0, 10)}`;
 }
+
+/** The headers function's name, after its code as the router's is. */
+export function headersFunctionName(): string {
+  const code = buildHeadersFunctionCode({ kvsId: 'routes' });
+  return `${HEADERS_FUNCTION}-${createHash('sha256').update(code).digest('hex').slice(0, 10)}`;
+}
+
+/** `DEFAULT_RESPONSE_HEADERS`' HSTS max-age, which the response headers policies send. */
+const HSTS_MAX_AGE = Duration.seconds(
+  Number(/max-age=(\d+)/.exec(DEFAULT_RESPONSE_HEADERS['strict-transport-security']!)![1]),
+);
 
 /** `platform:managed` + `platform:component` on every taggable resource under `scope`. */
 function tag(scope: IConstruct, component: string): void {

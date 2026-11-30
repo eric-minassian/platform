@@ -126,13 +126,15 @@ export const publicStage = ({
 
 /**
  * What the API shows of a deployment: no route record (it holds the origin secret and the pin key),
- * server build or pin (the deployment's own read gives its deploy's caller that).
+ * server build, pin (the deployment's own read gives its deploy's caller that), or the response
+ * headers its manifest already shows the source of.
  */
 export const publicDeployment = ({
   route: _r,
   revisionId: _rv,
   version: _v,
   pin: _pin,
+  responseHeaders: _h,
   ...deployment
 }: DeploymentItem): DeploymentRecord => deployment;
 

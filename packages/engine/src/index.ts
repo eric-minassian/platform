@@ -128,6 +128,11 @@ export interface DeployStageResult {
   host: string;
   url: string;
   route?: RouteRecord;
+  /**
+   * The response headers the route's pieces hold (`edgeResponseHeaders`): what
+   * a rollback to this deployment writes back. Absent without any.
+   */
+  responseHeaders?: Record<string, string>;
   /** How the server runs, when the stage has one. */
   compute?: WebCompute;
   /** The server in instance mode. */
@@ -153,6 +158,8 @@ export interface RollbackStageInput {
   version?: string;
   /** The route the stage serves now, as `DeployStageInput.liveRoute`. */
   liveRoute?: RouteRecord | null;
+  /** That deployment's `DeployStageResult.responseHeaders`; absent, the defaults alone. */
+  responseHeaders?: Record<string, string>;
   /**
    * That deployment's `web.reservedConcurrency`, reserved for the server
    * when it runs in request mode (`null`: none). Absent, the reservation is
@@ -165,6 +172,8 @@ export interface DestroyStageInput {
   app: string;
   stage: string;
   platform: PlatformRuntimeConfig;
+  /** The route the stage serves now, as recorded: its response header pieces (`h`) go with it. */
+  liveRoute?: RouteRecord | null;
   /** Keep the table and storage objects (default false; prod should pass true). */
   keepData?: boolean;
 }

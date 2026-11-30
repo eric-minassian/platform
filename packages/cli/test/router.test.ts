@@ -20,6 +20,7 @@ import {
   type LocalRouterState,
   localDecision,
   localRealtime,
+  localResponseHeaders,
   localRouteRecord,
   type PublicFiles,
   safeJoin,
@@ -207,6 +208,16 @@ describe('startLocalRouter', () => {
     expect(seen.at(-1)).not.toHaveProperty('cloudfront-viewer-country');
   });
 
+  it('copies the viewer’s Authorization for the server like the edge, replacing a copy the client sent', async () => {
+    await fetch(`${base}/api/items`, {
+      headers: { authorization: 'Bearer orbit_at_1', 'x-platform-authorization': 'Bearer forged' },
+    });
+    expect(seen.at(-1)?.authorization).toBe('Bearer orbit_at_1');
+    expect(seen.at(-1)?.['x-platform-authorization']).toBe('Bearer orbit_at_1');
+    await fetch(`${base}/api/items`, { headers: { 'x-platform-authorization': 'Bearer forged' } });
+    expect(seen.at(-1)).not.toHaveProperty('x-platform-authorization');
+  });
+
   it('writes client addresses the way CloudFront does', () => {
     expect(viewerAddress('127.0.0.1', 51234)).toBe('127.0.0.1:51234');
     expect(viewerAddress('::ffff:127.0.0.1', 51234)).toBe('127.0.0.1:51234');
@@ -251,6 +262,75 @@ describe('startLocalRouter', () => {
 
   it('runs interceptors first', async () => {
     expect(await (await fetch(`${base}/__plat_dev/ping`)).text()).toBe('pong');
+  });
+});
+
+describe('startLocalRouter response headers', () => {
+  const headers = localResponseHeaders(
+    {
+      'Content-Security-Policy': "default-src 'self'; upgrade-insecure-requests",
+      'Permissions-Policy': 'camera=()',
+    },
+    {
+      origins: ['http://shop.localhost:3000'],
+      scripts: ['/__platform/page.abc.js'],
+      connect: true,
+      socket: false,
+      media: false,
+    },
+  );
+  let upstream: Server;
+  let router: Server;
+  let base: string;
+
+  beforeAll(async () => {
+    // The app's server, which sets one header itself, and the frontend dev server.
+    upstream = createServer((req, res) => {
+      const own = req.url === '/api/own' ? { 'permissions-policy': 'geolocation=(self)' } : {};
+      res.writeHead(200, { 'content-type': 'text/plain', ...own }).end('ok');
+    });
+    await new Promise<void>((r) => upstream.listen(0, '127.0.0.1', r));
+    const up = { host: '127.0.0.1', port: (upstream.address() as AddressInfo).port };
+    const staticDir = tempDir();
+    writeFileSync(join(staticDir, 'index.html'), '<p>spa</p>');
+    const files = await startLocalRouter({
+      port: 0,
+      state: () => ({ record, server: up, staticDir, headers }),
+    });
+    router = await startLocalRouter({
+      port: 0,
+      state: () => ({ record, server: up, webDev: up, headers }),
+    });
+    base = `http://127.0.0.1:${(files.address() as AddressInfo).port}`;
+    dev = `http://127.0.0.1:${(router.address() as AddressInfo).port}`;
+    servers.push(files);
+  });
+  let dev: string;
+  const servers: Server[] = [];
+  afterAll(() => {
+    for (const s of [...servers, router, upstream]) s?.close();
+  });
+
+  it('sends what the edge would, minus a move to https the local origin can’t take', async () => {
+    const page = await fetch(`${base}/`);
+    expect(page.headers.get('content-security-policy')).toBe("default-src 'self'; frame-ancestors 'self'");
+    expect(page.headers.get('permissions-policy')).toBe('camera=()');
+    expect(page.headers.get('x-content-type-options')).toBe('nosniff');
+    // The server's own header stays; the rest are added.
+    const own = await fetch(`${base}/api/own`);
+    expect(own.headers.get('permissions-policy')).toBe('geolocation=(self)');
+    expect(own.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
+    expect((await fetch(`${base}/missing.png`)).headers.get('permissions-policy')).toBe('camera=()');
+  });
+
+  it('leaves the CSP off the frontend dev server’s pages, whose HMR a build doesn’t have', async () => {
+    const page = await fetch(`${dev}/`);
+    expect(page.headers.get('content-security-policy')).toBeNull();
+    expect(page.headers.get('permissions-policy')).toBe('camera=()');
+    // The server's answers keep it.
+    expect((await fetch(`${dev}/api/x`)).headers.get('content-security-policy')).toBe(
+      "default-src 'self'; frame-ancestors 'self'",
+    );
   });
 });
 

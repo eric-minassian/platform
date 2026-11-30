@@ -5,10 +5,12 @@ import {
   GetKeyCommand,
   ListKeysCommand,
   PutKeyCommand,
+  UpdateKeysCommand,
 } from '@aws-sdk/client-cloudfront-keyvaluestore';
 import {
   encodeRouteRecord,
   type HostRecord,
+  headersKvsKey,
   isHostRecord,
   platformNames,
   type RouteRecord,
@@ -34,14 +36,50 @@ const isConflict = (e: unknown) => /Conflict|PreconditionFailed|ValidationExcept
 /** Tries a write gets; the first may name a cached ETag, each later one a freshly read ETag. */
 const WRITE_ATTEMPTS = 8;
 
+/**
+ * Writes a route record, and with `headers` the pieces of its stage's header
+ * set (`encodeHeaderChunks`, counted by the record's `h`) in the same call:
+ * one billed write, and every edge sees the record and the pieces it names
+ * change together. Pieces past a smaller set stay until `deleteHeaderChunks`.
+ */
 export async function putRoute(
   ctx: EngineContext,
   kvsArn: string,
   host: string,
   record: RouteRecord,
+  headers: readonly string[] = [],
 ): Promise<void> {
-  await putKey(ctx, kvsArn, host, encodeRouteRecord(record));
-  ctx.log('info', `route ${host} → ${record.d}`, `route ${host}`);
+  const value = encodeRouteRecord(record);
+  if (headers.length === 0) await putKey(ctx, kvsArn, host, value);
+  else
+    await write(ctx, kvsArn, (IfMatch) =>
+      ctx.clients.kvs.send(
+        new UpdateKeysCommand({
+          KvsARN: kvsArn,
+          IfMatch,
+          Puts: [
+            { Key: host, Value: value },
+            ...headers.map((Value, i) => ({ Key: headersKvsKey(host, i), Value })),
+          ],
+        }),
+      ),
+    );
+  ctx.log(
+    'info',
+    `route ${host} → ${record.d}${headers.length ? `, with its response headers` : ''}`,
+    `route ${host}`,
+  );
+}
+
+/** Deletes a stage's header pieces `from` up to `to` (a set that shrank, or went); missing ones are fine. */
+export async function deleteHeaderChunks(
+  ctx: EngineContext,
+  kvsArn: string,
+  host: string,
+  from: number,
+  to: number,
+): Promise<void> {
+  for (let i = from; i < to; i++) await deleteKey(ctx, kvsArn, headersKvsKey(host, i));
 }
 
 export async function getRoute(

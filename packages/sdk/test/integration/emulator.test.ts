@@ -5,6 +5,7 @@ import {
   CognitoIdentityProviderClient,
   CreateUserPoolClientCommand,
   CreateUserPoolCommand,
+  SetUserPoolMfaConfigCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
 import {
   CreateTableCommand,
@@ -28,7 +29,13 @@ import {
   SQSClient,
 } from '@aws-sdk/client-sqs';
 import { PutParameterCommand, SSMClient } from '@aws-sdk/client-ssm';
-import { BINDINGS_ENV, type Bindings, encodeBindings, readDeadLetter } from '@ericminassian/platform-core';
+import {
+  BINDINGS_ENV,
+  type Bindings,
+  CLIENT_WRITE_ATTRIBUTES,
+  encodeBindings,
+  readDeadLetter,
+} from '@ericminassian/platform-core';
 import { Effect, Layer, Option, Redacted } from 'effect';
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from 'effect/http-api';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -47,7 +54,7 @@ import {
 } from '../../src/index.ts';
 import { setBindings } from '../../src/runtime/bindings.ts';
 import { afterFailure } from '../../src/runtime/jobs.ts';
-import { captureTelemetry, createPlatformFetch, resetPlatform } from '../../src/testing.ts';
+import { captureTelemetry, createPlatformFetch, resetPlatform, totpCode } from '../../src/testing.ts';
 import { batchContract, countersContract, dbContract, transactContract } from '../effect-db-contract.ts';
 import { rateLimitContract } from '../rate-limit-contract.ts';
 
@@ -195,10 +202,20 @@ beforeAll(async () => {
     }),
   );
   const poolId = pool.UserPool!.Id!;
+  // As `plat dev`'s pool (the engine's ensureUserPool): an authenticator app as an optional second step.
+  await cognito.send(
+    new SetUserPoolMfaConfigCommand({
+      UserPoolId: poolId,
+      MfaConfiguration: 'OPTIONAL',
+      SoftwareTokenMfaConfiguration: { Enabled: true },
+    }),
+  );
   const appClient = await cognito.send(
     new CreateUserPoolClientCommand({
       UserPoolId: poolId,
       ClientName: base,
+      // As the engine makes `plat dev`'s: no client writes an address.
+      WriteAttributes: [...CLIENT_WRITE_ATTRIBUTES],
       ExplicitAuthFlows: [
         'ALLOW_ADMIN_USER_PASSWORD_AUTH',
         'ALLOW_USER_PASSWORD_AUTH',
@@ -243,6 +260,8 @@ beforeAll(async () => {
       jwksUri: `${endpoint.replace(/\/$/, '')}/${poolId}/.well-known/jwks.json`,
       loginUrl: 'http://unused.localhost',
       required: false,
+      account: true,
+      domain: 'localhost',
     },
     stageKey: randomBytes(32).toString('base64url'),
   };
@@ -376,6 +395,28 @@ describe('against the AWS Emulator', () => {
         );
         expect(put.status).toBe(200);
         expect(yield* s.get('direct.bin')).toEqual(Option.some(new Uint8Array([1, 2, 3])));
+
+        // A URL signed for a type refuses another, or none.
+        const typedUrl = yield* s.uploadUrl('typed.png', { contentType: 'image/png' });
+        const typedPut = (headers: Record<string, string>) =>
+          Effect.promise(() =>
+            fetch(typedUrl, { method: 'PUT', headers, body: new Uint8Array([1]) }).then((r) => r.status),
+          );
+        expect(yield* typedPut({ 'content-type': 'text/javascript' })).toBe(403);
+        expect(yield* typedPut({})).toBe(403);
+        expect(yield* s.get('typed.png')).toEqual(Option.none());
+        expect(yield* typedPut({ 'content-type': 'image/png' })).toBe(200);
+        yield* s.delete('typed.png');
+
+        // A URL bound to a size takes a file of that size and refuses any other.
+        const sizedUrl = yield* s.uploadUrl('sized.bin', { contentLength: 3 });
+        const sizedPut = (body: Uint8Array) =>
+          Effect.promise(() => fetch(sizedUrl, { method: 'PUT', body }).then((r) => r.status));
+        expect(yield* sizedPut(new Uint8Array([1, 2, 3, 4]))).toBe(403);
+        expect(yield* s.get('sized.bin')).toEqual(Option.none());
+        expect(yield* sizedPut(new Uint8Array([4, 5, 6]))).toBe(200);
+        expect(yield* s.get('sized.bin')).toEqual(Option.some(new Uint8Array([4, 5, 6])));
+        yield* s.delete('sized.bin');
         const downloadUrl = yield* s.downloadUrl('docs/hello.txt');
         expect(yield* Effect.promise(() => fetch(downloadUrl).then((r) => r.text()))).toBe('hello world');
         yield* s.delete('direct.bin');
@@ -491,5 +532,103 @@ describe('against the AWS Emulator', () => {
     expect(me2.id).toBe(user.id);
     tel.stop();
     expect(tel.events.filter((e) => e.t === 'req').length).toBeGreaterThanOrEqual(5);
+  });
+
+  it('auth (local mode): an authenticator app through the account routes, then two-step sign-in', async () => {
+    const tel = captureTelemetry();
+    const f = createPlatformFetch(() => new Response('app'));
+    const origin = bindings.url;
+    const jar = new Map<string, string>();
+    const keep = (res: Response) => {
+      for (const c of res.headers.getSetCookie()) {
+        const [pair] = c.split(';');
+        const [name, value] = pair!.split('=');
+        if (c.includes('Max-Age=0')) jar.delete(name!);
+        else jar.set(name!, value!);
+      }
+      return res;
+    };
+    const cookie = () => [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
+    const call = async (
+      path: string,
+      init: { method?: string; body?: string; form?: Record<string, string> } = {},
+    ) =>
+      keep(
+        await f(
+          new Request(`${origin}${path}`, {
+            method: init.method ?? (init.form ? 'POST' : 'GET'),
+            headers: {
+              cookie: cookie(),
+              origin,
+              'content-type': init.form ? 'application/x-www-form-urlencoded' : 'application/json',
+            },
+            ...(init.form ? { body: new URLSearchParams(init.form) } : init.body ? { body: init.body } : {}),
+          }),
+        ),
+      );
+    const mfa = async () => ((await (await call('/__platform/auth/me')).json()) as { mfa: boolean }).mfa;
+
+    const email = `two-step-${randomBytes(3).toString('hex')}@example.com`;
+    expect((await call('/__platform/auth/login', { form: { email, redirect: '/' } })).status).toBe(303);
+    expect(await (await call('/__platform/auth/account')).json()).toEqual({
+      email,
+      mfa: false,
+      passkeys: [],
+      recentSignIn: true,
+    });
+    expect(await mfa()).toBe(false);
+
+    const begin = (await (
+      await call('/__platform/auth/account/authenticator', { method: 'POST' })
+    ).json()) as {
+      secret: string;
+      uri: string;
+    };
+    expect(begin.uri).toBe(
+      `otpauth://totp/localhost:${encodeURIComponent(email)}?secret=${begin.secret}&issuer=localhost`,
+    );
+    const wrong = await call('/__platform/auth/account/authenticator/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ code: totpCode(begin.secret, Date.now() - 10 * 60_000) }),
+    });
+    expect(wrong.status).toBe(400);
+    const confirmed = await call('/__platform/auth/account/authenticator/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ code: totpCode(begin.secret) }),
+    });
+    expect(confirmed.status).toBe(204);
+    // No trigger in the emulator: the local server asks it, and forgot what it knew on the change.
+    expect(await mfa()).toBe(true);
+
+    // Signing in now takes the code, as managed login would.
+    jar.clear();
+    const challenge = await call('/__platform/auth/login', { form: { email, redirect: '/settings' } });
+    expect(challenge.status).toBe(200);
+    const page = await challenge.text();
+    expect(page).toContain('name="code"');
+    const session = /name="session" value="([^"]+)"/
+      .exec(page)![1]!
+      .replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)));
+    const badCode = await call('/__platform/auth/login', {
+      form: { email, session, code: '000000', redirect: '/settings' },
+    });
+    expect(badCode.status).toBe(400);
+    // The confirming code is spent; the next one is good, as in Cognito.
+    const signedIn = await call('/__platform/auth/login', {
+      form: { email, session, code: totpCode(begin.secret, Date.now() + 30_000), redirect: '/settings' },
+    });
+    expect(signedIn.status).toBe(303);
+    expect(signedIn.headers.get('location')).toBe('/settings');
+    expect(await mfa()).toBe(true);
+
+    expect((await call('/__platform/auth/account/authenticator', { method: 'DELETE' })).status).toBe(204);
+    expect(await mfa()).toBe(false);
+    // Passkeys and native sign-in need managed login, which the emulator doesn't have.
+    expect((await call('/__platform/auth/account/add-passkey?redirect=/settings')).status).toBe(501);
+    expect((await call('/__platform/auth/config')).status).toBe(501);
+    expect((await call('/__platform/auth/reauth?redirect=/settings')).headers.get('location')).toBe(
+      '/__platform/auth/login?redirect=%2Fsettings',
+    );
+    tel.stop();
   });
 });

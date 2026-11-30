@@ -78,11 +78,14 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     log('bundling server');
     const entry = resolve(root, manifest.web.server);
     // One bundle for both compute modes: a Web Function runs the module (which listens), a
-    // request-mode function calls `index.handler`.
+    // request-mode function calls `index.handler`. `web.headers` go in with it: the server adds
+    // them to its 4xx and 5xx, which the edge's viewer-response function never sees.
+    const headers = manifest.web.headers;
+    const options = headers && Object.keys(headers).length ? `, ${JSON.stringify({ headers })}` : '';
     const dir = await bundle({
       root,
       outDir: join(outDir, 'server'),
-      contents: `import app from ${JSON.stringify(entry)};\nimport { serve } from ${JSON.stringify(SDK_SERVER)};\nexport const handler = await serve(app);\n`,
+      contents: `import app from ${JSON.stringify(entry)};\nimport { serve } from ${JSON.stringify(SDK_SERVER)};\nexport const handler = await serve(app${options});\n`,
       plugins,
       minify,
       log,

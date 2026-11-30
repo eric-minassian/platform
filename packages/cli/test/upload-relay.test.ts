@@ -77,6 +77,8 @@ describe('plat dev upload relay', () => {
     expect(got.url).toBe('/storage-bucket/app/local/covers/a.png?X-Amz-Signature=s1&X-Amz-Expires=900');
     expect(got.body).toBe('png-bytes');
     expect(got.headers['content-type']).toBe('image/png');
+    // A URL bound to a size has signed it: the emulator checks it, as S3 does.
+    expect(got.headers['content-length']).toBe(String('png-bytes'.length));
     expect(got.headers.host).toBe(new URL(endpoint).host);
     for (const dropped of ['origin', 'cookie', 'referer']) expect(got.headers).not.toHaveProperty(dropped);
   });

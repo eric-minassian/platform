@@ -71,6 +71,22 @@ describe('buildApp', () => {
     }
   });
 
+  it('hands the server wrapper web.headers, which it puts on the 4xx and 5xx the edge can’t', async () => {
+    const root = copyFixture('basic-app');
+    const config = join(root, 'plat.config.ts');
+    writeFileSync(
+      config,
+      readFileSync(config, 'utf8').replace(
+        'spa: true }',
+        "spa: true, headers: { 'Permissions-Policy': 'camera=()' } }",
+      ),
+    );
+    await buildApp({ cwd: root, resolveOverrides: SDK_STUBS, quiet: true, minify: false, only: ['server'] });
+    const g = globalThis as { __platStubServeOptions?: unknown };
+    await import(`${pathToFileURL(join(root, '.plat/build/server/index.mjs')).href}?headers`);
+    expect(g.__platStubServeOptions).toEqual({ headers: { 'Permissions-Policy': 'camera=()' } });
+  });
+
   it('the worker bundle exports a handler that dispatches to the definition', async () => {
     const root = copyFixture('basic-app');
     await buildApp({ cwd: root, resolveOverrides: SDK_STUBS, quiet: true, minify: false, only: ['worker'] });

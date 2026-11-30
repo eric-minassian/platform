@@ -82,6 +82,23 @@ describe('waitForDeployment', () => {
     expect(seen).toEqual([[url, 2, 'running']]);
   });
 
+  it('hands over the record with the URL, which says when its host is answered elsewhere', async () => {
+    const url = 'https://orbit.example.com';
+    const servedElsewhere = 'orbit.example.com is delegated to other name servers';
+    const api = fakeApi([
+      { id: 'd1', status: 'running', events: [], url, servedElsewhere },
+      { id: 'd1', status: 'succeeded', events: [], url, servedElsewhere },
+    ]);
+    const seen: Array<string | undefined> = [];
+    await waitForDeployment(api, 'd1', {
+      timeoutMs: 5_000,
+      pollMs: 1,
+      onUrl: (_url, d) => seen.push(d.servedElsewhere),
+    });
+    // So `plat deploy` never starts checking an edge that isn't the one answering it.
+    expect(seen).toEqual([servedElsewhere]);
+  });
+
   it('times out', async () => {
     const api = fakeApi([{ id: 'd1', status: 'running', events: [] }]);
     await expect(waitForDeployment(api, 'd1', { timeoutMs: 5, pollMs: 2 })).rejects.toThrow(/timed out/);
@@ -143,6 +160,29 @@ describe('followDeployment', () => {
     const r = await follow(false, true, e);
     expect(r.pin).toBeUndefined();
     expect(e.asked).toEqual([null, null]);
+  });
+
+  it('checks no edge while its host is answered elsewhere, and hands back no pin to send', async () => {
+    const servedElsewhere = 'shop.example.com is delegated to other name servers';
+    const e = edge(Number.POSITIVE_INFINITY);
+    const r = await followDeployment(
+      fakeApi(records(true).map((d) => (d.url ? { ...d, servedElsewhere } : d))),
+      'd-new',
+      {
+        stage: 'prod',
+        checks: { health: true },
+        sendsPin: true,
+        timeoutMs: 5_000,
+        pollMs: 1,
+        edgeTimeoutMs: 2_000,
+        fetch: e.fetch,
+        edgeIntervalMs: 1,
+      },
+    );
+    // That edge is the old distribution's: neither the public route nor a pin reaches the platform.
+    expect(r).toMatchObject({ url, deployment: { status: 'succeeded', servedElsewhere } });
+    expect(r.pin).toBeUndefined();
+    expect(e.asked).toEqual([]);
   });
 });
 

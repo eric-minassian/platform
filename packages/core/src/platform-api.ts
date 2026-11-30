@@ -57,6 +57,8 @@ import {
   CreateDeploymentRequest,
   CreateDeploymentResponse,
   CronRunResponse,
+  InvokeJobRequest,
+  InvokeJobResponse,
   DeadLetterAction,
   DeadLetterActionResponse,
   DeadLettersResponse,
@@ -702,6 +704,19 @@ export class ManageApi extends HttpApiGroup.make('manage')
       params: { ...app, name: Schema.String },
       query: stageQuery,
       success: CronRunResponse.pipe(HttpApiSchema.status(202)),
+      error: errors,
+    }),
+    /**
+     * Runs the worker's `invoke[name]` handler with `payload`, asynchronously,
+     * as `Jobs.invoke` does from app code: the same payload, to the same
+     * function. An unknown name is the worker's to report (handlers live in
+     * its code, not the manifest), as a failed run.
+     */
+    HttpApiEndpoint.post('invokeJob', '/apps/:app/jobs/:name/invoke', {
+      params: { ...app, name: Schema.String },
+      query: stageQuery,
+      payload: InvokeJobRequest,
+      success: InvokeJobResponse.pipe(HttpApiSchema.status(202)),
       error: errors,
     }),
     /** The stage's suppression list (its SES tenant's), in SES's order; `next` pages on. */

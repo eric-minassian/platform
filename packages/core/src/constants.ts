@@ -78,6 +78,16 @@ export const TRACE_HEADER = 'x-platform-trace';
 export const ORIGIN_HEADER = 'x-platform-origin';
 
 /**
+ * The viewer's `Authorization`, which the router copies here for every
+ * server request: OAC signs a Web Function request into `Authorization`,
+ * overwriting the viewer's. The router replaces any copy a viewer sends, and
+ * the SDK's request adapters restore `Authorization` from it on requests only
+ * the edge can make (a Web Function's signed ones, a function URL's with
+ * `ORIGIN_HEADER`), so app code sees the viewer's in both compute modes.
+ */
+export const VIEWER_AUTHORIZATION_HEADER = 'x-platform-authorization';
+
+/**
  * The client's `ip:port` as the edge saw the connection; IPv6 is unbracketed
  * (`2001:db8::7:51234`). CloudFront sets it and replaces any copy a client
  * sends (so does `plat dev`), and servers only take requests from the edge

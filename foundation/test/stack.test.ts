@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import {
   cognitoIssuer,
+  DEFAULT_RESPONSE_HEADERS,
   EDGE_FLOOR_JOB,
   EDGE_LOG_FIELDS,
   emailDomain,
@@ -24,6 +25,7 @@ import {
   ANALYTICS_URL_OUTPUT,
   FOUNDATION_STACK,
   FoundationStack,
+  headersFunctionName,
   routerFunctionName,
   TELEMETRY_OUTPUTS,
 } from '../src/stack.ts';
@@ -471,7 +473,82 @@ describe('foundation stack', () => {
         SourceArn: `arn:aws:ses:${config.region}:${account}:identity/${mailDomain}`,
       });
       // The ARN is a literal, so only this makes the identity come first.
-      expect(pool!.DependsOn).toEqual(Object.keys(template.findResources('AWS::SES::EmailIdentity')));
+      expect(pool!.DependsOn).toEqual(
+        expect.arrayContaining(Object.keys(template.findResources('AWS::SES::EmailIdentity'))),
+      );
+    });
+  });
+
+  describe('identity', () => {
+    const pools = template.findResources('AWS::Cognito::UserPool') as Record<
+      string,
+      { Properties: Record<string, unknown>; DependsOn?: string[]; DeletionPolicy?: string }
+    >;
+    const pool = pools.Users0A0EEA89!;
+
+    it('changes the user pool only in place: same resource, same properties CloudFormation keeps', () => {
+      // A new logical id, or a change to how users are named, would make a new, empty pool.
+      expect(Object.keys(pools)).toEqual(['Users0A0EEA89']);
+      expect(pool.DeletionPolicy).toBe('Retain');
+      expect(pool.Properties).toMatchObject({
+        UserPoolName: platformNames.userPool,
+        UsernameAttributes: ['email'],
+        UsernameConfiguration: { CaseSensitive: false },
+        AutoVerifiedAttributes: ['email'],
+        UserPoolTier: 'ESSENTIALS',
+        DeletionProtection: 'ACTIVE',
+      });
+      // An address change waits for the new address's verification.
+      expect(pool.Properties.UserAttributeUpdateSettings).toEqual({
+        AttributesRequireVerificationBeforeUpdate: ['email'],
+      });
+      expect(pool.Properties).not.toHaveProperty('AliasAttributes');
+      expect(pool.Properties).not.toHaveProperty('Schema');
+    });
+
+    it('signs in with a password or a passkey, and an authenticator app as an optional second step', () => {
+      expect(pool.Properties).toMatchObject({
+        Policies: { SignInPolicy: { AllowedFirstAuthFactors: ['PASSWORD', 'WEB_AUTHN'] } },
+        WebAuthnRelyingPartyID: config.loginHost,
+        WebAuthnUserVerification: 'required',
+        // A user-verified passkey is both steps.
+        WebAuthnFactorConfiguration: 'MULTI_FACTOR_WITH_USER_VERIFICATION',
+        MfaConfiguration: 'OPTIONAL',
+        EnabledMfas: ['SOFTWARE_TOKEN_MFA'],
+      });
+      // No SMS codes, so no SMS role.
+      expect(pool.Properties).not.toHaveProperty('SmsConfiguration');
+      const roles = Object.values(template.findResources('AWS::IAM::Role'));
+      expect(roles.filter((r) => JSON.stringify(r).includes('cognito-idp.amazonaws.com'))).toEqual([]);
+    });
+
+    it('adds the mfa claim from a trigger Cognito may invoke before the pool names it', () => {
+      const fn = logicalId('AWS::Lambda::Function', { FunctionName: platformNames.tokenClaims });
+      template.hasResourceProperties('AWS::Lambda::Function', {
+        FunctionName: platformNames.tokenClaims,
+        Runtime: 'nodejs24.x',
+        Architectures: ['arm64'],
+        Timeout: 5,
+        // Every sign-in and refresh of every app needs it: apps can't take its concurrency.
+        ReservedConcurrentExecutions: 20,
+      });
+      expect(pool.Properties.LambdaConfig).toEqual({
+        PreTokenGenerationConfig: { LambdaArn: { 'Fn::GetAtt': [fn, 'Arn'] }, LambdaVersion: 'V2_0' },
+      });
+      const poolsHere = `arn:aws:cognito-idp:${config.region}:${account}:userpool/*`;
+      const invoke = logicalId('AWS::Lambda::Permission', { Principal: 'cognito-idp.amazonaws.com' });
+      template.hasResourceProperties('AWS::Lambda::Permission', {
+        FunctionName: { 'Fn::GetAtt': [fn, 'Arn'] },
+        SourceAccount: account,
+        SourceArn: poolsHere,
+      });
+      // Without it a sign-in between the pool's update and the permission's creation would fail.
+      expect(pool.DependsOn).toContain(invoke);
+      template.hasResourceProperties('AWS::IAM::Policy', {
+        PolicyDocument: {
+          Statement: [{ Action: 'cognito-idp:AdminGetUser', Effect: 'Allow', Resource: poolsHere }],
+        },
+      });
     });
   });
 
@@ -500,8 +577,30 @@ describe('foundation stack', () => {
     });
   });
 
+  /** The router on the way in and the headers function on the way out, as every app behavior has. */
+  const appAssociations = () => [
+    {
+      EventType: 'viewer-request',
+      FunctionARN: {
+        'Fn::GetAtt': [logicalId('AWS::CloudFront::Function', { Name: routerFunctionName() }), 'FunctionARN'],
+      },
+    },
+    {
+      EventType: 'viewer-response',
+      FunctionARN: {
+        'Fn::GetAtt': [
+          logicalId('AWS::CloudFront::Function', { Name: headersFunctionName() }),
+          'FunctionARN',
+        ],
+      },
+    },
+  ];
+  const appHeadersPolicy = () =>
+    logicalId('AWS::CloudFront::ResponseHeadersPolicy', {
+      ResponseHeadersPolicyConfig: Match.objectLike({ Name: 'platform-apps' }),
+    });
+
   it('routes every app host through one distribution and the router function', () => {
-    const router = logicalId('AWS::CloudFront::Function', { Name: routerFunctionName() });
     template.resourceCountIs('AWS::CloudFront::Distribution', 1);
     template.hasResourceProperties('AWS::CloudFront::Distribution', {
       DistributionConfig: Match.objectLike({
@@ -511,9 +610,8 @@ describe('foundation stack', () => {
           TargetOriginId: 'sites',
           // Managed-AllViewerExceptHostHeader: Web Function origins reject a forwarded Host.
           OriginRequestPolicyId: 'b689b0a8-53d0-40ab-baf2-68738e2966ac',
-          FunctionAssociations: [
-            { EventType: 'viewer-request', FunctionARN: { 'Fn::GetAtt': [router, 'FunctionARN'] } },
-          ],
+          ResponseHeadersPolicyId: { Ref: appHeadersPolicy() },
+          FunctionAssociations: appAssociations(),
         }),
         Origins: Match.arrayWith([
           Match.objectLike({ Id: 'sites', OriginAccessControlId: Match.anyValue() }),
@@ -522,8 +620,38 @@ describe('foundation stack', () => {
     });
   });
 
+  it('gives every response the default headers, and a stage’s own through the headers function', () => {
+    template.hasResourceProperties('AWS::CloudFront::ResponseHeadersPolicy', {
+      ResponseHeadersPolicyConfig: Match.objectLike({
+        Name: 'platform-apps',
+        // What core's DEFAULT_RESPONSE_HEADERS say, which the function compares against; a server's own win.
+        SecurityHeadersConfig: {
+          StrictTransportSecurity: { AccessControlMaxAgeSec: 63072000, Override: false },
+          ContentTypeOptions: { Override: false },
+          ReferrerPolicy: { ReferrerPolicy: 'strict-origin-when-cross-origin', Override: false },
+          ContentSecurityPolicy: { ContentSecurityPolicy: "frame-ancestors 'self'", Override: false },
+        },
+      }),
+    });
+    expect(DEFAULT_RESPONSE_HEADERS).toEqual({
+      'strict-transport-security': 'max-age=63072000',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'strict-origin-when-cross-origin',
+      'content-security-policy': "frame-ancestors 'self'",
+    });
+    const routes = logicalId('AWS::CloudFront::KeyValueStore', {});
+    template.hasResourceProperties('AWS::CloudFront::Function', {
+      Name: headersFunctionName(),
+      AutoPublish: true,
+      FunctionConfig: Match.objectLike({
+        Runtime: 'cloudfront-js-2.0',
+        KeyValueStoreAssociations: [{ KeyValueStoreARN: { 'Fn::GetAtt': [routes, 'Arn'] } }],
+      }),
+    });
+    expect(headersFunctionName()).toMatch(/^platform-headers-[0-9a-f]{10}$/);
+  });
+
   it('holds the not-found origin static requests fail over to, which reads only 404 pages', () => {
-    const router = logicalId('AWS::CloudFront::Function', { Name: routerFunctionName() });
     const notFound = logicalId('AWS::Lambda::Function', { FunctionName: platformNames.notFoundFunction });
     const sites = logicalId('AWS::S3::Bucket', {
       BucketName: platformNames.sitesBucket(account, config.region),
@@ -536,9 +664,8 @@ describe('foundation stack', () => {
             PathPattern: NOT_FOUND_PATH,
             TargetOriginId: 'not-found',
             OriginRequestPolicyId: 'b689b0a8-53d0-40ab-baf2-68738e2966ac',
-            FunctionAssociations: [
-              { EventType: 'viewer-request', FunctionARN: { 'Fn::GetAtt': [router, 'FunctionARN'] } },
-            ],
+            ResponseHeadersPolicyId: { Ref: appHeadersPolicy() },
+            FunctionAssociations: appAssociations(),
           }),
         ]),
         Origins: Match.arrayWith([
@@ -563,7 +690,10 @@ describe('foundation stack', () => {
           {
             Effect: 'Allow',
             Action: 's3:GetObject',
-            Resource: { 'Fn::Join': ['', [{ 'Fn::GetAtt': [sites, 'Arn'] }, '/*/404.html']] },
+            Resource: [
+              { 'Fn::Join': ['', [{ 'Fn::GetAtt': [sites, 'Arn'] }, '/*/404.html']] },
+              { 'Fn::Join': ['', [{ 'Fn::GetAtt': [sites, 'Arn'] }, '/*/__platform/headers.json']] },
+            ],
           },
         ],
       },
@@ -678,6 +808,7 @@ describe('foundation stack', () => {
         SecurityHeadersConfig: {
           ContentTypeOptions: { Override: true },
           ContentSecurityPolicy: { ContentSecurityPolicy: "script-src 'none'", Override: true },
+          StrictTransportSecurity: { AccessControlMaxAgeSec: 63072000, Override: true },
         },
         CustomHeadersConfig: { Items: [{ Header: 'Cache-Control', Value: 'no-cache', Override: false }] },
       }),

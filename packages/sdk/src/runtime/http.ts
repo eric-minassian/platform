@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
+import { VIEWER_AUTHORIZATION_HEADER } from '@ericminassian/platform-core';
 import { compressResponse } from './compress.ts';
 
 /**
@@ -8,7 +9,31 @@ import { compressResponse } from './compress.ts';
  */
 export type FetchFn = (request: Request) => Promise<Response>;
 
-export function toRequest(req: IncomingMessage, signal?: AbortSignal): Request {
+/**
+ * Puts the viewer's `Authorization` back from the copy the router sends
+ * (`VIEWER_AUTHORIZATION_HEADER`), on a request only the edge could make.
+ * `signedByEdge`: a Web Function's request, signed by OAC into
+ * `Authorization`, so without a copy the viewer sent none. A request-mode
+ * server's comes as the viewer sent it, and a router from before the copy
+ * sends only that.
+ */
+export function restoreViewerAuthorization(headers: Headers, signedByEdge: boolean): void {
+  const viewer = headers.get(VIEWER_AUTHORIZATION_HEADER);
+  headers.delete(VIEWER_AUTHORIZATION_HEADER);
+  if (viewer !== null) headers.set('authorization', viewer);
+  else if (signedByEdge) headers.delete('authorization');
+}
+
+export interface NodeServerOptions {
+  /** A deployed Web Function: every request is the router's, signed by OAC (`restoreViewerAuthorization`). */
+  signedByEdge?: boolean;
+}
+
+export function toRequest(
+  req: IncomingMessage,
+  signal?: AbortSignal,
+  options: NodeServerOptions = {},
+): Request {
   const host = req.headers.host ?? 'localhost';
   const url = new URL(req.url ?? '/', `http://${host}`);
   const headers = new Headers();
@@ -18,6 +43,7 @@ export function toRequest(req: IncomingMessage, signal?: AbortSignal): Request {
     if (k.startsWith(':')) continue;
     headers.append(k, v);
   }
+  restoreViewerAuthorization(headers, options.signedByEdge === true);
   const method = req.method ?? 'GET';
   const hasBody = method !== 'GET' && method !== 'HEAD';
   return new Request(url, {
@@ -53,13 +79,13 @@ export async function writeResponse(res: ServerResponse, response: Response): Pr
   }
 }
 
-export function createNodeServer(fetchFn: FetchFn): Server {
+export function createNodeServer(fetchFn: FetchFn, options: NodeServerOptions = {}): Server {
   return createServer((req, res) => {
     const controller = new AbortController();
     res.once('close', () => {
       if (!res.writableFinished) controller.abort();
     });
-    fetchFn(toRequest(req, controller.signal))
+    fetchFn(toRequest(req, controller.signal, options))
       // CloudFront compresses what has a Content-Length; the rest (streams, tagged pages) is ours.
       .then((response) => compressResponse(req.headers['accept-encoding'], response, { unsizedOnly: true }))
       .then((response) => writeResponse(res, response))

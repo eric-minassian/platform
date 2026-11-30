@@ -1,18 +1,31 @@
 import { randomUUID } from 'node:crypto';
 import {
+  AUTH_ROUTES,
   checkEmailMessage,
   type EmailMessage,
   emailUsageDay,
   names,
+  safeRedirect,
   storagePath,
   type TrackProps,
+  UNAUTHORIZED_BODY,
+  uploadLengthError,
 } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Layer, Option, Redacted } from 'effect';
 import { HttpServerRequest } from 'effect/http';
 import { Analytics, Flags, makeAnalytics, makeFlags, type UserLookup } from './analytics.ts';
-import type { User } from './api.ts';
+import type { Passkey, User } from './api.ts';
 import { Db } from './db.ts';
 import { makeRateLimits, memoryCounters, type RateLimitCheck, RateLimits } from './rate-limit.ts';
+import {
+  type AccountRoutes,
+  type AccountSession,
+  accountRoute,
+  handleAccountRoute,
+  refuse,
+} from './runtime/auth/account.ts';
+import { setAuthRoutes } from './runtime/auth/index.ts';
+import { checkTotp, newTotpSecret } from './runtime/auth/totp.ts';
 import { emailRefusals } from './runtime/email.ts';
 import { firstExposure } from './runtime/flags.ts';
 import { encodeRealtimeEvents, realtimeChannelError } from './runtime/realtime.ts';
@@ -103,15 +116,43 @@ export class PlatformMemory extends Context.Service<
     readonly tracked: Effect.Effect<ReadonlyArray<TrackedEvent>>;
     /** Flags read with `Flags.get`, once per request or job and flag. */
     readonly exposures: Effect.Effect<ReadonlyArray<FlagExposure>>;
+    /**
+     * A browser's `PUT` of `body` to an `uploadUrl`, answered as S3 answers
+     * one to a presigned URL: 200 with the file stored, or 403 when its size
+     * or `Content-Type` isn't the one the URL was signed for.
+     */
+    upload(
+      url: string,
+      body: Uint8Array | string,
+      options?: { readonly contentType?: string },
+    ): Effect.Effect<200 | 403>;
   }
 >()('@ericminassian/platform/PlatformMemory') {}
+
+/** A user `Platform.layerMemory` signs in, with the sign-in security the account routes show. */
+export interface MemoryUser extends Omit<User, 'mfa'> {
+  /** An authenticator app is on. Default `false`. */
+  readonly mfa?: boolean;
+  /** The passkeys the account routes list. Default none. */
+  readonly passkeys?: ReadonlyArray<Passkey>;
+  /**
+   * Signed in within the last 15 minutes, so account changes go through.
+   * Default `true`; `false` makes them `ReauthRequired` until a request to
+   * `reauthUrl(...)`.
+   */
+  readonly recentSignIn?: boolean;
+}
 
 export interface MemoryOptions {
   /**
    * Users `Auth` recognizes. A request is signed in as the user whose `id` it
-   * sends as a bearer token (`Authorization: Bearer <id>`).
+   * sends as a bearer token (`Authorization: Bearer <id>`). The account
+   * routes (`/__platform/auth/account…`) answer for them through
+   * `createPlatformFetch`: the authenticator app takes the codes
+   * `totpCode(secret)` gives (from the testing module), and turning it on or
+   * off changes the user's `mfa` at once, as the deployed routes do.
    */
-  readonly users?: ReadonlyArray<User>;
+  readonly users?: ReadonlyArray<MemoryUser>;
   readonly secrets?: Readonly<Record<string, string>>;
   readonly app?: Partial<AppInfo['Service']>;
   /**
@@ -156,7 +197,7 @@ export const layerMemory = (
   Layer.mergeAll(
     Db.layerMemory(),
     Layer.effectContext(
-      Effect.sync(() => {
+      Effect.gen(function* () {
         const sent: SentMessage[] = [];
         const published: PublishedEvent[] = [];
         const realtimeEvents: RealtimePublish[] = [];
@@ -171,10 +212,10 @@ export const layerMemory = (
         const recorded: RecordedMetric[] = [];
         const invoked: InvokedJob[] = [];
         const limitChecks: RateLimitCheck[] = [];
-        const users = new Map((options.users ?? []).map((u) => [u.id, u]));
+        const accounts = memoryAccounts(options.users ?? []);
         const bearerUser = (request: HttpServerRequest.HttpServerRequest) => {
           const token = /^Bearer\s+(.+)$/i.exec(request.headers.authorization ?? '')?.[1];
-          return token === undefined ? undefined : users.get(token);
+          return token === undefined ? undefined : accounts.get(token)?.user;
         };
         const memoryUser: UserLookup = (request) => Effect.sync(() => bearerUser(request));
         const tracked: TrackedEvent[] = [];
@@ -190,6 +231,14 @@ export const layerMemory = (
           isLocal: true,
           ...options.app,
         });
+        const stores = memoryStores(appInfo.url);
+
+        // The platform's own routes run before the app's, outside its layer: they read these users.
+        const routes = memoryAuthRoutes(accounts);
+        yield* Effect.acquireRelease(
+          Effect.sync(() => setAuthRoutes(routes)),
+          () => Effect.sync(() => setAuthRoutes(undefined, routes)),
+        );
 
         const emails: SentEmail[] = [];
         /** Recipients per UTC day, like the stage's usage rows. */
@@ -271,7 +320,7 @@ export const layerMemory = (
             RateLimits,
             makeRateLimits(memoryCounters(), (check) => void limitChecks.push(check)),
           ),
-          Context.add(Storage, Storage.of({ store: memoryStores(appInfo.url) })),
+          Context.add(Storage, Storage.of({ store: stores.store })),
           Context.add(
             Secrets,
             Secrets.of({
@@ -335,6 +384,7 @@ export const layerMemory = (
               invoked: Effect.sync(() => [...invoked]),
               tracked: Effect.sync(() => [...tracked]),
               exposures: Effect.sync(() => [...exposures]),
+              upload: stores.upload,
             }),
           ),
         );
@@ -342,17 +392,146 @@ export const layerMemory = (
     ),
   );
 
+/** A memory user's account: the user `Auth` sees, and what the account routes show and change. */
+interface MemoryAccount {
+  user: User;
+  passkeys: Passkey[];
+  recent: boolean;
+  /** An authenticator app's secret, until a code confirms it. */
+  pending?: string | undefined;
+}
+
+function memoryAccounts(users: ReadonlyArray<MemoryUser>): Map<string, MemoryAccount> {
+  return new Map(
+    users.map(({ mfa, passkeys, recentSignIn, ...user }) => [
+      user.id,
+      { user: { ...user, mfa: mfa ?? false }, passkeys: [...(passkeys ?? [])], recent: recentSignIn ?? true },
+    ]),
+  );
+}
+
+/**
+ * The auth routes as the in-memory platform answers them: `me`, `reauth`
+ * (the sign-in becomes recent), `add-passkey` (one is added, as managed
+ * login would), and the account routes, by the deployed routes' rules.
+ */
+function memoryAuthRoutes(
+  accounts: Map<string, MemoryAccount>,
+): (request: Request) => Promise<Response | null> {
+  const accountOf = (request: Request) => {
+    const token = /^Bearer\s+(.+)$/i.exec(request.headers.get('authorization') ?? '')?.[1];
+    return token === undefined ? undefined : accounts.get(token);
+  };
+  const back = (request: Request) =>
+    new Response(null, {
+      status: 302,
+      headers: {
+        location: safeRedirect(new URL(request.url).searchParams.get('redirect')),
+        'cache-control': 'no-store',
+      },
+    });
+  const signedOut = () =>
+    Response.json(UNAUTHORIZED_BODY, { status: 401, headers: { 'cache-control': 'no-store' } });
+  const owner = (session: AccountSession) => accounts.get(session.username)!;
+  const now = () => Math.floor(Date.now() / 1000);
+  const routes: AccountRoutes = {
+    issuer: 'test.localhost',
+    nowSeconds: now,
+    session: async (request) => {
+      const account = accountOf(request);
+      if (!account) throw refuse.signedOut();
+      return {
+        user: account.user,
+        accessToken: account.user.id,
+        username: account.user.id,
+        authTime: account.recent ? now() : now() - 3600,
+        viaCookie: false,
+      };
+    },
+    // `Auth` reads the account, so the change is in the session already.
+    changed: async () => {},
+    backend: {
+      status: async (session) => {
+        const { user, passkeys } = owner(session);
+        return { ...(user.email ? { email: user.email } : {}), mfa: user.mfa, passkeys: [...passkeys] };
+      },
+      deletePasskey: async (session, id) => {
+        const account = owner(session);
+        account.passkeys = account.passkeys.filter((p) => p.id !== id);
+      },
+      beginAuthenticator: async (session) => {
+        const secret = newTotpSecret();
+        owner(session).pending = secret;
+        return secret;
+      },
+      confirmAuthenticator: async (session, code) => {
+        const account = owner(session);
+        if (!account.pending || !checkTotp(account.pending, code)) return false;
+        account.pending = undefined;
+        account.user = { ...account.user, mfa: true };
+        return true;
+      },
+      disableAuthenticator: async (session) => {
+        const account = owner(session);
+        account.user = { ...account.user, mfa: false };
+      },
+    },
+  };
+  return async (request) => {
+    const url = new URL(request.url);
+    const account = accountOf(request);
+    if (url.pathname === AUTH_ROUTES.me)
+      return account
+        ? Response.json(account.user, { headers: { 'cache-control': 'no-store' } })
+        : signedOut();
+    if (url.pathname === AUTH_ROUTES.reauth) {
+      if (account) account.recent = true;
+      return back(request);
+    }
+    if (url.pathname === AUTH_ROUTES.addPasskey) {
+      if (!account) return signedOut();
+      account.passkeys.push({ id: randomUUID(), name: 'Passkey', createdAt: new Date().toISOString() });
+      return back(request);
+    }
+    const route = accountRoute(url.pathname);
+    return route ? handleAccountRoute(request, route, routes) : null;
+  };
+}
+
 /**
  * Stores in memory. Keys are validated like S3 keys; signed URLs are
- * `memory://<store>/<key>`, and public URLs are on the app's URL like the
- * deployed app's (every store has one here; the config's types decide which
- * stores app code can ask).
+ * `memory://<store>/<key>`, and an upload URL names what it was signed for
+ * (`?content-type=…&content-length=…`), which `upload` holds a PUT to as S3
+ * does. Public URLs are on the app's URL like the deployed app's (every store
+ * has one here; the config's types decide which stores app code can ask).
  */
-function memoryStores(url: string): <Name extends string>(name: Name) => StoreFor<Name> {
+function memoryStores(url: string): {
+  store: <Name extends string>(name: Name) => StoreFor<Name>;
+  upload: PlatformMemory['Service']['upload'];
+} {
   const stores = new Map<string, Map<string, Uint8Array>>();
-  return <Name extends string>(name: Name) => {
+  const objectsOf = (name: string) => {
     const objects = stores.get(name) ?? new Map<string, Uint8Array>();
     stores.set(name, objects);
+    return objects;
+  };
+  const upload: PlatformMemory['Service']['upload'] = (signed, body, options) =>
+    Effect.sync(() => {
+      const target = new URL(signed);
+      if (target.protocol !== 'memory:') throw new Error(`${signed} isn't a memory store's upload URL`);
+      const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body;
+      const type = target.searchParams.get('content-type');
+      const length = target.searchParams.get('content-length');
+      if (
+        (type !== null && type !== options?.contentType) ||
+        (length !== null && Number(length) !== bytes.byteLength)
+      )
+        return 403;
+      objectsOf(target.host).set(decodeURIComponent(target.pathname.slice(1)), bytes);
+      return 200;
+    });
+  const store = <Name extends string>(name: Name) => {
+    const objects = objectsOf(name);
     const key = (k: string) => objectKey('', k);
     const get = (k: string) => Effect.sync(() => Option.fromUndefinedOr(objects.get(key(k))));
     return {
@@ -376,9 +555,21 @@ function memoryStores(url: string): <Name extends string>(name: Name) => StoreFo
           const page = all.slice(0, opts?.limit ?? 1000);
           return page.length < all.length ? { objects: page, cursor: page.at(-1)!.key } : { objects: page };
         }),
-      uploadUrl: (k) => Effect.sync(() => `memory://${name}/${key(k)}`),
+      // A size S3 couldn't sign is a defect here too.
+      uploadUrl: (k, opts) =>
+        Effect.sync(() => {
+          const length = opts?.contentLength;
+          const error = length === undefined ? undefined : uploadLengthError(length);
+          if (error) throw new Error(error);
+          const signed = new URLSearchParams({
+            ...(opts?.contentType ? { 'content-type': opts.contentType } : {}),
+            ...(length === undefined ? {} : { 'content-length': String(length) }),
+          }).toString();
+          return `memory://${name}/${encodeURI(key(k))}${signed ? `?${signed}` : ''}`;
+        }),
       downloadUrl: (k) => Effect.sync(() => `memory://${name}/${key(k)}`),
       publicUrl: (k) => Effect.sync(() => `${url}${storagePath(name, key(k))}`),
     } satisfies PublicStore as StoreFor<Name>;
   };
+  return { store, upload };
 }

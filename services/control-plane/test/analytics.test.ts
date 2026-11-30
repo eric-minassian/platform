@@ -1287,7 +1287,7 @@ const liveWith = (manifest: Partial<ResolvedManifest>): DeploymentItem => ({
   manifest: {
     name: 'shop',
     listed: true,
-    auth: { enabled: false, required: false },
+    auth: { enabled: false, required: false, account: false, native: [] },
     db: false,
     queues: {},
     events: [],
