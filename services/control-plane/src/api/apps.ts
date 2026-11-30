@@ -10,11 +10,17 @@ import {
   stageHost,
   validateAppName,
 } from '@ericminassian/platform-core';
-import { BadRequest, Conflict, LimitReached, PlatformApi } from '@ericminassian/platform-core/platform-api';
+import {
+  BadRequest,
+  Conflict,
+  Forbidden,
+  LimitReached,
+  PlatformApi,
+} from '@ericminassian/platform-core/platform-api';
 import { DateTime, Effect, Option } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
 import { AlertRules } from '../alerts/rules.ts';
-import { canAccessApp, canCreateApp } from '../authz.ts';
+import { canAccessApp, canAdoptAppName, canCreateApp, canSetOwners } from '../authz.ts';
 import { Settings } from '../config.ts';
 import { Dns } from '../dns.ts';
 import { type Patch, Store } from '../store.ts';
@@ -142,9 +148,16 @@ export const AppsLive = HttpApiBuilder.group(
         Effect.gen(function* () {
           const me = yield* access.member;
           const { name, repo } = payload;
-          // A label in `hosts` is a host entry in the route store, which would shadow the app's.
+          const adopt = payload.adopt === true;
+          if (adopt) {
+            const may = canAdoptAppName(me);
+            if (!may.ok) return yield* new Forbidden({ code: 'admins_only', message: may.reason });
+          }
+          // A label in `hosts` is a host entry in the route store, which would shadow the app's, so
+          // not even an adopted name may be one. An adopted name may be a reserved one: an app
+          // moving onto the platform keeps the name the root zone gives it until it moves.
           const nameErr = validateAppName(name, [
-            ...settings.platform.reservedAppNames,
+            ...(adopt ? [] : settings.platform.reservedAppNames),
             ...hostLabels(settings.platform.hosts, settings.platform.domain),
           ]);
           if (nameErr) return yield* BadRequest.of(nameErr);
@@ -154,12 +167,16 @@ export const AppsLive = HttpApiBuilder.group(
           ).length;
           const allowed = canCreateApp(me, mine, settings.platform);
           if (!allowed.ok) return yield* LimitReached.of(allowed.reason);
-          const conflict = yield* dns.hostConflict(
-            stageHost(name, PROD_STAGE, settings.platform.domain),
-            settings.platform.edgeHost,
-          );
-          if (Option.isSome(conflict))
-            return yield* new Conflict({ code: 'dns_conflict', message: conflict.value });
+          // Adopted, the name answering elsewhere is expected: its prod deploys skip the edge checks
+          // until it points at the edge (`servedElsewhere`).
+          if (!adopt) {
+            const conflict = yield* dns.hostConflict(
+              stageHost(name, PROD_STAGE, settings.platform.domain),
+              settings.platform.edgeHost,
+            );
+            if (Option.isSome(conflict))
+              return yield* new Conflict({ code: 'dns_conflict', message: conflict.value });
+          }
           const record: AppRecord = {
             name,
             repo,
@@ -167,6 +184,7 @@ export const AppsLive = HttpApiBuilder.group(
             owners: [me.github],
             createdBy: me.github,
             createdAt: DateTime.formatIso(yield* DateTime.now),
+            ...(adopt ? { adopted: true } : {}),
           };
           // Another request may have registered the name since the check above.
           yield* store
@@ -187,7 +205,11 @@ export const AppsLive = HttpApiBuilder.group(
 
       update: ({ params, payload }) =>
         Effect.gen(function* () {
-          const { app } = yield* access.memberApp(params.app);
+          const { app, member } = yield* access.memberApp(params.app);
+          if (payload.owners !== undefined) {
+            const decision = canSetOwners(member, app.owners, payload.owners, settings.platform);
+            if (!decision.ok) return yield* new Forbidden({ code: 'admins_only', message: decision.reason });
+          }
           const patch: Patch<AppRecord> = {
             ...(payload.description !== undefined ? { description: payload.description } : {}),
             ...(payload.repo !== undefined ? { repo: payload.repo } : {}),

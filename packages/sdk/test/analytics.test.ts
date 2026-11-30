@@ -28,9 +28,9 @@ import {
 } from '../src/testing.ts';
 
 const SID = 'a1b2c3d4e5f60718';
-const alice: User = { id: 'alice', email: 'Alice@Example.com', groups: [] };
+const alice: User = { id: 'alice', email: 'Alice@Example.com', groups: [], mfa: false };
 /** Alice as the server wrapper's context holds her once signed in. */
-const signedIn: PlatformUser = { id: 'alice', email: 'Alice@Example.com', groups: [] };
+const signedIn: PlatformUser = { id: 'alice', email: 'Alice@Example.com', groups: [], mfa: false };
 
 const doc = (flags: FlagsDocument['flags']): FlagsDocument => ({ v: 1, updatedAt: 1, flags });
 const on = (rollout: number, variants?: string[]) => ({

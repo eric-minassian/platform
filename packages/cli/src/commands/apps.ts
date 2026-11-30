@@ -27,29 +27,45 @@ export function registerApps(program: Command): void {
       .command('create <name>')
       .description('register an app with the platform')
       .requiredOption('--repo <owner/name>', 'GitHub repository whose CI may deploy this app')
-      .option('--description <text>', 'one-line description'),
+      .option('--description <text>', 'one-line description')
+      .option(
+        '--adopt',
+        'admins: take a name reservedAppNames holds or DNS answers elsewhere (an app moving onto the platform)',
+      ),
   ).action(
-    action(async (name: string, opts: CommonOpts & { repo: string; description?: string }) => {
-      const err = validateAppName(name);
-      if (err) throw new CliError(err, { exitCode: EXIT.usage });
-      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo)) {
-        throw new CliError(`--repo must look like owner/name, got "${opts.repo}"`, { exitCode: EXIT.usage });
-      }
-      const app = await apiFor(opts).createApp({
-        name,
-        repo: opts.repo,
-        ...(opts.description ? { description: opts.description } : {}),
-      });
-      result(app, (a) =>
-        [
-          `${pc.green('✓')} registered ${pc.bold(a.name)} (deploys from ${a.repo})`,
-          '',
-          '  next:',
-          '    1. push the repo with the platform workflow (.github/workflows/platform.yml)',
-          `    2. merging to main deploys https://${a.name}.<domain>; PRs get previews`,
-        ].join('\n'),
-      );
-    }),
+    action(
+      async (name: string, opts: CommonOpts & { repo: string; description?: string; adopt?: boolean }) => {
+        const err = validateAppName(name);
+        if (err) throw new CliError(err, { exitCode: EXIT.usage });
+        if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo)) {
+          throw new CliError(`--repo must look like owner/name, got "${opts.repo}"`, {
+            exitCode: EXIT.usage,
+          });
+        }
+        const app = await apiFor(opts).createApp({
+          name,
+          repo: opts.repo,
+          ...(opts.description ? { description: opts.description } : {}),
+          ...(opts.adopt ? { adopt: true } : {}),
+        });
+        result(app, (a) =>
+          [
+            `${pc.green('✓')} ${a.adopted ? 'adopted' : 'registered'} ${pc.bold(a.name)} (deploys from ${a.repo})`,
+            '',
+            '  next:',
+            '    1. push the repo with the platform workflow (.github/workflows/platform.yml)',
+            `    2. merging to main deploys https://${a.name}.<domain>; PRs get previews`,
+            ...(a.adopted
+              ? [
+                  `    3. previews are served at once; prod goes live here, and the edge answers its name once`,
+                  `       the name's own record leaves the root zone and the old distribution drops it`,
+                  `       (docs/MOVE-APP.md in the platform repo, "Moving an app onto the platform")`,
+                ]
+              : []),
+          ].join('\n'),
+        );
+      },
+    ),
   );
 
   withCommon(apps.command('list').description('list apps you can see')).action(
@@ -83,11 +99,20 @@ export function registerApps(program: Command): void {
       result(s, (v) =>
         [
           `${pc.bold(v.app.name)}  ${pc.dim(v.app.description ?? '')}`,
-          `repo: ${v.app.repo}   owners: ${v.app.owners.join(', ')}   created: ${shortTime(v.app.createdAt)}`,
+          `repo: ${v.app.repo}   owners: ${v.app.owners.join(', ')}   created: ${shortTime(v.app.createdAt)}${v.app.adopted ? '   (adopted name)' : ''}`,
           ...(v.listed === undefined
             ? []
             : [`public directory: ${v.listed ? 'listed' : 'not listed (listed: false in plat.config.ts)'}`]),
           ...(v.hosts?.length ? [`prod also at: ${v.hosts.join(', ')} (hosts in platform.config.ts)`] : []),
+          ...v.stages.flatMap((st) =>
+            st.servedElsewhere
+              ? [
+                  pc.yellow(
+                    `${st.stage}: ${st.host} is still answered elsewhere (${st.servedElsewhere}); nothing checks its edge until it points here`,
+                  ),
+                ]
+              : [],
+          ),
           '',
           table(
             v.stages.map((st) => ({

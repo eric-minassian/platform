@@ -4,7 +4,9 @@
  * wildcard, so such an app would never receive traffic).
  */
 import { promises as dnsPromises } from 'node:dns';
+import { type AppRecord, PROD_STAGE } from '@ericminassian/platform-core';
 import { Context, Data, Effect, Layer, Option } from 'effect';
+import { Settings } from './config.ts';
 
 export interface Resolver {
   resolveNs(host: string): Promise<string[]>;
@@ -64,3 +66,20 @@ export class Dns extends Context.Service<
 
   static readonly layer: Layer.Layer<Dns> = Dns.layerWith(dnsPromises);
 }
+
+/**
+ * Why the edge isn't the one answering a stage's `url` yet, for prod of an
+ * adopted app: the root zone still answers its name elsewhere (the delegation
+ * or record it had before it moved here). CloudFront would send its requests
+ * to the old distribution anyway while that one names the host. None for
+ * every other stage, and once the name points at the edge.
+ */
+export const servedElsewhere = Effect.fn('servedElsewhere')(function* (
+  app: Pick<AppRecord, 'adopted'> | undefined,
+  stage: string,
+  url: string,
+) {
+  if (!app?.adopted || stage !== PROD_STAGE) return Option.none<string>();
+  const { platform } = yield* Settings;
+  return yield* (yield* Dns).hostConflict(new URL(url).hostname, platform.edgeHost);
+});

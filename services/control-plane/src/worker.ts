@@ -10,6 +10,7 @@ import { AlertEvaluator } from './alerts/evaluator.ts';
 import { AlertRules } from './alerts/rules.ts';
 import { Artifacts } from './artifacts.ts';
 import { Deployer, StageEngine } from './deploy.ts';
+import { Dns } from './dns.ts';
 import { EdgeFloor } from './edge-floor.ts';
 import { AppEmail } from './email.ts';
 import { Flags } from './flags.ts';
@@ -52,6 +53,7 @@ const WorkerLive = Layer.mergeAll(
       AlertRules.layer,
       AppEmail.layer,
       Artifacts.layer,
+      Dns.layer,
       Flags.layer,
       GitHub.layer,
       StageEngine.layer,

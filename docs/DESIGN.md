@@ -89,7 +89,7 @@ const app = defineApp({
     serverRoutes: ['/api/'],
     compute: 'auto', // or 'request' / 'instance': how the server runs (see Compute)
   },
-  auth: true, // or { required: true }
+  auth: true, // or { required, account, native: { callbacks } } (see Identity)
   db: true, // one document DB per stage; collections are declared in code
   worker: { timeoutSeconds: 120, memoryMb: 1024 }, // every handler's, unless it sets its own
   queues: { emails: queue<EmailJob>({ maxAttempts: 3 }) },
@@ -246,6 +246,12 @@ used by `plat dev`):
     the stage's origin secret (the record's `k`) as the custom origin header
     `x-platform-origin`, after deleting any copy the viewer sent: CloudFront
     answers 502 when a viewer header has the name of one the function adds.
+
+  Either way it copies the viewer's `Authorization` into
+  `x-platform-authorization`, replacing any copy the viewer sent, for the
+  SDK to put back (see [Identity](#identity)): OAC signs into
+  `Authorization`.
+
 - Files go to the sites bucket under the live deployment's prefix. SPA paths
   get `index.html`.
 - `/__platform/realtime` belongs to the router when the stage has realtime
@@ -311,6 +317,106 @@ request after a pause doesn't pay a new TLS handshake to the origin.
 A new app or preview is a single KVS entry: no DNS, certificate or
 distribution change. Rollback is pointing the entry back (with a new `pk`,
 so pins issued before it stop working).
+
+## Response headers
+
+Every response on an app's hosts carries the platform's defaults, and the
+headers the app declares in `web.headers` (core `headers.ts`):
+
+```
+defaults   Strict-Transport-Security: max-age=63072000 · X-Content-Type-Options: nosniff ·
+           Referrer-Policy: strict-origin-when-cross-origin · Content-Security-Policy: frame-ancestors 'self'
+response   origin (S3, a server, the not-found function) → cache → response headers policy
+           `platform-apps` adds the defaults a response lacks (override: false: a server's own win)
+           → viewer-response function `platform-headers-<hash>`: route record (an alias's own) →
+             `h` pieces `<host>#h<i>` → JSON → each header missing or still the default gets the app's
+4xx, 5xx   CloudFront runs no viewer-response function on them: the not-found function reads the
+           deployment's `__platform/headers.json` for its 404 page, the SDK's server wrapper adds the
+           set to its own responses (`plat build` passes `web.headers` to `serve`)
+deploy     engine: edgeResponseHeaders(web.headers, headerNeeds(bindings)) → the route and its pieces
+           in one UpdateKeys call · the 404 page's file · the set on the deployment, for rollbacks
+```
+
+- **Defaults.** They cost no function work: the response headers policy
+  covers every response, the router's own answers, errors and public stores
+  included (which keep their stricter policy, HSTS added). `frame-ancestors
+  'self'` because nothing frames an app's pages but the app itself: the
+  console's session replays rebuild a page from its recording in a frame of
+  the console's own, previews and the public directory link rather than
+  frame, and no app frames another. `X-Frame-Options` would say less and be
+  ignored next to any CSP's `frame-ancestors`.
+- **An app's headers** replace defaults or add to them. Names that describe
+  one response or the connection (`Set-Cookie`, `Content-Type`,
+  `Content-Length`, `Cache-Control`, hop-by-hop ones) and the ones CloudFront
+  keeps from functions (a 502 otherwise) are refused, as are `x-platform-*`;
+  values are one line of printable ASCII, at most 6,000 characters in all.
+  The function only replaces a header that is missing or still holds the
+  default, so a server's own header wins at the edge too (a server that sends
+  exactly the default value gets the app's).
+- **CSP merge rule.** A `Content-Security-Policy` (or `-Report-Only`) needs
+  nothing for the platform's own parts. For each kind of request they make,
+  the directive that governs it (its own, else the one it falls back to, as
+  CSP Level 3 says) gets the platform's exact URL unless one of its sources
+  already matches it (`'self'`, the origin, a path above it, its scheme, a
+  wildcard host, `*`); when only `default-src` governs, the URL goes in a new
+  directive of the kind's own with `default-src`'s sources, so nothing else
+  opens; `'none'` goes where a URL is added; an unrestricted kind is left
+  alone. The URLs name every origin the stage's pages are served at (its
+  host, and for prod its `hosts` aliases), so one set serves them all and is
+  cached once:
+  - `script-src`: the analytics agent's and its replay recorder's files,
+    `https://<host>/__platform/page.<hash>.js`, never `'self'`. A hash-only
+    policy then still keeps every other same-origin script out, a file
+    uploaded to a public store among them (a presigned PUT without
+    `contentType` leaves the type to the uploader, so it can pass `nosniff`
+    as JavaScript).
+  - `connect-src`: `https://<host>/__platform/` (beacons and replay frames,
+    realtime's config and token, the session, public stores' files) and, with
+    realtime, `wss://<host>/__platform/realtime`, named even though CSP
+    Level 3 lets the https one match it.
+  - `img-src` and `media-src`: `https://<host>/__platform/storage/` with
+    public stores.
+  - `connect-src`, `img-src` and `media-src`: the storage bucket's origin with
+    any store, for presigned URLs, which apps can't name (the bucket's name
+    holds the account id). Framing stored files is the app's to ask for:
+    `platform-storage:` (`STORAGE_CSP_SOURCE`) in any directive becomes that
+    origin, e.g. `frame-src 'self' platform-storage:`.
+  - `form-action`: the login origin with `auth` (sign-in and sign-out leave
+    through it, and Chrome holds a form's redirects to `form-action`).
+
+  An enforced policy without `frame-ancestors` gets `frame-ancestors 'self'`.
+  Each of a header's comma-separated policies is merged on its own. The SDK
+  works out the set for the origin a request came to.
+
+- **What's refused in a CSP.** A nonce (a fixed header repeats it, which
+  protects nothing; a server sets its own CSP, whose nonce the SDK gives the
+  agent's tag); with `analytics`, `'strict-dynamic'` where it governs
+  scripts: it ignores the agent's URL, and a static page's tag has no nonce;
+  `platform-storage:` in an app without storage.
+- **In the route store.** Values are at most 1 KB and a real CSP can be
+  longer, so a stage's set is JSON in pieces of 1,000 bytes next to its route
+  (`<host>#h<i>`, `HEADERS_KEY_INFIX`), counted by the route's `h`, with the
+  set's fingerprint in `hs`: the function reads the set by host whatever a
+  request's pin, so a deploy that changes it isn't pinnable (`pinnable`
+  compares records) and waits for the public route. A deploy or rollback
+  writes the route and its pieces in one `UpdateKeys` call (one billed write,
+  as a route alone was), so an edge sees a route and the pieces it names
+  change together; cleanup deletes pieces a smaller set no longer names, and a
+  destroy deletes them with the route. An app without `web.headers` has no
+  pieces and its routes no `h`: the function's one read of the route record is
+  all it costs. A deployment keeps its set (`responseHeaders`), which a
+  rollback writes back.
+- **Derived from bindings.** The engine works a deployment's set out from the
+  bindings it gives the stage, and the SDK from the same bindings at run time
+  (`headerNeeds`, which `analytics.recorder` gives the recorder's path), so
+  the server and the edge agree.
+- **`plat dev`** sends the same set from its router on every answer but
+  public stores' (each answer's own headers win, like a server's), without
+  `upgrade-insecure-requests` (the local origin is http), and without the
+  CSP on the frontend dev server's pages, whose inline HMR scripts a build
+  doesn't have; built files and server responses get it.
+- **Limits.** CloudFront Functions get 10 KB of code (this one is under 2 KB)
+  and a 1 KB KVS value; viewer-response functions see headers, never bodies.
 
 ## Compute
 
@@ -454,11 +560,13 @@ browser  GET /__platform/storage/exports/fires/1105.json              (storageUr
   store's file: otherwise a request to that path could put the server's
   response in the file's place. The router sets the header on every request
   it forwards, so a client can't choose it.
-- **Headers.** A response headers policy on that behavior only adds
+- **Headers.** A response headers policy on that behavior adds
   `X-Content-Type-Options: nosniff` and `Content-Security-Policy: script-src
   'none'`, so a file a user uploaded can't run script on the app's origin,
   where its session cookie lives (`sandbox` would also keep PDFs from opening
-  in Chrome). A file without its own `Cache-Control` gets `no-cache`.
+  in Chrome), and HSTS; an app's `web.headers` don't apply (see [Response
+  headers](#response-headers)). A file without its own `Cache-Control` gets
+  `no-cache`.
 - **Caching.** Objects carry their own `Content-Type` (from the key's extension
   unless given) and `Cache-Control` (`put`/`uploadUrl` take both), and the
   edge caches by it, so a versioned key can be immutable for a year. With the
@@ -467,6 +575,22 @@ browser  GET /__platform/storage/exports/fires/1105.json              (storageUr
   missing file's 404 is cached for about 10 s (the distribution's error
   caching), so a key asked for before it's written can stay missing that
   long.
+- **Upload size and type.** `uploadUrl(key, { contentLength })` signs the
+  length into the URL (SigV4 signs `content-length` when the command has
+  one), and a browser always sends a body's real length, so S3 answers a
+  file of any other size with 403 `SignatureDoesNotMatch`. The app checks the
+  size the browser states against its maximum before it asks; S3 can't bound
+  a presigned PUT by a range (only a POST policy can). With `contentType`,
+  `content-type` is signed too (the presigner leaves it out unless told), so
+  a file can't arrive as another type: a public store's file can't become
+  `text/javascript` that `nosniff` lets run as a script on the app's origin.
+  The browser must send exactly that value; without `contentType` it sends
+  what it likes, as before. Presigned PUTs carry no checksum
+  (`requestChecksumCalculation: 'WHEN_REQUIRED'`): by default the AWS SDK
+  put the empty body's CRC32 into the URL, which isn't the file's. The
+  emulator checks the signed length and type too, `plat dev`'s relay passes
+  both through, and the memory store's `Platform.Memory.upload` holds a PUT
+  to them as S3 does.
 - **Lifecycle.** The route's `p` changes at the flip, like the rest of the
   route: a store is served once the deployment that makes it public is live,
   and stops being served when one that doesn't is, even for files cached for a
@@ -510,6 +634,7 @@ Lambda event source mapping costs ~$0.26 a month in empty receives: about
 queues.send(body)          → lambda:Invoke (Event) on the function the queue's handler runs in
 queues.send(body, {delay}) → one-shot Scheduler schedule `_q-<queue>-<id>` → that function, at the time
 EventBridge rule / Scheduler cron → the event's or cron's function (async)
+jobs.invoke(name, payload) / plat jobs invoke → lambda:Invoke (Event) on the worker (`invokePayload`)
 worker wrapper  run the handler ─ ok ─────────────────────────────► done
                                 └ failed, attempts left ─► schedule attempt n+1 (1, 2, 4 … min, ≤ 1 h)
                                 └ failed, last attempt ──► SQS `<app>--<stage>--jobs--dead`
@@ -552,6 +677,16 @@ console, plat jobs      list · redrive (from attempt 1, to the handler's functi
   wait in Lambda's async queue for up to six hours, then dead-letter. There's
   no batching: each message is one invocation, which costs less than SQS's
   send, receive and delete did ($0.20 a million against $1.20).
+- **Invoke handlers** (`invoke` in `defineWorker`) take one payload,
+  `{ __platform: 'invoke', name, payload, trace }` (core's `invokePayload`),
+  whoever sends it: `Jobs.invoke` from app code, or the control plane for
+  `plat jobs invoke` (`POST /v1/apps/:app/jobs/:name/invoke`; members who own
+  the app, and admins; no CI tokens), with a trace of its own that it answers
+  and logs with the actor and size (operator actions have no store; that log
+  line is the record). Handler names are code, not config, so the control
+  plane can't check one: the worker fails a run for a name it lacks, like any
+  failed run, which Lambda retries twice and then dead-letters. The payload is
+  at most the 240 KB a job takes.
 - **Queues from before 0.4.0** drain: the engine keeps a queue's event source
   mapping while it holds messages (the wrapper still reads SQS batches),
   deletes it once empty, and moves its old dead-letter queue's messages into
@@ -845,7 +980,8 @@ otherwise: the deployer polls its nearest edge every 1 s from the route
   The router strips the pin before any origin, ignores an invalid or expired
   one, and gives pinned server requests a cache key of their own. A deploy is
   pinnable when every route an edge may still hold (the live one and the one
-  before it) equals the new one apart from the deployment, files and server:
+  before it) equals the new one apart from the deployment, files and server,
+  and has the same response headers:
   first deploys, routing changes, mode switches and the first deploy after a
   rollback (which rotates `pk`) wait for the public route as before, and so
   does an app whose browser tests don't send the pin.
@@ -941,6 +1077,7 @@ Emulator coverage, tested against v1.0.385 on 2026-11-14 (AppSync Events on
 | Lambda control plane (create/update, ESMs, permissions); logs reach CloudWatch Logs | Cognito hosted UI (404): local sign-in page in the SDK, real emulator tokens                                     |
 | S3 (presigned URLs, CORS), SSM SecureString, IAM/STS                                | CloudFront edge: local router                                                                                    |
 | Cognito tokens (RS256) + JWKS on the emulator endpoint                              | lambda-web timestamps break the JS SDK: engine compat middleware                                                 |
+| Cognito authenticator apps: associate, verify, MFA preference, the sign-in's code   | No pool triggers: the local server reads MFA settings (AdminGetUser); no passkeys (managed login only)           |
 | AppSync Events: Event APIs, namespaces, API keys, IAM publish, handlers, wildcards  | Lambda authorizer never invoked (any token passes): signed-in subscribe tokens go unchecked locally              |
 | Scheduler one-shot schedules                                                        | `SendEmail` as a tenant is NotImplemented and sent mail can't be read back: the CLI's inbox                      |
 | SESv2: identities, configuration sets, tenants and their associations               | Function URLs answer 502 for a streaming handler: `plat dev` runs the server                                     |
@@ -1419,11 +1556,101 @@ the edge instead of reusing a day-old copy of their own.
     or dark mode. The header names the platform's domain, the same account on
     every app, and the app's name sits above the form. Every deploy brings the
     client's style up to date.
+  - Users sign in with a password or a passkey (relying party the login host,
+    user verification required; clients allow `USER_AUTH`, which managed
+    login needs for passkeys). An authenticator app (TOTP) is an optional
+    second step; there are no SMS or email codes. Once a user turns one on,
+    signing in takes a passkey, which counts as both steps
+    (`MULTI_FACTOR_WITH_USER_VERIFICATION`), or a password and a code.
+  - No client may write `email` (or `phone_number`): a token that could
+    move the account to another address could reset its password there. A
+    new address takes over only once it's verified. Managed login's sign-up
+    sends the address as the username, which needs no write permission
+    (checked on a throwaway pool, 2026-11-30).
+  - A session ends only when Cognito says its refresh token is no good
+    (`invalid_grant`): a 5xx, throttling or a trigger it couldn't run signs
+    the request out but keeps the cookies, so an outage doesn't sign every
+    user out of every app.
+  - Every change to the pool is an in-place CloudFormation update: a
+    replacement would be a new, empty pool. `foundation/test/stack.test.ts`
+    pins its logical id and the properties that can't change in place, and
+    `pnpm platform:diff` (a change set) shows it as a modification.
   - The SDK implements `/__platform/auth/{login,callback,logout,me}`: PKCE,
-    HttpOnly cookies on the app's own host, and refresh.
+    HttpOnly cookies on the app's own host, and refresh. `reauth` signs in
+    again with `prompt=login` (a fresh `auth_time`, even with a managed login
+    session).
   - The result is one account across all of Eric's apps.
   - An app can graduate to a dedicated pool; Cognito's lazy-migration trigger
     moves users as they sign in.
+- **`user.mfa`** is whether an authenticator app is on. The pool's
+  pre-token-generation trigger (`platform-token-claims`, event version 2,
+  `foundation/src/token-claims.ts`) adds `plat_mfa: true` to ID and access
+  tokens when AdminGetUser lists `SOFTWARE_TOKEN_MFA`; Cognito keeps `amr`
+  and `acr` to itself.
+  - It never fails a sign-in: on an error, or with no answer in 3 s, it
+    answers the event unchanged, and the absent claim reads as no
+    authenticator app (an app that requires one refuses rather than lets
+    in). Cognito may invoke it before the pool names it (its permission names
+    any pool in the account, so the pool can depend on it).
+  - Cognito fails a sign-in or refresh it can't run the trigger for, so it
+    has 20 reserved concurrent executions: apps' functions using up the
+    account's concurrency can't take them.
+  - The claim changes when tokens are issued, so the account routes issue
+    the session's again after turning the app on or off.
+  - `plat dev`'s emulator runs no triggers: the local server asks it
+    (AdminGetUser) once per user, until the account routes change it.
+- **Account routes** (`auth.account`) back an app's own security settings:
+  `GET /__platform/auth/account` (email, `mfa`, passkeys, a recent sign-in),
+  `GET …/add-passkey` (managed login's `/passkeys/add`, which takes
+  `/oauth2/authorize`'s parameters and comes back through the callback),
+  `DELETE …/passkeys/<id>`, `POST …/authenticator` (secret and `otpauth:`
+  URI, issuer the platform's domain), `POST …/authenticator/confirm`
+  `{ code }` and `DELETE …/authenticator`.
+  - They call Cognito's user APIs with the user's access token: a bearer
+    one, or one the refresh-token cookie gets from the token endpoint per
+    request, which never reaches the browser.
+  - It needs `aws.cognito.signin.user.admin`, which acts on the user's
+    account on every app (two-step sign-in, passkeys, deleting the user).
+    Through managed login only clients of apps with `auth.account` may issue
+    it, and the control plane deploys `auth.account` only for apps a
+    platform admin owns (only an admin makes an admin an owner), since such
+    an app's 30-day sessions, native apps and previews all hold it. A
+    session keeps the scopes it signed in with when refreshed, by the token
+    endpoint or the API. The API's own sign-in (`USER_AUTH`, which managed
+    login needs clients to allow for passkeys) issues it on any client, but
+    only with the user's password or passkey.
+  - A session from before the app opted in lacks the scope and gets
+    `ReauthRequired` (403, `loginUrl` the reauth path).
+  - A change also needs a sign-in within 15 minutes (`auth_time`), else the
+    same 403, and by cookie the app's own `Origin` (CSRF; 403
+    `CrossOriginRequest`). Every refusal has a tagged body `AccountApi`
+    declares (`AccountRoutesOff` 404, `MethodNotAllowed` 405 too).
+  - `add-passkey`'s flow is marked as such: managed login's passkey page
+    may come back to the callback without a code, which then goes back to
+    the app's page with the session as it was (a code with a state the flow
+    can't vouch for is dropped the same way), instead of failing like a
+    sign-in would.
+  - Locally the authenticator routes run on the emulator's Cognito, and its
+    sign-in page asks for the code; passkeys need managed login, so
+    `add-passkey` says so (501). `Platform.layerMemory` answers them in
+    memory, by the same rules.
+- **Native apps** (`auth.native.callbacks`) sign in in the system browser
+  with the code flow and PKCE (RFC 8252) against managed login, with the
+  endpoints, client and scopes from the public `GET /__platform/auth/config`,
+  and refresh at the token endpoint. A callback is a private-use scheme in
+  reverse-domain form (`com.example.app:/callback`) or a path (https on each
+  stage's own host); the stage's client lists each as a callback and
+  sign-out URL.
+- **Bearer tokens** reach servers in both compute modes. OAC signs a Web
+  Function request into `Authorization`, overwriting the viewer's, so the
+  router copies the viewer's into `x-platform-authorization` for every
+  server request, and the SDK's adapters put it back before anything reads
+  the request: a Web Function's on every request (all are the edge's,
+  signed), dropping the signature when the viewer sent none; a request-mode
+  server's after the origin-secret check. Cognito tokens (`Auth`, the
+  realtime token) and an app's own (an MCP connector's OAuth tokens) arrive
+  alike. It's a copy, not a move: request-mode servers on an older SDK keep
+  reading `Authorization`, and the cache key, which has it, stays per token.
 
 ## Isolation and security
 
@@ -1485,34 +1712,51 @@ The root zone `ericminassian.com` stays in Eric's management account
   can't be a CNAME). The edge certificate and distribution carry the apex only
   while `hosts` names it; ACM validates it with the wildcard's record.
 - App creation also checks DNS, so it never shadows an existing name.
+- **Adopting a name.** An app moving onto the platform keeps a name the root
+  zone answers elsewhere until it moves (Orbit's, delegated to its own
+  account). `plat apps create <app> --adopt` (admins only) registers it
+  despite `reservedAppNames` and the DNS check; the platform's own names and
+  `hosts` labels stay refused. Previews aren't delegated and work at once.
+  Prod deploys go live on the platform, but the platform's edge isn't what
+  answers the name: CloudFront sends a host to the distribution with the most
+  specific alias whatever DNS says, so the old distribution keeps it. So while
+  DNS answers the name elsewhere (the app-creation check, `servedElsewhere` on
+  the stage and the deployment), deploys and rollbacks don't wait for the edge
+  and deploys sign no pin (a pinned request would reach the old distribution
+  too), `plat deploy` sets `served=false` and CI skips its smoke check, and
+  the pinger records nothing. Each looks the name up again, so once the old
+  distribution drops the alias and the delegation leaves the root zone,
+  nothing on the platform changes: the route record, the `*.<domain>` alias
+  and the certificate already cover it ([MOVE-APP.md](MOVE-APP.md)).
 
 ## Cost model
 
-| Item                                                | Monthly                                                                                                                                                                                   |
-| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Hosted zone (delegated)                             | $0.50                                                                                                                                                                                     |
-| KVS management calls                                | $1 per 1,000: one per deploy, rollback or destroy (the platform's own entries only when they change); ~$1 a month at 30 deploys a day                                                     |
-| Telemetry table                                     | provisioned at the always-free 25 write and 25 read units: $0; since Firehose a rollup row is written once per ~60 s buffer, so its writes grow with the number of rows, not with traffic |
-| CloudFront, CloudFront Functions, KVS               | free tier: 1 TB, 10M requests, 2M function and KVS reads; then cents                                                                                                                      |
-| Idle app (table, bus, schedules, functions at zero) | ~$0                                                                                                                                                                                       |
-| Queues, events, crons (jobs)                        | $0 at rest; $0.20 per million messages (async invokes), retries and delays $1/M schedules after 14M free; dead letters ~$0                                                                |
-| Server, request mode (quiet stages, previews)       | $0 at rest; $0.0000133 per GB-s (INIT included) + $0.20/M requests, from the free 400k GB-s and 1M requests first: cents                                                                  |
-| Server, instance mode (busy prod)                   | memory used while an environment lives (~290 s past a request): ~$2.40 per 256 MB held 24/7, + vCPU and $0.30/M requests                                                                  |
-| Logs                                                | $0.50/GB ingested; ~0.3 KB a request (~$0.15 per million): spans only for failed, slow and 1 in 20; short retention                                                                       |
-| Telemetry pipeline (Firehose)                       | $0 at rest; Firehose by the GB (records billed at 5 KB each), an S3 PUT and GET and an EventBridge event per ~60 s buffer: ~$0.35 a month (November 2026)                                 |
-| Cognito                                             | free ≤ 10k MAU                                                                                                                                                                            |
-| Realtime (AppSync Events)                           | $0 at rest; $1/M operations, $0.08/M connection-minutes (1,000 always-on users ≈ $3.50)                                                                                                   |
-| Email (SES)                                         | $0 at rest; $0.10 per 1,000 emails, plus $0.005 per 1,000 sent as a tenant; 1,000 tenants included, then $0.005 a month each                                                              |
-| Rate limit checks                                   | one DynamoDB write each (~$0.63 per million on demand); refusals an instance already knows about are free                                                                                 |
-| Public stores                                       | S3 storage, plus a $0.0004 per 1,000 GET on each edge miss; transfer counts toward CloudFront's; no Lambda                                                                                |
-| Edge floor (AWS WAF)                                | $0.10 for the alarm; while on, $6 a month by the hour (~$0.01/h) plus $0.60 per million requests                                                                                          |
-| Not-found origin (static misses)                    | $0 at rest; an invocation and a 404-page read per missing file the edge hasn't kept, inside the free tier                                                                                 |
-| Edge access log (page views)                        | ~$0 below CloudFront's 750 bytes of log delivery per request (a line is ~200); kept a day; the processor's invocations cents                                                              |
-| Alarms / dashboards / custom metrics                | none per app                                                                                                                                                                              |
-| Alert rules                                         | a cron a minute (~43k invocations, inside the free tier) and one index read; per rule a rollup read a minute: cents                                                                       |
-| Browser analytics                                   | $0 at rest; per page view ~2 beacons (edge requests, the ingest, a session row update), ~0.8 KB of logs; its rollups are written once per Firehose buffer, so they don't grow with views  |
-| Session replay                                      | ~6 chunk uploads per recorded minute (S3 PUTs and invocations): ≈ $0.04 per 1,000 minutes, plus storage for 30 days                                                                       |
-| Feature flags                                       | a GetItem per server environment every 30 s while it serves; browsers get theirs in the analytics answer: cents                                                                           |
+| Item                                                | Monthly                                                                                                                                                                                       |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hosted zone (delegated)                             | $0.50                                                                                                                                                                                         |
+| KVS management calls                                | $1 per 1,000: one per deploy, rollback or destroy (the platform's own entries only when they change); ~$1 a month at 30 deploys a day                                                         |
+| Telemetry table                                     | provisioned at the always-free 25 write and 25 read units: $0; since Firehose a rollup row is written once per ~60 s buffer, so its writes grow with the number of rows, not with traffic     |
+| CloudFront, CloudFront Functions, KVS               | free tier: 1 TB, 10M requests, 2M function and KVS reads; then cents                                                                                                                          |
+| Idle app (table, bus, schedules, functions at zero) | ~$0                                                                                                                                                                                           |
+| Queues, events, crons (jobs)                        | $0 at rest; $0.20 per million messages (async invokes), retries and delays $1/M schedules after 14M free; dead letters ~$0                                                                    |
+| Server, request mode (quiet stages, previews)       | $0 at rest; $0.0000133 per GB-s (INIT included) + $0.20/M requests, from the free 400k GB-s and 1M requests first: cents                                                                      |
+| Server, instance mode (busy prod)                   | memory used while an environment lives (~290 s past a request): ~$2.40 per 256 MB held 24/7, + vCPU and $0.30/M requests                                                                      |
+| Logs                                                | $0.50/GB ingested; ~0.3 KB a request (~$0.15 per million): spans only for failed, slow and 1 in 20; short retention                                                                           |
+| Telemetry pipeline (Firehose)                       | $0 at rest; Firehose by the GB (records billed at 5 KB each), an S3 PUT and GET and an EventBridge event per ~60 s buffer: ~$0.35 a month (November 2026)                                     |
+| Cognito                                             | free ≤ 10k MAU                                                                                                                                                                                |
+| Realtime (AppSync Events)                           | $0 at rest; $1/M operations, $0.08/M connection-minutes (1,000 always-on users ≈ $3.50)                                                                                                       |
+| Email (SES)                                         | $0 at rest; $0.10 per 1,000 emails, plus $0.005 per 1,000 sent as a tenant; 1,000 tenants included, then $0.005 a month each                                                                  |
+| Rate limit checks                                   | one DynamoDB write each (~$0.63 per million on demand); refusals an instance already knows about are free                                                                                     |
+| Public stores                                       | S3 storage, plus a $0.0004 per 1,000 GET on each edge miss; transfer counts toward CloudFront's; no Lambda                                                                                    |
+| Edge floor (AWS WAF)                                | $0.10 for the alarm; while on, $6 a month by the hour (~$0.01/h) plus $0.60 per million requests                                                                                              |
+| Response headers (viewer-response function)         | per response, $0.10 per million invocations and $0.03 per million KVS reads (one, plus a set's pieces), from the same free 2M of each as the router: ~$0.13–0.20 per million requests past it |
+| Not-found origin (static misses)                    | $0 at rest; an invocation and a 404-page read per missing file the edge hasn't kept, inside the free tier                                                                                     |
+| Edge access log (page views)                        | ~$0 below CloudFront's 750 bytes of log delivery per request (a line is ~200); kept a day; the processor's invocations cents                                                                  |
+| Alarms / dashboards / custom metrics                | none per app                                                                                                                                                                                  |
+| Alert rules                                         | a cron a minute (~43k invocations, inside the free tier) and one index read; per rule a rollup read a minute: cents                                                                           |
+| Browser analytics                                   | $0 at rest; per page view ~2 beacons (edge requests, the ingest, a session row update), ~0.8 KB of logs; its rollups are written once per Firehose buffer, so they don't grow with views      |
+| Session replay                                      | ~6 chunk uploads per recorded minute (S3 PUTs and invocations): ≈ $0.04 per 1,000 minutes, plus storage for 30 days                                                                           |
+| Feature flags                                       | a GetItem per server environment every 30 s while it serves; browsers get theirs in the analytics answer: cents                                                                               |
 
 Fixed cost is about $0.60 a month: the delegated zone and the edge floor's
 alarm. An idle app adds about nothing: no server held warm, no queue polled,
@@ -1799,3 +2043,9 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
 | Routes still switch in the KeyValueStore; CI tests on a pin instead of waiting        | Eric's call (2026-11-29), revising the same day's "edge wait included": the public switch still takes ~20–60 s to reach edges, but a signed pin lets CI's smoke and browser checks run on the new build as soon as the engine is done, so pipelines stop waiting for propagation whenever the routing is unchanged.                                                                                                                                                                                                                                                                                                                                                           |
 | Unhashed static files stay a year at the edge                                         | Static keys name the deployment and a deploy never rewrites a prefix, so an edge copy can't go stale; page loads stop going to S3 (100–250 ms). Browsers still revalidate, so they see a new deployment once the route has.                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Telemetry goes through Firehose, ~60 s buffers                                        | Eric's call (2026-11-29): the processor merged only within a log batch, so at light traffic every event wrote many rows (~130k write units a day for a few thousand events), and the free 25-unit table would have capped growth (on-demand ~$12–30 per million events). One run per buffer writes each row once; ~$0.35 a month, and rollups, alerts (now 3 minutes back) and trace lists lag up to ~1 minute more.                                                                                                                                                                                                                                                          |
+| An adopted name's checks follow DNS                                                   | An app moving onto the platform (Orbit, 2026-11) needs prod deployed and tried here before its name moves, and the move to need no platform step. Until the old distribution drops the alias, the platform can't reach its own edge under that name (CloudFront routes by the most specific alias), so deploys, rollbacks and the pinger skip their edge checks while DNS answers the name elsewhere, and start again by themselves; a flag would need someone to clear it. Only admins may adopt, since the name serves something else until then.                                                                                                                           |
+| Passkeys and an optional authenticator app on the shared pool                         | Orbit, a finance app moving onto the platform (2026-11), needs passkeys and two-step sign-in, and every app gets them with no setup. Optional, so no app's users must enrol; a user-verified passkey is both steps on its own. Authenticator apps only: SMS is paid and phishable, and an emailed code is no second factor next to the emailed password reset.                                                                                                                                                                                                                                                                                                                |
+| `user.mfa` from a claim a token trigger adds                                          | An app can require two-step sign-in without a call per request. Cognito's `amr` can't be set by a trigger, and wouldn't say whether an authenticator app is on after a passkey sign-in. The trigger fails to an absent claim, never a failed sign-in, for every app's users.                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Account routes only for apps with `auth.account`, which an admin must own             | The pool is shared: a token with `aws.cognito.signin.user.admin` can turn off a user's two-step sign-in, remove their passkeys or delete them on every app, and such an app's sessions (30 days), native apps and previews hold one. So only clients of apps that opt in may issue it through managed login, the control plane deploys the opt-in only for apps a platform admin owns, no client may write `email` (which would move the account), and the platform's routes keep it on the server (the refresh cookie gets one per request).                                                                                                                                 |
+| The router copies `Authorization` into a header of its own                            | OAC (`always-amz-auth`) overwrites `Authorization`, so bearer tokens (native apps, an MCP connector's) never reached a Web Function. A copy, not a move: request-mode servers on an older SDK keep reading `Authorization`, and the cache key keeps naming it.                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Response headers: a policy for the defaults, a viewer-response function for apps'     | A response headers policy is one per behavior, so it can't be per host; Lambda@Edge would add an origin-response function per uncached request and per-region logs. The policy covers every status and the router's own answers; the function reads the host's set from the route store after the cache, so cached files serve every host's. CloudFront runs no viewer-response function on an origin's 4xx and 5xx, so the not-found origin and the SDK apply the set there. The platform merges its sources into an app's CSP rather than making apps list them: apps can't name the storage bucket or the login host, and a missing source fails quietly in a browser.     |

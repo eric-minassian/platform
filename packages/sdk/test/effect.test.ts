@@ -141,7 +141,7 @@ describe('toFetchHandler', () => {
     ),
   );
 
-  const alice: User = { id: 'alice', groups: [] };
+  const alice: User = { id: 'alice', groups: [], mfa: false };
   const app = () =>
     createPlatformFetch(
       toFetchHandler(
@@ -334,5 +334,32 @@ describe('Platform.layerMemory', () => {
       expect(yield* uploads.publicUrl('a/1 2.txt')).toBe(
         'http://test-app.localhost:3000/__platform/storage/uploads/a/1%202.txt',
       );
+      // An upload URL bound to a size names it; one S3 couldn't sign is a defect, as deployed.
+      expect(yield* uploads.uploadUrl('r/1.pdf')).toBe('memory://uploads/r/1.pdf');
+      expect(yield* uploads.uploadUrl('r/1.pdf', { contentLength: 10_000_000 })).toBe(
+        'memory://uploads/r/1.pdf?content-length=10000000',
+      );
+      for (const contentLength of [-1, 1.5, Number.NaN, 6 * 1024 ** 3]) {
+        const exit = yield* Effect.exit(uploads.uploadUrl('r/1.pdf', { contentLength }));
+        expect(exit._tag === 'Failure' && Cause.hasDies(exit.cause)).toBe(true);
+      }
+
+      // A PUT to it is held to what it was signed for, as S3 holds a presigned one.
+      const signed = yield* uploads.uploadUrl('r/2.pdf', {
+        contentType: 'application/pdf',
+        contentLength: 3,
+      });
+      expect(signed).toBe('memory://uploads/r/2.pdf?content-type=application%2Fpdf&content-length=3');
+      expect(yield* memory.upload(signed, 'abc', { contentType: 'text/javascript' })).toBe(403);
+      expect(yield* memory.upload(signed, 'abc')).toBe(403);
+      expect(yield* memory.upload(signed, 'abcd', { contentType: 'application/pdf' })).toBe(403);
+      expect(yield* uploads.get('r/2.pdf')).toEqual(Option.none());
+      expect(yield* memory.upload(signed, 'abc', { contentType: 'application/pdf' })).toBe(200);
+      expect(yield* uploads.getText('r/2.pdf')).toEqual(Option.some('abc'));
+      // Without a type, whatever the browser sends is taken, as deployed.
+      expect(
+        yield* memory.upload(yield* uploads.uploadUrl('r/3 a.txt'), 'x', { contentType: 'text/html' }),
+      ).toBe(200);
+      expect(yield* uploads.getText('r/3 a.txt')).toEqual(Option.some('x'));
     }).pipe(Effect.provide(Platform.layerMemory({ secrets: { KEY: 'v' } })), Effect.runPromise));
 });

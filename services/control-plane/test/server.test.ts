@@ -2,6 +2,9 @@ import { assert, describe, it } from '@effect/vitest';
 import {
   type AppRecord,
   type AppSummary,
+  type InvokePayload,
+  invokePayload,
+  jobPayloadBytes,
   type LogLine,
   MIN_SDK_VERSION,
   parseManifest,
@@ -74,7 +77,7 @@ const liveDeployment = (manifest: Partial<ResolvedManifest> = {}): DeploymentIte
   manifest: {
     name: 'shop',
     listed: true,
-    auth: { enabled: false, required: false },
+    auth: { enabled: false, required: false, account: false, native: [] },
     flags: {},
     db: false,
     queues: {},
@@ -545,14 +548,74 @@ describe('apps', () => {
       const updated = yield* request('/v1/apps/shop', {
         method: 'PATCH',
         headers: bob,
-        json: { owners: ['bob', 'ada', 'bob'] },
+        json: { owners: ['bob', 'cy', 'bob'] },
       });
-      assert.deepStrictEqual(((yield* json(updated)) as AppRecord).owners, ['bob', 'ada']);
+      assert.deepStrictEqual(((yield* json(updated)) as AppRecord).owners, ['bob', 'cy']);
+      // An admin owner would let the app declare `auth.account`: only an admin makes one.
+      const withAdmin = yield* request('/v1/apps/shop', {
+        method: 'PATCH',
+        headers: bob,
+        json: { owners: ['bob', 'ada'] },
+      });
+      assert.strictEqual(withAdmin.status, 403);
+      assert.deepStrictEqual(yield* json(withAdmin), {
+        error: {
+          code: 'admins_only',
+          message: 'only platform admins can add a platform admin as an owner (ada)',
+        },
+      });
 
       const removed = yield* request('/v1/apps/shop', { method: 'DELETE', headers: bob });
       assert.strictEqual(removed.status, 204);
       assert.strictEqual(yield* text(removed), '');
       assert.deepStrictEqual(yield* json(yield* request('/v1/apps', { headers: bob })), []);
+    }),
+  );
+
+  it.effect('lets admins adopt a name the root zone answers elsewhere, and nobody else', () =>
+    Effect.gen(function* () {
+      const { request, signIn } = yield* setup({
+        settings: {
+          platform: {
+            ...platform,
+            reservedAppNames: ['www', 'orbit', 'orbit-beta'],
+            hosts: { 'home.example.com': { app: 'shop' } },
+          },
+        },
+        // orbit.example.com is delegated to the account it's moving from.
+        dns: {
+          resolveNs: async (host) => (host === 'orbit.example.com' ? ['ns-1.awsdns-01.org'] : []),
+        },
+      });
+      const [ada, bob] = [yield* signIn('ada'), yield* signIn('bob')];
+      const create = (headers: Record<string, string>, name: string, adopt?: boolean) =>
+        request('/v1/apps', {
+          method: 'POST',
+          headers,
+          json: { name, repo: `owner/${name}`, ...(adopt === undefined ? {} : { adopt }) },
+        });
+      const message = (res: Response) =>
+        Effect.map(json(res), (b) => (b as { error: { message: string } }).error.message);
+
+      // Without adopting, the reserved name and the delegation both refuse it, for admins too.
+      const reserved = yield* create(ada, 'orbit');
+      assert.strictEqual(reserved.status, 400);
+      assert.strictEqual(yield* message(reserved), '"orbit" is reserved');
+      const members = yield* create(bob, 'orbit', true);
+      assert.strictEqual(members.status, 403);
+      assert.strictEqual(yield* message(members), 'only platform admins can adopt a name');
+      // Names the platform or `hosts` use stay refused.
+      for (const name of ['platform', 'home'])
+        assert.strictEqual((yield* create(ada, name, true)).status, 400);
+
+      const adopted = yield* create(ada, 'orbit', true);
+      assert.strictEqual(adopted.status, 201);
+      const record = (yield* json(adopted)) as AppRecord;
+      assert.deepStrictEqual([record.name, record.adopted, record.owners], ['orbit', true, ['ada']]);
+      // The beta name stays reserved, and a plain registration doesn't mark itself adopted.
+      assert.strictEqual((yield* create(bob, 'orbit-beta')).status, 400);
+      const plain = (yield* json(yield* create(bob, 'notes'))) as AppRecord;
+      assert.strictEqual(plain.adopted, undefined);
     }),
   );
 
@@ -623,6 +686,21 @@ describe('stages and deployments', () => {
       const refused = (yield* json(withServices)) as { error: { code: string; message: string } };
       assert.strictEqual(refused.error.code, 'invalid_manifest');
       assert.match(refused.error.message, /removed in 0\.5\.0/);
+
+      // Account routes' tokens act on users' accounts on every app: an admin must own the app.
+      const account = yield* request('/v1/apps/shop/deployments', {
+        method: 'POST',
+        headers: bob,
+        json: {
+          stage: 'prod',
+          manifest: { name: 'shop', web: { server: 'src/server.ts' }, auth: { account: true } },
+          sdk: SDK,
+        },
+      });
+      assert.strictEqual(account.status, 403);
+      const refusal = (yield* json(account)) as { error: { code: string; message: string } };
+      assert.strictEqual(refusal.error.code, 'admin_owner_required');
+      assert.match(refusal.error.message, /^auth\.account needs shop to be owned by a platform admin/);
 
       const created = yield* request('/v1/apps/shop/deployments', {
         method: 'POST',
@@ -918,7 +996,7 @@ describe('observability', () => {
               manifest: {
                 name: 'shop',
                 listed: true,
-                auth: { enabled: false, required: false },
+                auth: { enabled: false, required: false, account: false, native: [] },
                 flags: {},
                 db: false,
                 queues: {},
@@ -1350,7 +1428,7 @@ describe('manage', () => {
               manifest: {
                 name: 'shop',
                 listed: true,
-                auth: { enabled: false, required: false },
+                auth: { enabled: false, required: false, account: false, native: [] },
                 flags: {},
                 db: false,
                 queues: {},
@@ -1408,6 +1486,102 @@ describe('manage', () => {
       assert.deepStrictEqual(yield* json(cron), {
         error: { code: 'not_found', message: 'cron nightly on prod not found' },
       });
+    }),
+  );
+
+  it.effect('runs an invoke handler for owners and admins, as `Jobs.invoke` does, and records who', () =>
+    Effect.gen(function* () {
+      const invoked: Array<[string, string, unknown]> = [];
+      const ops: AppRecord = { ...shop, name: 'ops', repo: 'ada/ops', owners: ['ada'], createdBy: 'ada' };
+      const worker = liveDeployment({
+        worker: { entry: 'src/worker.ts', timeoutSeconds: 60, memoryMb: 512 },
+      });
+      const { request, signIn } = yield* setup({
+        store: memoryStore({
+          apps: [shop, ops],
+          stages: [prodStage(), prodStage({ stage: 'pr-3', currentDeployment: 'd2' })],
+          deployments: [worker, { ...liveDeployment(), id: 'd2', stage: 'pr-3' }],
+        }),
+        queues: {
+          invokeJob: (app, stage, job) => Effect.sync(() => void invoked.push([app, stage, job])),
+        },
+      });
+      const bob = yield* signIn('bob');
+      const invoke = (path: string, headers: Record<string, string>, payload?: unknown) =>
+        request(`/v1/apps/shop/jobs/${path}`, {
+          method: 'POST',
+          headers,
+          json: payload === undefined ? {} : { payload },
+        });
+
+      const ran = yield* invoke('import/invoke', bob, { store: 'exports', key: 'a.json' });
+      assert.strictEqual(ran.status, 202);
+      const body = (yield* json(ran)) as { invoked: string; stage: string; trace: string; bytes: number };
+      assert.strictEqual(body.invoked, 'import');
+      assert.strictEqual(body.stage, 'prod');
+      assert.match(body.trace, /^[0-9a-f]{32}$/);
+      // Exactly the envelope `Jobs.invoke` sends, with the run's trace.
+      const job = invokePayload('import', { store: 'exports', key: 'a.json' }, body.trace);
+      assert.deepStrictEqual(invoked, [['shop', 'prod', job]]);
+      assert.strictEqual(body.bytes, jobPayloadBytes(job));
+
+      // No payload, as `Jobs.invoke(name, undefined)`.
+      yield* invoke('update-webhooks/invoke', bob);
+      const bare = invoked[1]?.[2] as InvokePayload;
+      assert.deepStrictEqual(bare, invokePayload('update-webhooks', undefined, bare.trace ?? ''));
+
+      const refusal = (res: Response) =>
+        json(res) as Effect.Effect<{ error: { code: string; message: string } }>;
+      // A stage whose live deployment has no worker, a name no handler could have, a payload too big.
+      const noWorker = yield* request('/v1/apps/shop/jobs/import/invoke?stage=pr-3', {
+        method: 'POST',
+        headers: bob,
+        json: {},
+      });
+      assert.strictEqual(noWorker.status, 404);
+      assert.match((yield* refusal(noWorker)).error.message, /^shop\/pr-3 has no worker/);
+      assert.strictEqual((yield* invoke('a%2Fb/invoke', bob)).status, 400);
+      const big = yield* invoke('import/invoke', bob, 'x'.repeat(241 * 1024));
+      assert.strictEqual(big.status, 400);
+      assert.deepStrictEqual((yield* refusal(big)).error, {
+        code: 'payload_too_large',
+        message:
+          'the job is 242 KB of JSON as the worker gets it, and a job is at most 240 KB: put a large payload in a store and pass its key',
+      });
+      assert.strictEqual(invoked.length, 2);
+
+      // Members' tools: no CI tokens, and no one who doesn't own the app (admins do).
+      const ci = bearer(
+        yield* ciToken({
+          repository: 'bob/shop',
+          repository_owner: 'bob',
+          ref: 'refs/heads/main',
+          event_name: 'push',
+        }),
+      );
+      assert.strictEqual((yield* invoke('import/invoke', ci)).status, 403);
+      const notOwner = yield* request('/v1/apps/ops/jobs/import/invoke', {
+        method: 'POST',
+        headers: bob,
+        json: {},
+      });
+      assert.strictEqual(notOwner.status, 404);
+      assert.strictEqual((yield* invoke('import/invoke', yield* signIn('ada'))).status, 202);
+
+      // The platform's logs are the record of who ran what.
+      const records = telemetry.events
+        .filter((e) => e.t === 'log' && e.msg === 'invoked a job')
+        .map((e) => e as unknown as Record<string, unknown>);
+      assert.deepStrictEqual(
+        records.map((r) => [r.app, r.stage, r.job, r.actor]),
+        [
+          ['shop', 'prod', 'import', 'bob'],
+          ['shop', 'prod', 'update-webhooks', 'bob'],
+          ['shop', 'prod', 'import', 'ada'],
+        ],
+      );
+      assert.strictEqual(records[0]?.trace, body.trace);
+      assert.strictEqual(records[0]?.bytes, body.bytes);
     }),
   );
 

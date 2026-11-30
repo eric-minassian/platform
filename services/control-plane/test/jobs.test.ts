@@ -8,6 +8,7 @@ import { type DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
 import { assert, it as effect } from '@effect/vitest';
 import {
   type EmailSending,
+  invokePayload,
   type ManifestInput,
   parseManifest,
   type ResolvedManifest,
@@ -56,7 +57,7 @@ import {
 } from '../src/logs.ts';
 import { type DeploymentItem, type StageItem, Store } from '../src/store.ts';
 import { TelemetryQuery, toUptimePoint } from '../src/telemetry/query.ts';
-import { awsLayer, memoryStore, runtime, settingsLayer } from './support.ts';
+import { awsLayer, dnsResolver, memoryStore, runtime, settingsLayer } from './support.ts';
 
 /** Effect's HTTP client over a fake `fetch`. */
 const fetchLayer = (fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>) =>
@@ -95,6 +96,40 @@ describe('run cron now', () => {
         [
           ['atlas--prod--worker--cron-listen', 'Event', '{"__platform":"cron","name":"listen"}'],
           ['atlas--prod--worker', 'Event', '{"__platform":"cron","name":"tick"}'],
+        ],
+      );
+    }),
+  );
+});
+
+describe('invoke a handler now', () => {
+  effect.live('sends the worker what `Jobs.invoke` sends, asynchronously', () =>
+    Effect.gen(function* () {
+      const invoked: InvokeCommandInput[] = [];
+      const lambda = {
+        send: async (command: { input: InvokeCommandInput }) => {
+          invoked.push(command.input);
+          return {};
+        },
+      } as unknown as LambdaClient;
+      const job = invokePayload('import', { store: 'exports', key: 'a.json' }, 't1');
+      yield* AppQueues.use((q) => q.invokeJob('orbit', 'prod', job)).pipe(
+        Effect.provide(
+          AppQueues.layer.pipe(Layer.provide([awsLayer({ lambda: () => lambda }), settingsLayer()])),
+        ),
+      );
+      assert.deepStrictEqual(
+        invoked.map((i) => [
+          i.FunctionName,
+          i.InvocationType,
+          new TextDecoder().decode(i.Payload as Uint8Array),
+        ]),
+        [
+          [
+            'orbit--prod--worker',
+            'Event',
+            '{"__platform":"invoke","name":"import","payload":{"store":"exports","key":"a.json"},"trace":"t1"}',
+          ],
         ],
       );
     }),
@@ -665,12 +700,14 @@ describe('pinger', () => {
       readonly store?: Layer.Layer<Store>;
       readonly email?: Partial<AppEmail['Service']>;
       readonly telemetry?: Partial<TelemetryQuery['Service']>;
+      readonly dns?: Partial<Resolver>;
     } = {},
   ) =>
     Pinger.layer.pipe(
       Layer.provideMerge(
         Layer.mergeAll(
           awsLayer(options.aws ?? {}),
+          Dns.layerWith(dnsResolver(options.dns)),
           settingsLayer({ runtime: Effect.succeed({ ...runtime, alertsTopicArn: 'arn:alerts' }) }),
           options.store ?? memoryStore(),
           Layer.mock(AppEmail, options.email ?? {}),
@@ -711,7 +748,7 @@ describe('pinger', () => {
   const manifest = (email?: ResolvedManifest['email']): ResolvedManifest => ({
     name: 'shop',
     listed: true,
-    auth: { enabled: false, required: false },
+    auth: { enabled: false, required: false, account: false, native: [] },
     flags: {},
     db: false,
     queues: {},
@@ -979,6 +1016,46 @@ describe('pinger', () => {
           { pk: 'u#wiki#prod', source: 'check', ok: true, status: 200 },
         ],
       );
+    }),
+  );
+
+  effect.effect('leaves a stage answered elsewhere unchecked, until its name points at the edge', () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const w = uptimeWorld();
+      const delegated = 'orbit.example.com is delegated to other name servers';
+      let moved = false;
+      const layer = pinger(w.fetch(200), {
+        aws: w.aws,
+        telemetry: w.telemetry(() => undefined),
+        // The old account's name servers, until the delegation leaves the root zone.
+        dns: {
+          resolveNs: async () => (moved ? [] : ['ns-1.awsdns-01.org']),
+          resolveCname: async () => (moved ? ['edge.platform.example.com.'] : []),
+        },
+        store: memoryStore({
+          stages: [prod('orbit', { servedElsewhere: delegated })],
+          deployments: [server('orbit')],
+        }),
+      });
+      const { before, after } = yield* Effect.gen(function* () {
+        const stage = Effect.map(
+          Store.use((s) => s.getStage('orbit', 'prod')),
+          (o) => Option.getOrUndefined(o)?.servedElsewhere,
+        );
+        assert.deepStrictEqual(yield* Pinger.use((p) => p.run), { checked: 1, down: [] });
+        const delegatedRun = { fetched: [...w.fetched], rows: w.rows.length, elsewhere: yield* stage };
+        moved = true;
+        yield* TestClock.adjust('5 minutes');
+        yield* Pinger.use((p) => p.run);
+        return { before: delegatedRun, after: { fetched: [...w.fetched], elsewhere: yield* stage } };
+      }).pipe(Effect.provide(layer));
+      // Whatever answers the name now isn't the platform: nothing is asked, nothing recorded.
+      assert.deepStrictEqual(before, { fetched: [], rows: 0, elsewhere: delegated });
+      assert.deepStrictEqual(after, {
+        fetched: ['https://orbit.example.com/__platform/health'],
+        elsewhere: undefined,
+      });
     }),
   );
 

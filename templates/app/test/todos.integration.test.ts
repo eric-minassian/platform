@@ -9,7 +9,7 @@ import { Todos } from '../src/todos.ts';
 // Runs under `plat test`: the real platform services against the AWS Emulator
 // (DynamoDB, SQS, EventBridge), with the bindings a deployed stage gets. The
 // worker runs too, and the mail it sends lands in `plat test`'s inbox.
-const user: User = { id: `it-${Date.now()}`, email: `it-${Date.now()}@example.com`, groups: [] };
+const user: User = { id: `it-${Date.now()}`, email: `it-${Date.now()}@example.com`, groups: [], mfa: false };
 
 // `excludeTestServices`: the real clock, which ids and timestamps come from.
 layer(Todos.layer.pipe(Layer.provide(Platform.layer)), { excludeTestServices: true })('integration', (it) => {

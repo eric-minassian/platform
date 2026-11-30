@@ -21,14 +21,16 @@ export const PUBLIC_STORAGE_ROOT = '_public/';
 
 /**
  * Headers the edge adds to every public-store response (the router
- * distribution's response headers policy; `plat dev` sends the same).
- * `script-src 'none'` keeps an uploaded HTML or SVG file from running script
- * on the app's origin, where its session cookie lives (`sandbox` would also
- * stop PDFs from opening in Chrome).
+ * distribution's response headers policy; `plat dev` sends the same), in
+ * place of an app's (`web.headers`). `script-src 'none'` keeps an uploaded
+ * HTML or SVG file from running script on the app's origin, where its
+ * session cookie lives (`sandbox` would also stop PDFs from opening in
+ * Chrome). HSTS is every response's (`DEFAULT_RESPONSE_HEADERS`).
  */
 export const STORAGE_RESPONSE_HEADERS = {
   'x-content-type-options': 'nosniff',
   'content-security-policy': "script-src 'none'",
+  'strict-transport-security': 'max-age=63072000',
 } as const;
 
 /**
@@ -54,6 +56,19 @@ export const STORAGE_DEFAULT_CACHE_CONTROL = 'no-cache';
  */
 export const DEV_UPLOAD_PATH = '/__plat_dev/upload';
 export const DEV_UPLOAD_RELAY_ENV = 'PLATFORM_DEV_UPLOAD_RELAY';
+
+/** The most one upload URL takes: S3's limit for a single PUT (5 GiB). */
+export const MAX_UPLOAD_BYTES = 5 * 1024 ** 3;
+
+/**
+ * Why `contentLength` can't bound an upload URL, or undefined when it can: a
+ * whole number of bytes from 0 to `MAX_UPLOAD_BYTES`.
+ */
+export function uploadLengthError(contentLength: number): string | undefined {
+  return Number.isSafeInteger(contentLength) && contentLength >= 0 && contentLength <= MAX_UPLOAD_BYTES
+    ? undefined
+    : `contentLength must be a whole number of bytes from 0 to ${MAX_UPLOAD_BYTES}, not ${contentLength}`;
+}
 
 /**
  * Whether the edge serves `key` (as it appears in a URL path, so still

@@ -75,6 +75,12 @@ export interface AuthBindings {
   /** Hosted login origin, e.g. `https://login.platform.ericminassian.com`. */
   loginUrl: string;
   required: boolean;
+  /** `auth.account`: the account routes are on, and sign-ins request `ACCOUNT_SCOPE`. */
+  account?: boolean;
+  /** `auth.native.callbacks` as the stage's client lists them (paths made https URLs on its host). */
+  native?: readonly string[];
+  /** The platform's domain (`ericminassian.com`): an authenticator app's issuer for the shared account. */
+  domain?: string;
 }
 
 /** The shared storage bucket: a private store is `prefix + <name>/`, a public one `publicPrefix + <name>/`. */
@@ -118,6 +124,11 @@ export interface AnalyticsBindings {
   agent: string;
   /** Share of sessions recorded for replay (absent: none). */
   replay?: number;
+  /**
+   * The replay recorder's script path, which the agent loads, when the stage
+   * records sessions: a CSP names both scripts (`headerNeeds`).
+   */
+  recorder?: string;
 }
 
 export interface FlagsBindings {

@@ -173,3 +173,58 @@ No conflict to deal with. The old host stops working when you decommission
 Telemetry: the SDK keeps writing the same JSON lines. In the new account, read
 them with CloudWatch Logs Insights. The platform console and `plat
 logs/metrics` only cover apps on the platform.
+
+# Moving an app onto the platform
+
+The reverse, for an app that runs in an account of its own with
+`<app>.ericminassian.com` delegated there. Also rare and manual. The old
+account keeps serving until the switch (step 4).
+
+## 1. Port the app
+
+Rewrite its infrastructure code as `plat.config.ts` and its AWS calls as
+`@ericminassian/platform` services: the table in step 3 above maps one onto
+the other. Replace its CI with the template's `.github/workflows/platform.yml`
+(a private repo can pass `runs-on` to use self-hosted runners).
+
+## 2. Register the name (an admin)
+
+```sh
+plat apps create <app> --repo <owner>/<repo> --adopt
+```
+
+The name is in `reservedAppNames` and the root zone answers it elsewhere, so a
+plain `create` refuses it; `--adopt` takes it anyway, for admins only. Leave
+`reservedAppNames` as it is, `<app>-beta` included.
+
+- **Previews** (`<app>--pr-<n>`) aren't delegated, so the `*` wildcard sends
+  them to the edge from the first PR.
+- **Prod** deploys go live on the platform (functions, data, secrets), while
+  `<app>.ericminassian.com` still reaches the old account. As long as DNS
+  answers the name elsewhere, deploys and rollbacks don't wait for the edge,
+  CI skips the smoke check, and the uptime pinger leaves the stage alone;
+  `plat apps show` says why.
+
+## 3. Copy the data
+
+As step 4 above, the other way: items into `<app>--prod` in the SDK's layout,
+files into `s3://platform-<acct>-us-east-1-storage/<app>/prod/<store>/`,
+secrets with `plat secrets set`. Users of another pool get new `sub`s in the
+shared one, so map user-keyed data (by verified email on first sign-in, for
+example). Copy again just before the switch, with writes stopped.
+
+## 4. Switch
+
+1. Remove `<app>.ericminassian.com` from the old distribution's alternate
+   domain names. CloudFront sends a request to the distribution with the most
+   specific alias for its host, whatever DNS says, so until then the old one
+   keeps the traffic even once DNS points at the platform. Once it's gone,
+   CloudFront hands the host to the platform's `*.ericminassian.com`
+   distribution, even from resolvers still on the old records.
+2. Remove the delegation from the root zone (drop `subdomain` from the account
+   in github.com/eric-minassian/aws and `pnpm deploy`). The `*` wildcard then
+   answers the name with the edge; resolvers follow within the NS record's TTL.
+3. Nothing on the platform: the route, the `*.ericminassian.com` alias and the
+   certificate already cover the name. The next deploy, rollback or uptime run
+   finds it pointing at the edge and checks it again.
+4. Decommission the old account once its data is no longer needed.

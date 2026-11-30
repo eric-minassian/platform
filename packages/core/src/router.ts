@@ -54,6 +54,19 @@ export const RouteRecordSchema = Schema.Struct({
    * and kept only here: the route store and the control plane's records.
    */
   pk: Schema.optional(Schema.String),
+  /**
+   * Response headers (`web.headers`): how many pieces of the stage's header
+   * set the store holds next to this record (`headersKvsKey`), which the
+   * edge's viewer-response function puts on its responses. Absent: the
+   * defaults alone.
+   */
+  h: Schema.optional(Schema.Int),
+  /**
+   * With `h`, the set's fingerprint (`headerSetFingerprint`). The edge reads
+   * the set by host, so a pinned request gets the set of the route its edge
+   * holds: in the record, a changed set makes a deploy not `pinnable`.
+   */
+  hs: Schema.optional(Schema.String),
 });
 export type RouteRecord = typeof RouteRecordSchema.Type;
 

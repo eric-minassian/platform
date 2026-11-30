@@ -14,6 +14,7 @@ import {
   NOT_FOUND_ORIGIN_ID,
   ORIGIN_HEADER,
   SITES_ORIGIN_ID,
+  VIEWER_AUTHORIZATION_HEADER,
 } from './constants.ts';
 import { APPSYNC_REALTIME_PATH, REALTIME_KVS_KEY } from './realtime.ts';
 import { PUBLIC_STORAGE_ROOT, STORAGE_CACHE_HOST, STORAGE_PATH } from './storage.ts';
@@ -40,6 +41,12 @@ export const ORIGIN_KEEPALIVE_SECONDS = 60;
  * A request with a valid pin (`DEPLOYMENT_HEADER`, or from a browser
  * `DEPLOYMENT_COOKIE`) is routed by the record with that deployment's files
  * and server in place of its own (`pin` in decide.js).
+ *
+ * A server request carries the viewer's `Authorization` again in
+ * `VIEWER_AUTHORIZATION_HEADER` (a viewer's own copy of that is dropped): OAC
+ * overwrites `Authorization` with its signature. It is a copy, not a move, so
+ * servers on an SDK from before it keep reading `Authorization` in request
+ * mode, and the cache key keeps naming the viewer's.
  *
  * The code is emitted without indentation or comments: CloudFront Functions
  * are capped at 10 KB, and the comments stay here.
@@ -218,6 +225,9 @@ async function handler(event) {
   }
   // A viewer's copy of the origin header never reaches a server.
   delete req.headers[${JSON.stringify(ORIGIN_HEADER)}];
+  var au = req.headers.authorization;
+  if (au) req.headers[${JSON.stringify(VIEWER_AUTHORIZATION_HEADER)}] = au;
+  else delete req.headers[${JSON.stringify(VIEWER_AUTHORIZATION_HEADER)}];
   if (rec.c === 'r') {
     // Request mode: a function URL, which anyone may call, so the server only answers requests
     // carrying the stage's secret. OAC would make clients hash POST bodies (x-amz-content-sha256).

@@ -214,6 +214,7 @@ describe('cognito hosted-login flow', () => {
       email: 'eric@example.com',
       name: 'Eric',
       groups: ['todo:admin'],
+      mfa: false,
     });
     const app = await f(new Request('https://todo.example.com/anything', { headers: { cookie: session } }));
     expect(((await app.json()) as { id: string }).id).toBe('user-1');

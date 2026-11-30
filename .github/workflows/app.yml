@@ -22,6 +22,14 @@
 #
 # No AWS credentials anywhere: `plat` exchanges GitHub's OIDC token with the
 # platform API, which checks the repo is registered for the app.
+#
+# Jobs run on `runs-on` (ubuntu-latest by default). On a self-hosted Linux
+# runner they need only bash, coreutils and tar: Node comes from setup-node,
+# the AWS Emulator is unpacked without root, HTTP goes through Node rather than
+# curl or jq, and Playwright installs Chromium's system libraries only where it
+# can (root or passwordless sudo, and apt); elsewhere they must be there
+# already. A runner that keeps its home between jobs keeps its pnpm store, and
+# skips restoring it.
 name: app
 
 on:
@@ -35,6 +43,13 @@ on:
         description: Directory containing plat.config.ts
         type: string
         default: '.'
+      runs-on:
+        description: >-
+          Where every job runs: a runner label, or a JSON list of labels (or a `{ group, labels }`
+          object) for self-hosted Linux runners, e.g. a repository variable holding
+          `["self-hosted", "linux"]`. Empty means ubuntu-latest.
+        type: string
+        default: ubuntu-latest
 
 permissions:
   id-token: write
@@ -44,7 +59,7 @@ permissions:
 jobs:
   check:
     if: github.event_name != 'pull_request' || github.event.action != 'closed'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '{')) && fromJSON(inputs.runs-on) || inputs.runs-on || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -66,8 +81,13 @@ jobs:
       # the lockfile added. Saved right after the install, so a later failing step still keeps it.
       - name: Find the pnpm store
         id: pnpm-store
-        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+        run: |
+          store=$(pnpm store path --silent)
+          echo "path=$store" >> "$GITHUB_OUTPUT"
+          # A self-hosted runner that keeps its home between jobs still has it.
+          if [ -n "$(ls -A "$store" 2> /dev/null)" ]; then echo "kept=true" >> "$GITHUB_OUTPUT"; fi
       - name: Restore the pnpm store
+        if: steps.pnpm-store.outputs.kept != 'true'
         id: pnpm-cache
         uses: actions/cache/restore@v6
         with:
@@ -77,7 +97,7 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
       - name: Save the pnpm store
-        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        if: steps.pnpm-store.outputs.kept != 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
@@ -101,11 +121,19 @@ jobs:
       - name: Find the AWS Emulator release
         if: steps.integration.outputs.present == 'true'
         id: emulator
+        env:
+          ARCH: ${{ runner.arch }}
         run: |
-          url=https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_amd64.deb
-          etag=$(curl -fsSI "$url" | tr -d '\r' | awk 'tolower($1) == "etag:" { gsub(/[^A-Za-z0-9_-]/, "", $2); print $2 }' || true)
+          case "$ARCH" in
+            X64) deb=amd64 ;;
+            ARM64) deb=arm64 ;;
+            *) echo "::error::the AWS Emulator ships for x64 and arm64 Linux, not $ARCH"; exit 1 ;;
+          esac
+          url=https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_$deb.deb
+          etag=$(node -e 'fetch(process.argv[1], { method: "HEAD" }).then((r) => console.log((r.headers.get("etag") ?? "").replace(/[^A-Za-z0-9_-]/g, "")), () => {})' "$url")
           echo "url=$url" >> "$GITHUB_OUTPUT"
-          echo "key=aws-emulator-${{ runner.arch }}-${etag:-$(date -u +%Y-%m-%d)}" >> "$GITHUB_OUTPUT"
+          echo "file=aws-emulator_$deb.deb" >> "$GITHUB_OUTPUT"
+          echo "key=aws-emulator-$ARCH-${etag:-$(date -u +%Y-%m-%d)}" >> "$GITHUB_OUTPUT"
       - name: Restore the AWS Emulator
         if: steps.integration.outputs.present == 'true'
         id: emulator-cache
@@ -117,27 +145,57 @@ jobs:
         if: steps.integration.outputs.present == 'true' && steps.emulator-cache.outputs.cache-hit != 'true'
         env:
           URL: ${{ steps.emulator.outputs.url }}
+          FILE: ${{ steps.emulator.outputs.file }}
         run: |
-          mkdir -p ~/.cache/aws-emulator
-          curl -fsSLo ~/.cache/aws-emulator/aws-emulator_amd64.deb "$URL"
+          rm -rf ~/.cache/aws-emulator && mkdir -p ~/.cache/aws-emulator
+          node -e '
+            const { createWriteStream } = require("node:fs");
+            const { Readable } = require("node:stream");
+            const { pipeline } = require("node:stream/promises");
+            const [url, to] = process.argv.slice(1);
+            fetch(url)
+              .then((r) => {
+                if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+                return pipeline(Readable.fromWeb(r.body), createWriteStream(to));
+              })
+              .catch((e) => {
+                console.error(e.message);
+                process.exit(1);
+              });
+          ' "$URL" ~/.cache/aws-emulator/"$FILE"
       - name: Save the AWS Emulator
         if: steps.integration.outputs.present == 'true' && steps.emulator-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ~/.cache/aws-emulator
           key: ${{ steps.emulator.outputs.key }}
-      - name: Install the AWS Emulator
+      # Unpacked for this job, not installed: a self-hosted runner may have no root, and the
+      # package is one binary that needs only libc.
+      - name: Unpack the AWS Emulator
         if: steps.integration.outputs.present == 'true'
+        env:
+          FILE: ${{ steps.emulator.outputs.file }}
         run: |
-          sudo apt-get install -y ~/.cache/aws-emulator/aws-emulator_amd64.deb
-          aws-emulator -v
+          deb=~/.cache/aws-emulator/$FILE
+          dir="$RUNNER_TEMP/aws-emulator"
+          rm -rf "$dir" && mkdir -p "$dir"
+          if command -v dpkg-deb > /dev/null; then
+            dpkg-deb -x "$deb" "$dir"
+          elif command -v ar > /dev/null; then
+            (cd "$dir" && ar x "$deb" && tar -xf data.tar.* && rm -f data.tar.* control.tar.* debian-binary)
+          else
+            echo "::error::unpacking the AWS Emulator needs dpkg-deb or ar (binutils) on the runner"
+            exit 1
+          fi
+          echo "$dir/opt/aws-emulator/bin" >> "$GITHUB_PATH"
+          "$dir/opt/aws-emulator/bin/aws-emulator" -v
       - name: Integration tests (AWS Emulator)
         if: steps.integration.outputs.present == 'true'
         run: pnpm exec plat test
       - name: Look for browser tests
         id: e2e
         run: |
-          if jq -e '.scripts["test:e2e"]' package.json > /dev/null; then
+          if node -e 'process.exit(require("./package.json").scripts?.["test:e2e"] ? 0 : 1)'; then
             echo "present=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -145,7 +203,7 @@ jobs:
   # both. A preview of a commit that fails its checks is still deployed, as a preview.
   deploy-preview:
     if: github.event_name == 'pull_request' && github.event.action != 'closed'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '{')) && fromJSON(inputs.runs-on) || inputs.runs-on || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -170,8 +228,13 @@ jobs:
       # The pnpm store, as in `check`.
       - name: Find the pnpm store
         id: pnpm-store
-        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+        run: |
+          store=$(pnpm store path --silent)
+          echo "path=$store" >> "$GITHUB_OUTPUT"
+          # A self-hosted runner that keeps its home between jobs still has it.
+          if [ -n "$(ls -A "$store" 2> /dev/null)" ]; then echo "kept=true" >> "$GITHUB_OUTPUT"; fi
       - name: Restore the pnpm store
+        if: steps.pnpm-store.outputs.kept != 'true'
         id: pnpm-cache
         uses: actions/cache/restore@v6
         with:
@@ -181,7 +244,7 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
       - name: Save the pnpm store
-        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        if: steps.pnpm-store.outputs.kept != 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
@@ -192,7 +255,9 @@ jobs:
       - name: Deploy preview
         id: deploy
         run: |
-          if jq -e '.scripts["test:e2e"]' package.json > /dev/null; then export PLAT_DEPLOY_PIN=1; fi
+          if node -e 'process.exit(require("./package.json").scripts?.["test:e2e"] ? 0 : 1)'; then
+            export PLAT_DEPLOY_PIN=1
+          fi
           pnpm exec plat deploy
 
   # The PR comment links the public URL, so it waits for that to serve the deployment: at once
@@ -200,7 +265,7 @@ jobs:
   preview-url:
     needs: deploy-preview
     if: github.event_name == 'pull_request' && github.event.action != 'closed'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '{')) && fromJSON(inputs.runs-on) || inputs.runs-on || 'ubuntu-latest' }}
     timeout-minutes: 10
     concurrency:
       group: preview-url-${{ github.repository }}-${{ github.event.pull_request.number }}
@@ -211,16 +276,25 @@ jobs:
         env:
           BASE_URL: ${{ needs.deploy-preview.outputs.url }}
           DEPLOYMENT: ${{ needs.deploy-preview.outputs.deployment }}
-        run: |
-          deadline=$((SECONDS + 180))
-          until curl -fsS --max-time 10 "$BASE_URL/__platform/health" | jq -e --arg d "$DEPLOYMENT" '.revision == $d' > /dev/null; do
-            if (( SECONDS >= deadline )); then
-              echo "::error::$BASE_URL did not serve $DEPLOYMENT to this runner within 180s"
-              exit 1
-            fi
-            sleep 1
-          done
-          echo "served $DEPLOYMENT after ${SECONDS}s"
+        uses: actions/github-script@v9
+        with:
+          # In the runner's own Node (no curl or jq on a plain self-hosted runner).
+          script: |
+            const { BASE_URL: base, DEPLOYMENT: deployment, PIN: pin } = process.env;
+            const headers = pin ? { 'x-platform-deployment': pin } : {};
+            const started = Date.now();
+            const serving = () =>
+              fetch(`${base}/__platform/health`, { headers, signal: AbortSignal.timeout(10_000) })
+                .then((r) => (r.ok ? r.json() : {}))
+                .then((h) => h.revision === deployment, () => false);
+            while (!(await serving())) {
+              if (Date.now() - started > 180_000) {
+                core.setFailed(`${base} did not serve ${deployment} to this runner within 180s`);
+                return;
+              }
+              await new Promise((r) => setTimeout(r, 1000));
+            }
+            core.info(`served ${deployment} after ${Math.round((Date.now() - started) / 1000)}s`);
       - name: Comment the preview URL
         uses: actions/github-script@v9
         env:
@@ -242,7 +316,7 @@ jobs:
   deploy-production:
     if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     needs: check
-    runs-on: ubuntu-latest
+    runs-on: ${{ (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '{')) && fromJSON(inputs.runs-on) || inputs.runs-on || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -270,8 +344,13 @@ jobs:
       # The pnpm store, as in `check`.
       - name: Find the pnpm store
         id: pnpm-store
-        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+        run: |
+          store=$(pnpm store path --silent)
+          echo "path=$store" >> "$GITHUB_OUTPUT"
+          # A self-hosted runner that keeps its home between jobs still has it.
+          if [ -n "$(ls -A "$store" 2> /dev/null)" ]; then echo "kept=true" >> "$GITHUB_OUTPUT"; fi
       - name: Restore the pnpm store
+        if: steps.pnpm-store.outputs.kept != 'true'
         id: pnpm-cache
         uses: actions/cache/restore@v6
         with:
@@ -281,7 +360,7 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
       - name: Save the pnpm store
-        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        if: steps.pnpm-store.outputs.kept != 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
@@ -309,9 +388,15 @@ jobs:
         # Its own output goes to a file: a background process holding the step's would keep the
         # step from finishing.
         run: |
+          # Chromium's system libraries come from apt, as root: a self-hosted runner without root or
+          # passwordless sudo must have them already.
+          deps=
+          if command -v apt-get > /dev/null && { [ "$(id -u)" = 0 ] || sudo -n true 2> /dev/null; }; then
+            deps=1
+          fi
           (
             set +e
-            pnpm exec playwright install --with-deps chromium
+            pnpm exec playwright install ${deps:+--with-deps} chromium
             echo $? > "$RUNNER_TEMP/chromium.exit"
           ) > "$RUNNER_TEMP/chromium.log" 2>&1 < /dev/null &
       # Only the smoke check, which sends the pin when its config does, tests the stage before the
@@ -335,29 +420,41 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.chromium.outputs.cache-primary-key }}
-      # With PLATFORM_DEPLOYMENT_HEADER from `plat deploy` when it returned on the pin.
+      # With PLATFORM_DEPLOYMENT_HEADER from `plat deploy` when it returned on the pin. Not while the
+      # platform says the name is answered elsewhere (an adopted app before its DNS moves here): the
+      # tests would run against whatever answers it.
       - name: Browser tests (smoke check)
-        if: env.E2E == 'true'
+        if: env.E2E == 'true' && steps.deploy.outputs.served != 'false'
         env:
           BASE_URL: ${{ steps.deploy.outputs.url }}
         run: pnpm run test:e2e
-      # `plat deploy` returned on the pin: what comes after this job (the environment's link, jobs
-      # of the app's own) sees the public route, so the job ends once that serves the deployment.
+      # `plat deploy` returned on the pin (never while the name is answered elsewhere): what comes
+      # after this job (the environment's link, jobs of the app's own) sees the public route, so the
+      # job ends once that serves the deployment.
       - name: Wait for the public route
         if: steps.deploy.outputs.deployment-header != ''
         env:
           BASE_URL: ${{ steps.deploy.outputs.url }}
           DEPLOYMENT: ${{ steps.deploy.outputs.deployment }}
-        run: |
-          deadline=$((SECONDS + 180))
-          until curl -fsS --max-time 10 "$BASE_URL/__platform/health" | jq -e --arg d "$DEPLOYMENT" '.revision == $d' > /dev/null; do
-            if (( SECONDS >= deadline )); then
-              echo "::error::$BASE_URL did not serve $DEPLOYMENT to this runner within 180s"
-              exit 1
-            fi
-            sleep 1
-          done
-          echo "served $DEPLOYMENT after ${SECONDS}s"
+        uses: actions/github-script@v9
+        with:
+          # In the runner's own Node (no curl or jq on a plain self-hosted runner).
+          script: |
+            const { BASE_URL: base, DEPLOYMENT: deployment, PIN: pin } = process.env;
+            const headers = pin ? { 'x-platform-deployment': pin } : {};
+            const started = Date.now();
+            const serving = () =>
+              fetch(`${base}/__platform/health`, { headers, signal: AbortSignal.timeout(10_000) })
+                .then((r) => (r.ok ? r.json() : {}))
+                .then((h) => h.revision === deployment, () => false);
+            while (!(await serving())) {
+              if (Date.now() - started > 180_000) {
+                core.setFailed(`${base} did not serve ${deployment} to this runner within 180s`);
+                return;
+              }
+              await new Promise((r) => setTimeout(r, 1000));
+            }
+            core.info(`served ${deployment} after ${Math.round((Date.now() - started) / 1000)}s`);
       - name: Upload traces
         if: failure() && env.E2E == 'true'
         uses: actions/upload-artifact@v7
@@ -378,7 +475,7 @@ jobs:
     if: >-
       !cancelled() && needs.check.result == 'success' && needs.check.outputs.e2e == 'true' &&
       needs.deploy-preview.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '{')) && fromJSON(inputs.runs-on) || inputs.runs-on || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -398,8 +495,13 @@ jobs:
       # The pnpm store, as in `check`.
       - name: Find the pnpm store
         id: pnpm-store
-        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+        run: |
+          store=$(pnpm store path --silent)
+          echo "path=$store" >> "$GITHUB_OUTPUT"
+          # A self-hosted runner that keeps its home between jobs still has it.
+          if [ -n "$(ls -A "$store" 2> /dev/null)" ]; then echo "kept=true" >> "$GITHUB_OUTPUT"; fi
       - name: Restore the pnpm store
+        if: steps.pnpm-store.outputs.kept != 'true'
         id: pnpm-cache
         uses: actions/cache/restore@v6
         with:
@@ -409,7 +511,7 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
       - name: Save the pnpm store
-        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        if: steps.pnpm-store.outputs.kept != 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
@@ -433,9 +535,15 @@ jobs:
         # Its own output goes to a file: a background process holding the step's would keep the
         # step from finishing.
         run: |
+          # Chromium's system libraries come from apt, as root: a self-hosted runner without root or
+          # passwordless sudo must have them already.
+          deps=
+          if command -v apt-get > /dev/null && { [ "$(id -u)" = 0 ] || sudo -n true 2> /dev/null; }; then
+            deps=1
+          fi
           (
             set +e
-            pnpm exec playwright install --with-deps chromium
+            pnpm exec playwright install ${deps:+--with-deps} chromium
             echo $? > "$RUNNER_TEMP/chromium.exit"
           ) > "$RUNNER_TEMP/chromium.log" 2>&1 < /dev/null &
       # `plat deploy` returned once its own runner was served the deployment (with a pin, to requests
@@ -445,18 +553,25 @@ jobs:
           BASE_URL: ${{ needs.deploy-preview.outputs.url }}
           DEPLOYMENT: ${{ needs.deploy-preview.outputs.deployment }}
           PIN: ${{ needs.deploy-preview.outputs.deployment-header }}
-        run: |
-          pinned=()
-          if [ -n "$PIN" ]; then pinned=(-H "x-platform-deployment: $PIN"); fi
-          deadline=$((SECONDS + 180))
-          until curl -fsS --max-time 10 "${pinned[@]}" "$BASE_URL/__platform/health" | jq -e --arg d "$DEPLOYMENT" '.revision == $d' > /dev/null; do
-            if (( SECONDS >= deadline )); then
-              echo "::error::$BASE_URL did not serve $DEPLOYMENT to this runner within 180s"
-              exit 1
-            fi
-            sleep 1
-          done
-          echo "served $DEPLOYMENT after ${SECONDS}s"
+        uses: actions/github-script@v9
+        with:
+          # In the runner's own Node (no curl or jq on a plain self-hosted runner).
+          script: |
+            const { BASE_URL: base, DEPLOYMENT: deployment, PIN: pin } = process.env;
+            const headers = pin ? { 'x-platform-deployment': pin } : {};
+            const started = Date.now();
+            const serving = () =>
+              fetch(`${base}/__platform/health`, { headers, signal: AbortSignal.timeout(10_000) })
+                .then((r) => (r.ok ? r.json() : {}))
+                .then((h) => h.revision === deployment, () => false);
+            while (!(await serving())) {
+              if (Date.now() - started > 180_000) {
+                core.setFailed(`${base} did not serve ${deployment} to this runner within 180s`);
+                return;
+              }
+              await new Promise((r) => setTimeout(r, 1000));
+            }
+            core.info(`served ${deployment} after ${Math.round((Date.now() - started) / 1000)}s`);
       - name: Wait for Chromium
         run: |
           deadline=$((SECONDS + 600))
@@ -489,7 +604,7 @@ jobs:
 
   cleanup-preview:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (startsWith(inputs.runs-on, '[') || startsWith(inputs.runs-on, '{')) && fromJSON(inputs.runs-on) || inputs.runs-on || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -506,8 +621,13 @@ jobs:
       # The pnpm store, as in `check`.
       - name: Find the pnpm store
         id: pnpm-store
-        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+        run: |
+          store=$(pnpm store path --silent)
+          echo "path=$store" >> "$GITHUB_OUTPUT"
+          # A self-hosted runner that keeps its home between jobs still has it.
+          if [ -n "$(ls -A "$store" 2> /dev/null)" ]; then echo "kept=true" >> "$GITHUB_OUTPUT"; fi
       - name: Restore the pnpm store
+        if: steps.pnpm-store.outputs.kept != 'true'
         id: pnpm-cache
         uses: actions/cache/restore@v6
         with:
@@ -517,7 +637,7 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
       - name: Save the pnpm store
-        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        if: steps.pnpm-store.outputs.kept != 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ steps.pnpm-store.outputs.path }}

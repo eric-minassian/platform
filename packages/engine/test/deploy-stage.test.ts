@@ -1,5 +1,10 @@
 import { S3Client } from '@aws-sdk/client-s3';
 import {
+  agentPath,
+  encodeHeaderChunks,
+  HEADERS_FILE,
+  headerSetFingerprint,
+  headersKvsKey,
   names,
   pinnable,
   type PlatformRuntimeConfig,
@@ -10,13 +15,14 @@ import {
 } from '@ericminassian/platform-core';
 import { strToU8, zipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
+import { agentBundle } from '../src/agent-bundle.ts';
 import { COMPILE_CACHE_FUNCTION } from '../src/compile-cache/build.ts';
 import { ensureRealtimePlatform } from '../src/drivers/appsync.ts';
 import { deleteKey, putKey, syncPlatformEntry } from '../src/drivers/kvs.ts';
 import { ensureFunction } from '../src/drivers/lambda.ts';
 import { publishRequestFunction } from '../src/drivers/request-function.ts';
 import { createEngine, type DeployStageResult, engineContext } from '../src/index.ts';
-import { deployStage, rollbackStage } from '../src/stage.ts';
+import { deployStage, destroyStage, rollbackStage } from '../src/stage.ts';
 import { cacheControlFor, IMMUTABLE } from '../src/static.ts';
 import { type EngineContext, retry, waitFor } from '../src/util.ts';
 
@@ -109,6 +115,12 @@ function fakeAccount(
     },
     DescribeKeyValueStoreCommand: () => ({ ETag: kvs.etag }),
     PutKeyCommand: (input) => writeKvs(input, () => kvs.keys.set(String(input.Key), String(input.Value))),
+    UpdateKeysCommand: (input) =>
+      writeKvs(input, () => {
+        for (const p of (input.Puts as Array<{ Key: string; Value: string }> | undefined) ?? [])
+          kvs.keys.set(p.Key, p.Value);
+        for (const d of (input.Deletes as Array<{ Key: string }> | undefined) ?? []) kvs.keys.delete(d.Key);
+      }),
     DeleteKeyCommand: (input) => {
       if (!kvs.keys.has(String(input.Key))) throw notFound();
       return writeKvs(input, () => kvs.keys.delete(String(input.Key)));
@@ -137,6 +149,7 @@ function fakeAccount(
     DescribeTimeToLiveCommand: () => ({ TimeToLiveDescription: { TimeToLiveStatus: 'ENABLED' } }),
     DescribeContinuousBackupsCommand: () => ({}),
     // Identity, messaging
+    CreateUserPoolClientCommand: () => ({ UserPoolClient: { ClientId: 'client-1' } }),
     CreateRoleCommand: ({ RoleName }) => ({ Role: { Arn: `arn:aws:iam::${ACCT}:role/${String(RoleName)}` } }),
     CreateQueueCommand: ({ QueueName }) => ({ QueueUrl: `https://sqs/${String(QueueName)}` }),
     GetQueueAttributesCommand: () => ({ Attributes: { QueueArn: 'arn:aws:sqs:dead' } }),
@@ -176,6 +189,7 @@ function fakeAccount(
       return {};
     },
     ListEventSourceMappingsCommand: () => ({ EventSourceMappings: [] }),
+    DescribeLogGroupsCommand: () => ({ logGroups: [] }),
     GetAliasCommand: ({ FunctionName, Name }) => {
       const v = aliases.get(`${String(FunctionName)}:${String(Name)}`);
       if (!v) throw notFound();
@@ -288,8 +302,9 @@ function fakeAccount(
   const count = (name: string) => calls.filter((c) => c.name === name).length;
   /** Calls to the route store's API, every one billed. */
   const kvsCalls = () =>
-    calls.filter((c) => /^(GetKey|PutKey|DeleteKey|ListKeys|DescribeKeyValueStore)Command$/.test(c.name))
-      .length;
+    calls.filter((c) =>
+      /^(GetKey|PutKey|UpdateKeys|DeleteKey|ListKeys|DescribeKeyValueStore)Command$/.test(c.name),
+    ).length;
   return {
     ctx,
     calls,
@@ -347,6 +362,134 @@ const deploy = (
     webCompute: 'request',
     ...over,
   });
+
+describe('response headers', () => {
+  const csp = "default-src 'self'";
+  const headers = { 'Content-Security-Policy': csp, 'Permissions-Policy': 'camera=()' };
+  const stored = (aws: ReturnType<typeof fakeAccount>) =>
+    [...aws.kvs.keys.keys()].filter((k) => k.includes('#h')).toSorted();
+
+  it('writes the route and its header pieces in one billed call, and the 404 page’s copy', async () => {
+    const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
+    const result = await deploy(
+      aws,
+      { web: { server: 'src/server.ts', static: 'dist', headers } },
+      { liveRoute: route('d1') },
+    );
+    expect(aws.kvsCalls()).toBe(1);
+    expect(result.route?.h).toBe(1);
+    // With the set's fingerprint, so a later deploy that changes it isn't pinned.
+    expect(result.route?.hs).toBe(headerSetFingerprint(encodeHeaderChunks(result.responseHeaders!)));
+    // A same-origin app needs nothing more of its CSP than frame-ancestors' default.
+    expect(result.responseHeaders).toEqual({
+      'content-security-policy': `${csp}; frame-ancestors 'self'`,
+      'permissions-policy': 'camera=()',
+    });
+    expect(JSON.parse(aws.kvs.keys.get('shop.example.com')!)).toMatchObject({ d: 'd2', h: 1 });
+    expect(JSON.parse(aws.kvs.keys.get(headersKvsKey('shop.example.com', 0))!)).toEqual(
+      result.responseHeaders,
+    );
+    const file = aws.sent('PutObjectCommand').find((p) => p.Key === `shop/prod/d2/${HEADERS_FILE}`);
+    expect(JSON.parse(String(file?.Body))).toEqual(result.responseHeaders);
+  });
+
+  it('adds what the stage’s storage and sign-in need, from its bindings', async () => {
+    const aws = fakeAccount({ params: remembered('e1') });
+    const result = await deploy(
+      aws,
+      {
+        web: {
+          server: 'src/server.ts',
+          static: 'dist',
+          headers: { 'Content-Security-Policy': "default-src 'self'; form-action 'self'" },
+        },
+        storage: ['receipts'],
+        auth: true,
+      },
+      { liveRoute: null, platform: platform({ userPoolId: 'pool', loginUrl: 'https://login.example.com' }) },
+    );
+    expect(result.responseHeaders?.['content-security-policy']).toBe(
+      [
+        "default-src 'self'",
+        "form-action 'self' https://login.example.com",
+        "connect-src 'self' https://store.s3.us-east-1.amazonaws.com",
+        "img-src 'self' https://store.s3.us-east-1.amazonaws.com",
+        "media-src 'self' https://store.s3.us-east-1.amazonaws.com",
+        "frame-ancestors 'self'",
+      ].join('; '),
+    );
+  });
+
+  it('names the agent’s scripts on every origin prod serves, its hosts aliases too', async () => {
+    const aws = fakeAccount({ params: remembered('e1') });
+    const result = await deploy(
+      aws,
+      {
+        web: { static: 'dist', headers: { 'Content-Security-Policy': "script-src 'sha256-x='" } },
+        analytics: { replay: true },
+      },
+      {
+        liveRoute: null,
+        artifacts: { static: artifacts.static },
+        platform: platform({
+          hosts: { 'www.example.com': { app: 'shop' } },
+          analytics: { replayBucket: 'replays' },
+        }),
+      },
+    );
+    const scripts = [agentPath(agentBundle.agent.hash), agentPath(agentBundle.recorder.hash)];
+    expect(result.responseHeaders?.['content-security-policy']).toBe(
+      `script-src 'sha256-x=' ${['https://shop.example.com', 'https://www.example.com']
+        .flatMap((o) => scripts.map((p) => `${o}${p}`))
+        .join(' ')}; frame-ancestors 'self'`,
+    );
+  });
+
+  it('drops the pieces a smaller set no longer names once the route is written, and a set that went', async () => {
+    const aws = fakeAccount({ route: route('d1', { h: 3 }), params: remembered('e1') });
+    for (const i of [0, 1, 2]) aws.kvs.keys.set(headersKvsKey('shop.example.com', i), 'x');
+    const result = await deploy(aws, {}, { liveRoute: route('d1', { h: 3 }) });
+    expect(result.route?.h).toBeUndefined();
+    expect(result.responseHeaders).toBeUndefined();
+    expect(stored(aws)).toEqual([]);
+    expect(aws.index('PutKeyCommand')).toBeLessThan(aws.index('DeleteKeyCommand'));
+  });
+
+  it('writes a rollback target’s headers back with its route, and a destroy deletes them', async () => {
+    const aws = fakeAccount({
+      route: route('d2'),
+      params: remembered('e1'),
+      functions: { 'shop--prod--web': tags },
+      prefixes: ['shop/prod/d1/', 'shop/prod/d2/'],
+    });
+    aws.fns.get('shop--prod--web')!.versions.push('1', '2');
+    const written = await rollbackStage(aws.ctx, {
+      app: 'shop',
+      stage: 'prod',
+      platform: platform(),
+      // As recorded at its deploy, before a later deploy's set replaced its pieces.
+      route: route('d1', { h: 1 }),
+      version: '1',
+      liveRoute: route('d2'),
+      responseHeaders: { 'permissions-policy': 'camera=()' },
+    });
+    expect([written.h, written.hs]).toEqual([
+      1,
+      headerSetFingerprint(['{"permissions-policy":"camera=()"}']),
+    ]);
+    expect(aws.kvs.keys.get(headersKvsKey('shop.example.com', 0))).toBe('{"permissions-policy":"camera=()"}');
+
+    await destroyStage(aws.ctx, {
+      app: 'shop',
+      stage: 'prod',
+      platform: platform(),
+      liveRoute: written,
+      keepData: true,
+    });
+    expect(stored(aws)).toEqual([]);
+    expect(aws.kvs.keys.has('shop.example.com')).toBe(false);
+  });
+});
 
 describe('deployStage and the route store', () => {
   it('makes a single billed call when told the live route and the store’s ETag is remembered', async () => {
@@ -665,6 +808,44 @@ describe('request-mode servers’ reserved concurrency', () => {
     await deploy(aws, { web }, { liveRoute: route('d1'), deploymentId: 'd3' });
     expect(aws.fns.get('shop--prod--web')!.concurrency).toBeUndefined();
     expect(aws.sent('DeleteFunctionConcurrencyCommand')).toEqual([{ FunctionName: 'shop--prod--web' }]);
+  });
+});
+
+describe('the stage’s user pool client', () => {
+  const pooled = {
+    platform: platform({ userPoolId: 'us-east-1_pool', loginUrl: 'https://login.example.com' }),
+  };
+  const created = (aws: ReturnType<typeof fakeAccount>) => aws.sent('CreateUserPoolClientCommand').at(-1)!;
+
+  it('signs in with passkeys and never lets an app without `auth.account` hold the account scope', async () => {
+    const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
+    const result = await deploy(aws, { auth: true }, { liveRoute: route('d1'), ...pooled });
+    expect(created(aws)).toMatchObject({
+      ExplicitAuthFlows: ['ALLOW_REFRESH_TOKEN_AUTH', 'ALLOW_USER_AUTH'],
+      AllowedOAuthScopes: ['openid', 'email', 'profile'],
+      CallbackURLs: ['https://shop.example.com/__platform/auth/callback'],
+      LogoutURLs: ['https://shop.example.com/'],
+    });
+    expect(result.bindings.auth).not.toHaveProperty('account');
+    expect(result.bindings.auth).not.toHaveProperty('native');
+    expect(result.bindings.auth?.domain).toBe('example.com');
+  });
+
+  it('gives an `auth.account` app the account scope, and native callbacks on its own host', async () => {
+    const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
+    const native = { callbacks: ['com.example.shop:/callback', '/native/callback'] };
+    const result = await deploy(
+      aws,
+      { auth: { account: true, native } },
+      { liveRoute: route('d1'), ...pooled },
+    );
+    const urls = ['com.example.shop:/callback', 'https://shop.example.com/native/callback'];
+    expect(created(aws)).toMatchObject({
+      AllowedOAuthScopes: ['openid', 'email', 'profile', 'aws.cognito.signin.user.admin'],
+      CallbackURLs: ['https://shop.example.com/__platform/auth/callback', ...urls],
+      LogoutURLs: ['https://shop.example.com/', ...urls],
+    });
+    expect(result.bindings.auth).toMatchObject({ account: true, native: urls });
   });
 });
 

@@ -43,6 +43,7 @@ import {
   type CreateDeploymentResponse,
   type CustomMetricsResponse,
   type DeadLetterActionResponse,
+  type InvokeJobResponse,
   type DeadLettersResponse,
   type DataCollections,
   type DataPage,
@@ -455,6 +456,13 @@ export class ApiClient {
   runCron(app: string, name: string, stage: string) {
     return this.request<unknown>('POST', `/v1/apps/${enc(app)}/crons/${enc(name)}/run`, {
       body: {},
+      query: { stage },
+    });
+  }
+  /** Runs the stage worker's `invoke[name]` handler with `payload` (absent: none), as `Jobs.invoke` does. */
+  invokeJob(app: string, name: string, stage: string, payload: unknown) {
+    return this.request<InvokeJobResponse>('POST', `/v1/apps/${enc(app)}/jobs/${enc(name)}/invoke`, {
+      body: payload === undefined ? {} : { payload },
       query: { stage },
     });
   }

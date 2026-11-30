@@ -4,7 +4,10 @@ import {
   actorOf,
   type CiPrincipal,
   canAccessApp,
+  canAdoptAppName,
   canCreateApp,
+  canDeclareAccountRoutes,
+  canSetOwners,
   checkCiStageAccess,
   checkStageAccess,
   ciPrincipalFromClaims,
@@ -66,6 +69,34 @@ describe('members', () => {
     expect(canCreateApp(memberFor(config, 'dev')!, 1, config).ok).toBe(true);
     expect(canCreateApp(memberFor(config, 'dev')!, 2, config).ok).toBe(false);
     expect(canCreateApp(memberFor(config, 'admin')!, 99, config).ok).toBe(true);
+  });
+
+  it('lets only admins adopt a name', () => {
+    expect(canAdoptAppName(memberFor(config, 'admin')!).ok).toBe(true);
+    expect(canAdoptAppName(memberFor(config, 'dev')!)).toEqual({
+      ok: false,
+      reason: 'only platform admins can adopt a name',
+    });
+  });
+});
+
+describe('account routes', () => {
+  it('deploy only for apps a platform admin owns', () => {
+    expect(canDeclareAccountRoutes({ ...app, owners: ['dev', 'admin'] }, config).ok).toBe(true);
+    expect(reasonOf(canDeclareAccountRoutes(app, config))).toBe(
+      'auth.account needs todo to be owned by a platform admin: its sign-ins hold tokens that can change how a user signs in on every app (owners: dev)',
+    );
+  });
+
+  it('can’t be had by a member naming an admin an owner', () => {
+    const dev = memberFor(config, 'dev')!;
+    expect(reasonOf(canSetOwners(dev, ['dev'], ['dev', 'ADMIN'], config))).toBe(
+      'only platform admins can add a platform admin as an owner (ADMIN)',
+    );
+    expect(canSetOwners(dev, ['dev'], ['dev', 'someone'], config).ok).toBe(true);
+    // An admin who is an owner already can stay one, and admins set any owners.
+    expect(canSetOwners(dev, ['dev', 'Admin'], ['Admin'], config).ok).toBe(true);
+    expect(canSetOwners(memberFor(config, 'admin')!, ['dev'], ['dev', 'Admin'], config).ok).toBe(true);
   });
 });
 

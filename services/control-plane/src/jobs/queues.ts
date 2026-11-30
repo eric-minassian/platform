@@ -2,7 +2,7 @@
  * An app stage's jobs that aren't running: retries and delayed sends waiting
  * for their time (one-shot schedules), and dead letters (the stage's
  * dead-letter queue, which nothing polls). Redrive runs dead letters again from
- * their first attempt; discard deletes them. Also "run cron now".
+ * their first attempt; discard deletes them. Also "run cron now", and running an `invoke` handler.
  */
 import type { Message } from '@aws-sdk/client-sqs';
 import {
@@ -11,6 +11,7 @@ import {
   type DeadLettersResponse,
   type DeadLetterView,
   handlerFunctionName,
+  type InvokePayload,
   jobSchedulePrefix,
   names,
   type QueueStats,
@@ -66,6 +67,8 @@ export class AppQueues extends Context.Service<
      * (the cron's own when it sets its memory, timeout or concurrency, else the worker's).
      */
     runCron(app: string, stage: string, manifest: ResolvedManifest, cron: string): Effect.Effect<void>;
+    /** Runs an `invoke` handler (async): `job` to the stage's worker, as `Jobs.invoke` sends it. */
+    invokeJob(app: string, stage: string, job: InvokePayload): Effect.Effect<void>;
   }
 >()('@ericminassian/platform-control-plane/AppQueues') {
   static readonly layer: Layer.Layer<AppQueues, never, Aws | Settings> = Layer.effect(
@@ -277,7 +280,24 @@ export class AppQueues extends Context.Service<
         );
       }, Effect.orDie);
 
-      return AppQueues.of({ stats, deadLetters, redrive, discard, runCron });
+      const invokeJob = Effect.fn('AppQueues.invokeJob')(function* (
+        app: string,
+        stage: string,
+        job: InvokePayload,
+      ) {
+        yield* tryAwsWith(lambda, (m) =>
+          aws.lambda().send(
+            new m.InvokeCommand({
+              // Invoke handlers always run in the worker's own function.
+              FunctionName: names.workerFunction(app, stage),
+              InvocationType: 'Event',
+              Payload: new TextEncoder().encode(JSON.stringify(job)),
+            }),
+          ),
+        );
+      }, Effect.orDie);
+
+      return AppQueues.of({ stats, deadLetters, redrive, discard, runCron, invokeJob });
     }),
   );
 }

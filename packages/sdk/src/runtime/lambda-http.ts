@@ -5,6 +5,7 @@ import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { ORIGIN_HEADER, originSecret } from '@ericminassian/platform-core';
 import { tryBindings } from './bindings.ts';
 import { compressResponse } from './compress.ts';
+import { restoreViewerAuthorization } from './http.ts';
 
 /**
  * Request mode: the server bundle as a regular Lambda function behind a
@@ -21,6 +22,8 @@ import { compressResponse } from './compress.ts';
  * - Function URLs take requests from anyone, so the router sends the stage's
  *   origin secret in `ORIGIN_HEADER` and anything without it is answered 403
  *   before any app code runs. The app never sees the header.
+ * - Only then is the viewer's `Authorization` taken from the router's copy
+ *   (`restoreViewerAuthorization`), as on a Web Function.
  */
 
 /** A function URL request (payload format 2.0): what the handler reads of it. */
@@ -55,12 +58,16 @@ export type RequestModeHandler = (
   context: unknown,
 ) => Promise<void>;
 
-/** The function URL's request as a web `Request` (cookies and base64 bodies restored). */
+/**
+ * The function URL's request as a web `Request` (cookies, base64 bodies and
+ * the viewer's `Authorization` restored). Only for requests `fromEdge` passed.
+ */
 export function toWebRequest(event: FunctionUrlEvent): Request {
   const headers = new Headers();
   for (const [name, value] of Object.entries(event.headers ?? {})) {
     if (value !== undefined && name !== ORIGIN_HEADER) headers.set(name, value);
   }
+  restoreViewerAuthorization(headers, false);
   if (event.cookies?.length) headers.set('cookie', event.cookies.join('; '));
   const host = headers.get('host') ?? event.requestContext.domainName ?? 'localhost';
   const query = event.rawQueryString ? `?${event.rawQueryString}` : '';

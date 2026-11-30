@@ -21,7 +21,14 @@
  */
 
 import { gunzipSync } from 'node:zlib';
-import { APP_CONFIG_FILE, type JobPayload, newId, toJob } from '@ericminassian/platform-core';
+import {
+  APP_CONFIG_FILE,
+  type InvokePayload,
+  invokePayload,
+  type JobPayload,
+  newId,
+  toJob,
+} from '@ericminassian/platform-core';
 import type { AnyPayload, CronName, EventDetail, EventType, QueueBody, QueueName } from '../register.ts';
 import { getBindings, tryBindings } from './bindings.ts';
 import { client } from './clients.ts';
@@ -100,9 +107,7 @@ export type AppWorkerHandlers<Out> = Section<'queues', QueueName, QueueHandlers<
   Section<'crons', CronName, CronHandlers<Out>>;
 
 /** Payload shapes the platform sends to the worker besides jobs and EventBridge events. */
-export type DirectPayload =
-  | { __platform: 'cron'; name: string; trace?: string }
-  | { __platform: 'invoke'; name: string; payload: unknown; trace?: string };
+export type DirectPayload = { __platform: 'cron'; name: string; trace?: string } | InvokePayload;
 
 interface LambdaContextLike {
   getRemainingTimeInMillis?: () => number;
@@ -331,7 +336,8 @@ export async function invokeJob(name: string, payload: unknown): Promise<void> {
     throw new Error(
       `This app has no worker. Add \`worker\` (or queues, events or crons) to ${APP_CONFIG_FILE}.`,
     );
-  const body: DirectPayload = { __platform: 'invoke', name, payload, trace: currentTrace() };
+  // `plat jobs invoke` sends the same (core's `invokePayload`), so a handler can't tell the two apart.
+  const body = invokePayload(name, payload, currentTrace());
   // `plat dev` / `plat test` run the worker as a local Node process (the
   // emulator's Lambda sandbox has no networking modules) and set this URL.
   const local = process.env[LOCAL_WORKER_URL_ENV];

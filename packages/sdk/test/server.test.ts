@@ -109,6 +109,70 @@ describe('createPlatformFetch', () => {
     expect((await f(new Request('http://x/__platform/nope'))).status).toBe(404);
   });
 
+  it('puts web.headers, with the platform’s CSP sources, on every response that lacks them', async () => {
+    useTestBindings({
+      url: 'https://todo.example.com',
+      app: 'todo',
+      stage: 'prod',
+      realtime: {
+        namespace: 'todo--prod',
+        publishUrl: 'https://rt.example/event',
+        subscribe: 'public',
+        channels: [],
+      },
+    });
+    const f = createPlatformFetch(
+      async (req) =>
+        new URL(req.url).pathname === '/api/own'
+          ? new Response('ok', { headers: { 'permissions-policy': 'geolocation=(self)' } })
+          : new Response('not found', { status: 404 }),
+      {
+        headers: {
+          'Content-Security-Policy': "default-src 'none'",
+          'Permissions-Policy': 'camera=()',
+          'Referrer-Policy': 'strict-origin-when-cross-origin',
+        },
+      },
+    );
+    // A 404 too, which the edge's viewer-response function never sees.
+    const missing = await f(new Request('http://127.0.0.1:8080/api/nope'));
+    expect(missing.status).toBe(404);
+    // Realtime's socket and the platform's paths, on the origin the request came to.
+    expect(missing.headers.get('content-security-policy')).toBe(
+      "default-src 'none'; connect-src wss://todo.example.com/__platform/realtime https://todo.example.com/__platform/; frame-ancestors 'self'",
+    );
+    // An alias's request names the alias.
+    const alias = await f(
+      new Request('http://127.0.0.1:8080/api/nope', { headers: { 'x-platform-host': 'www.todo.example' } }),
+    );
+    expect(alias.headers.get('content-security-policy')).toContain(
+      'wss://www.todo.example/__platform/realtime',
+    );
+    expect(missing.headers.get('permissions-policy')).toBe('camera=()');
+    // The defaults are the edge's to add.
+    expect(missing.headers.get('referrer-policy')).toBeNull();
+    // A header the app's code set stays.
+    const own = await f(new Request('http://127.0.0.1:8080/api/own'));
+    expect(own.headers.get('permissions-policy')).toBe('geolocation=(self)');
+    expect(
+      (await f(new Request('http://127.0.0.1:8080/__platform/health'))).headers.get('permissions-policy'),
+    ).toBe('camera=()');
+  });
+
+  it('leaves response headers to plat dev’s router under the emulator', async () => {
+    process.env.AWS_ENDPOINT_URL = 'https://127.0.0.1:4566';
+    try {
+      const f = createPlatformFetch(async () => new Response('ok'), {
+        headers: { 'Permissions-Policy': 'camera=()' },
+      });
+      expect(
+        (await f(new Request('http://127.0.0.1:8080/api/x'))).headers.get('permissions-policy'),
+      ).toBeNull();
+    } finally {
+      delete process.env.AWS_ENDPOINT_URL;
+    }
+  });
+
   it('gates every app route when auth is required', async () => {
     useTestBindings({ url: 'https://todo.example.com', auth: { ...AUTH, required: true } });
     const f = createPlatformFetch(app());

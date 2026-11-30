@@ -183,7 +183,12 @@ describe('deploying a stage with analytics', () => {
     expect(result.route?.an).toEqual({ r: 0.5 });
     const b: Bindings = result.bindings;
     // Flags' defaults stay out of the environment (Lambda's 4 KB); static pages carry them.
-    expect(b.analytics).toEqual({ agent: agentPath(agentBundle.agent.hash), replay: 0.5 });
+    // The recorder's path too, which a CSP names beside the agent's.
+    expect(b.analytics).toEqual({
+      agent: agentPath(agentBundle.agent.hash),
+      replay: 0.5,
+      recorder: agentPath(agentBundle.recorder.hash),
+    });
     expect(b.flags).toEqual({ table: 'platform-telemetry' });
 
     const plain = fakeAws();

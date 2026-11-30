@@ -226,12 +226,24 @@ export interface Store {
   /**
    * URL the browser can `PUT` the file to directly. It must send the same
    * `Content-Type` and `Cache-Control` headers as given here.
+   *
+   * `contentType` is signed into the URL: S3 refuses (403) a PUT with any
+   * other `Content-Type`, or none, so set the header to exactly this value
+   * (a `File`'s own type, or a string body's `text/plain;charset=UTF-8`, can
+   * differ). Without it, the browser's type is stored as it sends it.
+   *
+   * `contentLength` (bytes) binds the URL to a file of exactly that size: the
+   * browser states the size when it asks for a URL, the app checks it against
+   * its maximum, and S3 refuses a body of any other size (403). A size that
+   * isn't a whole number from 0 to 5 GiB is a defect, so decode it with a
+   * schema that bounds it.
    */
   uploadUrl(
     key: string,
     options?: {
       readonly contentType?: string;
       readonly cacheControl?: string;
+      readonly contentLength?: number;
       readonly expiresIn?: Duration.Input;
     },
   ): Effect.Effect<string>;
@@ -282,6 +294,7 @@ export class Storage extends Context.Service<
               s.uploadUrl(key, {
                 ...(options?.contentType ? { contentType: options.contentType } : {}),
                 ...(options?.cacheControl ? { cacheControl: options.cacheControl } : {}),
+                ...(options?.contentLength !== undefined ? { contentLength: options.contentLength } : {}),
                 ...(options?.expiresIn ? { expiresInSeconds: Duration.toSeconds(options.expiresIn) } : {}),
               }),
             ),

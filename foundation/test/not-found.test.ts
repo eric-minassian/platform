@@ -37,6 +37,32 @@ describe('not-found origin', () => {
     ]);
     // A path it can't place reads nothing.
     expect((await answer({ rawPath: '/x' }, read)).body).toBe('Not found.');
-    expect(asked).toEqual([`site/prod/${deployment}/404.html`, `shop/prod/${deployment}/404.html`]);
+    expect(asked.filter((k) => k.endsWith('404.html'))).toEqual([
+      `site/prod/${deployment}/404.html`,
+      `shop/prod/${deployment}/404.html`,
+    ]);
+  });
+
+  it('answers with the deployment’s response headers, which the edge can’t add to a 404', async () => {
+    const files: Record<string, string> = {
+      [`site/prod/${deployment}/404.html`]: '<h1>Not here</h1>',
+      [`site/prod/${deployment}/__platform/headers.json`]: JSON.stringify({
+        'content-security-policy': "default-src 'self'; frame-ancestors 'self'",
+        'permissions-policy': 'camera=()',
+      }),
+      [`blog/prod/${deployment}/__platform/headers.json`]: '{not json',
+    };
+    const read: ReadPage = async (key) =>
+      key in files ? { body: files[key]!, contentType: 'text/html' } : undefined;
+    const page = await answer({ rawPath: `/site/prod/${deployment}/a.png` }, read);
+    expect(page.headers).toEqual({
+      'content-security-policy': "default-src 'self'; frame-ancestors 'self'",
+      'permissions-policy': 'camera=()',
+      'content-type': 'text/html',
+      'cache-control': 'public, max-age=0, s-maxage=86400',
+    });
+    // An unreadable file leaves the policy's defaults.
+    const blog = await answer({ rawPath: `/blog/prod/${deployment}/a.png` }, read);
+    expect(Object.keys(blog.headers)).toEqual(['content-type', 'cache-control']);
   });
 });

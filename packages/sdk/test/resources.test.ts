@@ -192,6 +192,26 @@ describe('queue / events / storage / secrets', () => {
       const url = new URL(await storage('uploads').uploadUrl('covers/a.png', { contentType: 'image/png' }));
       expect(url.pathname).toContain('todo/test/uploads/covers/a.png');
       expect(url.searchParams.has('X-Amz-Signature')).toBe(true);
+      // Its type is signed: S3 refuses a PUT with another Content-Type, or none.
+      expect(url.searchParams.get('X-Amz-SignedHeaders')).toBe('content-type;host');
+      // No checksum of the empty body it was signed with, which isn't the file's.
+      expect([...url.searchParams.keys()].filter((k) => k.startsWith('x-amz-checksum'))).toEqual([]);
+
+      // Bound to a size: S3 refuses a body whose length doesn't match the signed one.
+      const sized = new URL(
+        await storage('uploads').uploadUrl('receipts/r.pdf', {
+          contentType: 'application/pdf',
+          contentLength: 10_485_760,
+        }),
+      );
+      expect(sized.searchParams.get('X-Amz-SignedHeaders')).toBe('content-length;content-type;host');
+      // Without a type, the browser's is stored as it sends it.
+      const untyped = new URL(await storage('uploads').uploadUrl('covers/b.bin'));
+      expect(untyped.searchParams.get('X-Amz-SignedHeaders')).toBe('host');
+      for (const contentLength of [-1, 2.5, Number.POSITIVE_INFINITY, 5 * 1024 ** 3 + 1])
+        await expect(storage('uploads').uploadUrl('r.pdf', { contentLength })).rejects.toThrow(
+          /contentLength must be a whole number of bytes/,
+        );
 
       // Under `plat dev`, the browser uploads through the router's relay, which forwards to that URL.
       useTestBindings({

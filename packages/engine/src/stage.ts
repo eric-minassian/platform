@@ -13,17 +13,24 @@ import {
   type Bindings,
   cognitoIssuer,
   cognitoJwksUri,
+  nativeCallbackUrl,
   DEFAULT_ATTEMPTS,
   type DeadLetter,
   type EmailBindings,
+  edgeResponseHeaders,
   emailDailyLimit,
   emailFromAddress,
   encodeBindings,
+  encodeHeaderChunks,
   flagDefaults,
   type HandlerKind,
+  HEADERS_FILE,
   handlerFunctionName,
   handlerKey,
   handlerSettings,
+  headerNeeds,
+  headerSetFingerprint,
+  hostsOf,
   IAM_APP_PATH,
   injectAgentTag,
   isJobSchedule,
@@ -65,7 +72,7 @@ import { deleteUserPoolClient, ensureLoginBranding, ensureUserPoolClient } from 
 import { deleteTable, describeTable, ensureTable, stageTableSpec } from './drivers/dynamodb.ts';
 import { deleteEventBus, deleteRule, ensureEventBus, ensureRule, listRules } from './drivers/events.ts';
 import { deleteRole, ensureRole } from './drivers/iam.ts';
-import { deleteRoute, getRoute, putRoute } from './drivers/kvs.ts';
+import { deleteHeaderChunks, deleteRoute, getRoute, putRoute } from './drivers/kvs.ts';
 import {
   deleteEventSourceMapping,
   deleteFunction,
@@ -387,7 +394,9 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
         ? {
             analytics: {
               agent,
-              ...(m.analytics.replay > 0 ? { replay: m.analytics.replay } : {}),
+              ...(m.analytics.replay > 0
+                ? { replay: m.analytics.replay, recorder: agentPath(agentBundle.recorder.hash) }
+                : {}),
             },
           }
         : {}),
@@ -401,6 +410,23 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
       ...m.env,
       ...input.extraEnv,
     };
+    // Response headers (`web.headers`): what the edge puts over its defaults, from the bindings the
+    // server's SDK works the same set out from. The not-found origin reads a deployment's own file
+    // for its 404 page, which CloudFront's viewer-response function never sees.
+    // Its pages are served at the stage's host and, for prod, its `hosts` aliases: one set for all.
+    const origins = [host, ...(prod ? hostsOf(platform.hosts, app) : [])].map((h) => publicUrl(platform, h));
+    const responseHeaders = m.web
+      ? edgeResponseHeaders(m.web.headers, headerNeeds(bindings, { origins }))
+      : {};
+    const headersFile =
+      staticPrefix && Object.keys(responseHeaders).length
+        ? putObject(ctx, {
+            bucket: platform.sitesBucket,
+            key: `${staticPrefix}/${HEADERS_FILE}`,
+            body: JSON.stringify(responseHeaders),
+            contentType: 'application/json',
+          })
+        : Promise.resolve(undefined);
 
     const [worker, server] = await settleAll([
       deployWorker(ctx, {
@@ -437,8 +463,9 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
         liveRoute,
         ...(platform.distributionArn ? { distributionArn: platform.distributionArn } : {}),
       }),
+      headersFile,
     ]);
-    return { ...s, bindings, worker, server };
+    return { ...s, bindings, worker, server, responseHeaders };
   })();
   // A cache nothing took (a deploy that failed first, a function it didn't deploy) isn't waited for.
   const untaken = () => {
@@ -475,7 +502,8 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
       : undefined;
 
   // The route flip, the only step that changes what users see. A stage with public stores is routed
-  // even without web, so its files have a host.
+  // even without web, so its files have a host. Its header set's pieces go in the same write.
+  const headerChunks = encodeHeaderChunks(b.responseHeaders);
   let route: RouteRecord | undefined;
   let routeWritten = false;
   if (webMode === 'function' && (server || staticPrefix || servedStores.length)) {
@@ -498,12 +526,13 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
         : {}),
       ...(servedStores.length ? { p: servedStores } : {}),
       ...(m.analytics ? { an: m.analytics.replay > 0 ? { r: m.analytics.replay } : {} } : {}),
+      ...headerFields(headerChunks),
     };
     // The pin key goes from route to route: the deployer signs this deployment's pin with it, and
     // edges check the pin against the route they still hold.
     route = withPinKey(routed, liveRoute?.pk ?? newPinKey());
     if (platform.kvsArn) {
-      await putRoute(ctx, platform.kvsArn, host, route);
+      await putRoute(ctx, platform.kvsArn, host, route, headerChunks);
       routeWritten = true;
       resources.push({ type: 'route', name: host });
     } else {
@@ -520,6 +549,7 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
     host,
     url,
     ...(route ? { route } : {}),
+    ...(route && Object.keys(b.responseHeaders).length ? { responseHeaders: b.responseHeaders } : {}),
     ...(server ? { compute } : {}),
     ...(webFunction ? { webFunction } : {}),
     ...(requestFunction ? { requestFunction } : {}),
@@ -580,6 +610,15 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
         // go (open connections to it are dropped by AppSync).
         if (!m.realtime && platform.realtime)
           await deleteChannelNamespace(ctx, platform.realtime.apiId, names.realtimeNamespace(app, stage));
+      },
+    ],
+    [
+      'response header pieces no longer named',
+      async () => {
+        // The new route names fewer (or none, or there is no route): the rest are unread.
+        const named = route ? headerChunks.length : 0;
+        if (platform.kvsArn && (liveRoute?.h ?? 0) > named)
+          await deleteHeaderChunks(ctx, platform.kvsArn, host, named, liveRoute!.h!);
       },
     ],
   ]);
@@ -702,11 +741,13 @@ async function setUpStage(
       return undefined;
     }
     if (!platform.userPoolId) throw new Error('auth is enabled but the platform has no user pool');
+    const native = m.auth.native.map((c) => nativeCallbackUrl(p.ownUrl, c));
     const clientId = await ensureUserPoolClient(ctx, {
       userPoolId: platform.userPoolId,
       name: names.userPoolClient(app, stage),
-      callbackUrls: [`${p.ownUrl}${AUTH_ROUTES.callback}`],
-      logoutUrls: [`${p.ownUrl}/`],
+      callbackUrls: [`${p.ownUrl}${AUTH_ROUTES.callback}`, ...native],
+      logoutUrls: [`${p.ownUrl}/`, ...native],
+      account: m.auth.account,
     });
     if (ctx.target === 'aws')
       await ensureLoginBranding(ctx, {
@@ -723,6 +764,9 @@ async function setUpStage(
       jwksUri: cognitoJwksUri(platform, platform.userPoolId),
       loginUrl: platform.loginUrl ?? p.url,
       required: m.auth.required,
+      ...(m.auth.account ? { account: true } : {}),
+      ...(native.length ? { native } : {}),
+      domain: platform.domain,
     };
   };
 
@@ -1481,6 +1525,15 @@ async function assertCanRollBack(ctx: EngineContext, input: RollbackStageInput):
 }
 
 /**
+ * A route's fields for its header set's pieces: their count, which the edge's headers function
+ * reads, and the set's fingerprint. That function reads the set by host whatever a request's pin, so
+ * the fingerprint is what keeps a deploy that changes the set from being `pinnable`.
+ */
+function headerFields(chunks: readonly string[]): Pick<RouteRecord, 'h' | 'hs'> {
+  return chunks.length ? { h: chunks.length, hs: headerSetFingerprint(chunks) } : {};
+}
+
+/**
  * `rec` with the stage's pin key (`pk`), when the route store's 1 KB leaves
  * room for it; without one, the stage's deploys wait for their route to reach
  * the edge.
@@ -1503,7 +1556,11 @@ export async function rollbackStage(ctx: EngineContext, input: RollbackStageInpu
   const { app, stage, platform } = input;
   await assertCanRollBack(ctx, input);
   const host = hostFor(platform, app, stage);
-  let route = input.route;
+  // Its response headers go back with it, in the route's write; one recorded before it had any
+  // has the defaults alone.
+  const headerChunks = encodeHeaderChunks(input.responseHeaders ?? {});
+  const { h: _recorded, hs: _fingerprint, ...recorded } = input.route;
+  let route: RouteRecord = { ...recorded, ...headerFields(headerChunks) };
   const live =
     input.liveRoute !== undefined
       ? (input.liveRoute ?? undefined)
@@ -1549,8 +1606,15 @@ export async function rollbackStage(ctx: EngineContext, input: RollbackStageInpu
   // A new pin key: pins issued for the deployments rolled back from stop working at each edge as the
   // route reaches it.
   route = withPinKey(route, newPinKey());
-  if (platform.kvsArn) await putRoute(ctx, platform.kvsArn, host, route);
+  if (platform.kvsArn) await putRoute(ctx, platform.kvsArn, host, route, headerChunks);
   if (route.o && route.c !== 'r') await reserve(undefined);
+  if (platform.kvsArn && (live?.h ?? 0) > headerChunks.length) {
+    try {
+      await deleteHeaderChunks(ctx, platform.kvsArn, host, headerChunks.length, live!.h!);
+    } catch (e) {
+      ctx.log('warn', `could not delete response header pieces no longer named: ${errorMessage(e)}`);
+    }
+  }
   ctx.log('info', `rolled back ${app}/${stage} to ${route.d}`);
   return route;
 }
@@ -1561,7 +1625,11 @@ export async function destroyStage(ctx: EngineContext, input: DestroyStageInput)
   const host = hostFor(platform, app, stage);
   ctx.log('info', `destroying ${app}/${stage}${input.keepData ? ' (keeping data)' : ''}`);
 
-  if (platform.kvsArn) await ignoreNotFound(deleteRoute(ctx, platform.kvsArn, host));
+  if (platform.kvsArn) {
+    await ignoreNotFound(deleteRoute(ctx, platform.kvsArn, host));
+    // Its header set's pieces, which only the route named.
+    if (input.liveRoute?.h) await deleteHeaderChunks(ctx, platform.kvsArn, host, 0, input.liveRoute.h);
+  }
   await removeWorker(ctx, app, stage, await listWorkerFunctions(ctx, app, stage, 'all'));
   await deleteWebFunction(ctx, names.webFunction(app, stage));
   // Its versions, aliases and function URLs go with it.

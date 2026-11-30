@@ -80,6 +80,55 @@ export function canCreateApp(
 }
 
 /**
+ * Adopting a name (`CreateAppRequest.adopt`) takes one that `reservedAppNames`
+ * holds or the root zone answers elsewhere, which only admins may: a member
+ * could otherwise claim a name that serves something else.
+ */
+export function canAdoptAppName(p: MemberPrincipal): Decision {
+  return p.role === 'admin' ? allow : deny('only platform admins can adopt a name');
+}
+
+/** Whether a platform admin is among `app`'s owners. */
+export function ownedByAdmin(app: Pick<AppRecord, 'owners'>, config: PlatformConfig): boolean {
+  return app.owners.some((o) => findMember(config, o)?.role === 'admin');
+}
+
+/**
+ * `auth.account` only for apps a platform admin owns: the pool is shared, so
+ * the tokens its sign-ins hold (30-day sessions, native apps', previews')
+ * can turn off a user's two-step sign-in, remove their passkeys or delete
+ * their account on every app.
+ */
+export function canDeclareAccountRoutes(
+  app: Pick<AppRecord, 'name' | 'owners'>,
+  config: PlatformConfig,
+): Decision {
+  return ownedByAdmin(app, config)
+    ? allow
+    : deny(
+        `auth.account needs ${app.name} to be owned by a platform admin: its sign-ins hold tokens that can change how a user signs in on every app (owners: ${app.owners.join(', ') || 'none'})`,
+      );
+}
+
+/**
+ * Only an admin may make a platform admin an owner: that would let the app
+ * declare `auth.account` (`canDeclareAccountRoutes`) without an admin.
+ */
+export function canSetOwners(
+  p: MemberPrincipal,
+  current: readonly string[],
+  next: readonly string[],
+  config: PlatformConfig,
+): Decision {
+  if (p.role === 'admin') return allow;
+  const had = new Set(current.map((o) => o.toLowerCase()));
+  const added = next.filter((o) => !had.has(o.toLowerCase()) && findMember(config, o)?.role === 'admin');
+  return added.length === 0
+    ? allow
+    : deny(`only platform admins can add a platform admin as an owner (${added.join(', ')})`);
+}
+
+/**
  * Which CI runs may deploy (or destroy) which stage:
  *  - the token must come from the app's registered repo, owned by a member;
  *  - `prod` only from `main` (push or workflow_dispatch);

@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   atExpression,
   type DeadLetter,
+  INVOKE_NAME_PATTERN,
+  invokePayload,
+  JOB_PAYLOAD_MAX_BYTES,
+  jobPayloadBytes,
   isJobSchedule,
   type JobPayload,
   jobScheduleName,
@@ -153,5 +157,29 @@ describe('jobs', () => {
   it('ignores messages the platform didn’t write', () => {
     expect(readDeadLetter('not json')).toBeNull();
     expect(readDeadLetter(JSON.stringify({ hello: 'world' }))).toBeNull();
+  });
+});
+
+describe('invoke payloads', () => {
+  it('are what a worker’s invoke handler gets, measured as it gets them', () => {
+    const sent = invokePayload('import', { store: 'exports', key: 'ü.json' }, 't1');
+    expect(sent).toEqual({
+      __platform: 'invoke',
+      name: 'import',
+      payload: { store: 'exports', key: 'ü.json' },
+      trace: 't1',
+    });
+    // UTF-8 bytes, as Lambda counts them.
+    expect(jobPayloadBytes(sent)).toBe(new TextEncoder().encode(JSON.stringify(sent)).byteLength);
+    expect(jobPayloadBytes(invokePayload('x', 'ü'.repeat(JOB_PAYLOAD_MAX_BYTES / 2), 't'))).toBeGreaterThan(
+      JOB_PAYLOAD_MAX_BYTES,
+    );
+  });
+
+  it('name handlers as code writes their keys', () => {
+    for (const name of ['import', 'update-webhooks', 'reindexAll', 'a.b:c_d'])
+      expect(INVOKE_NAME_PATTERN.test(name)).toBe(true);
+    for (const name of ['', '-x', 'a/b', 'a b', 'x'.repeat(101)])
+      expect(INVOKE_NAME_PATTERN.test(name)).toBe(false);
   });
 });

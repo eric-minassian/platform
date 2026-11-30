@@ -28,7 +28,7 @@ import {
 import { DateTime, Effect, Option, Schema } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
 import { Artifacts } from '../artifacts.ts';
-import { actorOf } from '../authz.ts';
+import { actorOf, canDeclareAccountRoutes } from '../authz.ts';
 import { Settings } from '../config.ts';
 import { WorkerJobs } from '../jobs/call.ts';
 import { type DeploymentItem, Store } from '../store.ts';
@@ -124,6 +124,11 @@ export const DeploymentsLive = HttpApiBuilder.group(
           });
           if (manifest.name !== app.name)
             return yield* BadRequest.of(`plat.config.ts name "${manifest.name}" must be "${app.name}"`);
+          if (manifest.auth.account) {
+            const decision = canDeclareAccountRoutes(app, settings.platform);
+            if (!decision.ok)
+              return yield* new Forbidden({ code: 'admin_owner_required', message: decision.reason });
+          }
           const { emailsPerDay } = settings.platform.limits;
           if (manifest.email && manifest.email.dailyLimit > emailsPerDay) {
             return yield* LimitReached.of(

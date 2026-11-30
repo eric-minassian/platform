@@ -15,7 +15,10 @@
  *   that can no longer start looks), and every run while its last result
  *   failed, so two failures in a row still take 10 minutes and a recovery is
  *   seen. Otherwise nothing is recorded and its up/down state stays.
- * - **Never** a check of the control plane's own app, whose worker this is.
+ * - **Never** a check of the control plane's own app, whose worker this is,
+ *   nor of a stage `servedElsewhere`: prod of an adopted app whose name the
+ *   root zone still answers elsewhere, which would measure the old host. Each
+ *   run looks its name up again, and checks it once it points at the edge.
  *
  * Each result is an uptime row; two failed results in a row are DOWN and
  * alert, and a success after that alerts back up. For prod stages that send
@@ -38,6 +41,7 @@ import { Clock, Context, Effect, Layer, Option } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import { Aws, sdk, tryAws, tryAwsWith } from '../aws.ts';
 import { Settings } from '../config.ts';
+import { Dns } from '../dns.ts';
 import { AppEmail } from '../email.ts';
 import { type DeploymentWithManifest, type StageItem, Store } from '../store.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
@@ -160,11 +164,12 @@ export class Pinger extends Context.Service<
   static readonly layer: Layer.Layer<
     Pinger,
     never,
-    Aws | AppEmail | Settings | Store | TelemetryQuery | HttpClient.HttpClient
+    Aws | AppEmail | Dns | Settings | Store | TelemetryQuery | HttpClient.HttpClient
   > = Layer.effect(
     Pinger,
     Effect.gen(function* () {
       const aws = yield* Aws;
+      const dns = yield* Dns;
       const email = yield* AppEmail;
       const settings = yield* Settings;
       const store = yield* Store;
@@ -247,6 +252,16 @@ export class Pinger extends Context.Service<
         return Option.some<UptimeResult>({ source: 'check', ...(yield* check(s.url)) });
       });
 
+      /** Whether the stage's host still answers elsewhere; the stage's record follows what DNS says now. */
+      const answeredElsewhere = Effect.fnUntraced(function* (s: StageItem) {
+        if (s.servedElsewhere === undefined) return false;
+        const now = yield* dns.hostConflict(new URL(s.url).hostname, settings.platform.edgeHost);
+        const reason = Option.getOrUndefined(now);
+        if (reason !== s.servedElsewhere)
+          yield* store.updateStage(s.app, s.stage, { servedElsewhere: reason });
+        return reason !== undefined;
+      });
+
       const checkStage = Effect.fnUntraced(function* (s: StageItem) {
         const { telemetryTable } = yield* settings.runtime;
         const live = s.currentDeployment
@@ -256,9 +271,10 @@ export class Pinger extends Context.Service<
         // live deployment can't be read.
         const server = live?.manifest ? Boolean(live.manifest.web?.server) : s.route?.o !== undefined;
         // A stage with no route (no web, no public stores) has nothing at the edge to answer.
-        const result = s.route
-          ? yield* observe(s, server, yield* Clock.currentTimeMillis)
-          : Option.none<UptimeResult>();
+        const result =
+          s.route && !(yield* answeredElsewhere(s))
+            ? yield* observe(s, server, yield* Clock.currentTimeMillis)
+            : Option.none<UptimeResult>();
         let up = s.up !== false;
         if (Option.isSome(result)) {
           const r = result.value;

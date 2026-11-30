@@ -25,3 +25,8 @@ concurrency:
 jobs:
   platform:
     uses: eric-minassian/platform/.github/workflows/app.yml@main
+    with:
+      # Unset, jobs run on GitHub's ubuntu-latest. A private repo can run them on self-hosted Linux
+      # runners: set the repository variable RUNS_ON to their labels as JSON (`["self-hosted", "linux"]`).
+      # Never on a public repo, whose pull requests from forks would run code on those machines.
+      runs-on: ${{ vars.RUNS_ON }}

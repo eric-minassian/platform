@@ -45,6 +45,33 @@ export interface JobPayload {
  */
 export const JOB_PAYLOAD_MAX_BYTES = 240 * 1024;
 
+/**
+ * What runs a worker's `invoke[name]` handler with `payload`: an async invoke
+ * of the worker with this, from `Jobs.invoke` in app code or `plat jobs
+ * invoke`, so the handler can't tell which.
+ */
+export interface InvokePayload {
+  __platform: 'invoke';
+  name: string;
+  payload: unknown;
+  trace?: string;
+}
+
+/**
+ * What `plat jobs invoke` takes as a handler's name: an `invoke` key as code
+ * writes them (`import`, `update-webhooks`, `reindexAll`).
+ */
+export const INVOKE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+
+export function invokePayload(name: string, payload: unknown, trace: string): InvokePayload {
+  return { __platform: 'invoke', name, payload, trace };
+}
+
+/** A job payload's size as the worker gets it: its JSON's UTF-8 bytes, which `JOB_PAYLOAD_MAX_BYTES` bounds. */
+export function jobPayloadBytes(job: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(job)).byteLength;
+}
+
 /** Attempts per kind when a handler sets none. Lambda retried events and crons twice before. */
 export const DEFAULT_ATTEMPTS: Readonly<Record<HandlerKind, number>> = { queue: 5, event: 3, cron: 3 };
 export const MAX_ATTEMPTS = 100;
@@ -114,7 +141,7 @@ export interface DeadLetterView {
   /** Who gave up: the SDK, Lambda (crash, timeout, too old), Scheduler or EventBridge (couldn't deliver). */
   source: 'sdk' | 'lambda' | 'scheduler' | 'eventbridge';
   /** What redriving sends, to the function the job's handler runs in now. */
-  redrive: JobPayload | { __platform: 'invoke'; name: string; payload: unknown; trace?: string };
+  redrive: JobPayload | InvokePayload;
 }
 
 /** SQS message attributes as the SDK returns them. */

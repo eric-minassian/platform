@@ -1,4 +1,5 @@
 import { gzipSync } from 'node:zlib';
+import { invokePayload } from '@ericminassian/platform-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   createWorkerHandler,
@@ -224,7 +225,8 @@ describe('worker dispatch', () => {
     await invokeJob('deploy', { id: 'd1' });
     expect(calls[0]).toMatchObject({ FunctionName: 'app--test--worker', InvocationType: 'Event' });
     const body = JSON.parse(new TextDecoder().decode(calls[0]!.Payload as Uint8Array)) as { trace: string };
-    expect(body).toMatchObject({ __platform: 'invoke', name: 'deploy', payload: { id: 'd1' } });
     expect(body.trace).toMatch(/^[0-9a-f]{32}$/);
+    // `plat jobs invoke` builds the same with core's `invokePayload`, so a handler can't tell them apart.
+    expect(body).toEqual(invokePayload('deploy', { id: 'd1' }, body.trace));
   });
 });

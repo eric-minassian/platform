@@ -55,6 +55,10 @@ const lazyFactories: { [K in LazyClientName]: () => Promise<Clients[K]> } = {
     new (await import('@aws-sdk/client-s3')).S3Client({
       ...config(),
       ...(isEmulator() ? { forcePathStyle: true } : {}),
+      // By default the SDK adds a CRC32 checksum to every upload, and a presigned PUT carries the
+      // one of the empty body it was signed with (`x-amz-checksum-crc32=AAAAAA==`), which isn't the
+      // browser's file's. Only when an operation requires one, as S3 itself does.
+      requestChecksumCalculation: 'WHEN_REQUIRED',
     }),
   ssm: async () => new (await import('@aws-sdk/client-ssm')).SSMClient(config()),
   lambda: async () => new (await import('@aws-sdk/client-lambda')).LambdaClient(config()),

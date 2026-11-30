@@ -21,6 +21,7 @@ import {
   contentTypeFor,
   decide,
   type HealthResponse,
+  type HeaderNeeds,
   HOST_HEADER,
   injectAgentTag,
   NOT_FOUND_FILE,
@@ -29,9 +30,11 @@ import {
   type RealtimeEdgeEntry,
   type RealtimeSubscribe,
   type RouteRecord,
+  resolveResponseHeaders,
   STORAGE_DEFAULT_CACHE_CONTROL,
   STORAGE_RESPONSE_HEADERS,
   VIEWER_ADDRESS_HEADER,
+  VIEWER_AUTHORIZATION_HEADER,
 } from '@ericminassian/platform-core';
 import type { Ingest } from '@ericminassian/platform-engine/analytics';
 import { isInboxPath, type LocalInbox } from './mail.ts';
@@ -94,8 +97,46 @@ export interface LocalAnalytics {
   secret: string;
 }
 
+/**
+ * The stage's response headers as the edge sends them (`resolveResponseHeaders`:
+ * the defaults and `web.headers`), for every response the router answers but
+ * public stores' (which keep theirs) and its own pages'. `webDev` leaves the
+ * CSP out for the frontend dev server's pages, whose inline HMR scripts and
+ * styles a deployed build doesn't have.
+ */
+export interface LocalHeaders {
+  all: Readonly<Record<string, string>>;
+  webDev: Readonly<Record<string, string>>;
+}
+
+const CSP_HEADERS = ['content-security-policy', 'content-security-policy-report-only'];
+
+/** Directives that would move a page on `plat dev`'s plain-http origin to https, which nothing serves. */
+const HTTPS_ONLY = /^\s*(upgrade-insecure-requests|block-all-mixed-content)\s*$/i;
+
+export function localResponseHeaders(
+  appHeaders: Readonly<Record<string, string>> | undefined,
+  needs: HeaderNeeds,
+): LocalHeaders {
+  const all = resolveResponseHeaders(appHeaders, needs);
+  for (const name of CSP_HEADERS)
+    if (all[name])
+      all[name] = all[name]
+        .split(',')
+        .map((p) =>
+          p
+            .split(';')
+            .filter((d) => !HTTPS_ONLY.test(d))
+            .join(';'),
+        )
+        .join(',');
+  return { all, webDev: Object.fromEntries(Object.entries(all).filter(([n]) => !CSP_HEADERS.includes(n))) };
+}
+
 export interface LocalRouterState {
   record: RouteRecord;
+  /** Present when the stage has `web`. */
+  headers?: LocalHeaders;
   server?: Target;
   webDev?: Target;
   /** A frontend dev server is configured but not accepting connections yet. */
@@ -275,6 +316,12 @@ export function startLocalRouter(opts: LocalRouterOptions): Promise<Server> {
     const state = opts.state();
     const d = localDecision(state, req.url ?? '/', req.method ?? 'GET');
     kind = d.kind;
+    // Under what each answer sets itself (`writeHead`'s headers win), as at the edge a server's own do.
+    if (state.headers && d.kind !== 'storage')
+      for (const [name, value] of Object.entries(
+        d.kind === 'webdev' ? state.headers.webDev : state.headers.all,
+      ))
+        res.setHeader(name, value);
     switch (d.kind) {
       case 'server':
         return proxy(req, res, d.target, true);
@@ -346,6 +393,10 @@ export function forwardedHeaders(
     headers['x-forwarded-proto'] = 'http';
     const address = viewerAddress(req.socket.remoteAddress, req.socket.remotePort);
     if (address) headers[VIEWER_ADDRESS_HEADER] = address;
+    // The edge copies the viewer's Authorization for the server (OAC overwrites it on a Web
+    // Function), and replaces any copy the viewer sent.
+    if (req.headers.authorization) headers[VIEWER_AUTHORIZATION_HEADER] = req.headers.authorization;
+    else delete headers[VIEWER_AUTHORIZATION_HEADER];
   }
   return headers;
 }

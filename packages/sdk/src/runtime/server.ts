@@ -13,14 +13,19 @@
  * token), instrument every request (telemetry `req`/`err`/`span` lines,
  * traces, the analytics agent's session) and map `x-platform-host` to the
  * public URL the app sees. With `analytics`, HTML pages get the agent's tag.
+ * With `web.headers` (which `plat build` passes as `serve(app, { headers })`),
+ * every response gets the headers it doesn't set itself.
  *
  * CONTRACT: used by the CLI build (`serve`) and `plat dev` (`startServer`). Keep stable.
  */
 import {
+  applyResponseHeaders,
+  edgeResponseHeaders,
   fingerprint,
   HEALTH_PATH,
   type HealthResponse,
   HOST_HEADER,
+  headerNeeds,
   normalizePath,
   PLATFORM_PATH_PREFIX,
   SESSION_HEADER,
@@ -30,7 +35,7 @@ import {
 } from '@ericminassian/platform-core';
 import { authGate, handleAuthRoute } from './auth/index.ts';
 import { prefetchSigningKeys } from './auth/tokens.ts';
-import { getBindings, tryBindings } from './bindings.ts';
+import { getBindings, isEmulator, tryBindings } from './bindings.ts';
 import { parseTraceparent, runWithContext, startRoot } from './context.ts';
 import { createNodeServer, parseEndpoint } from './http.ts';
 import { withAgent } from './inject.ts';
@@ -57,9 +62,44 @@ export type FetchHandlerLike =
 
 let cold = true;
 
+/** What the server bundle's entry passes `serve`, from plat.config.ts. */
+export interface ServeOptions {
+  /** `web.headers` as written: the server's responses get them (with the platform's CSP sources) where they don't set their own. */
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+/**
+ * The headers the edge puts on the stage's responses over its defaults
+ * (`edgeResponseHeaders`), worked out from the bindings as the engine did at
+ * deploy, for the origin a request came to (the edge's set names every
+ * origin the stage serves). CloudFront runs the edge's function only on
+ * responses under 400, so the server adds them to its own, whatever their
+ * status. None under `plat dev` and `plat test`, whose router adds them like
+ * the edge.
+ */
+function serverHeaders(appHeaders: ServeOptions['headers']): (origin: string) => Record<string, string> {
+  // By origin: a stage has its host, and prod its `hosts` aliases.
+  const resolved = new Map<string, Record<string, string>>();
+  return (origin) => {
+    const known = resolved.get(origin);
+    if (known) return known;
+    const b = tryBindings();
+    const set =
+      appHeaders && b && !isEmulator()
+        ? edgeResponseHeaders(appHeaders, headerNeeds(b, { origins: [origin] }))
+        : {};
+    if (resolved.size < 16) resolved.set(origin, set);
+    return set;
+  };
+}
+
 /** The wrapped fetch (platform routes + instrumentation), without listening. Useful in tests. */
-export function createPlatformFetch(handler: FetchHandlerLike): (request: Request) => Promise<Response> {
+export function createPlatformFetch(
+  handler: FetchHandlerLike,
+  options: ServeOptions = {},
+): (request: Request) => Promise<Response> {
   const appFetch = typeof handler === 'function' ? handler : (req: Request) => handler.fetch(req);
+  const responseHeaders = serverHeaders(options.headers);
 
   return async (incoming: Request): Promise<Response> => {
     const t0 = performance.now();
@@ -96,7 +136,7 @@ export function createPlatformFetch(handler: FetchHandlerLike): (request: Reques
         );
       }
 
-      response = finalize(response, ctx.trace, ctx.cookies);
+      response = finalize(response, ctx.trace, ctx.cookies, responseHeaders(url.origin));
       const route = ctx.route ?? normalizePath(url.pathname);
       if (response.status >= 500 && !errorEmitted) {
         if (ctx.error !== undefined) emitError(ctx.error, 'http', { route });
@@ -160,10 +200,17 @@ async function platformRoute(request: Request): Promise<Response> {
   return Response.json({ error: { code: 'not_found', message: 'Not found' } }, { status: 404 });
 }
 
-function finalize(response: Response, trace: string, cookies: string[]): Response {
+function finalize(
+  response: Response,
+  trace: string,
+  cookies: string[],
+  responseHeaders: Readonly<Record<string, string>>,
+): Response {
   const headers = new Headers(response.headers);
   headers.set(TRACE_HEADER, trace);
   if (!headers.has('cache-control')) headers.set('cache-control', 'private, no-store');
+  // The app's own copy of a header wins, as at the edge.
+  applyResponseHeaders(headers, responseHeaders);
   for (const c of cookies) headers.append('set-cookie', c);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
@@ -189,12 +236,15 @@ export type { FunctionUrlEvent, RequestModeHandler } from './lambda-http.ts';
  * request-mode function, and this answers the streaming handler Lambda calls
  * for each request.
  */
-export async function serve(handler: FetchHandlerLike): Promise<RequestModeHandler | undefined> {
+export async function serve(
+  handler: FetchHandlerLike,
+  options: ServeOptions = {},
+): Promise<RequestModeHandler | undefined> {
   if (process.env.AWS_LAMBDA_HTTP_ENDPOINT) {
-    await startServer(handler);
+    await startServer(handler, options);
     return undefined;
   }
-  return requestModeHandler(handler);
+  return requestModeHandler(handler, undefined, options);
 }
 
 /**
@@ -204,6 +254,7 @@ export async function serve(handler: FetchHandlerLike): Promise<RequestModeHandl
 export function requestModeHandler(
   handler: FetchHandlerLike,
   streaming: LambdaStreaming | undefined = (globalThis as { awslambda?: LambdaStreaming }).awslambda,
+  options: ServeOptions = {},
 ): RequestModeHandler {
   // The AWS SDK's invoke store creates an empty `awslambda` outside Lambda too.
   if (typeof streaming?.streamifyResponse !== 'function')
@@ -215,14 +266,17 @@ export function requestModeHandler(
   reportUnhandledRejections();
   prefetchSigningKeys(tryBindings()?.auth);
   prepareRequestPath();
-  const result = createRequestModeHandler(createPlatformFetch(handler), streaming);
+  const result = createRequestModeHandler(createPlatformFetch(handler, options), streaming);
   // INIT ends with the module loaded; the first request is the one marked cold.
   emit('env', { event: 'start', runtime: 'web', compute: 'request', initMs: Math.round(performance.now()) });
   return result;
 }
 
 /** Start the HTTP server. Resolves once listening. */
-export async function startServer(handler: FetchHandlerLike): Promise<{ close(): Promise<void> }> {
+export async function startServer(
+  handler: FetchHandlerLike,
+  options: ServeOptions = {},
+): Promise<{ close(): Promise<void> }> {
   installConsoleCapture();
   installFetchInstrumentation();
   prefetchSigningKeys(tryBindings()?.auth);
@@ -230,7 +284,9 @@ export async function startServer(handler: FetchHandlerLike): Promise<{ close():
     process.env.AWS_LAMBDA_HTTP_ENDPOINT ??
     (process.env.PORT ? `127.0.0.1:${process.env.PORT}` : '127.0.0.1:8080');
   const { host, port } = parseEndpoint(endpoint);
-  const server = createNodeServer(createPlatformFetch(handler));
+  // A Web Function, unless `plat dev` runs it.
+  const local = process.env.PLATFORM_LOCAL === '1' || !process.env.AWS_LAMBDA_HTTP_ENDPOINT;
+  const server = createNodeServer(createPlatformFetch(handler, options), { signedByEdge: !local });
   server.keepAliveTimeout = 65_000;
 
   await new Promise<void>((resolve, reject) => {
@@ -240,8 +296,6 @@ export async function startServer(handler: FetchHandlerLike): Promise<{ close():
       resolve();
     });
   });
-  // A Web Function, unless `plat dev` runs it.
-  const local = process.env.PLATFORM_LOCAL === '1' || !process.env.AWS_LAMBDA_HTTP_ENDPOINT;
   emit('env', {
     event: 'start',
     runtime: 'web',

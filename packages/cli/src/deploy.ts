@@ -110,8 +110,15 @@ export async function deploy(api: ApiClient, opts: DeployOptions): Promise<Deplo
     ...(opts.edgeTimeoutMs !== undefined ? { edgeTimeoutMs: opts.edgeTimeoutMs } : {}),
   });
   const { url, pin: pinned } = followed;
+  const elsewhere = followed.deployment.servedElsewhere;
   success(`deployed ${app} to ${stage}${url ? `: ${pc.underline(url)}` : ''}`);
-  if (pinned) {
+  if (url && elsewhere !== undefined) {
+    info(
+      pc.yellow(
+        `  ${new URL(url).host} is still answered elsewhere (${elsewhere}): the platform serves this deployment once the name points at its edge`,
+      ),
+    );
+  } else if (pinned) {
     info(
       `  ${pc.dim(`requests with its pin get ${id} (${DEPLOYMENT_HEADER}, or the ${DEPLOYMENT_COOKIE} cookie); the public route switches as each edge picks it up`)}`,
     );
@@ -124,6 +131,9 @@ export async function deploy(api: ApiClient, opts: DeployOptions): Promise<Deplo
   if (isGitHubActions()) {
     if (url) setOutput('url', url);
     setOutput('deployment', id);
+    // Whether the platform's edge answers `url` at all (not while an adopted app's name is answered
+    // elsewhere): CI's smoke check runs only then.
+    setOutput('served', String(elsewhere === undefined));
     if (pinned) {
       setOutput('deployment-header', pinned);
       exportEnv(DEPLOYMENT_HEADER_ENV, pinned);
@@ -140,7 +150,9 @@ export async function deploy(api: ApiClient, opts: DeployOptions): Promise<Deplo
  * it: by its pin when it has one and `sendsPin` (what runs next sends it),
  * else by the public route. The deployer records the URL, and the pin, as the
  * route is written: edges pick it up from then on, so the check runs while the
- * deployer finishes. Throws unless both succeed.
+ * deployer finishes. Throws unless both succeed. No check while its host is
+ * answered elsewhere (an adopted app's prod before its DNS moves), which the
+ * deployer records with the URL: that edge isn't the platform's.
  */
 export async function followDeployment(
   api: ApiClient,
@@ -160,7 +172,7 @@ export async function followDeployment(
   let check: EdgeCheck | undefined;
   let pin: string | undefined;
   const startCheck = (d: DeploymentRecord) => {
-    if (check || !d.url) return;
+    if (check || !d.url || d.servedElsewhere !== undefined) return;
     pin = opts.sendsPin ? d.pin : undefined;
     check = startEdgeCheck(d.url, id, opts.checks, {
       ...(pin ? { pin } : {}),
@@ -191,13 +203,14 @@ export async function followDeployment(
     );
   }
   const url = deployment.url;
-  if (url) {
+  const elsewhere = deployment.servedElsewhere !== undefined;
+  if (url && !elsewhere) {
     startCheck(deployment);
     await check?.confirm(opts.edgeTimeoutMs);
   } else {
     check?.stop();
   }
-  return { deployment, ...(url ? { url } : {}), ...(pin ? { pin } : {}) };
+  return { deployment, ...(url ? { url } : {}), ...(pin && !elsewhere ? { pin } : {}) };
 }
 
 /** Builds the multipart body for an S3 presigned POST (policy fields first, file last). */

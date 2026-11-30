@@ -6,6 +6,7 @@ import {
   DEV_UPLOAD_PATH,
   DEV_UPLOAD_RELAY_ENV,
   EMAIL_INBOX_PATH,
+  headerNeeds,
   LOCAL_MAIL_URL_ENV,
   LOCAL_STAGE,
   type ResolvedManifest,
@@ -24,7 +25,13 @@ import { type LocalStage, localEnv, startLocalStage } from './local-stage.ts';
 import { createInbox, localMailUrl } from './mail.ts';
 import { formatEvent, formatMail, prefixer } from './pretty.ts';
 import { killTree } from './proc.ts';
-import { type Interceptor, type LocalRouterState, localRouteRecord, startLocalRouter } from './router.ts';
+import {
+  type Interceptor,
+  type LocalRouterState,
+  localResponseHeaders,
+  localRouteRecord,
+  startLocalRouter,
+} from './router.ts';
 import { relayUpload } from './upload-relay.ts';
 import { startWebDev } from './web-dev.ts';
 import { type Dispatcher, startLocalWorker, startWorkerDispatch } from './worker.ts';
@@ -125,6 +132,15 @@ export async function runDev(opts: DevOptions): Promise<void> {
     ...(manifest.web?.static ? { staticDir: resolve(root, manifest.web.static) } : {}),
     ...(stage.realtime ? { realtime: stage.realtime } : {}),
     ...(stage.publicFiles ? { publicFiles: stage.publicFiles } : {}),
+    // As the edge sends them; presigned URLs name the emulator.
+    ...(manifest.web
+      ? {
+          headers: localResponseHeaders(
+            manifest.web.headers,
+            headerNeeds(stage.bindings, { storageOrigin: new URL(stage.conn.endpoint).origin }),
+          ),
+        }
+      : {}),
   };
 
   // ------------------------------------------------------------ analytics

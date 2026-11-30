@@ -19,6 +19,8 @@ import {
   VIEWER_COUNTRY_HEADER,
 } from '@ericminassian/platform-core';
 import { clientInfoFromHeaders } from './client-info.ts';
+import { setAuthRoutes } from './runtime/auth/index.ts';
+import { forgetLocalMfa } from './runtime/auth/tokens.ts';
 import { setBindings } from './runtime/bindings.ts';
 import { resetClients, type SendClient, setClient } from './runtime/clients.ts';
 import { setEmailCapture } from './runtime/email.ts';
@@ -29,6 +31,7 @@ import { setTelemetrySink, setTraceSampler, uninstallInstrumentation } from './r
 
 export type { CapturedEmail } from '@ericminassian/platform-core';
 export type { SendClient } from './runtime/clients.ts';
+export { totpCode } from './runtime/auth/totp.ts';
 export { createPlatformFetch } from './runtime/server.ts';
 export { createWorkerHandler } from './runtime/worker.ts';
 
@@ -238,9 +241,11 @@ export async function waitForEmail(
   }
 }
 
-/** Reset all SDK module state (bindings, clients, caches, telemetry sink, realtime and email capture). */
+/** Reset all SDK module state (bindings, clients, caches, telemetry sink, realtime and email capture, auth routes). */
 export function resetPlatform(): void {
   setBindings(undefined);
+  setAuthRoutes(undefined);
+  forgetLocalMfa();
   resetFlagsCache();
   setRealtimeTransport(undefined);
   setEmailCapture(undefined);
