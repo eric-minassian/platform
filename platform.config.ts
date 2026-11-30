@@ -14,7 +14,10 @@ export default definePlatformConfig({
   edgeHost: 'edge.platform.ericminassian.com',
   loginHost: 'login.platform.ericminassian.com',
   github: { owner: 'eric-minassian', repo: 'platform', ownerId: 51006625, repoId: 1458054906 },
-  members: [{ github: 'eric-minassian', role: 'admin' }],
+  members: [
+    { github: 'eric-minassian', role: 'admin' },
+    { github: 'anthonymarinov', role: 'member' },
+  ],
   // Names already taken in the ericminassian.com root zone (github.com/eric-minassian/aws).
   // Delegated subdomains and static records beat the platform's `*` wildcard.
   reservedAppNames: [
