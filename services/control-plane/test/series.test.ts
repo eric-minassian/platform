@@ -1,6 +1,6 @@
 import type { MetricDataResult } from '@aws-sdk/client-cloudwatch';
 import { assert, it as effect } from '@effect/vitest';
-import type { AlertRule, AppRecord, AppSummary, SeriesQuery } from '@ericminassian/platform-core';
+import type { AlertRule, AppSummary, SeriesQuery } from '@ericminassian/platform-core';
 import { captureTelemetry, resetPlatform, useTestBindings } from '@ericminassian/platform/testing';
 import { Effect } from 'effect';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -18,7 +18,7 @@ import {
   toSeriesResponse,
   windowValue,
 } from '../src/telemetry/query.ts';
-import { api, memoryStore, type TestServices, testServices, wallClockAt } from './support.ts';
+import { api, memoryStore, type TestServices, testServices, wallClockAt, type SeedApp } from './support.ts';
 
 const T0 = Date.parse('2026-11-16T10:00:00.000Z');
 const MIN = 60_000;
@@ -396,7 +396,7 @@ afterEach(() => {
   resetPlatform();
 });
 
-const shop: AppRecord = {
+const shop: SeedApp = {
   name: 'shop',
   repo: 'bob/shop',
   owners: ['bob'],

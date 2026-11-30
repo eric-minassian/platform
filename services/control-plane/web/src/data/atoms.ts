@@ -47,6 +47,49 @@ export const appAtom = Atom.family((app: string) =>
 );
 
 // ---------------------------------------------------------------------------
+// Orgs: who manages which apps
+// ---------------------------------------------------------------------------
+
+/** Reactivity key of the orgs list. */
+export const orgsChanged = ['orgs'];
+/** Reactivity key of one org: mutations that change its record, members or apps name it. */
+export const orgChanged = (org: string) => [`org:${org}`];
+
+/**
+ * What a change to an org's members touches: the org and the list, and its
+ * apps, whose owners are its members.
+ */
+export const orgMembersChanged = (org: { readonly name: string; readonly apps: readonly string[] }) => [
+  ...orgChanged(org.name),
+  ...orgsChanged,
+  ...appsChanged,
+  ...org.apps.flatMap(appChanged),
+];
+
+/** What moving an app touches: the app, the apps list, and both orgs' records. */
+export const appMoved = (app: string, from: string, to: string) => [
+  ...appChanged(app),
+  ...appsChanged,
+  ...orgsChanged,
+  ...orgChanged(from),
+  ...orgChanged(to),
+];
+
+/** The orgs you belong to (an admin's: every org), by name. */
+export const orgsAtom = fresh(ApiClient.query('orgs', 'list', { reactivityKeys: orgsChanged, timeToLive }), {
+  staleTime: '1 minute',
+});
+
+export const orgAtom = Atom.family((org: string) =>
+  fresh(ApiClient.query('orgs', 'get', { params: { org }, reactivityKeys: orgChanged(org), timeToLive })),
+);
+
+/** The platform's members (`platform.config.ts`): who can be added to an org. They change with a deploy. */
+export const platformMembersAtom = fresh(ApiClient.query('orgs', 'members', { timeToLive }), {
+  staleTime: '5 minutes',
+});
+
+// ---------------------------------------------------------------------------
 // Explorer series
 // ---------------------------------------------------------------------------
 

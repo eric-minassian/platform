@@ -1,6 +1,5 @@
 import { assert, it as effect } from '@effect/vitest';
 import {
-  type AppRecord,
   type Experiment,
   type ExperimentResults,
   type FlagState,
@@ -25,7 +24,7 @@ import {
   withVariants,
 } from '../src/flags.ts';
 import type { DeploymentItem, ExperimentItem, FlagItem } from '../src/records.ts';
-import { api, memoryStore, type TestServices, testServices } from './support.ts';
+import { api, memoryStore, type TestServices, testServices, type SeedApp } from './support.ts';
 
 const NOW = Date.parse('2026-11-28T12:00:00.000Z');
 
@@ -306,7 +305,7 @@ afterEach(() => {
   resetPlatform();
 });
 
-const shop: AppRecord = {
+const shop: SeedApp = {
   name: 'shop',
   repo: 'bob/shop',
   owners: ['bob'],

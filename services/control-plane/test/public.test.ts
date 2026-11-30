@@ -1,19 +1,19 @@
 import { assert, describe, it } from '@effect/vitest';
-import { type AppRecord, parseManifest, type PublicAppsResponse } from '@ericminassian/platform-core';
+import { parseManifest, type PublicAppsResponse } from '@ericminassian/platform-core';
 import { PUBLIC_CACHE_CONTROL } from '@ericminassian/platform-core/platform-api';
 import { resetPlatform, useTestBindings } from '@ericminassian/platform/testing';
 import { Effect } from 'effect';
 import { afterEach, beforeEach, expect } from 'vitest';
 import { directoryDays } from '../src/api/public.ts';
 import type { DeploymentItem, StageItem } from '../src/store.ts';
-import { api, memoryStore, platform, testServices, wallClockAt } from './support.ts';
+import { api, memoryStore, platform, type SeedApp, testServices, wallClockAt } from './support.ts';
 
 beforeEach(() => useTestBindings({ app: 'platform', stage: 'prod' }));
 afterEach(() => resetPlatform());
 
 const NOW = Date.parse('2026-11-26T18:00:00.000Z');
 
-const app = (name: string, over: Partial<AppRecord> = {}): AppRecord => ({
+const app = (name: string, over: Partial<SeedApp> = {}): SeedApp => ({
   name,
   repo: `bob/${name}`,
   owners: ['bob'],

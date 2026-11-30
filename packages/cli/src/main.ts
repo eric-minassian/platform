@@ -8,6 +8,7 @@ import { registerFlags } from './commands/flags.ts';
 import { registerLifecycle } from './commands/lifecycle.ts';
 import { registerManage } from './commands/manage.ts';
 import { registerObserve } from './commands/observe.ts';
+import { registerOrgs } from './commands/orgs.ts';
 import { cliVersion } from './project.ts';
 
 export function createProgram(): Command {
@@ -21,6 +22,7 @@ export function createProgram(): Command {
 
   registerLifecycle(program);
   registerApps(program);
+  registerOrgs(program);
   registerAccount(program);
   registerObserve(program);
   registerAnalytics(program);

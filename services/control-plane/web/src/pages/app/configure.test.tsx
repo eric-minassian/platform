@@ -1,11 +1,18 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import { createAgent } from '@ui-sdk/react/agent';
-import { expect, test } from 'vitest';
+import { beforeEach, expect, test } from 'vitest';
 import { expectNamed } from '../../test/agent.ts';
+import { resetDemo, signInAs } from '../../test/demo-api.ts';
 import { renderConsole } from '../../test/render.tsx';
 
 let approve = false;
 const agent = createAgent({ allow: (step) => !step.confirm || approve });
+
+// Each test starts from the demo as it starts, signed in as its admin.
+beforeEach(() => {
+  approve = false;
+  resetDemo();
+});
 
 test('secrets: the add form, the missing secret, and each row’s actions', async () => {
   await renderConsole('/apps/atlas/secrets', 'Secrets');
@@ -39,10 +46,10 @@ test('settings: each setting saves on its own, once it changed', async () => {
   for (const label of [
     'Description',
     'Repository',
-    'Owners',
+    'Move to',
     'Save description',
     'Save repository',
-    'Save owners',
+    'Move app',
     'Delete app',
   ]) {
     expect(labels).toContain(label);
@@ -65,4 +72,50 @@ test('cost: the month so far, the days, and what each compute mode would cost', 
   expect(await screen.findByRole('heading', { name: 'Cost per day' })).toBeTruthy();
   expect(within(document.body).getByText('Month to date')).toBeTruthy();
   expectNamed(agent);
+});
+
+test('settings: moving the app to another org names who gains and loses it', async () => {
+  approve = true;
+  await renderConsole('/apps/atlas/settings', 'Settings');
+  const card = (await screen.findByRole('heading', { name: 'Org' })).closest('section')!;
+  expect(within(card).getByRole('link', { name: 'demo' }).getAttribute('href')).toBe('/orgs/demo');
+  expect(within(card).getByRole('button', { name: 'Move app' }).hasAttribute('disabled')).toBe(true);
+  // Picking an org is possible once the orgs you're in and your role are read.
+  await waitFor(() =>
+    expect(within(card).getByRole('combobox', { name: 'Move to' }).hasAttribute('disabled')).toBe(false),
+  );
+  const opened = await agent.act({
+    steps: [
+      { ref: 'Move to', action: 'setValue', args: ['kestrel'] },
+      { ref: 'Move app', action: 'press' },
+    ],
+  });
+  expect(opened.ok, opened.error?.message).toBe(true);
+  const dialog = await screen.findByRole('alertdialog', { name: 'Move atlas to kestrel?' });
+  await waitFor(() => expect(dialog.textContent).toContain('Gain accessrin-okada, sam-ferris'));
+  expect(dialog.textContent).toContain('Lose accessNobody');
+  const moved = await agent.act({
+    steps: [{ ref: 'Move atlas to kestrel?', action: 'press', args: ['Move to kestrel'] }],
+  });
+  expect(moved.ok, moved.error?.message).toBe(true);
+  expect(await screen.findByText('Moved atlas to kestrel')).toBeTruthy();
+  await waitFor(() => expect(within(card).getByRole('link', { name: 'kestrel' })).toBeTruthy());
+  // Moving it back takes it from kestrel's other members.
+  await agent.act({
+    steps: [
+      { ref: 'Move to', action: 'setValue', args: ['demo'] },
+      { ref: 'Move app', action: 'press' },
+    ],
+  });
+  const back = await screen.findByRole('alertdialog', { name: 'Move atlas to demo?' });
+  await waitFor(() => expect(back.textContent).toContain('Lose accessrin-okada, sam-ferris'));
+});
+
+test('settings: only owners of its org move an app', async () => {
+  signInAs('sam-ferris');
+  await renderConsole('/apps/notes/settings', 'Settings');
+  const card = (await screen.findByRole('heading', { name: 'Org' })).closest('section')!;
+  expect(await within(card).findByText('Only owners of kestrel can move it to another org.')).toBeTruthy();
+  expect(within(card).getByRole('combobox', { name: 'Move to' }).hasAttribute('disabled')).toBe(true);
+  expect(within(card).getByRole('button', { name: 'Move app' }).hasAttribute('disabled')).toBe(true);
 });

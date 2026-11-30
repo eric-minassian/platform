@@ -18,6 +18,7 @@ import { RequestValidationLive, RouterErrorsLive } from './errors.ts';
 import { FlagsLive } from './flags.ts';
 import { ManageLive } from './manage.ts';
 import { ObserveLive } from './observe.ts';
+import { OrgsLive } from './orgs.ts';
 import { PublicLive } from './public.ts';
 import { ConsoleSignInLive, SessionLive } from './session.ts';
 
@@ -30,6 +31,7 @@ export const HttpLive = Layer.mergeAll(
     SessionLive,
     PublicLive,
     AppsLive,
+    OrgsLive,
     StagesLive,
     DeploymentsLive,
     ObserveLive,

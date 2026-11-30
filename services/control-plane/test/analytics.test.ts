@@ -2,7 +2,6 @@ import { S3Client } from '@aws-sdk/client-s3';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { assert, it as effect } from '@effect/vitest';
 import {
-  type AppRecord,
   type DeploymentRecord,
   type ResolvedManifest,
   type SeriesQuery,
@@ -73,6 +72,7 @@ import {
   settingsLayer,
   type TestServices,
   testServices,
+  type SeedApp,
 } from './support.ts';
 
 const T = Date.parse('2026-11-14T10:15:30.000Z');
@@ -1267,7 +1267,7 @@ afterEach(() => {
   resetPlatform();
 });
 
-const shop: AppRecord = {
+const shop: SeedApp = {
   name: 'shop',
   repo: 'bob/shop',
   owners: ['bob'],

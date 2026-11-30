@@ -104,12 +104,18 @@ export interface DemoApp {
 }
 
 const created = new Date(T0 - 60 * DAY).toISOString();
-const record = (name: string, description: string): AppRecord => ({
+/**
+ * An app's record as the demo starts, in its first org. Which org it's in
+ * changes with moves, and its owners are that org's members: the API reads
+ * both from `orgs.ts`.
+ */
+const record = (name: string, description: string, org = 'demo', createdBy = 'demo'): AppRecord => ({
   name,
   repo: `example/${name}`,
   description,
-  owners: ['demo'],
-  createdBy: 'demo',
+  org,
+  owners: [],
+  createdBy,
   createdAt: created,
 });
 
@@ -149,7 +155,7 @@ export const APPS: readonly DemoApp[] = [
     stages: ['prod', 'pr-41'],
   },
   {
-    record: record('notes', 'Shared notes with live cursors'),
+    record: record('notes', 'Shared notes with live cursors', 'kestrel', 'rin-okada'),
     peak: 22,
     routes: [
       { method: 'GET', route: '/api/notes/:id', share: 0.5, median: 28, spread: 2.1 },

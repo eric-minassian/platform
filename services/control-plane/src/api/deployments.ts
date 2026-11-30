@@ -125,7 +125,8 @@ export const DeploymentsLive = HttpApiBuilder.group(
           if (manifest.name !== app.name)
             return yield* BadRequest.of(`plat.config.ts name "${manifest.name}" must be "${app.name}"`);
           if (manifest.auth.account) {
-            const decision = canDeclareAccountRoutes(app, settings.platform);
+            const org = Option.getOrUndefined(yield* store.getOrg(app.org));
+            const decision = canDeclareAccountRoutes(app, org, settings.platform);
             if (!decision.ok)
               return yield* new Forbidden({ code: 'admin_owner_required', message: decision.reason });
           }

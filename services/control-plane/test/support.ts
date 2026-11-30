@@ -7,7 +7,6 @@ import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
  */
 import { toFetchHandler } from '@ericminassian/platform';
 import {
-  type AppRecord,
   definePlatformConfig,
   type PlatformConfig,
   type PlatformRuntimeConfig,
@@ -34,13 +33,17 @@ import { WorkerJobs } from '../src/jobs/call.ts';
 import { AppQueues } from '../src/jobs/queues.ts';
 import { AppRealtime } from '../src/jobs/realtime.ts';
 import { Logs } from '../src/logs.ts';
+import { orgsMigration } from '../src/records.ts';
 import { AppSecrets } from '../src/secrets.ts';
 import {
   AlreadyExists,
+  type AppItem,
   type DeploymentItem,
   type EdgeFloorItem,
   type ExperimentItem,
   type FlagItem,
+  type OrgItem,
+  OrgGone,
   type Patch,
   type StageItem,
   Store,
@@ -104,10 +107,21 @@ const patched = <T extends object>(item: T, patch: Patch<T>): T => {
   return next as T;
 };
 
+/**
+ * An app to seed a test with: in the org it names, or with `owners` and no
+ * org, in the org the move to orgs would give it (`orgsMigration`: the one
+ * owner's personal org), which the store then has.
+ */
+export type SeedApp = Omit<AppItem, 'org'> & {
+  readonly org?: string | undefined;
+  readonly owners?: ReadonlyArray<string> | undefined;
+};
+
 /** The state table in memory. */
 export const memoryStore = (
   seed: {
-    readonly apps?: ReadonlyArray<AppRecord>;
+    readonly apps?: ReadonlyArray<SeedApp>;
+    readonly orgs?: ReadonlyArray<OrgItem>;
     readonly stages?: ReadonlyArray<StageItem>;
     readonly deployments?: ReadonlyArray<DeploymentItem>;
     readonly edgeFloor?: EdgeFloorItem;
@@ -116,7 +130,40 @@ export const memoryStore = (
   } = {},
 ): Layer.Layer<Store> =>
   Layer.sync(Store, () => {
-    const apps = new Map((seed.apps ?? []).map((a) => [a.name, a]));
+    const orgs = new Map((seed.orgs ?? []).map((o) => [o.name, o]));
+    const plan = orgsMigration(seed.apps ?? []);
+    for (const o of plan.orgs) {
+      const had = orgs.get(o.name);
+      const members = [
+        ...(had?.members ?? []),
+        ...o.owners
+          .filter((github) => !had?.members.some((m) => m.github === github))
+          .map((github) => ({ github, role: 'owner' as const, addedAt: 'x', addedBy: 'platform' })),
+      ];
+      orgs.set(o.name, {
+        name: o.name,
+        apps: [],
+        createdBy: 'platform',
+        createdAt: 'x',
+        version: 1,
+        ...had,
+        members,
+      });
+    }
+    const orgOf = new Map(plan.moves.map((m) => [m.app, m.org]));
+    const apps = new Map<string, AppItem>(
+      (seed.apps ?? []).map(({ owners: _owners, ...a }) => [
+        a.name,
+        { ...a, org: a.org ?? orgOf.get(a.name)! },
+      ]),
+    );
+    const withApp = (name: string, app: string, op: 'add' | 'delete') => {
+      const org = orgs.get(name);
+      if (!org) return;
+      const rest = org.apps.filter((a) => a !== app);
+      orgs.set(name, { ...org, apps: (op === 'add' ? [...rest, app] : rest).toSorted() });
+    };
+    for (const app of apps.values()) withApp(app.org, app.name, 'add');
     const stages = new Map((seed.stages ?? []).map((s) => [`${s.app}#${s.stage}`, s]));
     const deployments = new Map((seed.deployments ?? []).map((d) => [d.id, d]));
     const flagKey = (app: string, stage: string, name: string) => `${app}#${stage}#${name}`;
@@ -133,18 +180,54 @@ export const memoryStore = (
       createApp: (app) =>
         apps.has(app.name)
           ? Effect.fail(new AlreadyExists())
-          : Effect.sync(() => {
-              apps.set(app.name, app);
-            }),
+          : !orgs.has(app.org)
+            ? Effect.fail(new OrgGone())
+            : Effect.sync(() => {
+                apps.set(app.name, app);
+                withApp(app.org, app.name, 'add');
+              }),
       updateApp: (name, patch) =>
         Effect.map(required(apps.get(name), `app ${name}`), (app) => {
-          const next = patched(app, patch);
+          const next: AppItem = { ...patched(app, patch), name: app.name, org: app.org };
           apps.set(name, next);
           return next;
         }),
-      deleteApp: (name) =>
+      moveApp: (name, from, to) =>
         Effect.sync(() => {
-          apps.delete(name);
+          const app = apps.get(name);
+          if (app?.org !== from || !orgs.has(to)) return false;
+          apps.set(name, { ...app, org: to });
+          withApp(from, name, 'delete');
+          withApp(to, name, 'add');
+          return true;
+        }),
+      deleteApp: (app) =>
+        Effect.sync(() => {
+          apps.delete(app.name);
+          withApp(app.org, app.name, 'delete');
+        }),
+      getOrg: (name) => Effect.sync(() => Option.fromNullishOr(orgs.get(name))),
+      listOrgs: Effect.sync(() => [...orgs.values()]),
+      createOrg: (org) =>
+        orgs.has(org.name)
+          ? Effect.fail(new AlreadyExists())
+          : Effect.sync(() => {
+              orgs.set(org.name, org);
+            }),
+      updateOrg: (name, ifVersion, patch) =>
+        Effect.sync(() => {
+          const org = orgs.get(name);
+          if (org?.version !== ifVersion) return Option.none();
+          const next = patched(org, { ...patch, version: ifVersion + 1 });
+          orgs.set(name, next);
+          return Option.some(next);
+        }),
+      deleteOrg: (name, ifVersion) =>
+        Effect.sync(() => {
+          const org = orgs.get(name);
+          if (org?.version !== ifVersion || org.apps.length) return false;
+          orgs.delete(name);
+          return true;
         }),
       getStage: (app, stage) => Effect.sync(() => Option.fromNullishOr(stages.get(`${app}#${stage}`))),
       listStages: (app) => Effect.sync(() => [...stages.values()].filter((s) => s.app === app)),

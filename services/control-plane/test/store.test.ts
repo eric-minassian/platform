@@ -33,7 +33,7 @@ const conditionFailed = () => {
 const app = {
   name: 'shop',
   repo: 'bob/shop',
-  owners: ['bob'],
+  org: 'bob',
   createdBy: 'bob',
   createdAt: '2026-11-01T00:00:00Z',
 };
@@ -102,12 +102,87 @@ describe('Store', () => {
     }),
   );
 
-  it.effect('refuses to register an app twice', () =>
+  /** A transaction cancelled by the condition of its item at `index`. */
+  const cancelledAt =
+    (index: number, of = 2) =>
+    () => {
+      throw new TransactionCanceledException({
+        message: 'Transaction cancelled',
+        $metadata: {},
+        CancellationReasons: Array.from({ length: of }, (_, i) =>
+          i === index ? { Code: 'ConditionalCheckFailed' } : { Code: 'None' },
+        ),
+      });
+    };
+
+  it.effect('registers an app in its org, and tells a taken name from a deleted org', () =>
     Effect.gen(function* () {
-      const { sent, use } = store(conditionFailed);
-      const error = yield* Effect.flip(use((s) => s.createApp(app)));
-      assert.strictEqual(error._tag, 'AlreadyExists');
-      assert.strictEqual(sent[0]?.input.ConditionExpression, 'attribute_not_exists(pk)');
+      const created = store(() => ({}));
+      yield* created.use((s) => s.createApp(app));
+      const items = created.sent[0]?.input.TransactItems as Array<Record<string, Record<string, unknown>>>;
+      assert.strictEqual(items[0]?.Put?.ConditionExpression, 'attribute_not_exists(pk)');
+      assert.deepStrictEqual(items[1]?.Update?.Key, { pk: 'ORG#bob', sk: 'META' });
+      assert.strictEqual(items[1]?.Update?.UpdateExpression, 'ADD apps :app');
+      assert.deepStrictEqual(items[1]?.Update?.ExpressionAttributeValues, { ':app': new Set(['shop']) });
+
+      const taken = yield* Effect.flip(store(cancelledAt(0)).use((s) => s.createApp(app)));
+      assert.strictEqual(taken._tag, 'AlreadyExists');
+      const gone = yield* Effect.flip(store(cancelledAt(1)).use((s) => s.createApp(app)));
+      assert.strictEqual(gone._tag, 'OrgGone');
+    }),
+  );
+
+  it.effect('moves an app between orgs only while it is still in the first', () =>
+    Effect.gen(function* () {
+      const moved = store(() => ({}));
+      assert.isTrue(yield* moved.use((s) => s.moveApp('shop', 'bob', 'acme')));
+      const items = moved.sent[0]?.input.TransactItems as Array<Record<string, Record<string, unknown>>>;
+      assert.strictEqual(items[0]?.Update?.ConditionExpression, 'org = :from');
+      assert.deepStrictEqual(
+        items.slice(1).map((i) => [i.Update?.Key, i.Update?.UpdateExpression]),
+        [
+          [{ pk: 'ORG#bob', sk: 'META' }, 'DELETE apps :app'],
+          [{ pk: 'ORG#acme', sk: 'META' }, 'ADD apps :app'],
+        ],
+      );
+      assert.isFalse(yield* store(cancelledAt(0, 3)).use((s) => s.moveApp('shop', 'bob', 'acme')));
+    }),
+  );
+
+  it.effect('reads an org with its apps from their set, and versions its changes', () =>
+    Effect.gen(function* () {
+      const org = {
+        name: 'acme',
+        members: [{ github: 'bob', role: 'owner' as const, addedAt: 'x', addedBy: 'bob' }],
+        createdBy: 'bob',
+        createdAt: 'x',
+        version: 3,
+      };
+      const read = store(() => ({ Item: { pk: 'ORG#acme', sk: 'META', ...org, apps: new Set(['b', 'a']) } }));
+      assert.deepStrictEqual(
+        yield* read.use((s) => s.getOrg('acme')),
+        Option.some({ ...org, apps: ['a', 'b'] }),
+      );
+      // Without apps, DynamoDB has no set at all.
+      const empty = store(() => ({ Item: { pk: 'ORG#acme', sk: 'META', ...org } }));
+      assert.deepStrictEqual(yield* empty.use((s) => s.getOrg('acme')), Option.some({ ...org, apps: [] }));
+
+      const updated = store(() => ({ Attributes: { ...org, version: 4, description: 'Shop' } }));
+      const next = yield* updated.use((s) => s.updateOrg('acme', 3, { description: 'Shop' }));
+      assert.deepStrictEqual(next, Option.some({ ...org, version: 4, description: 'Shop', apps: [] }));
+      assert.strictEqual(updated.sent[0]?.input.ConditionExpression, '#version = :version');
+      const values = updated.sent[0]?.input.ExpressionAttributeValues as Record<string, unknown> | undefined;
+      assert.strictEqual(values?.[':version'], 3);
+      assert.isTrue(Option.isNone(yield* store(conditionFailed).use((s) => s.updateOrg('acme', 3, {}))));
+
+      // Deleting needs the version read and no apps.
+      const deleted = store(() => ({}));
+      assert.isTrue(yield* deleted.use((s) => s.deleteOrg('acme', 3)));
+      assert.strictEqual(
+        deleted.sent[0]?.input.ConditionExpression,
+        '#version = :version AND attribute_not_exists(apps)',
+      );
+      assert.isFalse(yield* store(conditionFailed).use((s) => s.deleteOrg('acme', 3)));
     }),
   );
 

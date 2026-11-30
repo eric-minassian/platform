@@ -24,6 +24,7 @@ Status: scaffold (November 2026). Decisions below were made with Eric; the
 - **Observability built in.** Every request, job and error is instrumented by
   the platform; `platform.ericminassian.com` shows it.
 - **Invite-only.** Members are GitHub accounts listed in `platform.config.ts`.
+  Apps belong to orgs of members, who work on them together.
 - **CLI-first for AI.** `plat` is the interface for agents (everything has
   `--json`). No MCP server.
 - **Graduation stays possible.** A successful app can move to its own account
@@ -64,7 +65,7 @@ Status: scaffold (November 2026). Decisions below were made with Eric; the
 | `packages/core`                            | Contracts shared by everything: naming, app config schema, bindings, telemetry schema, router decision, and the control plane API (`PlatformApi`), all as Effect schemas. Isomorphic.                                                                                                                                                                |
 | `packages/sdk` (`@ericminassian/platform`) | What app code imports: every resource as an Effect service, `toFetchHandler`/`defineWorker`, and an in-memory platform for tests. Also the server wrapper (a Web Function's HTTP server, or a request-mode Lambda handler) and the worker dispatcher, all auto-instrumented; `Analytics` and `Flags`; and the browser analytics agent (`src/agent`). |
 | `packages/engine`                          | Idempotent "ensure" drivers over the AWS SDK. Deploys, rolls back and destroys stages. Also wraps the AWS Emulator, and holds the analytics ingest's logic (`src/analytics`) and the generated agent bundle.                                                                                                                                         |
-| `packages/cli` (`@ericminassian/plat`)     | `init`, `dev`, `test`, `build`, `deploy`, `apps`, `logs`, `metrics`, `errors`, `traces`, `data`, `secrets`, `rollback`, `destroy`, `analytics`, `vitals`, `events`, `funnel`, `retention`, `sessions`, `flags`, `experiments`.                                                                                                                       |
+| `packages/cli` (`@ericminassian/plat`)     | `init`, `dev`, `test`, `build`, `deploy`, `apps`, `orgs`, `members`, `logs`, `metrics`, `errors`, `traces`, `data`, `secrets`, `rollback`, `destroy`, `analytics`, `vitals`, `events`, `funnel`, `retention`, `sessions`, `flags`, `experiments`.                                                                                                    |
 | `services/control-plane`                   | The `platform` app: API, console, deployer, telemetry processor, uptime pinger, cost collector, compute chooser, preview reaper, storage expiry, analytics and flags API, experiments, salt job.                                                                                                                                                     |
 | `foundation/`                              | The platform's shared resources (DNS, certificates, router, buckets, tables, Cognito, the realtime Event API and its authorizer, the SES mail domain, the analytics ingest and replay bucket, the telemetry Firehose stream and bucket, the compile cache builder, IAM) as one CDK stack, and the deploy that brings up the control plane on them.   |
 | `templates/app`                            | What `plat init` copies: an Effect app (HttpApi server, worker, React SPA on a generated client) with auth, a todo collection, a queue, an event, a cron, a file store, and agent docs.                                                                                                                                                              |
@@ -987,7 +988,8 @@ otherwise: the deployer polls its nearest edge every 1 s from the route
   does an app whose browser tests don't send the pin.
 
 - The API accepts a deploy from CI only if the token's `repository` matches
-  the registered app's repo and its owner is a member, and only of bundles
+  the registered app's repo and its owner is a member or the GitHub account
+  the app's org links (see Orgs), and only of bundles
   built with `@ericminassian/platform` ≥ `MIN_SDK_VERSION` (`plat deploy`
   sends the app's version).
 - `prod` deploys only from `refs/heads/main`; `pr-N` only from that PR. A
@@ -1549,6 +1551,38 @@ the edge instead of reusing a day-old copy of their own.
   - **CLI:** `plat login` exchanges the local `gh` token for a platform token.
   - **CI:** GitHub OIDC, no secrets.
   - Inviting someone is a PR plus a platform deploy.
+- **Orgs** are how members share apps. Every app belongs to exactly one
+  org, and every member of the org manages all of its apps: deploys,
+  secrets, data, flags, settings, deletion. The rules are pure functions in
+  `services/control-plane/src/authz.ts`.
+  - Roles: `owner` also manages the org (its members and their roles, its
+    description and GitHub account, moving its apps out, deleting it);
+    `member` works on the apps. An org always keeps an owner. Platform admins
+    see every org and act as owners of all of them.
+  - Only platform members can be added, and the org's owners add them
+    directly (they're already invited to the platform). Only a platform admin
+    adds a platform admin, which keeps `auth.account`'s rule (below). Leaving
+    the platform's `members` ends access everywhere at once, since every
+    request checks membership; org rows stay until an owner removes them.
+  - A member's personal org is their GitHub login, lowercased: an app
+    registered without naming an org goes there, and the org is made then.
+    Only they (or an admin) may take that name. Otherwise it's an org like
+    any other.
+  - Moving an app takes an owner of its org (the app leaves that org's
+    members) who belongs to the other one. Deleting an org takes it having no
+    apps.
+  - An org may link a GitHub account (a user or a GitHub organization):
+    CI may then deploy its apps from that account's repositories, beside
+    members' own. So a team's repo can live in a GitHub organization; whoever
+    can push to its `main` can deploy prod, as with a member's own repos.
+  - Stored as `ORG#<name>` items holding the members inline and the apps as
+    a string set the app's own `org` mirrors; the two change in one
+    transaction, and deleting an org is conditional on the set being gone.
+    Member changes are conditional on the version read (`records.ts`).
+  - Apps from before orgs moved at the first platform deploy with orgs
+    (`moveAppsIntoOrgs`, before the control plane goes live): one owner to
+    their personal org, several to an org named after the app. The API's
+    `AppRecord.owners` is now the org's members, for clients from before.
 - **App end users** use one shared Cognito user pool (Essentials tier: 10k MAU
   free, managed login, passkeys) at `login.platform.ericminassian.com`.
   - Each app stage gets its own public app client.
@@ -1612,8 +1646,8 @@ the edge instead of reusing a day-old copy of their own.
   - It needs `aws.cognito.signin.user.admin`, which acts on the user's
     account on every app (two-step sign-in, passkeys, deleting the user).
     Through managed login only clients of apps with `auth.account` may issue
-    it, and the control plane deploys `auth.account` only for apps a
-    platform admin owns (only an admin makes an admin an owner), since such
+    it, and the control plane deploys `auth.account` only for apps of an
+    org a platform admin is in (only an admin adds an admin to an org), since such
     an app's 30-day sessions, native apps and previews all hold it. A
     session keeps the scopes it signed in with when refreshed, by the token
     endpoint or the API. The API's own sign-in (`USER_AUTH`, which managed
@@ -1990,6 +2024,7 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
 | Moving an app out is a runbook, not tooling (Eric's call)                             | It should almost never happen, so a manual, documented process beats code that would rot unused.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | No MCP; CLI only                                                                      | Eric's call. Agents use `plat … --json`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Members = GitHub usernames in config                                                  | Invite-only with a code-reviewed change, and no emails in a public repo. GitHub is already the identity for repos and CI.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Apps belong to orgs; every org member manages all its apps                            | Eric asked (2026-11-30) for apps several people share and work on. One owner per app, an org, as Vercel, Fly.io, Supabase and Neon do: one rule for access, and sharing is adding someone to the org. Two roles (owner, member) rather than viewer/developer tiers: members are invited people. Kept: invite-only membership in config; orgs are data owners change in the console or with `plat orgs`.                                                                                                                                                                                                                                                                       |
 | Shared Cognito pool for app users                                                     | SSO across apps, no per-app OAuth setup, 10k MAU free.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `<app>--<stage>` hosts                                                                | Stays one DNS label under the single wildcard certificate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Realtime on AppSync Events, same-origin through the router                            | Managed WebSocket pub/sub at $0 at rest, with no connection table or fan-out to run. API Gateway WebSocket APIs cost ~5× as much for always-on users and need a connection table and one PostToConnection per subscriber; SSE from Web Functions bills held memory and needs a backplane; IoT Core fits auth and naming poorly. Routing `/__platform/realtime` through the existing router avoids DNS, certificates and CORS.                                                                                                                                                                                                                                                 |

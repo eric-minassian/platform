@@ -50,6 +50,27 @@ export function validateAppName(name: string, extraReserved: readonly string[] =
   return null;
 }
 
+/**
+ * Org names: 1-39 chars of a-z, 0-9 and hyphens, starting and ending with a
+ * letter or digit, so a GitHub login lowercased is one. They name no host or
+ * resource, so `--` and the reserved app names are free to use.
+ */
+export const ORG_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
+
+export function validateOrgName(name: string): string | null {
+  return ORG_NAME_PATTERN.test(name)
+    ? null
+    : `org "${name}" must be 1-39 chars of a-z, 0-9 and hyphens, starting and ending with a letter or digit`;
+}
+
+/**
+ * A member's personal org: where their apps go when they name no org, and a
+ * name only they (or an admin) may take. Their GitHub login, lowercased.
+ */
+export function personalOrgName(github: string): string {
+  return github.toLowerCase();
+}
+
 export function validateStageName(stage: string): string | null {
   if (!STAGE_NAME_PATTERN.test(stage)) {
     return `stage "${stage}" must be 2-20 chars of a-z, 0-9 and single hyphens, start with a letter`;

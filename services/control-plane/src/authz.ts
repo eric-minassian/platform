@@ -1,18 +1,33 @@
 /**
  * Authorization rules. Pure functions only (unit tested): who may see an app,
- * create apps, and which CI runs may deploy which stage.
+ * create apps, manage orgs, and which CI runs may deploy which stage.
+ *
+ * An app's org decides who manages it: every member of the org does, and its
+ * owners also manage the org. Platform admins act as owners of every org.
  */
 import {
-  type AppRecord,
   findMember,
   isPreviewStage,
+  type OrgRecord,
+  type OrgRole,
   type PlatformConfig,
+  personalOrgName,
   PROD_STAGE,
   RepoVisibility,
+  validateOrgName,
   validateStageName,
 } from '@ericminassian/platform-core';
-import type { CiPrincipal, MemberPrincipal, Principal } from '@ericminassian/platform-core/platform-api';
-import { Schema } from 'effect';
+import {
+  type ApiError,
+  BadRequest,
+  type CiPrincipal,
+  Conflict,
+  Forbidden,
+  type MemberPrincipal,
+  NotFound,
+  type Principal,
+} from '@ericminassian/platform-core/platform-api';
+import { Effect, Schema } from 'effect';
 
 export type { CiPrincipal, MemberPrincipal, Principal } from '@ericminassian/platform-core/platform-api';
 
@@ -28,7 +43,25 @@ export interface GithubOidcClaims {
   repository_visibility?: string;
 }
 
-export type Decision = { ok: true } | { ok: false; reason: string };
+/**
+ * Why an org rule refused, for the API's answer: someone without the right
+ * (`owners_only`, `admins_only`, `reserved`, `not_in_org`), a GitHub login
+ * that isn't a platform member (`not_a_platform_member`), or a change that
+ * would leave the org without an owner (`last_owner`) or its apps without it
+ * (`has_apps`).
+ */
+export type RefusalCode =
+  | 'owners_only'
+  | 'admins_only'
+  | 'reserved'
+  | 'not_in_org'
+  | 'not_a_platform_member'
+  | 'not_an_org_member'
+  | 'last_owner'
+  | 'has_apps'
+  | 'invalid_name';
+
+export type Decision = { ok: true } | { ok: false; reason: string; code?: RefusalCode };
 
 const isRepoVisibility = Schema.is(RepoVisibility);
 
@@ -36,7 +69,21 @@ const isRepoVisibility = Schema.is(RepoVisibility);
 export type StageAction = 'deploy' | 'destroy';
 
 const allow: Decision = { ok: true };
-const deny = (reason: string): Decision => ({ ok: false, reason });
+const deny = (reason: string, code?: RefusalCode): Decision =>
+  code ? { ok: false, reason, code } : { ok: false, reason };
+
+/** The API's answer to a refusal. */
+export function refusal(d: Extract<Decision, { ok: false }>): ApiError {
+  const { code, reason: message } = d;
+  if (code === 'invalid_name' || code === 'not_a_platform_member') return new BadRequest({ code, message });
+  if (code === 'not_an_org_member') return new NotFound({ code, message });
+  if (code === 'last_owner' || code === 'has_apps') return new Conflict({ code, message });
+  return new Forbidden({ code: code ?? 'forbidden', message });
+}
+
+/** Fails with the API's answer when `d` refuses. */
+export const check = (d: Decision): Effect.Effect<void, ApiError> =>
+  d.ok ? Effect.void : Effect.fail(refusal(d));
 
 export function ciPrincipalFromClaims(claims: GithubOidcClaims): CiPrincipal | null {
   if (!claims.repository || !claims.repository_owner || !claims.ref || !claims.event_name) return null;
@@ -55,11 +102,120 @@ export function ciPrincipalFromClaims(claims: GithubOidcClaims): CiPrincipal | n
   };
 }
 
-/** Members see apps they own; admins see everything. */
-export function canAccessApp(p: MemberPrincipal, app: AppRecord): boolean {
-  if (p.role === 'admin') return true;
-  const me = p.github.toLowerCase();
-  return app.owners.some((o) => o.toLowerCase() === me);
+/** What the rules read of an app: its name, the repo CI deploys it from, and its org's name. */
+export type AppRef = { readonly name: string; readonly repo: string; readonly org: string };
+/** What the rules read of an org. */
+export type OrgRef = Pick<OrgRecord, 'name' | 'members' | 'apps'> & { readonly github?: string | undefined };
+
+const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+/** `github`'s role in `org`, if they're one of its members. */
+export function orgRole(org: Pick<OrgRef, 'members'>, github: string): OrgRole | undefined {
+  return org.members.find((m) => same(m.github, github))?.role;
+}
+
+/** Members see the orgs they belong to; admins see every org. */
+export function canSeeOrg(p: MemberPrincipal, org: Pick<OrgRef, 'members'>): boolean {
+  return p.role === 'admin' || orgRole(org, p.github) !== undefined;
+}
+
+/** Owners manage their org (its members, GitHub account, apps leaving, deletion); admins manage every org. */
+export function canManageOrg(p: MemberPrincipal, org: Pick<OrgRef, 'members'>): boolean {
+  return p.role === 'admin' || orgRole(org, p.github) === 'owner';
+}
+
+/**
+ * Members manage the apps of the orgs they belong to; admins manage every
+ * app. `org` is the app's org, if it could be read.
+ */
+export function canAccessApp(p: MemberPrincipal, org: Pick<OrgRef, 'members'> | undefined): boolean {
+  return p.role === 'admin' || (org !== undefined && orgRole(org, p.github) !== undefined);
+}
+
+/**
+ * Any member may make an org, under a free name. A member's personal org's
+ * name (`personalOrgName`) is theirs alone (admins aside), so nobody takes
+ * the org their apps go to by default.
+ */
+export function canCreateOrg(
+  p: MemberPrincipal,
+  name: string,
+  config: Pick<PlatformConfig, 'members'>,
+): Decision {
+  const err = validateOrgName(name);
+  if (err) return deny(err, 'invalid_name');
+  if (p.role === 'admin') return allow;
+  const holder = config.members.find((m) => personalOrgName(m.github) === name);
+  return holder && !same(holder.github, p.github)
+    ? deny(`${name} is the name of ${holder.github}'s personal org`, 'reserved')
+    : allow;
+}
+
+/** Whether an org whose members have these roles has an owner. */
+const keepsAnOwner = (roles: ReadonlyArray<OrgRole>) => roles.includes('owner');
+
+/**
+ * Adding `github` to an org with `role`, or changing their role to it: its
+ * owners may, for platform members only. Only an admin adds a platform admin
+ * (`canDeclareAccountRoutes` relies on an org's admins being put there by
+ * one), and the org keeps an owner.
+ */
+export function canSetOrgMember(
+  p: MemberPrincipal,
+  org: OrgRef,
+  github: string,
+  role: OrgRole,
+  config: Pick<PlatformConfig, 'members'>,
+): Decision {
+  if (!canManageOrg(p, org)) return deny(`only owners of ${org.name} can change its members`, 'owners_only');
+  const member = config.members.find((m) => same(m.github, github));
+  if (!member) return deny(`${github} is not a platform member`, 'not_a_platform_member');
+  const current = orgRole(org, github);
+  if (current === undefined && member.role === 'admin' && p.role !== 'admin') {
+    return deny(`only platform admins can add a platform admin (${member.github}) to an org`, 'admins_only');
+  }
+  const next = [...org.members.filter((m) => !same(m.github, github)).map((m) => m.role), role];
+  return keepsAnOwner(next)
+    ? allow
+    : deny(`${org.name} needs an owner: make someone else one first`, 'last_owner');
+}
+
+/** Taking `github` out of an org: its owners may, and anyone may leave; the org keeps an owner. */
+export function canRemoveOrgMember(p: MemberPrincipal, org: OrgRef, github: string): Decision {
+  if (!canManageOrg(p, org) && !same(p.github, github)) {
+    return deny(`only owners of ${org.name} can remove its members`, 'owners_only');
+  }
+  if (orgRole(org, github) === undefined)
+    return deny(`${github} is not a member of ${org.name}`, 'not_an_org_member');
+  return keepsAnOwner(org.members.filter((m) => !same(m.github, github)).map((m) => m.role))
+    ? allow
+    : deny(`${org.name} needs an owner: make someone else one first`, 'last_owner');
+}
+
+/** Its owners may delete an org once no app belongs to it. */
+export function canDeleteOrg(p: MemberPrincipal, org: OrgRef): Decision {
+  if (!canManageOrg(p, org)) return deny(`only owners of ${org.name} can delete it`, 'owners_only');
+  return org.apps.length === 0
+    ? allow
+    : deny(`move or delete its apps first: ${org.apps.join(', ')}`, 'has_apps');
+}
+
+/** Registering an app in an org: its members may. */
+export function canCreateAppIn(p: MemberPrincipal, org: Pick<OrgRef, 'name' | 'members'>): Decision {
+  return canAccessApp(p, org) ? allow : deny(`${p.github} is not a member of ${org.name}`, 'not_in_org');
+}
+
+/**
+ * Moving an app from one org to another takes it away from the first org's
+ * members, so it needs an owner of that one, who belongs to the other.
+ */
+export function canMoveApp(
+  p: MemberPrincipal,
+  from: Pick<OrgRef, 'name' | 'members'>,
+  to: Pick<OrgRef, 'name' | 'members'>,
+): Decision {
+  if (!canManageOrg(p, from)) return deny(`only owners of ${from.name} can move its apps out`, 'owners_only');
+  return canAccessApp(p, to) ? allow : deny(`${p.github} is not a member of ${to.name}`, 'not_in_org');
 }
 
 /** Is this principal (still) a member? Membership is re-checked on every request. */
@@ -88,49 +244,34 @@ export function canAdoptAppName(p: MemberPrincipal): Decision {
   return p.role === 'admin' ? allow : deny('only platform admins can adopt a name');
 }
 
-/** Whether a platform admin is among `app`'s owners. */
-export function ownedByAdmin(app: Pick<AppRecord, 'owners'>, config: PlatformConfig): boolean {
-  return app.owners.some((o) => findMember(config, o)?.role === 'admin');
+/** Whether a platform admin is among `org`'s members. */
+export function ownedByAdmin(org: Pick<OrgRef, 'members'>, config: PlatformConfig): boolean {
+  return org.members.some((m) => findMember(config, m.github)?.role === 'admin');
 }
 
 /**
- * `auth.account` only for apps a platform admin owns: the pool is shared, so
- * the tokens its sign-ins hold (30-day sessions, native apps', previews')
- * can turn off a user's two-step sign-in, remove their passkeys or delete
- * their account on every app.
+ * `auth.account` only for apps of an org a platform admin belongs to: the
+ * pool is shared, so the tokens its sign-ins hold (30-day sessions, native
+ * apps', previews') can turn off a user's two-step sign-in, remove their
+ * passkeys or delete their account on every app. Only an admin puts an admin
+ * in an org (`canSetOrgMember`).
  */
 export function canDeclareAccountRoutes(
-  app: Pick<AppRecord, 'name' | 'owners'>,
+  app: Pick<AppRef, 'name'>,
+  org: Pick<OrgRef, 'name' | 'members'> | undefined,
   config: PlatformConfig,
 ): Decision {
-  return ownedByAdmin(app, config)
+  return org && ownedByAdmin(org, config)
     ? allow
     : deny(
-        `auth.account needs ${app.name} to be owned by a platform admin: its sign-ins hold tokens that can change how a user signs in on every app (owners: ${app.owners.join(', ') || 'none'})`,
+        `auth.account needs ${app.name} to belong to an org a platform admin is in: its sign-ins hold tokens that can change how a user signs in on every app (org: ${org ? `${org.name}, members ${org.members.map((m) => m.github).join(', ') || 'none'}` : 'none'})`,
       );
 }
 
 /**
- * Only an admin may make a platform admin an owner: that would let the app
- * declare `auth.account` (`canDeclareAccountRoutes`) without an admin.
- */
-export function canSetOwners(
-  p: MemberPrincipal,
-  current: readonly string[],
-  next: readonly string[],
-  config: PlatformConfig,
-): Decision {
-  if (p.role === 'admin') return allow;
-  const had = new Set(current.map((o) => o.toLowerCase()));
-  const added = next.filter((o) => !had.has(o.toLowerCase()) && findMember(config, o)?.role === 'admin');
-  return added.length === 0
-    ? allow
-    : deny(`only platform admins can add a platform admin as an owner (${added.join(', ')})`);
-}
-
-/**
  * Which CI runs may deploy (or destroy) which stage:
- *  - the token must come from the app's registered repo, owned by a member;
+ *  - the token must come from the app's registered repo, owned by a member
+ *    or by the GitHub account the app's org links (`OrgRecord.github`);
  *  - `prod` only from `main` (push or workflow_dispatch);
  *  - `pr-N` only from the `pull_request` event for PR N, except that a merged
  *    PR's `closed` run may destroy previews (see below);
@@ -138,18 +279,22 @@ export function canSetOwners(
  */
 export function checkCiStageAccess(
   ci: CiPrincipal,
-  app: AppRecord,
+  app: AppRef,
+  org: Pick<OrgRef, 'name' | 'github'> | undefined,
   stage: string,
   config: PlatformConfig,
   action: StageAction = 'deploy',
 ): Decision {
   const stageErr = validateStageName(stage);
   if (stageErr) return deny(stageErr);
-  if (ci.repository.toLowerCase() !== app.repo.toLowerCase()) {
+  if (!same(ci.repository, app.repo)) {
     return deny(`token is for ${ci.repository}, but ${app.name} deploys from ${app.repo}`);
   }
-  if (!findMember(config, ci.repositoryOwner)) {
-    return deny(`repository owner ${ci.repositoryOwner} is not a platform member`);
+  const linked = org?.github !== undefined && same(org.github, ci.repositoryOwner);
+  if (!linked && !findMember(config, ci.repositoryOwner)) {
+    return deny(
+      `repository owner ${ci.repositoryOwner} is neither a platform member nor the GitHub account ${app.name}'s org links`,
+    );
   }
   if (stage === PROD_STAGE) {
     if (ci.ref !== 'refs/heads/main') return deny(`prod deploys only from refs/heads/main (got ${ci.ref})`);
@@ -174,22 +319,28 @@ export function checkCiStageAccess(
 }
 
 /** Member token deploys: any stage of an app the member can access. */
-export function checkMemberStageAccess(p: MemberPrincipal, app: AppRecord, stage: string): Decision {
+export function checkMemberStageAccess(
+  p: MemberPrincipal,
+  app: Pick<AppRef, 'name'>,
+  org: Pick<OrgRef, 'members'> | undefined,
+  stage: string,
+): Decision {
   const stageErr = validateStageName(stage);
   if (stageErr) return deny(stageErr);
-  return canAccessApp(p, app) ? allow : deny(`${p.github} cannot manage ${app.name}`);
+  return canAccessApp(p, org) ? allow : deny(`${p.github} cannot manage ${app.name}`);
 }
 
 export function checkStageAccess(
   p: Principal,
-  app: AppRecord,
+  app: AppRef,
+  org: OrgRef | undefined,
   stage: string,
   config: PlatformConfig,
   action: StageAction = 'deploy',
 ): Decision {
   return p.kind === 'member'
-    ? checkMemberStageAccess(p, app, stage)
-    : checkCiStageAccess(p, app, stage, config, action);
+    ? checkMemberStageAccess(p, app, org, stage)
+    : checkCiStageAccess(p, app, org, stage, config, action);
 }
 
 /** Display name stored as a deployment's actor. */

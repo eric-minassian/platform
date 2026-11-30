@@ -7,6 +7,7 @@ const demoModule = resolve(import.meta.dirname, '../../../src/demo/fetch.ts');
 const demo = (await import(/* @vite-ignore */ demoModule)) as {
   demoFetch: (request: Request) => Promise<Response>;
   resetDemo: () => void;
+  signInAs: (github: string) => void;
 };
 
 /**
@@ -22,3 +23,6 @@ export const fetched = vi.fn<typeof fetch>((input, init) =>
 
 /** The demo as it starts: what earlier files' writes changed, put back. */
 export const resetDemo = demo.resetDemo;
+
+/** Signs the demo in as another of its members (it starts as `demo`, an admin), until the next file. */
+export const signInAs = demo.signInAs;

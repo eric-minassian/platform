@@ -1,6 +1,6 @@
 import type { CloudWatchClient, GetMetricDataCommand } from '@aws-sdk/client-cloudwatch';
 import { assert, describe, it } from '@effect/vitest';
-import { type AppRecord, type MinuteTraffic, parseManifest } from '@ericminassian/platform-core';
+import { type MinuteTraffic, parseManifest } from '@ericminassian/platform-core';
 import { Effect, Layer, Option } from 'effect';
 import { TestClock } from 'effect/testing';
 import { stageComputeCost } from '../src/api/observe.ts';
@@ -9,12 +9,12 @@ import { WorkerJobs } from '../src/jobs/call.ts';
 import { ComputeChooser, decideCompute, switchMessage } from '../src/jobs/compute.ts';
 import { type DeploymentItem, type StageItem, Store } from '../src/store.ts';
 import { TelemetryQuery, toStageTraffic } from '../src/telemetry/query.ts';
-import { awsLayer, memoryStore } from './support.ts';
+import { awsLayer, memoryStore, type SeedApp } from './support.ts';
 
 const now = Date.parse('2026-11-16T07:30:00.000Z');
 const MINUTE = 60_000;
 
-const shop: AppRecord = {
+const shop: SeedApp = {
   name: 'shop',
   repo: 'bob/shop',
   owners: ['bob'],

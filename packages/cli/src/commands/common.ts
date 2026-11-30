@@ -1,5 +1,5 @@
 import { type Command, Option } from 'commander';
-import { ApiClient } from '../api.ts';
+import { ApiClient, ApiError } from '../api.ts';
 import { resolveAppName } from '../project.ts';
 import { CliError, EXIT, reportError, setJsonMode } from '../util/output.ts';
 
@@ -63,4 +63,20 @@ export function oneOf<L extends string>(literals: readonly L[], value: string, f
 /** A repeatable option's values. */
 export function collect(value: string, previous: string[] = []): string[] {
   return [...previous, value];
+}
+
+/**
+ * Hints for a call's API errors in place of the client's generic ones (which
+ * point at apps and stages), keyed by error code (`last_owner`) or HTTP status
+ * (`404`); a code's wins.
+ */
+export async function withHints<T>(call: Promise<T>, hints: Readonly<Record<string, string>>): Promise<T> {
+  try {
+    return await call;
+  } catch (err) {
+    if (!(err instanceof ApiError)) throw err;
+    const hint = hints[err.code] ?? hints[String(err.status)];
+    if (hint === undefined) throw err;
+    throw new CliError(err.message, { hint, exitCode: err.exitCode });
+  }
 }

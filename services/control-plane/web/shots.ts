@@ -19,7 +19,7 @@ const root = resolve(import.meta.dirname, '..');
 
 /**
  * Each page worth a picture, on the demo's apps: atlas has jobs, inbox email, notes realtime,
- * shortlinks a host of its own in `hosts`.
+ * shortlinks a host of its own in `hosts`; notes is in a shared org.
  */
 const PAGES: Record<string, string> = {
   apps: '/',
@@ -48,6 +48,9 @@ const PAGES: Record<string, string> = {
   secrets: '/apps/atlas/secrets',
   cost: '/apps/atlas/cost',
   settings: '/apps/atlas/settings',
+  orgs: '/orgs',
+  // A shared org: members of both roles, a linked GitHub account.
+  org: '/orgs/kestrel',
   platform: '/platform',
   login: '/login',
 };

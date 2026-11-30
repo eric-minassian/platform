@@ -40,6 +40,7 @@ import {
   type CliLoginResponse,
   type CreateAppRequest,
   type CreateDeploymentRequest,
+  type CreateOrgRequest,
   type CreateDeploymentResponse,
   type CustomMetricsResponse,
   type DeadLetterActionResponse,
@@ -63,7 +64,9 @@ import {
   type LogStatsResponse,
   type MeResponse,
   type MetricsResponse,
+  type OrgRecord,
   PLATFORM_DEFAULTS,
+  type PlatformMember,
   type QueryResolution,
   type QueueStats,
   type RealtimeStatsResponse,
@@ -74,12 +77,15 @@ import {
   type SecretInfo,
   type SeriesQuery,
   type SeriesResponse,
+  type SetOrgMemberRequest,
   type StageRecord,
   type StoredObjectInfo,
   type SuppressedResponse,
   type TraceFilters,
   type TraceResponse,
   type TracesResponse,
+  type UpdateAppRequest,
+  type UpdateOrgRequest,
 } from './api-types.ts';
 import { isExpired, loadCredentials } from './credentials.ts';
 import { canUseOidc, fetchOidcToken } from './github.ts';
@@ -243,9 +249,46 @@ export class ApiClient {
   createApp(req: CreateAppRequest) {
     return this.request<AppRecord>('POST', '/v1/apps', { body: req });
   }
+  /** Changes an app's description or repo, or moves it to another org (`org`). */
+  updateApp(app: string, req: UpdateAppRequest) {
+    return this.request<AppRecord>('PATCH', `/v1/apps/${enc(app)}`, { body: req });
+  }
   /** Unregister an app. The API refuses while any stage is still live. */
   deleteApp(app: string) {
     return this.request<unknown>('DELETE', `/v1/apps/${enc(app)}`);
+  }
+
+  // ------------------------------------------------------------- orgs
+  /** The platform's members: who can be added to an org. */
+  async members(): Promise<PlatformMember[]> {
+    return list(await this.request('GET', '/v1/members'), 'members');
+  }
+  /** The orgs the caller belongs to (an admin: every org), by name. */
+  async listOrgs(): Promise<OrgRecord[]> {
+    return list(await this.request('GET', '/v1/orgs'), 'orgs');
+  }
+  /** The caller becomes its owner. */
+  createOrg(req: CreateOrgRequest) {
+    return this.request<OrgRecord>('POST', '/v1/orgs', { body: req });
+  }
+  getOrg(org: string) {
+    return this.request<OrgRecord>('GET', `/v1/orgs/${enc(org)}`);
+  }
+  /** Changes the description, or links (`github: null` unlinks) the GitHub account CI may deploy from. */
+  updateOrg(org: string, req: UpdateOrgRequest) {
+    return this.request<OrgRecord>('PATCH', `/v1/orgs/${enc(org)}`, { body: req });
+  }
+  /** The API refuses while any app belongs to it. */
+  deleteOrg(org: string) {
+    return this.request<unknown>('DELETE', `/v1/orgs/${enc(org)}`);
+  }
+  /** Adds a platform member to the org, or changes their role. */
+  setOrgMember(org: string, github: string, req: SetOrgMemberRequest) {
+    return this.request<OrgRecord>('PUT', `/v1/orgs/${enc(org)}/members/${enc(github)}`, { body: req });
+  }
+  /** Removes a member; members may remove themselves (leave). */
+  removeOrgMember(org: string, github: string) {
+    return this.request<unknown>('DELETE', `/v1/orgs/${enc(org)}/members/${enc(github)}`);
   }
 
   // ------------------------------------------------------------- stages & deployments

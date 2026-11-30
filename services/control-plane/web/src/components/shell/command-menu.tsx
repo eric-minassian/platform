@@ -1,6 +1,7 @@
 /**
- * ⌘K: jump to any app, any page of the current app, a time range, a trace or
- * (with analytics) a browser session by its id, or switch the color scheme.
+ * ⌘K: jump to any app or org, any page of the current app, a time range, a
+ * trace or (with analytics) a browser session by its id, or switch the color
+ * scheme.
  */
 import { useAtomValue } from '@effect/atom-react';
 import { SESSION_ID_PATTERN } from '@ericminassian/platform-core';
@@ -14,9 +15,9 @@ import {
 } from '@ui-sdk/react/dialog';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Boxes, ChartGantt, Clock, Flag, Monitor, MonitorPlay, Moon, Shield, Sun } from 'lucide-react';
+import { Boxes, ChartGantt, Clock, Flag, Monitor, MonitorPlay, Moon, Shield, Sun, Users } from 'lucide-react';
 import { useState } from 'react';
-import { appsAtom } from '../../data/atoms.ts';
+import { appsAtom, orgsAtom } from '../../data/atoms.ts';
 import { useLiveManifest } from '../../data/hooks.ts';
 import { colorScheme } from '../../lib/color-scheme.ts';
 import { useAppName, useStage, useTime } from '../../lib/hooks.ts';
@@ -77,7 +78,8 @@ export function CommandMenu({
     } else if (kind === 'flag' && app)
       void navigate({ to: '/apps/$app/flags/$flag', params: { app, flag: rest } });
     else if (kind === 'app') void navigate({ to: '/apps/$app', params: { app: rest } });
-    else if (kind === 'go') void navigate({ to: rest as '/' | '/platform' });
+    else if (kind === 'org') void navigate({ to: '/orgs/$org', params: { org: rest } });
+    else if (kind === 'go') void navigate({ to: rest as '/' | '/orgs' | '/platform' });
     else if (kind === 'time') time.set({ range: rest });
     else if (kind === 'theme') colorScheme.set(rest as 'light' | 'dark' | 'system');
   };
@@ -176,11 +178,16 @@ export function CommandMenu({
                 </CommandItem>
               ))}
             </CommandGroup>
+            <OrgItems />
             <CommandGroup>
               <CommandGroupLabel>Platform</CommandGroupLabel>
               <CommandItem value="go:/" label="All apps">
                 <Boxes />
                 All apps
+              </CommandItem>
+              <CommandItem value="go:/orgs" label="Orgs" keywords={['members', 'teams']}>
+                <Users />
+                Orgs
               </CommandItem>
               {isAdmin && (
                 <CommandItem value="go:/platform" label="Platform" keywords={['members', 'cost', 'edge']}>
@@ -255,5 +262,26 @@ export function CommandMenu({
         </footer>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * The orgs you're in (an admin: every org), read once the palette opens: most
+ * visits never open it, and it reads in the time it takes to type.
+ */
+function OrgItems() {
+  const orgs = Option.getOrElse(AsyncResult.value(useAtomValue(orgsAtom)), () => []);
+  if (orgs.length === 0) return null;
+  return (
+    <CommandGroup>
+      <CommandGroupLabel>Orgs</CommandGroupLabel>
+      {orgs.map((o) => (
+        <CommandItem key={o.name} value={`org:${o.name}`} label={o.name} keywords={['org']}>
+          <Users />
+          {o.name}
+          {o.description && <span className="truncate text-xs text-subtle">{o.description}</span>}
+        </CommandItem>
+      ))}
+    </CommandGroup>
   );
 }

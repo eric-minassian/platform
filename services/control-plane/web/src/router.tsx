@@ -28,7 +28,7 @@ import {
 } from '@tanstack/react-router';
 import { Schema } from 'effect';
 import { Shell } from './components/shell/shell.tsx';
-import { alertRulesAtom, deploymentAtom, deploymentsAtom } from './data/atoms.ts';
+import { alertRulesAtom, deploymentAtom, deploymentsAtom, meAtom, orgAtom, orgsAtom } from './data/atoms.ts';
 import { overviewReads } from './data/overview.ts';
 import { prefetch, prefetchApp, type RouterContext } from './data/prefetch.ts';
 import { RETENTION_SPANS } from './lib/analytics.ts';
@@ -62,7 +62,8 @@ declare module '@tanstack/react-router' {
         | '/apps/$app/deployments'
         | '/apps/$app/traces'
         | '/apps/$app/sessions'
-        | '/apps/$app/flags';
+        | '/apps/$app/flags'
+        | '/orgs';
     };
   }
 }
@@ -103,11 +104,30 @@ const shellRoute = createRoute({
   search: { middlewares: [retainSearchParams(['range', 'from', 'to'])] },
 });
 
-const appsRoute = createRoute({
+export const appsRoute = createRoute({
   getParentRoute: () => shellRoute,
   path: '/',
   staticData: { title: 'Apps' },
+  // `org`: the one org whose apps are listed.
+  validateSearch: searchSchema({ org: Schema.String }),
   component: page(() => import('./pages/apps.tsx'), 'AppsPage'),
+});
+
+const orgsRoute = createRoute({
+  getParentRoute: () => shellRoute,
+  path: '/orgs',
+  staticData: { title: 'Orgs' },
+  loader: ({ context }) => prefetch(context.registry, [orgsAtom]),
+  component: page(() => import('./pages/orgs.tsx'), 'OrgsPage'),
+});
+
+export const orgRoute = createRoute({
+  getParentRoute: () => shellRoute,
+  path: '/orgs/$org',
+  staticData: { title: 'Org', parent: { title: 'Orgs', to: '/orgs' } },
+  // Whether you own it decides what the page offers, so the session is read beside the org.
+  loader: ({ context, params }) => prefetch(context.registry, [orgAtom(params.org), meAtom]),
+  component: page(() => import('./pages/org.tsx'), 'OrgPage'),
 });
 
 const platformRoute = createRoute({
@@ -349,6 +369,8 @@ const routeTree = rootRoute.addChildren([
   loginRoute,
   shellRoute.addChildren([
     appsRoute,
+    orgsRoute,
+    orgRoute,
     platformRoute,
     appRoute.addChildren([
       overviewRoute,

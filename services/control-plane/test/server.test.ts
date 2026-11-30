@@ -1,6 +1,7 @@
 import { assert, describe, it } from '@effect/vitest';
 import {
   type AppRecord,
+  type OrgRecord,
   type AppSummary,
   type InvokePayload,
   invokePayload,
@@ -26,6 +27,7 @@ import {
   platform,
   type TestServices,
   testServices,
+  type SeedApp,
 } from './support.ts';
 
 // The API as Lambda runs it: the platform's server wrapper over `toFetchHandler`,
@@ -42,7 +44,7 @@ afterEach(() => {
 });
 const errorEvents = () => telemetry.events.filter((e) => e.t === 'err');
 
-const shop: AppRecord = {
+const shop: SeedApp = {
   name: 'shop',
   repo: 'bob/shop',
   owners: ['bob'],
@@ -378,9 +380,9 @@ describe('errors', () => {
           'repo must be "owner/name"',
         ],
         [
-          '/v1/apps/shop',
-          { method: 'PATCH', headers: bob, json: { owners: [] } },
-          'owners must be a non-empty list',
+          '/v1/orgs/bob',
+          { method: 'PATCH', headers: bob, json: { github: 'not an account' } },
+          'a GitHub account is up to 39 letters, digits and hyphens',
         ],
         ['/v1/apps/shop/data/items', { headers: bob }, 'collection is required'],
         [
@@ -512,6 +514,179 @@ describe('errors', () => {
   );
 });
 
+describe('orgs', () => {
+  /** The test platform with cy, a member, beside ada (admin) and bob. */
+  const withCy = {
+    settings: {
+      platform: { ...platform, members: [...platform.members, { github: 'cy', role: 'member' as const }] },
+    },
+  };
+  const errorOf = (res: Response) =>
+    Effect.map(json(res), (b) => (b as { error: { code: string; message: string } }).error);
+
+  it.effect('shares an org’s apps with its members, who owners add, and keeps an owner', () =>
+    Effect.gen(function* () {
+      const { request, signIn } = yield* setup({ store: memoryStore({ apps: [shop] }), ...withCy });
+      const [ada, bob, cy] = [yield* signIn('ada'), yield* signIn('bob'), yield* signIn('cy')];
+      const call = (headers: Record<string, string>, path: string, method = 'GET', body?: unknown) =>
+        request(path, { method, headers, ...(body === undefined ? {} : { json: body }) });
+
+      // cy sees nothing of bob's until bob shares it.
+      assert.strictEqual((yield* call(cy, '/v1/apps/shop')).status, 404);
+      assert.strictEqual((yield* call(cy, '/v1/orgs/bob')).status, 404);
+
+      const created = yield* call(bob, '/v1/orgs', 'POST', { name: 'team', description: ' The team ' });
+      assert.strictEqual(created.status, 201);
+      const team = (yield* json(created)) as OrgRecord;
+      assert.deepStrictEqual(
+        [team.name, team.description, team.members.map((m) => [m.github, m.role]), team.apps],
+        ['team', 'The team', [['bob', 'owner']], []],
+      );
+      assert.strictEqual((yield* call(bob, '/v1/orgs', 'POST', { name: 'team' })).status, 409);
+      // Another member's personal org's name is theirs.
+      const squat = yield* call(bob, '/v1/orgs', 'POST', { name: 'cy' });
+      assert.deepStrictEqual([squat.status, (yield* errorOf(squat)).code], [403, 'reserved']);
+
+      // Only platform members join, only an admin adds an admin, and only owners add anyone.
+      const stranger = yield* call(bob, '/v1/orgs/team/members/mallory', 'PUT', { role: 'member' });
+      assert.deepStrictEqual(
+        [stranger.status, (yield* errorOf(stranger)).code],
+        [400, 'not_a_platform_member'],
+      );
+      const admin = yield* call(bob, '/v1/orgs/team/members/ada', 'PUT', { role: 'member' });
+      assert.deepStrictEqual([admin.status, (yield* errorOf(admin)).code], [403, 'admins_only']);
+      const added = (yield* json(
+        yield* call(bob, '/v1/orgs/team/members/CY', 'PUT', { role: 'member' }),
+      )) as OrgRecord;
+      // As platform.config.ts spells it, added by bob.
+      assert.deepStrictEqual(
+        added.members.map((m) => [m.github, m.role, m.addedBy]),
+        [
+          ['bob', 'owner', 'bob'],
+          ['cy', 'member', 'bob'],
+        ],
+      );
+      const notOwner = yield* call(cy, '/v1/orgs/team/members/bob', 'PUT', { role: 'member' });
+      assert.deepStrictEqual([notOwner.status, (yield* errorOf(notOwner)).code], [403, 'owners_only']);
+      const alone = yield* call(bob, '/v1/orgs/team/members/bob', 'PUT', { role: 'member' });
+      assert.deepStrictEqual([alone.status, (yield* errorOf(alone)).code], [409, 'last_owner']);
+
+      // Moving shop needs an owner of its org; then the team's members manage it.
+      const moved = yield* call(bob, '/v1/apps/shop', 'PATCH', { org: 'team' });
+      const record = (yield* json(moved)) as AppRecord;
+      assert.deepStrictEqual([record.org, record.owners], ['team', ['bob', 'cy']]);
+      assert.strictEqual((yield* call(cy, '/v1/apps/shop')).status, 200);
+      assert.deepStrictEqual(
+        ((yield* json(yield* call(cy, '/v1/apps'))) as Array<{ app: AppRecord }>).map((s) => s.app.name),
+        ['shop'],
+      );
+      assert.deepStrictEqual(((yield* json(yield* call(bob, '/v1/orgs/team'))) as OrgRecord).apps, ['shop']);
+      assert.deepStrictEqual(((yield* json(yield* call(bob, '/v1/orgs/bob'))) as OrgRecord).apps, []);
+      // cy is a member, not an owner, of team, so can't take shop out of it.
+      yield* call(cy, '/v1/orgs', 'POST', { name: 'cy' });
+      const out = yield* call(cy, '/v1/apps/shop', 'PATCH', { org: 'cy' });
+      assert.deepStrictEqual([out.status, (yield* errorOf(out)).code], [403, 'owners_only']);
+      // Nor can bob move it into an org he isn't in.
+      const notIn = yield* call(bob, '/v1/apps/shop', 'PATCH', { org: 'cy' });
+      assert.strictEqual(notIn.status, 404);
+
+      // The orgs each sees: their own; admins every one.
+      const names = (headers: Record<string, string>) =>
+        Effect.map(call(headers, '/v1/orgs'), (res) => res).pipe(
+          Effect.flatMap(json),
+          Effect.map((l) => (l as OrgRecord[]).map((o) => o.name)),
+        );
+      assert.deepStrictEqual(yield* names(cy), ['cy', 'team']);
+      assert.deepStrictEqual(yield* names(ada), ['bob', 'cy', 'team']);
+
+      // An org with apps stays; leaving and removing keep an owner.
+      const busy = yield* call(bob, '/v1/orgs/team', 'DELETE');
+      assert.deepStrictEqual([busy.status, (yield* errorOf(busy)).code], [409, 'has_apps']);
+      assert.strictEqual((yield* call(cy, '/v1/orgs/team/members/cy', 'DELETE')).status, 204);
+      assert.strictEqual((yield* call(cy, '/v1/apps/shop')).status, 404);
+      const last = yield* call(bob, '/v1/orgs/team/members/bob', 'DELETE');
+      assert.deepStrictEqual([last.status, (yield* errorOf(last)).code], [409, 'last_owner']);
+
+      assert.strictEqual((yield* call(bob, '/v1/apps/shop', 'PATCH', { org: 'bob' })).status, 200);
+      assert.strictEqual((yield* call(bob, '/v1/orgs/team', 'DELETE')).status, 204);
+      assert.strictEqual((yield* call(bob, '/v1/orgs/team')).status, 404);
+    }),
+  );
+
+  it.effect('registers apps in a named org its members belong to', () =>
+    Effect.gen(function* () {
+      const { request, signIn } = yield* setup({ store: memoryStore(), ...withCy });
+      const [bob, cy] = [yield* signIn('bob'), yield* signIn('cy')];
+      yield* request('/v1/orgs', { method: 'POST', headers: bob, json: { name: 'team' } });
+      const create = (headers: Record<string, string>, name: string, org?: string) =>
+        request('/v1/apps', {
+          method: 'POST',
+          headers,
+          json: { name, repo: `x/${name}`, ...(org ? { org } : {}) },
+        });
+      // cy isn't in team: as far as cy can tell, there's no such org.
+      assert.strictEqual((yield* create(cy, 'notes', 'team')).status, 404);
+      const made = (yield* json(yield* create(bob, 'notes', 'team'))) as AppRecord;
+      assert.deepStrictEqual([made.org, made.owners], ['team', ['bob']]);
+      assert.strictEqual((yield* create(bob, 'other', 'nowhere')).status, 404);
+    }),
+  );
+
+  it.effect('lists platform members, and lets owners link a GitHub account CI deploys from', () =>
+    Effect.gen(function* () {
+      const { request, signIn } = yield* setup({
+        store: memoryStore({ apps: [{ ...shop, repo: 'acme-inc/shop' }] }),
+        artifacts: {
+          uploadForms: (_ref, files) =>
+            Effect.succeed(Object.fromEntries(files.map((f) => [f, { url: 'https://s3', fields: {} }]))),
+        },
+      });
+      const bob = yield* signIn('bob');
+      assert.deepStrictEqual(yield* json(yield* request('/v1/members', { headers: bob })), [
+        { github: 'ada', role: 'admin' },
+        { github: 'bob', role: 'member' },
+      ]);
+
+      const ci = bearer(
+        yield* ciToken({
+          repository: 'acme-inc/shop',
+          repository_owner: 'acme-inc',
+          ref: 'refs/heads/main',
+          event_name: 'push',
+        }),
+      );
+      const deploy = () =>
+        request('/v1/apps/shop/deployments', {
+          method: 'POST',
+          headers: ci,
+          json: {
+            stage: 'prod',
+            manifest: { name: 'shop', web: { static: 'dist' } },
+            files: ['static.zip'],
+            sdk: SDK,
+          },
+        });
+      assert.strictEqual((yield* deploy()).status, 403);
+
+      const linked = yield* request('/v1/orgs/bob', {
+        method: 'PATCH',
+        headers: bob,
+        json: { github: 'acme-inc' },
+      });
+      assert.strictEqual(((yield* json(linked)) as OrgRecord).github, 'acme-inc');
+      assert.strictEqual((yield* deploy()).status, 201);
+
+      const unlinked = yield* request('/v1/orgs/bob', {
+        method: 'PATCH',
+        headers: bob,
+        json: { github: null },
+      });
+      assert.strictEqual(((yield* json(unlinked)) as OrgRecord).github, undefined);
+      assert.strictEqual((yield* deploy()).status, 403);
+    }),
+  );
+});
+
 describe('apps', () => {
   it.effect('registers, lists, updates and removes apps', () =>
     Effect.gen(function* () {
@@ -533,7 +708,8 @@ describe('apps', () => {
       const record = (yield* json(created)) as AppRecord;
       assert.strictEqual(record.name, 'shop');
       assert.strictEqual(record.description?.length, 200);
-      assert.deepStrictEqual(record.owners, ['bob']);
+      // In bob's personal org, made for it.
+      assert.deepStrictEqual([record.org, record.owners], ['bob', ['bob']]);
 
       const list = (yield* json(yield* request('/v1/apps', { headers: bob }))) as Array<{
         app: AppRecord;
@@ -548,22 +724,10 @@ describe('apps', () => {
       const updated = yield* request('/v1/apps/shop', {
         method: 'PATCH',
         headers: bob,
-        json: { owners: ['bob', 'cy', 'bob'] },
+        json: { description: 'Shop' },
       });
-      assert.deepStrictEqual(((yield* json(updated)) as AppRecord).owners, ['bob', 'cy']);
-      // An admin owner would let the app declare `auth.account`: only an admin makes one.
-      const withAdmin = yield* request('/v1/apps/shop', {
-        method: 'PATCH',
-        headers: bob,
-        json: { owners: ['bob', 'ada'] },
-      });
-      assert.strictEqual(withAdmin.status, 403);
-      assert.deepStrictEqual(yield* json(withAdmin), {
-        error: {
-          code: 'admins_only',
-          message: 'only platform admins can add a platform admin as an owner (ada)',
-        },
-      });
+      const changed = (yield* json(updated)) as AppRecord;
+      assert.deepStrictEqual([changed.description, changed.org], ['Shop', 'bob']);
 
       const removed = yield* request('/v1/apps/shop', { method: 'DELETE', headers: bob });
       assert.strictEqual(removed.status, 204);
@@ -611,7 +775,7 @@ describe('apps', () => {
       const adopted = yield* create(ada, 'orbit', true);
       assert.strictEqual(adopted.status, 201);
       const record = (yield* json(adopted)) as AppRecord;
-      assert.deepStrictEqual([record.name, record.adopted, record.owners], ['orbit', true, ['ada']]);
+      assert.deepStrictEqual([record.name, record.adopted, record.org], ['orbit', true, 'ada']);
       // The beta name stays reserved, and a plain registration doesn't mark itself adopted.
       assert.strictEqual((yield* create(bob, 'orbit-beta')).status, 400);
       const plain = (yield* json(yield* create(bob, 'notes'))) as AppRecord;
@@ -700,7 +864,10 @@ describe('stages and deployments', () => {
       assert.strictEqual(account.status, 403);
       const refusal = (yield* json(account)) as { error: { code: string; message: string } };
       assert.strictEqual(refusal.error.code, 'admin_owner_required');
-      assert.match(refusal.error.message, /^auth\.account needs shop to be owned by a platform admin/);
+      assert.match(
+        refusal.error.message,
+        /^auth\.account needs shop to belong to an org a platform admin is in/,
+      );
 
       const created = yield* request('/v1/apps/shop/deployments', {
         method: 'POST',
@@ -1329,7 +1496,7 @@ describe('logs, traces and Logs Insights', () => {
   it.effect('runs Logs Insights on the stage the request names, over the last hour by default', () =>
     Effect.gen(function* () {
       const seen: Array<{ stage: string; query: string; span: number }> = [];
-      const ops: AppRecord = { ...shop, name: 'ops', repo: 'ada/ops', owners: ['ada'], createdBy: 'ada' };
+      const ops: SeedApp = { ...shop, name: 'ops', repo: 'ada/ops', owners: ['ada'], createdBy: 'ada' };
       const { request, signIn } = yield* setup({
         store: memoryStore({ apps: [shop, ops] }),
         logs: {
@@ -1492,7 +1659,7 @@ describe('manage', () => {
   it.effect('runs an invoke handler for owners and admins, as `Jobs.invoke` does, and records who', () =>
     Effect.gen(function* () {
       const invoked: Array<[string, string, unknown]> = [];
-      const ops: AppRecord = { ...shop, name: 'ops', repo: 'ada/ops', owners: ['ada'], createdBy: 'ada' };
+      const ops: SeedApp = { ...shop, name: 'ops', repo: 'ada/ops', owners: ['ada'], createdBy: 'ada' };
       const worker = liveDeployment({
         worker: { entry: 'src/worker.ts', timeoutSeconds: 60, memoryMb: 512 },
       });

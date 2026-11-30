@@ -16,7 +16,7 @@ import { CloudOff, RotateCw } from 'lucide-react';
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState, useMemo } from 'react';
 import { errorMessage, isUnreachable, logout } from '../../client.ts';
 import { meAtom } from '../../data/atoms.ts';
-import { useKnownApp } from '../../data/hooks.ts';
+import { useKnownApp, useMissingOrg } from '../../data/hooks.ts';
 import { forgetFailures, retryAll } from '../../lib/activity.ts';
 import { frameMoves } from '../../lib/frame-motion.ts';
 import { useAppName, useMediaQuery, useStage } from '../../lib/hooks.ts';
@@ -183,9 +183,9 @@ function Console({
 function useDocumentTitle(notFound: boolean) {
   const named = useAppName();
   const app = useKnownApp();
-  const params: { deployment?: string; trace?: string; sid?: string; flag?: string } = useParams({
-    strict: false,
-  });
+  const params: { deployment?: string; trace?: string; sid?: string; flag?: string; org?: string } =
+    useParams({ strict: false });
+  const orgMissing = useMissingOrg(params.org);
   const stage = useStage();
   const title = useMatches({
     select: (matches) => {
@@ -196,8 +196,9 @@ function useDocumentTitle(notFound: boolean) {
     },
   });
   const thing = thingOf(params);
-  // An unknown app, or a path under an app that no page answers.
-  const missing = notFound || (named !== undefined && (app === undefined || title === undefined));
+  // An unknown app or org, or a path under an app that no page answers.
+  const missing =
+    notFound || orgMissing || (named !== undefined && (app === undefined || title === undefined));
   const page = missing ? 'Not found' : thing ? `${title} ${thing}` : title;
   useEffect(() => {
     // A stage other than prod is part of where you are ("atlas pr-41"); the Platform page is named
