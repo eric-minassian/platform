@@ -2,7 +2,8 @@
  * Telemetry processor core (pure). Turns a batch of platform telemetry lines
  * into DynamoDB `ADD` updates for the rollup series and error-group upserts.
  * Aggregating per batch first keeps writes proportional to series × buckets,
- * not to requests.
+ * not to requests: a batch is a whole Firehose buffer, every log group's
+ * lines of it added to one `Accumulator`.
  */
 import {
   BROWSER_DIMENSIONS,
@@ -161,8 +162,27 @@ const ttlFor = (bucket: number, res: Resolution) =>
 const statusClass = (status: number): string | null =>
   status >= 200 && status < 600 ? `s${Math.floor(status / 100)}xx` : null;
 
-/** Rollup rows a batch adds to, keyed by row: `bump` adds counters, labels and maxima to one. */
-function rollupBatch() {
+/**
+ * The rows and error groups a batch adds to, keyed by row, as its lines are added (`addLines`,
+ * `addEdgeLines`); `accumulated` reads them out. `bump` adds counters, labels and maxima to a row.
+ */
+export interface Accumulator {
+  readonly rollups: Map<string, RollupUpdate>;
+  readonly errors: Map<string, ErrorGroupUpdate>;
+  /** Platform events added so far. */
+  events: number;
+  readonly bump: (
+    pk: string,
+    sk: string,
+    res: Resolution,
+    bucket: number,
+    add: Record<string, number>,
+    set?: Record<string, string | number>,
+    max?: Record<string, number>,
+  ) => void;
+}
+
+export function accumulator(): Accumulator {
   const rollups = new Map<string, RollupUpdate>();
   const bump = (
     pk: string,
@@ -191,20 +211,35 @@ function rollupBatch() {
       else u.set[k] = v;
     }
   };
-  return { rollups, bump };
+  return { rollups, errors: new Map(), events: 0, bump };
+}
+
+/** What an accumulator's lines add up to. */
+export function accumulated(acc: Accumulator): Aggregation {
+  return { rollups: [...acc.rollups.values()], errors: [...acc.errors.values()], events: acc.events };
 }
 
 type Line<T extends TelemetryEvent['t']> = Extract<TelemetryEvent, { t: T }>;
 
-/**
- * A batch of lines as rollups and error groups. `analyticsOf` answers what
- * each stage's live deployment declares: `track` lines of events it didn't
- * declare (other than the platform's `$` ones) and exposures of flags or
- * variants it didn't declare are dropped, so a page can't add rows at will.
- */
+/** A batch of lines as rollups and error groups (`addLines`). */
 export function aggregate(events: readonly TelemetryEvent[], analyticsOf: AnalyticsLookup): Aggregation {
-  const { rollups, bump } = rollupBatch();
-  const errors = new Map<string, ErrorGroupUpdate>();
+  const acc = accumulator();
+  addLines(acc, events, analyticsOf);
+  return accumulated(acc);
+}
+
+/**
+ * Adds lines to a batch's rollups and error groups, whichever log group they're from (each line
+ * names its app and stage). `analyticsOf` answers what each stage's live deployment declares:
+ * `track` lines of events it didn't declare (other than the platform's `$` ones) and exposures of
+ * flags or variants it didn't declare are dropped, so a page can't add rows at will.
+ */
+export function addLines(
+  acc: Accumulator,
+  events: readonly TelemetryEvent[],
+  analyticsOf: AnalyticsLookup,
+): void {
+  const { bump, errors } = acc;
 
   const browser = (app: string, stage: string, ts: number, add: Record<string, number>) => {
     for (const res of RESOLUTIONS) {
@@ -512,7 +547,7 @@ export function aggregate(events: readonly TelemetryEvent[], analyticsOf: Analyt
         break;
     }
   }
-  return { rollups: [...rollups.values()], errors: [...errors.values()], events: events.length };
+  acc.events += events.length;
 }
 
 const decodeEdgeRecord = Schema.decodeUnknownOption(EdgeLogRecord);
@@ -526,22 +561,32 @@ export function parseEdgeMessage(message: string): EdgeLogRecord | null {
   }
 }
 
-/**
- * The router's access log (`platformNames.edgeLogGroup`) as edge rollups
- * (`telemetryKeys.edge`) of the stages its hosts name: each request, by
- * status class, and whether it loaded a page. Health checks aren't traffic
- * (as in `aggregate`). A host in platform.config.ts `hosts` counts for the
- * stage it serves or redirects to. Only stages the platform `serves` count: a
- * host that names none (a typo, a scan of made-up names, the edge host
- * itself) gets a 404 and no rows.
- */
+/** The router's access log as edge rollups (`addEdgeLines`). */
 export function aggregateEdge(
   messages: readonly string[],
   platform: Pick<PlatformConfig, 'domain' | 'hosts'>,
   serves: (app: string, stage: string) => boolean,
 ): Aggregation {
-  const { rollups, bump } = rollupBatch();
-  let events = 0;
+  const acc = accumulator();
+  addEdgeLines(acc, messages, platform, serves);
+  return accumulated(acc);
+}
+
+/**
+ * Adds the router's access log (`platformNames.edgeLogGroup`) to a batch as edge rollups
+ * (`telemetryKeys.edge`) of the stages its hosts name: each request, by status class, and whether it
+ * loaded a page. Health checks aren't traffic (as in `addLines`). A host in platform.config.ts
+ * `hosts` counts for the stage it serves or redirects to. Only stages the platform `serves` count:
+ * a host that names none (a typo, a scan of made-up names, the edge host itself) gets a 404 and no
+ * rows.
+ */
+export function addEdgeLines(
+  acc: Accumulator,
+  messages: readonly string[],
+  platform: Pick<PlatformConfig, 'domain' | 'hosts'>,
+  serves: (app: string, stage: string) => boolean,
+): void {
+  const { bump } = acc;
   for (const message of messages) {
     const r = parseEdgeMessage(message);
     if (!r) continue;
@@ -552,7 +597,7 @@ export function aggregateEdge(
     if (uri === HEALTH_PATH) continue;
     const target = resolveHost(r['x-host-header'], platform.domain, platform.hosts);
     if (!target || !serves(target.app, target.stage)) continue;
-    events++;
+    acc.events++;
     const add: Record<string, number> = { req: 1 };
     const cls = statusClass(status);
     if (cls) add[cls] = 1;
@@ -562,7 +607,6 @@ export function aggregateEdge(
       bump(telemetryKeys.edge(target.app, target.stage, res), telemetryKeys.time(b), res, b, add);
     }
   }
-  return { rollups: [...rollups.values()], errors: [], events };
 }
 
 /**

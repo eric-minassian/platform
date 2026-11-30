@@ -1,6 +1,7 @@
 /**
- * Telemetry processor I/O: applies an Aggregation to the telemetry table,
- * alerts on new (or regressed) error groups, and writes the trace list's rows.
+ * Telemetry processor I/O: a batch's rollup rows and error groups, one write
+ * each (the processor decides which are due: `batch.ts`), alerts on new (or
+ * regressed) error groups, and the trace list's rows.
  */
 import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { Cause, Context, Effect, Layer, Option } from 'effect';
@@ -8,7 +9,7 @@ import { Aws, AwsError, sdk, tryAws, tryAwsWith } from '../aws.ts';
 import { Settings } from '../config.ts';
 import { GitHub } from '../github.ts';
 import { Store } from '../store.ts';
-import { type Aggregation, type ErrorGroupUpdate, maxFollowUps, rollupUpdateInput } from './aggregate.ts';
+import { type ErrorGroupUpdate, maxFollowUps, type RollupUpdate, rollupUpdateInput } from './aggregate.ts';
 import {
   markTracesListed,
   type TraceListItem,
@@ -25,12 +26,22 @@ export function errorGroupUrl(consoleUrl: string, g: Pick<ErrorGroupUpdate, 'app
 export class TelemetryWriter extends Context.Service<
   TelemetryWriter,
   {
-    /** Writes the rollups and error groups; answers the groups that are new or came back after being resolved. */
-    apply(aggregation: Aggregation): Effect.Effect<ReadonlyArray<ErrorGroupUpdate>>;
+    /**
+     * Adds a rollup row's counters and labels, then raises its maxima. Fails only when the add does:
+     * once it's in, the row holds the batch's counts, and a maximum it couldn't raise is logged.
+     */
+    rollup(update: RollupUpdate): Effect.Effect<void, AwsError>;
+    /**
+     * Adds to an error group; true when it is new, or was resolved and comes back (reopened, unless
+     * that write fails, which is logged: the group's next occurrence reopens it).
+     */
+    group(group: ErrorGroupUpdate): Effect.Effect<boolean, AwsError>;
+    /** Emails the alerts topic about a new or regressed group, and opens its issue; a failure is logged. */
+    alert(group: ErrorGroupUpdate): Effect.Effect<void>;
     /**
      * Puts a batch's trace list rows (`traceListItems`). Never fails, so it can't fail a batch
-     * (whose retry would add its rollups twice): rows it couldn't put make their days gaps
-     * (`traceListGaps`), whose reads ask Logs Insights, and a gap it couldn't record is logged.
+     * whose rollups are in: rows it couldn't put make their days gaps (`traceListGaps`), whose
+     * reads ask Logs Insights, and a gap it couldn't record is logged.
      */
     list(items: ReadonlyArray<TraceListItem>): Effect.Effect<void>;
   }
@@ -43,8 +54,8 @@ export class TelemetryWriter extends Context.Service<
       const store = yield* Store;
       const github = yield* GitHub;
 
-      /** Upserts one group; true when it is new, or was resolved and is reopened. */
-      const upsertGroup = Effect.fnUntraced(function* (table: string, g: ErrorGroupUpdate) {
+      const group = Effect.fnUntraced(function* (g: ErrorGroupUpdate) {
+        const { telemetryTable: table } = yield* settings.runtime;
         const res = yield* tryAws(() =>
           aws.ddb().send(
             new UpdateCommand({
@@ -95,11 +106,17 @@ export class TelemetryWriter extends Context.Service<
               ExpressionAttributeValues: { ':open': 'open' },
             }),
           ),
+        ).pipe(
+          Effect.catchTag('AwsError', (e) =>
+            Effect.logWarning('a regressed error group was not reopened').pipe(
+              Effect.annotateLogs({ group: `${g.pk} ${g.sk}`, code: e.code }),
+            ),
+          ),
         );
         return true;
       });
 
-      const alert = Effect.fn('TelemetryWriter.alert')(function* (g: ErrorGroupUpdate) {
+      const notify = Effect.fn('TelemetryWriter.alert')(function* (g: ErrorGroupUpdate) {
         const url = errorGroupUrl(settings.consoleUrl, g);
         const text = [
           `${g.name}: ${g.message}`,
@@ -139,48 +156,35 @@ export class TelemetryWriter extends Context.Service<
         });
       });
 
-      const apply = Effect.fn('TelemetryWriter.apply')(function* (aggregation: Aggregation) {
+      const rollup = Effect.fnUntraced(function* (u: RollupUpdate) {
         const { telemetryTable } = yield* settings.runtime;
+        const res = yield* tryAws(() =>
+          aws.ddb().send(new UpdateCommand(rollupUpdateInput(telemetryTable, u))),
+        );
+        // A concurrent batch that raised it further already wrote the larger value.
         yield* Effect.forEach(
-          aggregation.rollups,
-          (u) =>
-            Effect.gen(function* () {
-              const res = yield* tryAws(() =>
-                aws.ddb().send(new UpdateCommand(rollupUpdateInput(telemetryTable, u))),
-              );
-              // A concurrent batch that raised it further already wrote the larger value.
-              yield* Effect.forEach(
-                maxFollowUps(telemetryTable, u, res.Attributes),
-                (input) =>
-                  tryAws(() => aws.ddb().send(new UpdateCommand(input))).pipe(
-                    Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.void),
-                  ),
-                { discard: true },
-              );
-            }),
-          { concurrency: 16, discard: true },
-        ).pipe(Effect.orDie);
-
-        const fresh = yield* Effect.forEach(aggregation.errors, (g) => upsertGroup(telemetryTable, g), {
-          concurrency: 8,
-        }).pipe(Effect.orDie);
-        const newGroups = aggregation.errors.filter((_, i) => fresh[i]);
-
-        // An alert that fails is logged; the rollups and groups are already written.
-        yield* Effect.forEach(
-          newGroups,
-          (g) =>
-            alert(g).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning('error alert failed').pipe(
-                  Effect.annotateLogs({ err: String(Cause.squash(cause)) }),
+          maxFollowUps(telemetryTable, u, res.Attributes),
+          (input) =>
+            tryAws(() => aws.ddb().send(new UpdateCommand(input))).pipe(
+              Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.void),
+              Effect.catchTag('AwsError', (e) =>
+                Effect.logWarning('a rollup maximum was not raised').pipe(
+                  Effect.annotateLogs({ row: `${u.pk} ${u.sk}`, code: e.code }),
                 ),
               ),
             ),
-          { concurrency: 4, discard: true },
+          { discard: true },
         );
-        return newGroups;
       });
+
+      const alert = (g: ErrorGroupUpdate) =>
+        notify(g).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning('error alert failed').pipe(
+              Effect.annotateLogs({ err: String(Cause.squash(cause)) }),
+            ),
+          ),
+        );
 
       // Whether this instance knows the trace list's `since` is written.
       let listed = false;
@@ -221,7 +225,7 @@ export class TelemetryWriter extends Context.Service<
         ),
       );
 
-      return TelemetryWriter.of({ apply, list });
+      return TelemetryWriter.of({ rollup, group, alert, list });
     }),
   );
 }

@@ -3,12 +3,14 @@ import { join } from 'node:path';
 import {
   type AppConfig,
   agentPath,
+  DEPLOYMENT_HEADER,
   agentScriptTag,
   injectAgentTag,
   parseManifest,
 } from '@ericminassian/platform-core';
 import { describe, expect, it } from 'vitest';
 import {
+  browserTestsIgnorePin,
   confirmServedHere,
   edgeChecksFor,
   hasEdgeChecks,
@@ -235,8 +237,93 @@ describe('startEdgeCheck', () => {
     expect(calls.length).toBeLessThanOrEqual(asked + 1);
   });
 
+  it('checks what requests with the deployment’s pin get, sending it with each', async () => {
+    const sent: Array<string | null> = [];
+    const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const pin = new Headers(init?.headers).get(DEPLOYMENT_HEADER);
+      sent.push(pin);
+      return Response.json({ revision: pin === 'the-pin' ? 'd-new' : 'd-old' });
+    }) as typeof globalThis.fetch;
+    const check = startEdgeCheck(
+      'https://shop.example.com',
+      'd-new',
+      { health: true },
+      { fetch, intervalMs: 1, pin: 'the-pin' },
+    );
+    await check.confirm(1_000);
+    expect(sent).toEqual(['the-pin']);
+  });
+
   it('has nothing to wait for without a check', async () => {
     const check = startEdgeCheck('https://shop.example.com', 'd-new', { health: false });
     await expect(check.confirm(1)).resolves.toBeUndefined();
+  });
+});
+
+describe('browserTestsIgnorePin', () => {
+  const app = (
+    files: Record<string, string>,
+    scripts: Record<string, string> = { 'test:e2e': 'playwright test' },
+  ) => {
+    const root = tempDir();
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'shop', scripts }));
+    for (const [name, body] of Object.entries(files)) {
+      mkdirSync(join(root, name, '..'), { recursive: true });
+      writeFileSync(join(root, name), body);
+    }
+    return root;
+  };
+  const sending = [
+    "import { deploymentState } from '@ericminassian/platform/e2e';",
+    "import { defineConfig } from '@playwright/test';",
+    'export default defineConfig({ use: { baseURL: process.env.BASE_URL, storageState: deploymentState() } });',
+  ].join('\n');
+  const plain = "import { defineConfig } from '@playwright/test';\nexport default defineConfig({});";
+
+  it('is false for a Playwright config that sets storageState: deploymentState()', () => {
+    expect(browserTestsIgnorePin(app({ 'playwright.config.ts': sending }))).toBe(false);
+    expect(browserTestsIgnorePin(app({ 'playwright.config.mjs': sending }))).toBe(false);
+    // A signed-in project's state, through it too.
+    const projects = sending.replace(
+      '} });',
+      "}, projects: [{ name: 'signed-in', use: { storageState: deploymentState('playwright/.auth/user.json') } }] });",
+    );
+    expect(browserTestsIgnorePin(app({ 'playwright.config.ts': projects }))).toBe(false);
+    // The config `test:e2e` names.
+    expect(
+      browserTestsIgnorePin(
+        app(
+          { 'e2e/pw.config.ts': sending, 'playwright.config.ts': plain },
+          { 'test:e2e': 'playwright test -c e2e/pw.config.ts' },
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      browserTestsIgnorePin(
+        app({ 'e2e/pw.config.ts': sending }, { 'test:e2e': 'playwright test --config=e2e/pw.config.ts' }),
+      ),
+    ).toBe(false);
+  });
+
+  it('is false without browser tests', () => {
+    expect(browserTestsIgnorePin(app({}, { test: 'vitest run' }))).toBe(false);
+  });
+
+  it('is true for a config that would test whatever the public route serves', () => {
+    expect(browserTestsIgnorePin(app({ 'playwright.config.ts': plain }))).toBe(true);
+    // Imported but not set, or only in comments.
+    const imported = `import { deploymentState } from '@ericminassian/platform/e2e';\n${plain}`;
+    expect(browserTestsIgnorePin(app({ 'playwright.config.ts': imported }))).toBe(true);
+    const commented = `${plain}\n// ${sending.replace(/\n/g, '\n// ')}\n/* ${sending} */`;
+    expect(browserTestsIgnorePin(app({ 'playwright.config.ts': commented }))).toBe(true);
+    // A project whose own state goes without the pin.
+    const unpinned = sending.replace(
+      '} });',
+      "}, projects: [{ name: 'signed-in', use: { storageState: 'playwright/.auth/user.json' } }] });",
+    );
+    expect(browserTestsIgnorePin(app({ 'playwright.config.ts': unpinned }))).toBe(true);
+    // No config where `test:e2e` looks, or no package.json to tell.
+    expect(browserTestsIgnorePin(app({ 'e2e/playwright.config.ts': sending }))).toBe(true);
+    expect(browserTestsIgnorePin(tempDir())).toBe(true);
   });
 });

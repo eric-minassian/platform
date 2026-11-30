@@ -1,6 +1,6 @@
 {
   "name": "@ericminassian/platform",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Runtime SDK for apps on the platform, built on Effect: db, queues, events, storage, secrets, auth, realtime, email, metrics.",
   "license": "MIT",
   "repository": {
@@ -20,7 +20,8 @@
     "./config": "./src/config.ts",
     "./server": "./src/runtime/server.ts",
     "./worker": "./src/runtime/worker.ts",
-    "./testing": "./src/testing.ts"
+    "./testing": "./src/testing.ts",
+    "./e2e": "./src/e2e.ts"
   },
   "publishConfig": {
     "exports": {
@@ -51,6 +52,10 @@
       "./testing": {
         "types": "./dist/testing.d.ts",
         "default": "./dist/testing.js"
+      },
+      "./e2e": {
+        "types": "./dist/e2e.d.ts",
+        "default": "./dist/e2e.js"
       }
     },
     "access": "public"

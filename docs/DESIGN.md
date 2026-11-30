@@ -51,7 +51,7 @@ Status: scaffold (November 2026). Decisions below were made with Eric; the
      │             log groups                                                      │     a tenant per stage)
      └──────────────────────────────────────┬─────────────────────────────────────┘
                                             │ stdout JSON telemetry
-                              CloudWatch Logs ──(account-level subscription)──► telemetry processor
+                              CloudWatch Logs ──(account subscription)──► Firehose ──(~60 s buffers, S3)──► telemetry processor
                                                                                    │ rollups, error groups
      platform.ericminassian.com  (the control plane, itself a platform app)       ▼
        API /v1 + console · deployer · pinger · cost · reaper ◄────────── telemetry + state tables
@@ -66,7 +66,7 @@ Status: scaffold (November 2026). Decisions below were made with Eric; the
 | `packages/engine`                          | Idempotent "ensure" drivers over the AWS SDK. Deploys, rolls back and destroys stages. Also wraps the AWS Emulator, and holds the analytics ingest's logic (`src/analytics`) and the generated agent bundle.                                                                                                                                         |
 | `packages/cli` (`@ericminassian/plat`)     | `init`, `dev`, `test`, `build`, `deploy`, `apps`, `logs`, `metrics`, `errors`, `traces`, `data`, `secrets`, `rollback`, `destroy`, `analytics`, `vitals`, `events`, `funnel`, `retention`, `sessions`, `flags`, `experiments`.                                                                                                                       |
 | `services/control-plane`                   | The `platform` app: API, console, deployer, telemetry processor, uptime pinger, cost collector, compute chooser, preview reaper, storage expiry, analytics and flags API, experiments, salt job.                                                                                                                                                     |
-| `foundation/`                              | The platform's shared resources (DNS, certificates, router, buckets, tables, Cognito, the realtime Event API and its authorizer, the SES mail domain, the analytics ingest and replay bucket, IAM) as one CDK stack, and the deploy that brings up the control plane on them.                                                                        |
+| `foundation/`                              | The platform's shared resources (DNS, certificates, router, buckets, tables, Cognito, the realtime Event API and its authorizer, the SES mail domain, the analytics ingest and replay bucket, the telemetry Firehose stream and bucket, the compile cache builder, IAM) as one CDK stack, and the deploy that brings up the control plane on them.   |
 | `templates/app`                            | What `plat init` copies: an Effect app (HttpApi server, worker, React SPA on a generated client) with auth, a todo collection, a queue, an event, a cron, a file store, and agent docs.                                                                                                                                                              |
 
 ## The app contract
@@ -309,7 +309,8 @@ connections 60 s (`keepAliveTimeout`) instead of CloudFront's 5 s, so a
 request after a pause doesn't pay a new TLS handshake to the origin.
 
 A new app or preview is a single KVS entry: no DNS, certificate or
-distribution change. Rollback is pointing the entry back.
+distribution change. Rollback is pointing the entry back (with a new `pk`,
+so pins issued before it stop working).
 
 ## Compute
 
@@ -326,7 +327,7 @@ Overlapping requests are what a Web Function bills once and request mode
 bills each, so request mode is cheaper until a stage keeps requests in flight
 most of the time. A visit to an otherwise idle app costs ~$0.00027 on a Web
 Function (an environment kept ~290 s) and ~$0.000008 in request mode (a cold
-start's ~0.55 s INIT at 1 GB, and the request); each further request while
+start's ~0.5 s INIT at 1 GB, and the request); each further request while
 the environment is warm, ~$0.0000003.
 
 ```
@@ -803,9 +804,14 @@ control plane ─ `stages` queue job "deploy" ─ after any earlier deploy of th
    role (first), log groups, queue, bus,  ─┬─ worker Lambdas ─┘       ├─ KVS route ─ cleanup
    auth, stage key, realtime, email        └─ server build in its     │
                                               compute mode ───────────┘
-the deployer polls its nearest edge every 1 s from the route write; `plat deploy`
-probes its own edge from the same moment and returns when both serve the
-deployment; CI comments the URL on the PR.
+(server.zip and worker.zip get a V8 compile cache from the builder on the way)
+pinnable deploy: the deployer signs a pin for the new build at the route write
+   and marks it succeeded; CI's e2e and smoke checks run on the pin at once;
+   the deployer and a separate job wait for the public route, then CI
+   comments the URL on the PR
+otherwise: the deployer polls its nearest edge every 1 s from the route
+   write; `plat deploy` probes its own edge from the same moment and returns
+   when both serve the deployment
 ```
 
 - Each step starts as soon as what it needs exists, so a deploy takes as long
@@ -816,16 +822,33 @@ deployment; CI comments the URL on the PR.
   deploy.
 - One deployment of a stage runs at a time: a deploy waits (up to 5 minutes)
   for an earlier running one and gives way to a newer one, since cancelling a
-  CI run doesn't stop its deployment on the platform.
+  CI run doesn't stop its deployment on the platform. A deploy also waits
+  (up to 180 s) until the public route of a pinned one before it has reached
+  the deployer's edge: otherwise it could rebuild the server slot that edges
+  still on the older route serve.
 - The route write is one billed KeyValueStore call ($1 per 1,000): the
   control plane passes the route it recorded instead of the engine reading the
   store, and the store's last ETag is kept in SSM (a stale one costs a
   describe and a retry, so concurrent writers still all land). The platform's
   own entries (realtime, analytics, hosts) are hashed and the store read only
   when they change, or weekly.
-- The edge wait (route changes take ~20–60 s to reach an edge, median 33 s
-  measured November 2026) is most of a redeploy: switching outside the edge
-  would give up switching static files and server together.
+- Route changes take ~20–60 s to reach an edge (median 33 s, measured
+  November 2026), most of a redeploy; switching outside the edge would give
+  up switching static files and server together. So CI doesn't wait for it
+  when it can test the new build directly: the deployer signs a **pin** for
+  it (`<deploymentId>.<expiry>.<server domain>.<HMAC-SHA256>`, an hour,
+  keyed by the route record's random `pk`, shown only to the deploy's
+  caller), and the router serves a request carrying it (the
+  `x-platform-deployment` header, or the `__plat_deployment` cookie on the
+  stage's own host that Playwright's `deploymentState()` sets) that
+  deployment's files and server, with everything else from the live route.
+  The router strips the pin before any origin, ignores an invalid or expired
+  one, and gives pinned server requests a cache key of their own. A deploy is
+  pinnable when every route an edge may still hold (the live one and the one
+  before it) equals the new one apart from the deployment, files and server:
+  first deploys, routing changes, mode switches and the first deploy after a
+  rollback (which rotates `pk`) wait for the public route as before, and so
+  does an app whose browser tests don't send the pin.
 
 - The API accepts a deploy from CI only if the token's `repository` matches
   the registered app's repo and its owner is a member, and only of bundles
@@ -863,7 +886,9 @@ deployment; CI comments the URL on the PR.
   run in progress, never main's.
 - An app with a `test:e2e` script (Playwright) gets a browser check against
   each preview, and the same suite runs as a smoke check after each prod
-  deploy, with the stage's URL in `BASE_URL`. Unit and emulator tests can't
+  deploy, with the stage's URL in `BASE_URL` and, when the deploy is
+  pinnable, the pin in `PLATFORM_DEPLOYMENT_HEADER` (its config's
+  `storageState: deploymentState(…)` turns it into the cookie). Unit and emulator tests can't
   see what only a browser shows. A failing smoke check marks the commit red
   but doesn't roll back, since the change already passed the suite on its
   preview.
@@ -955,16 +980,26 @@ writing any instrumentation:
     one line of 251 bytes instead of four of 1,060 (pinned in
     `packages/sdk/test/telemetry.test.ts`).
 - **Pipeline.** One account-level CloudWatch Logs subscription filter (one per
-  account and region; destination is the control plane worker) forwards
-  `req|err|job|metric|limit|env` lines to the telemetry processor. `span` and
-  `log` lines stay in CloudWatch Logs for log search and traces (Logs
-  Insights) to read on demand.
+  account and region) forwards `req|err|job|metric|limit|env` lines to an
+  Amazon Data Firehose stream, which writes ~60 s buffers (or 4 MiB) to the
+  telemetry bucket; each object's EventBridge event runs the worker's
+  `telemetry-batch` job once, merging every log group's lines in it before
+  writing. Before Firehose the processor ran once per log batch and merged
+  only within it, so at light traffic each request wrote ~6 rows and each
+  page view ~22–25; now a row is written once per buffer, so writes stop
+  growing with traffic (a replayed day: ~130k → ~87k write units, busiest
+  minute 1,802 → 412; ~7× fewer at 10× the traffic). A ledger row per object
+  (`tb#`, leased while it runs, progress saved per chunk) makes a redelivered
+  or retried object add nothing twice. Nothing bills at rest: Firehose by the
+  GB, S3 requests, EventBridge events (~$0.35 a month in November 2026).
+  `span` and `log` lines stay in CloudWatch Logs for log search and traces
+  (Logs Insights) to read on demand.
 - **Edge traffic.** Apps' own lines only see what reaches their servers, so a
   static site would look idle. The router's access log (CloudFront standard
   logging, `EDGE_LOG_FIELDS`: time, host, method, path, status, content type,
   never the client's address) is delivered to `/platform/edge` as JSON, kept
   a day, and a subscription filter of its own (the account-level one takes a
-  single pattern) hands it to the same processor. It counts each stage's
+  single pattern) feeds the same Firehose stream. It counts each stage's
   requests by status class and its page views (`isPageView`: a GET answered
   with HTML, or a 304 for a path that names no file), health checks left out,
   and only for stages the platform serves, so a scan of made-up names writes
@@ -976,8 +1011,8 @@ writing any instrumentation:
     TTL (minutes 3 days): request counts by status class, a fixed-bucket
     latency histogram (so DynamoDB `ADD` works) and cold starts, stage-wide
     and per route; per-job, custom-metric (count, sum and a max raised by a
-    conditional write), rate-limit and edge (`v#`) series. Writes happen only
-    when there is traffic;
+    conditional write), rate-limit and edge (`v#`) series, one write per row
+    per buffer. Writes happen only when there is traffic;
   - Sentry-style error groups. A new group sends an alert and can open a
     GitHub issue in the app repo.
 - **No CloudWatch custom metrics, alarms or dashboards per app.** These are
@@ -1022,8 +1057,9 @@ writing any instrumentation:
   stage (requests, latency, cold starts, jobs, job duration, custom metrics
   or rate limits) and fires when it is above or below a threshold over 1 to
   60 minutes. The worker's `alerts` cron evaluates every enabled rule each
-  minute over the window that ends 2 minutes before the current minute, so
-  its telemetry is in. States are OK, Alarm and No data (the rule says
+  minute over the window that ends 3 minutes before the current minute, so
+  its telemetry is in (a line takes ~80 s through Firehose's buffer to its
+  rollup). States are OK, Alarm and No data (the rule says
   whether missing data is OK, Alarm or keeps the state). A state change is
   written only if the state read is unchanged, so overlapping runs can't
   both notify; it gets a history row (`a#<app>#<stage>`, 90 days), and
@@ -1392,6 +1428,13 @@ the edge instead of reusing a day-old copy of their own.
 ## Isolation and security
 
 - App repos have no AWS access. Only the control plane provisions.
+- The compile cache builder (`platform-compile-cache`, a foundation
+  function) compiles an app's bundle without running any of its code, and
+  its role can only write its own logs: the deploy hands it one presigned GET
+  for the bundle and one PUT for the cache. Each build runs in a fresh
+  process that exits after answering, so nothing one build loads is there for
+  the next. A cache built by another Node or V8 is ignored by Node (another
+  tag, or a failed checksum), so a mismatch only loses the speed-up.
 - Each stage's runtime role:
   - lives under `/platform/apps/` with the platform permission boundary;
   - is scoped to that stage's table, dead-letter queue, bus, storage prefix
@@ -1445,30 +1488,31 @@ The root zone `ericminassian.com` stays in Eric's management account
 
 ## Cost model
 
-| Item                                                | Monthly                                                                                                                                                                                                |
-| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Hosted zone (delegated)                             | $0.50                                                                                                                                                                                                  |
-| KVS management calls                                | $1 per 1,000: one per deploy, rollback or destroy (the platform's own entries only when they change); ~$1 a month at 30 deploys a day                                                                  |
-| Telemetry table                                     | provisioned at the always-free 25 write and 25 read units: $0; rollups were most of the on-demand write bill                                                                                           |
-| CloudFront, CloudFront Functions, KVS               | free tier: 1 TB, 10M requests, 2M function and KVS reads; then cents                                                                                                                                   |
-| Idle app (table, bus, schedules, functions at zero) | ~$0                                                                                                                                                                                                    |
-| Queues, events, crons (jobs)                        | $0 at rest; $0.20 per million messages (async invokes), retries and delays $1/M schedules after 14M free; dead letters ~$0                                                                             |
-| Server, request mode (quiet stages, previews)       | $0 at rest; $0.0000133 per GB-s (INIT included) + $0.20/M requests, from the free 400k GB-s and 1M requests first: cents                                                                               |
-| Server, instance mode (busy prod)                   | memory used while an environment lives (~290 s past a request): ~$2.40 per 256 MB held 24/7, + vCPU and $0.30/M requests                                                                               |
-| Logs                                                | $0.50/GB ingested; ~0.3 KB a request (~$0.15 per million): spans only for failed, slow and 1 in 20; short retention                                                                                    |
-| Cognito                                             | free ≤ 10k MAU                                                                                                                                                                                         |
-| Realtime (AppSync Events)                           | $0 at rest; $1/M operations, $0.08/M connection-minutes (1,000 always-on users ≈ $3.50)                                                                                                                |
-| Email (SES)                                         | $0 at rest; $0.10 per 1,000 emails, plus $0.005 per 1,000 sent as a tenant; 1,000 tenants included, then $0.005 a month each                                                                           |
-| Rate limit checks                                   | one DynamoDB write each (~$0.63 per million on demand); refusals an instance already knows about are free                                                                                              |
-| Public stores                                       | S3 storage, plus a $0.0004 per 1,000 GET on each edge miss; transfer counts toward CloudFront's; no Lambda                                                                                             |
-| Edge floor (AWS WAF)                                | $0.10 for the alarm; while on, $6 a month by the hour (~$0.01/h) plus $0.60 per million requests                                                                                                       |
-| Not-found origin (static misses)                    | $0 at rest; an invocation and a 404-page read per missing file the edge hasn't kept, inside the free tier                                                                                              |
-| Edge access log (page views)                        | ~$0 below CloudFront's 750 bytes of log delivery per request (a line is ~200); kept a day; the processor's invocations cents                                                                           |
-| Alarms / dashboards / custom metrics                | none per app                                                                                                                                                                                           |
-| Alert rules                                         | a cron a minute (~43k invocations, inside the free tier) and one index read; per rule a rollup read a minute: cents                                                                                    |
-| Browser analytics                                   | $0 at rest; ≈ $8–13 per million page views before free tiers: ~2 beacons each (edge requests, the ingest, a session write), ~0.8 KB of logs, and rollup writes, which shrink per view as batches merge |
-| Session replay                                      | ~6 chunk uploads per recorded minute (S3 PUTs and invocations): ≈ $0.04 per 1,000 minutes, plus storage for 30 days                                                                                    |
-| Feature flags                                       | a GetItem per server environment every 30 s while it serves; browsers get theirs in the analytics answer: cents                                                                                        |
+| Item                                                | Monthly                                                                                                                                                                                   |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hosted zone (delegated)                             | $0.50                                                                                                                                                                                     |
+| KVS management calls                                | $1 per 1,000: one per deploy, rollback or destroy (the platform's own entries only when they change); ~$1 a month at 30 deploys a day                                                     |
+| Telemetry table                                     | provisioned at the always-free 25 write and 25 read units: $0; since Firehose a rollup row is written once per ~60 s buffer, so its writes grow with the number of rows, not with traffic |
+| CloudFront, CloudFront Functions, KVS               | free tier: 1 TB, 10M requests, 2M function and KVS reads; then cents                                                                                                                      |
+| Idle app (table, bus, schedules, functions at zero) | ~$0                                                                                                                                                                                       |
+| Queues, events, crons (jobs)                        | $0 at rest; $0.20 per million messages (async invokes), retries and delays $1/M schedules after 14M free; dead letters ~$0                                                                |
+| Server, request mode (quiet stages, previews)       | $0 at rest; $0.0000133 per GB-s (INIT included) + $0.20/M requests, from the free 400k GB-s and 1M requests first: cents                                                                  |
+| Server, instance mode (busy prod)                   | memory used while an environment lives (~290 s past a request): ~$2.40 per 256 MB held 24/7, + vCPU and $0.30/M requests                                                                  |
+| Logs                                                | $0.50/GB ingested; ~0.3 KB a request (~$0.15 per million): spans only for failed, slow and 1 in 20; short retention                                                                       |
+| Telemetry pipeline (Firehose)                       | $0 at rest; Firehose by the GB (records billed at 5 KB each), an S3 PUT and GET and an EventBridge event per ~60 s buffer: ~$0.35 a month (November 2026)                                 |
+| Cognito                                             | free ≤ 10k MAU                                                                                                                                                                            |
+| Realtime (AppSync Events)                           | $0 at rest; $1/M operations, $0.08/M connection-minutes (1,000 always-on users ≈ $3.50)                                                                                                   |
+| Email (SES)                                         | $0 at rest; $0.10 per 1,000 emails, plus $0.005 per 1,000 sent as a tenant; 1,000 tenants included, then $0.005 a month each                                                              |
+| Rate limit checks                                   | one DynamoDB write each (~$0.63 per million on demand); refusals an instance already knows about are free                                                                                 |
+| Public stores                                       | S3 storage, plus a $0.0004 per 1,000 GET on each edge miss; transfer counts toward CloudFront's; no Lambda                                                                                |
+| Edge floor (AWS WAF)                                | $0.10 for the alarm; while on, $6 a month by the hour (~$0.01/h) plus $0.60 per million requests                                                                                          |
+| Not-found origin (static misses)                    | $0 at rest; an invocation and a 404-page read per missing file the edge hasn't kept, inside the free tier                                                                                 |
+| Edge access log (page views)                        | ~$0 below CloudFront's 750 bytes of log delivery per request (a line is ~200); kept a day; the processor's invocations cents                                                              |
+| Alarms / dashboards / custom metrics                | none per app                                                                                                                                                                              |
+| Alert rules                                         | a cron a minute (~43k invocations, inside the free tier) and one index read; per rule a rollup read a minute: cents                                                                       |
+| Browser analytics                                   | $0 at rest; per page view ~2 beacons (edge requests, the ingest, a session row update), ~0.8 KB of logs; its rollups are written once per Firehose buffer, so they don't grow with views  |
+| Session replay                                      | ~6 chunk uploads per recorded minute (S3 PUTs and invocations): ≈ $0.04 per 1,000 minutes, plus storage for 30 days                                                                       |
+| Feature flags                                       | a GetItem per server environment every 30 s while it serves; browsers get theirs in the analytics answer: cents                                                                           |
 
 Fixed cost is about $0.60 a month: the delegated zone and the edge floor's
 alarm. An idle app adds about nothing: no server held warm, no queue polled,
@@ -1561,6 +1605,15 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
     ms at 512, 1024 and 1769 MB; the first request after it ~115, ~60 and
     ~40 ms; warm requests 12–148, 5–11 and 5–11 ms; ~140 MB used. The SDK's
     `env` line's `initMs` was within ~30 ms of Lambda's INIT duration.
+  - Cold starts, measured again 2026-11-29 (nodejs24.x 24.22.3, arm64): an
+    empty function's INIT 128–133 ms; the template's server 470–516 ms, so
+    ~350 ms of every app's cold start was the SDK's stack. INIT runs at full
+    CPU whatever the memory (a fixed loop took 231 ms during INIT at 512 MB,
+    1 GB and 2 GB, but 765, 387 and 225 ms during invocations), so the SDK
+    does its start-up work there rather than in the first request. A V8
+    compile cache built at deploy took 38–83 ms off INIT (servers and workers,
+    Graviton2/3), and the template's first request went from 78 to 44 ms.
+    Lambda arm64 hosts mix Graviton2, 3 and 4, which is most of the spread.
 - **Verified on the first real deploy (2026-11-15).**
   - `updateRequestOrigin` switches from the default S3 origin to a Web
     Function with OAC, and POST bodies arrive unsigned.
@@ -1743,5 +1796,6 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
 | Feature flags: declared in code, rules per stage at runtime, evaluated where read     | Eric asked for flags and experiments with analytics (2026-11-28). Typed names like queues; rules change without a deploy; deterministic buckets let the server, worker and ingest agree without a call between them. Anonymous visitors are bucketed per session because nothing is stored on their device.                                                                                                                                                                                                                                                                                                                                                                   |
 | Previews deploy without waiting for the checks                                        | Eric's call (2026-11-29): a preview is up 16–70 s sooner per push. A failing PR still gets one; its browser check, and prod's deploy, wait for the checks.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | The telemetry table runs on provisioned capacity in the free tier                     | Eric's call (2026-11-29): rollup writes, ~113k units a day and ~87% of the account's DynamoDB writes, cost nothing at 25 units (the busiest minute averaged 14 a second; the burst bucket and writers' retries take spikes). Revisit near a million page views a month.                                                                                                                                                                                                                                                                                                                                                                                                       |
-| Routes still switch in the KeyValueStore, edge wait included                          | Eric's call (2026-11-29): its propagation (median 33 s) is the floor of a redeploy, and the only way past it, switching at the origin, gives up switching static files and server together. Everything around it runs concurrently instead.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Routes still switch in the KeyValueStore; CI tests on a pin instead of waiting        | Eric's call (2026-11-29), revising the same day's "edge wait included": the public switch still takes ~20–60 s to reach edges, but a signed pin lets CI's smoke and browser checks run on the new build as soon as the engine is done, so pipelines stop waiting for propagation whenever the routing is unchanged.                                                                                                                                                                                                                                                                                                                                                           |
 | Unhashed static files stay a year at the edge                                         | Static keys name the deployment and a deploy never rewrites a prefix, so an edge copy can't go stale; page loads stop going to S3 (100–250 ms). Browsers still revalidate, so they see a new deployment once the route has.                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Telemetry goes through Firehose, ~60 s buffers                                        | Eric's call (2026-11-29): the processor merged only within a log batch, so at light traffic every event wrote many rows (~130k write units a day for a few thousand events), and the free 25-unit table would have capped growth (on-demand ~$12–30 per million events). One run per buffer writes each row once; ~$0.35 a month, and rollups, alerts (now 3 minutes back) and trace lists lag up to ~1 minute more.                                                                                                                                                                                                                                                          |

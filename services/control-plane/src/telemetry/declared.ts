@@ -1,9 +1,8 @@
 /**
  * What each stage's live deployment declares for analytics (its events and
  * flags), which the telemetry processor checks `track` and `exposure` lines
- * against. Kept a minute per stage: a batch arrives every few seconds while a
- * stage has traffic, and a deploy that declares a new event gets its rows a
- * minute later at most.
+ * against. Kept a minute per stage, about one batch: a deploy that declares a
+ * new event gets its rows a minute later at most.
  */
 import { BOOLEAN_VARIANTS, type ResolvedManifest, type TelemetryEvent } from '@ericminassian/platform-core';
 import { Cache, Context, Effect, Layer, Option } from 'effect';

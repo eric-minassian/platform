@@ -1,7 +1,9 @@
 import {
   CreateLogGroupCommand,
   DeleteLogGroupCommand,
+  DescribeAccountPoliciesCommand,
   DescribeLogGroupsCommand,
+  DescribeSubscriptionFiltersCommand,
   PutAccountPolicyCommand,
   PutRetentionPolicyCommand,
   PutSubscriptionFilterCommand,
@@ -58,11 +60,19 @@ export async function listLogGroups(ctx: EngineContext, prefix: string): Promise
 /**
  * The one account-level subscription filter: every log group in the region
  * (except `excludeLogGroups`, to avoid the processor feeding itself) streams
- * lines matching `filterPattern` to `destinationArn`.
+ * lines matching `filterPattern` to `destinationArn`. A Firehose stream (or
+ * Kinesis stream) destination takes `roleArn`, the role CloudWatch Logs puts
+ * records with; a Lambda function takes its resource policy instead.
  */
 export async function ensureAccountSubscriptionFilter(
   ctx: EngineContext,
-  spec: { name: string; destinationArn: string; filterPattern: string; excludeLogGroups: string[] },
+  spec: {
+    name: string;
+    destinationArn: string;
+    roleArn?: string;
+    filterPattern: string;
+    excludeLogGroups: string[];
+  },
 ): Promise<void> {
   await ctx.clients.logs.send(
     new PutAccountPolicyCommand({
@@ -71,6 +81,7 @@ export async function ensureAccountSubscriptionFilter(
       scope: 'ALL',
       policyDocument: JSON.stringify({
         DestinationArn: spec.destinationArn,
+        ...(spec.roleArn ? { RoleArn: spec.roleArn } : {}),
         FilterPattern: spec.filterPattern,
       }),
       selectionCriteria: spec.excludeLogGroups.length
@@ -81,22 +92,50 @@ export async function ensureAccountSubscriptionFilter(
   ctx.log('info', 'put account subscription filter', `account-policy ${spec.name}`);
 }
 
+/** Where the account-level subscription filter `name` sends lines; undefined while there is none. */
+export async function accountSubscriptionDestination(
+  ctx: EngineContext,
+  name: string,
+): Promise<string | undefined> {
+  const res = await ctx.clients.logs.send(
+    new DescribeAccountPoliciesCommand({ policyType: 'SUBSCRIPTION_FILTER_POLICY', policyName: name }),
+  );
+  const doc = res.accountPolicies?.find((p) => p.policyName === name)?.policyDocument;
+  return doc ? (JSON.parse(doc) as { DestinationArn?: string }).DestinationArn : undefined;
+}
+
 /**
  * A subscription filter on one log group, for lines the account-level one
  * can't match (it takes a single pattern): every line of `logGroup` matching
- * `filterPattern` (empty: all of them) streams to `destinationArn`.
+ * `filterPattern` (empty: all of them) streams to `destinationArn`, with
+ * `roleArn` as for `ensureAccountSubscriptionFilter`.
  */
 export async function ensureSubscriptionFilter(
   ctx: EngineContext,
-  spec: { name: string; logGroup: string; destinationArn: string; filterPattern: string },
+  spec: { name: string; logGroup: string; destinationArn: string; roleArn?: string; filterPattern: string },
 ): Promise<void> {
   await ctx.clients.logs.send(
     new PutSubscriptionFilterCommand({
       filterName: spec.name,
       logGroupName: spec.logGroup,
       destinationArn: spec.destinationArn,
+      ...(spec.roleArn ? { roleArn: spec.roleArn } : {}),
       filterPattern: spec.filterPattern,
     }),
   );
   ctx.log('info', 'put subscription filter', `log-group ${spec.logGroup}`);
+}
+
+/** Where `logGroup`'s subscription filter `name` sends lines; undefined while there is none. */
+export async function subscriptionDestination(
+  ctx: EngineContext,
+  logGroup: string,
+  name: string,
+): Promise<string | undefined> {
+  const res = await ignoreNotFound(
+    ctx.clients.logs.send(
+      new DescribeSubscriptionFiltersCommand({ logGroupName: logGroup, filterNamePrefix: name }),
+    ),
+  );
+  return res?.subscriptionFilters?.find((f) => f.filterName === name)?.destinationArn;
 }

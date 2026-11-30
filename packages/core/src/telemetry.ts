@@ -333,6 +333,24 @@ export const TelemetryEvent = Schema.Union([
 ]);
 export type TelemetryEvent = typeof TelemetryEvent.Type;
 
+/**
+ * The control plane worker's invoke job that processes one telemetry buffer: an object Firehose
+ * wrote to the telemetry bucket (`platformNames.telemetryBucket`), handed over by an EventBridge rule
+ * in the foundation stack.
+ */
+export const TELEMETRY_BATCH_JOB = 'telemetry-batch';
+/** Where the telemetry bucket holds buffers, and the records Firehose couldn't deliver. */
+export const TELEMETRY_BATCH_PREFIX = 'batches/';
+export const TELEMETRY_FAILED_PREFIX = 'failed/';
+/**
+ * How long Firehose collects lines before it writes them out as one buffer. Every line of a buffer
+ * is merged into one row write per series and bucket, so writes follow series, not traffic; it is
+ * also how much later rollups, error groups and trace rows are written.
+ */
+export const TELEMETRY_BUFFER_SECONDS = 60;
+/** Days a buffer stays in the bucket, to be replayed: as long as the worker's dead letters. */
+export const TELEMETRY_BATCH_RETENTION_DAYS = 14;
+
 /** Account-level subscription filter: only aggregate-worthy kinds reach the processor. */
 export const TELEMETRY_FILTER_PATTERN =
   '{ ($._p = 1) && (($.t = "req") || ($.t = "err") || ($.t = "job") || ($.t = "metric") || ($.t = "limit") || ($.t = "env") || ($.t = "view") || ($.t = "leave") || ($.t = "track") || ($.t = "call") || ($.t = "exposure")) }';
@@ -539,6 +557,13 @@ export function bucketStart(ts: number, res: Resolution): number {
  *                                                  has every row, written once by its first writer
  * - `gap#<list>#<app>#<stage>` sk `<day>`        a day whose list may miss rows: a write of one failed
  *                                                  or took too long. Reads of that day ask Logs Insights
+ *
+ * The processor's own:
+ * - `tb#<batch>` sk `-`                          a buffer it processed or is processing (an object of the
+ *                                                  telemetry bucket, or a delivery straight from a
+ *                                                  subscription): done, or how far it got and who holds it,
+ *                                                  so a buffer delivered again adds nothing twice; kept
+ *                                                  past the buffer's own retention
  */
 export const telemetryKeys = {
   stage: (app: string, stage: string, res: Resolution) => `m#${app}#${stage}#${res}`,
@@ -569,6 +594,7 @@ export const telemetryKeys = {
   sessionList: (app: string, stage: string, day: string) => `ss#${app}#${stage}#${day}`,
   listedSince: (list: ListName) => `ix#${list}`,
   listGaps: (list: ListName, app: string, stage: string) => `gap#${list}#${app}#${stage}`,
+  batch: (id: string) => `tb#${id}`,
   time: (ts: number) => new Date(ts).toISOString(),
 } as const;
 

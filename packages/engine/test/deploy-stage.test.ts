@@ -1,5 +1,7 @@
+import { S3Client } from '@aws-sdk/client-s3';
 import {
   names,
+  pinnable,
   type PlatformRuntimeConfig,
   parseManifest,
   platformNames,
@@ -8,6 +10,7 @@ import {
 } from '@ericminassian/platform-core';
 import { strToU8, zipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
+import { COMPILE_CACHE_FUNCTION } from '../src/compile-cache/build.ts';
 import { ensureRealtimePlatform } from '../src/drivers/appsync.ts';
 import { deleteKey, putKey, syncPlatformEntry } from '../src/drivers/kvs.ts';
 import { ensureFunction } from '../src/drivers/lambda.ts';
@@ -57,6 +60,8 @@ function fakeAccount(
     tableActive?: boolean;
     /** Fail this command. */
     fail?: string;
+    /** Answer these commands instead. */
+    handlers?: Record<string, (input: Input) => unknown>;
   } = {},
 ) {
   const calls: Array<{ name: string; input: Input }> = [];
@@ -260,14 +265,19 @@ function fakeAccount(
     const name = cmd.constructor.name;
     calls.push({ name, input: cmd.input });
     if (name === opts.fail) throw Object.assign(new Error(`${name} failed`), { name: 'ServiceException' });
-    const handler = handlers[name];
+    const handler = opts.handlers?.[name] ?? handlers[name];
     if (handler) return handler(cmd.input);
     if (/^(Get|Describe|Head)/.test(name)) throw notFound();
     return {};
   };
   const logs: string[] = [];
+  const s3 = Object.assign(
+    new S3Client({ region: 'us-east-1', credentials: { accessKeyId: 'AKID', secretAccessKey: 'secret' } }),
+    { send },
+  );
   const ctx = {
-    clients: new Proxy({}, { get: () => ({ send }) }),
+    // S3's a real client, sending here, so URLs can be presigned with it.
+    clients: new Proxy({}, { get: (_, client) => (client === 's3' ? s3 : { send }) }),
     region: 'us-east-1',
     target: 'aws',
     log: (level: string, msg: string) => logs.push(`${level} ${msg}`),
@@ -406,6 +416,57 @@ describe('deployStage and the route store', () => {
     expect(JSON.parse(aws.params.get(platformNames.routeStoreETagParameter)!) as unknown).toMatchObject({
       etag: 'e2',
     });
+  });
+
+  it('gives a stage’s first route a pin key, and each later one the same', async () => {
+    const aws = fakeAccount({ params: remembered('e1'), functions: { 'shop--prod--web': tags } });
+    const first = (await deploy(aws, {}, { liveRoute: null })).route!;
+    expect(first.pk).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(JSON.parse(aws.kvs.keys.get('shop.example.com')!)).toEqual(first);
+    const second = (await deploy(aws, {}, { liveRoute: first, deploymentId: 'd3' })).route!;
+    expect(second).toMatchObject({ d: 'd3', s: 'shop/prod/d3', pk: first.pk });
+    // It differs only in its build, so the deployer can pin it.
+    expect(pinnable([first], second)).toBe(true);
+    const routes = { web: { server: 'src/server.ts', static: 'dist', serverRoutes: ['/api/', '/rpc/'] } };
+    const third = (await deploy(aws, routes, { liveRoute: second, deploymentId: 'd4' })).route!;
+    expect(third.pk).toBe(first.pk);
+    expect(pinnable([second], third)).toBe(false);
+  });
+
+  it('leaves the pin key out of a route the store has no room left for', async () => {
+    const aws = fakeAccount({ params: remembered('e1'), functions: { 'shop--prod--web': tags } });
+    // 1,010 bytes without the key, 1,040 with it.
+    const serverRoutes = Array.from({ length: 38 }, (_, i) => `/route-number-${String(i).padStart(4, '0')}/`);
+    const { route: written } = await deploy(
+      aws,
+      { web: { server: 'src/server.ts', static: 'dist', serverRoutes } },
+      { liveRoute: null },
+    );
+    expect(written?.r).toHaveLength(38);
+    expect(written).not.toHaveProperty('pk');
+    const stored = aws.kvs.keys.get('shop.example.com') ?? '';
+    expect(new TextEncoder().encode(stored).length).toBeLessThanOrEqual(1024);
+  });
+
+  it('rolls back with a new pin key, revoking pins issued before it', async () => {
+    const aws = fakeAccount({
+      route: route('d2', { pk: 'stage-key' }),
+      params: remembered('e1'),
+      functions: { 'shop--prod--web': tags },
+      prefixes: ['shop/prod/d1/', 'shop/prod/d2/'],
+    });
+    aws.fns.get('shop--prod--web')!.versions.push('1', '2');
+    const written = await rollbackStage(aws.ctx, {
+      app: 'shop',
+      stage: 'prod',
+      platform: platform(),
+      route: route('d1', { pk: 'stage-key' }),
+      version: '1',
+      liveRoute: route('d2', { pk: 'stage-key' }),
+    });
+    expect(written.pk).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(written.pk).not.toBe('stage-key');
+    expect((JSON.parse(aws.kvs.keys.get('shop.example.com')!) as RouteRecord).pk).toBe(written.pk);
   });
 
   it('rolls back with one call when told the live route', async () => {
@@ -796,5 +857,74 @@ describe('request mode’s reserved concurrency follows the mode', () => {
     expect(aws.index('PutFunctionConcurrencyCommand')).toBeLessThan(aws.index('PutKeyCommand'));
     await rollback(route('d3', { c: undefined, k: undefined, o: 'endpoint.example' }), {});
     expect(aws.fns.get('shop--prod--web')!.concurrency).toBeUndefined();
+  });
+});
+
+describe('the bundles a deploy ships', () => {
+  /**
+   * An account with the compile cache builder, which writes each bundle back with a cache: the
+   * artifacts bucket holds a zip per key (distinct, so each bundle has a hash of its own), and
+   * what the builder's presigned PUTs wrote.
+   */
+  const withBuilder = (answer: 'builds' | 'fails') => {
+    const written = new Map<string, Uint8Array>();
+    const invoked: string[] = [];
+    const aws = fakeAccount({
+      params: remembered('e1'),
+      functions: { [COMPILE_CACHE_FUNCTION]: {} },
+      handlers: {
+        GetObjectCommand: ({ Key }) => {
+          const key = String(Key);
+          if (key.startsWith('compile-cache/') && !written.has(key)) throw notFound('NoSuchKey');
+          const bytes =
+            written.get(key) ?? zipSync({ 'index.html': strToU8('<!doctype html>'), [key]: strToU8(key) });
+          return { Body: { transformToByteArray: async () => bytes }, VersionId: `v-${key}` };
+        },
+        InvokeCommand: ({ FunctionName, Payload }) => {
+          invoked.push(String(FunctionName));
+          const { target } = JSON.parse(new TextDecoder().decode(Payload as Uint8Array)) as {
+            target: string;
+          };
+          const key = decodeURIComponent(new URL(target).pathname.slice(1));
+          if (answer === 'fails') return { FunctionError: 'Unhandled', Payload: strToU8('{}') };
+          written.set(key, strToU8(`cached ${key}`));
+          const result = { ok: true, tag: 'v24-arm64-1c717fce-993', modules: 3, bytes: 9000, ms: 120 };
+          return { Payload: strToU8(JSON.stringify(result)) };
+        },
+      },
+    });
+    return { aws, invoked, written };
+  };
+
+  it('deploys the worker and the server with their compile caches when the builder makes them', async () => {
+    const { aws, invoked, written } = withBuilder('builds');
+    await deploy(aws, { queues: { jobs: {} }, worker: { entry: 'src/worker.ts' } }, { liveRoute: null });
+    expect(invoked).toEqual([COMPILE_CACHE_FUNCTION, COMPILE_CACHE_FUNCTION]);
+    const keys = [...written.keys()].toSorted();
+    expect(keys).toHaveLength(2);
+    for (const key of keys) expect(key).toMatch(/^compile-cache\/[0-9a-f]{64}\/unknown\.zip$/);
+    const deployed = [
+      ...aws
+        .sent('CreateFunctionCommand')
+        .map((i) => (i.Code as { S3Key: string; S3ObjectVersion: string }).S3Key),
+      ...aws.sent('UpdateFunctionCodeCommand').map((i) => String(i.S3Key)),
+    ];
+    expect(deployed.toSorted()).toEqual(keys);
+    expect(
+      aws.sent('CreateFunctionCommand').map((i) => (i.Code as { S3ObjectVersion: string }).S3ObjectVersion),
+    ).toEqual(expect.arrayContaining([`v-${keys[0]}`]));
+  });
+
+  it('deploys them as built when the builder fails', async () => {
+    const { aws, invoked } = withBuilder('fails');
+    await deploy(aws, { queues: { jobs: {} }, worker: { entry: 'src/worker.ts' } }, { liveRoute: null });
+    expect(invoked).toHaveLength(2);
+    expect(
+      aws
+        .sent('CreateFunctionCommand')
+        .map((i) => (i.Code as { S3Key: string }).S3Key)
+        .toSorted(),
+    ).toEqual([artifacts.server.key, artifacts.worker.key]);
+    expect(aws.logs.filter((l) => l.includes('compile cache'))).toHaveLength(2);
   });
 });

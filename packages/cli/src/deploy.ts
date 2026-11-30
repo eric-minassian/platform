@@ -1,17 +1,26 @@
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import type {
-  ArtifactFile,
-  DeploymentEventEntry,
-  DeploymentRecord,
-  DeploymentStatus,
-  PresignedPost,
+import {
+  type ArtifactFile,
+  DEPLOYMENT_COOKIE,
+  DEPLOYMENT_HEADER,
+  DEPLOYMENT_HEADER_ENV,
+  type DeploymentEventEntry,
+  type DeploymentRecord,
+  type DeploymentStatus,
+  type PresignedPost,
 } from '@ericminassian/platform-core';
 import pc from 'picocolors';
 import type { ApiClient } from './api.ts';
 import { buildApp } from './build.ts';
-import { type EdgeCheck, edgeChecksFor, startEdgeCheck } from './edge.ts';
-import { appendStepSummary, deriveStage, gitInfo, isGitHubActions, setOutput } from './github.ts';
+import {
+  browserTestsIgnorePin,
+  type EdgeCheck,
+  type EdgeChecks,
+  edgeChecksFor,
+  startEdgeCheck,
+} from './edge.ts';
+import { appendStepSummary, deriveStage, exportEnv, gitInfo, isGitHubActions, setOutput } from './github.ts';
 import { appSdkVersion, loadProject } from './project.ts';
 import { CliError, EXIT, info, step, success } from './util/output.ts';
 
@@ -28,11 +37,19 @@ export interface DeployOptions {
    * edge to serve it.
    */
   edgeTimeoutMs?: number;
+  /**
+   * The steps after this one send the deployment's pin (`PLATFORM_DEPLOYMENT_HEADER`): return once
+   * requests carrying it are served the deployment, rather than the public route. Unless the app's
+   * browser tests don't send it, or the deployment has none.
+   */
+  pin?: boolean;
 }
 
 export interface DeployResult {
   deployment: DeploymentRecord;
   url?: string;
+  /** The pin later CI steps send, when `plat deploy` returned on it rather than the public route. */
+  pin?: string;
 }
 
 export async function deploy(api: ApiClient, opts: DeployOptions): Promise<DeployResult> {
@@ -76,24 +93,88 @@ export async function deploy(api: ApiClient, opts: DeployOptions): Promise<Deplo
   if (failed) throw failed.reason;
 
   step('starting deployment');
-  let deployment = await api.startDeployment(id);
+  const deployment = await api.startDeployment(id);
   if (!opts.wait) {
     info(`deployment ${id} is ${deployment.status}; follow with \`plat deployments --stage ${stage}\``);
     return { deployment, url: deployment.url };
   }
 
-  // The deployer records the deployment's URL as soon as its route is written: edges pick it up
-  // from then on, so this machine checks while the deployer checks the edge nearest it.
+  const followed = await followDeployment(api, id, {
+    stage,
+    checks: edge,
+    // Only when the caller says what comes next sends the pin: a person opening the URL, a PR
+    // comment or another job doesn't.
+    sendsPin: opts.pin === true && !browserTestsIgnorePin(project.root),
+    timeoutMs: opts.timeoutMs ?? 15 * 60_000,
+    pollMs: opts.pollMs ?? 1_000,
+    ...(opts.edgeTimeoutMs !== undefined ? { edgeTimeoutMs: opts.edgeTimeoutMs } : {}),
+  });
+  const { url, pin: pinned } = followed;
+  success(`deployed ${app} to ${stage}${url ? `: ${pc.underline(url)}` : ''}`);
+  if (pinned) {
+    info(
+      `  ${pc.dim(`requests with its pin get ${id} (${DEPLOYMENT_HEADER}, or the ${DEPLOYMENT_COOKIE} cookie); the public route switches as each edge picks it up`)}`,
+    );
+    if (!isGitHubActions()) info(`  ${DEPLOYMENT_HEADER}: ${pinned}`);
+  } else if (opts.pin && followed.deployment.pin) {
+    info(
+      `  ${pc.dim(`waited for the public route: the browser tests don't send the pin (storageState: deploymentState() from @ericminassian/platform/e2e)`)}`,
+    );
+  }
+  if (isGitHubActions()) {
+    if (url) setOutput('url', url);
+    setOutput('deployment', id);
+    if (pinned) {
+      setOutput('deployment-header', pinned);
+      exportEnv(DEPLOYMENT_HEADER_ENV, pinned);
+    }
+    appendStepSummary(
+      `### Deployed \`${app}\` → \`${stage}\`\n\n${url ? `**URL:** ${url}\n\n` : ''}Deployment \`${id}\`${git.commit ? ` at \`${git.commit.slice(0, 7)}\`` : ''}`,
+    );
+  }
+  return followed;
+}
+
+/**
+ * Follows a started deployment to its end, and until this machine is served
+ * it: by its pin when it has one and `sendsPin` (what runs next sends it),
+ * else by the public route. The deployer records the URL, and the pin, as the
+ * route is written: edges pick it up from then on, so the check runs while the
+ * deployer finishes. Throws unless both succeed.
+ */
+export async function followDeployment(
+  api: ApiClient,
+  id: string,
+  opts: {
+    stage: string;
+    checks: EdgeChecks;
+    sendsPin: boolean;
+    timeoutMs: number;
+    pollMs: number;
+    edgeTimeoutMs?: number;
+    /** For the edge checks. */
+    fetch?: typeof fetch;
+    edgeIntervalMs?: number;
+  },
+): Promise<DeployResult> {
   let check: EdgeCheck | undefined;
-  const startCheck = (url: string) => {
-    check ??= startEdgeCheck(url, id, edge);
+  let pin: string | undefined;
+  const startCheck = (d: DeploymentRecord) => {
+    if (check || !d.url) return;
+    pin = opts.sendsPin ? d.pin : undefined;
+    check = startEdgeCheck(d.url, id, opts.checks, {
+      ...(pin ? { pin } : {}),
+      ...(opts.fetch ? { fetch: opts.fetch } : {}),
+      ...(opts.edgeIntervalMs ? { intervalMs: opts.edgeIntervalMs } : {}),
+    });
   };
+  let deployment: DeploymentRecord;
   try {
     deployment = await waitForDeployment(api, id, {
-      timeoutMs: opts.timeoutMs ?? 15 * 60_000,
-      pollMs: opts.pollMs ?? 1_000,
+      timeoutMs: opts.timeoutMs,
+      pollMs: opts.pollMs,
       onEvent: printEvent,
-      onUrl: startCheck,
+      onUrl: (_url, d) => startCheck(d),
     });
   } catch (e) {
     check?.stop();
@@ -104,27 +185,19 @@ export async function deploy(api: ApiClient, opts: DeployOptions): Promise<Deplo
     throw new CliError(
       `deployment ${id} ${deployment.status}${deployment.error ? `: ${deployment.error}` : ''}`,
       {
-        hint: `see \`plat logs --stage ${stage}\` and the events above`,
+        hint: `see \`plat logs --stage ${opts.stage}\` and the events above`,
         exitCode: EXIT.deployFailed,
       },
     );
   }
   const url = deployment.url;
   if (url) {
-    startCheck(url);
+    startCheck(deployment);
     await check?.confirm(opts.edgeTimeoutMs);
   } else {
     check?.stop();
   }
-  success(`deployed ${app} to ${stage}${url ? `: ${pc.underline(url)}` : ''}`);
-  if (isGitHubActions()) {
-    if (url) setOutput('url', url);
-    setOutput('deployment', id);
-    appendStepSummary(
-      `### Deployed \`${app}\` → \`${stage}\`\n\n${url ? `**URL:** ${url}\n\n` : ''}Deployment \`${id}\`${git.commit ? ` at \`${git.commit.slice(0, 7)}\`` : ''}`,
-    );
-  }
-  return { deployment, url };
+  return { deployment, ...(url ? { url } : {}), ...(pin ? { pin } : {}) };
 }
 
 /** Builds the multipart body for an S3 presigned POST (policy fields first, file last). */
@@ -148,8 +221,8 @@ export async function uploadPresignedPost(post: PresignedPost, path: string, nam
 
 /**
  * Polls the deployment until it finishes, streaming its events. `onUrl` is
- * called once, when its record first has a URL (the deployer sets it as the
- * route is written).
+ * called once, when its record first has a URL (the deployer sets it, and
+ * the pin if there is one, as the route is written).
  */
 export async function waitForDeployment(
   api: ApiClient,
@@ -158,7 +231,7 @@ export async function waitForDeployment(
     timeoutMs: number;
     pollMs: number;
     onEvent?: (e: DeploymentEventEntry) => void;
-    onUrl?: (url: string) => void;
+    onUrl?: (url: string, deployment: DeploymentRecord) => void;
   },
 ): Promise<DeploymentRecord> {
   const deadline = Date.now() + opts.timeoutMs;
@@ -171,7 +244,7 @@ export async function waitForDeployment(
     seen = Math.max(seen, events.length);
     if (d.url && !url) {
       url = d.url;
-      opts.onUrl?.(url);
+      opts.onUrl?.(url, d);
     }
     if (TERMINAL_STATUSES.includes(d.status)) return d;
     if (Date.now() > deadline) {

@@ -5,7 +5,8 @@
  *   import { serve } from '@ericminassian/platform/server';
  *   export const handler = await serve(app);
  *
- * and bundles it to `index.mjs`, which runs either way a stage's server runs:
+ * and bundles it to `main.mjs` (which the function's `index.mjs` loads), which
+ * runs either way a stage's server runs:
  * as a Web Function (instance mode) it listens on `AWS_LAMBDA_HTTP_ENDPOINT`,
  * as a regular Lambda function (request mode) Lambda calls `handler` per
  * request. Both add the `/__platform/*` routes (health, auth, realtime
@@ -33,7 +34,12 @@ import { getBindings, tryBindings } from './bindings.ts';
 import { parseTraceparent, runWithContext, startRoot } from './context.ts';
 import { createNodeServer, parseEndpoint } from './http.ts';
 import { withAgent } from './inject.ts';
-import { createRequestModeHandler, type LambdaStreaming, type RequestModeHandler } from './lambda-http.ts';
+import {
+  createRequestModeHandler,
+  type LambdaStreaming,
+  prepareRequestPath,
+  type RequestModeHandler,
+} from './lambda-http.ts';
 import { handleRealtimeRoute } from './realtime.ts';
 import {
   emit,
@@ -208,6 +214,7 @@ export function requestModeHandler(
   installFetchInstrumentation();
   reportUnhandledRejections();
   prefetchSigningKeys(tryBindings()?.auth);
+  prepareRequestPath();
   const result = createRequestModeHandler(createPlatformFetch(handler), streaming);
   // INIT ends with the module loaded; the first request is the one marked cold.
   emit('env', { event: 'start', runtime: 'web', compute: 'request', initMs: Math.round(performance.now()) });

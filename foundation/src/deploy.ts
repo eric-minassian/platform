@@ -11,8 +11,9 @@
  *                    entries of `hosts`, and the edge floor alarm's
  *                    permission to invoke the worker
  *  3. telemetry      the account-level log subscription and the router access
- *                    log's, which target the control plane's worker and so
- *                    come after it
+ *                    log's, into the telemetry stream (foundation stack), and
+ *                    the worker's permission for the rule that hands it each
+ *                    buffer; the worker exists only from phase 2
  *
  *   node src/deploy.ts                       # everything (admin credentials)
  *   node src/deploy.ts --only control-plane  # a subset of phases
@@ -35,6 +36,7 @@ import {
   UNSUBSCRIBED_LOG_GROUPS,
 } from '@ericminassian/platform-core';
 import {
+  accountSubscriptionDestination,
   createEngine,
   type EngineContext,
   type EngineLogEntry,
@@ -47,15 +49,21 @@ import {
   getParameter,
   putKey,
   removePermission,
+  subscriptionDestination,
   syncPlatformEntry,
 } from '@ericminassian/platform-engine';
 import config from '../../platform.config.ts';
 import { deployControlPlane } from './control-plane.ts';
-import { ANALYTICS_URL_OUTPUT, CONTROL_PLANE_APP, FOUNDATION_STACK } from './stack.ts';
+import { ANALYTICS_URL_OUTPUT, CONTROL_PLANE_APP, FOUNDATION_STACK, TELEMETRY_OUTPUTS } from './stack.ts';
 
 const PHASES = ['foundation', 'control-plane', 'telemetry'] as const;
 /** The worker's resource-policy statement that lets the edge floor's trigger invoke it. */
 const EDGE_FLOOR_PERMISSION = 'platform-edge-floor';
+/** The one that lets the telemetry buffers' rule invoke it. */
+const TELEMETRY_PERMISSION = 'platform-telemetry';
+/** The one that let CloudWatch Logs deliver to it, before the subscriptions went to the stream. */
+const LOGS_PERMISSION = 'cloudwatch-logs-account-subscription';
+const ACCOUNT_SUBSCRIPTION = 'platform-telemetry';
 type Phase = (typeof PHASES)[number];
 
 const foundationDir = fileURLToPath(new URL('..', import.meta.url));
@@ -102,10 +110,20 @@ async function deployStack(): Promise<void> {
   if (code !== 0) throw new Error(`cdk deploy exited with ${code}`);
 }
 
+async function stackOutputs<K extends string>(keys: readonly K[]): Promise<Record<K, string>> {
+  const outputs = (await describeStack())?.Outputs ?? [];
+  const values = {} as Record<K, string>;
+  for (const key of keys) {
+    const value = outputs.find((o) => o.OutputKey === key)?.OutputValue;
+    if (!value)
+      throw new Error(`stack ${FOUNDATION_STACK} has no output ${key}; deploy the foundation first`);
+    values[key] = value;
+  }
+  return values;
+}
+
 async function stackOutput(key: string): Promise<string> {
-  const value = (await describeStack())?.Outputs?.find((o) => o.OutputKey === key)?.OutputValue;
-  if (!value) throw new Error(`stack ${FOUNDATION_STACK} has no output ${key}; deploy the foundation first`);
-  return value;
+  return (await stackOutputs([key] as const))[key] as string;
 }
 
 async function runtimeConfig(ctx: EngineContext): Promise<PlatformRuntimeConfig> {
@@ -193,33 +211,54 @@ async function main(): Promise<void> {
   }
 
   if (phases.includes('telemetry')) {
-    console.log('▸ telemetry: account-level log subscription → control plane worker');
+    console.log('▸ telemetry: log subscriptions → telemetry stream → control plane worker');
     const runtime = await runtimeConfig(ctx);
     const workerArn = runtime.telemetryFunctionArn;
     if (!workerArn) throw new Error('runtime config has no telemetryFunctionArn');
+    const telemetry = await stackOutputs(Object.values(TELEMETRY_OUTPUTS));
+    const streamArn = telemetry[TELEMETRY_OUTPUTS.stream];
+    const roleArn = telemetry[TELEMETRY_OUTPUTS.logsRole];
+    // Before the subscriptions move, so the first buffer finds the worker open to its rule.
     await ensurePermission(ctx, {
       functionName: workerArn,
-      statementId: 'cloudwatch-logs-account-subscription',
-      principal: 'logs.amazonaws.com',
+      statementId: TELEMETRY_PERMISSION,
+      principal: 'events.amazonaws.com',
       action: 'lambda:InvokeFunction',
-      sourceArn: `arn:aws:logs:${runtime.region}:${runtime.accountId}:log-group:*`,
+      sourceArn: telemetry[TELEMETRY_OUTPUTS.trigger],
     });
+    const before = await Promise.all([
+      accountSubscriptionDestination(ctx, ACCOUNT_SUBSCRIPTION),
+      subscriptionDestination(ctx, platformNames.edgeLogGroup, platformNames.edgeLogDelivery),
+    ]);
+    // A subscription has one destination, so moving it from the worker to the stream neither
+    // copies nor drops a line: each goes to one or the other, and the worker processes both.
     // The processor's own log group is excluded so it can't feed itself, and the router's access
     // log has a filter of its own: none of its lines are telemetry lines, and all of them count.
     // Stages' browser log groups (the analytics ingest's lines) are under it like their others.
     // The trace list knows a stage with a group left out isn't listed (`UNSUBSCRIBED_LOG_GROUPS`).
     await ensureAccountSubscriptionFilter(ctx, {
-      name: 'platform-telemetry',
-      destinationArn: workerArn,
+      name: ACCOUNT_SUBSCRIPTION,
+      destinationArn: streamArn,
+      roleArn,
       filterPattern: TELEMETRY_FILTER_PATTERN,
       excludeLogGroups: [...UNSUBSCRIBED_LOG_GROUPS],
     });
     await ensureSubscriptionFilter(ctx, {
       name: platformNames.edgeLogDelivery,
       logGroup: platformNames.edgeLogGroup,
-      destinationArn: workerArn,
+      destinationArn: streamArn,
+      roleArn,
       filterPattern: '',
     });
+    // CloudWatch Logs retries a delivery Lambda throttled for up to a day, so the worker's grant to
+    // it goes a deploy after the switch rather than with it.
+    if (before.every((d) => d === streamArn)) {
+      await removePermission(ctx, workerArn, LOGS_PERMISSION);
+    } else {
+      console.log(
+        '    subscriptions now go to the telemetry stream; the next deploy drops the worker’s logs grant',
+      );
+    }
   }
 
   console.log('\nPlatform is up to date.');

@@ -10,13 +10,23 @@ import {
   platformNames,
   REALTIME_TOKEN_PATTERN,
   REPLAY_RETENTION_DAYS,
+  TELEMETRY_BATCH_JOB,
+  TELEMETRY_BATCH_RETENTION_DAYS,
+  TELEMETRY_BUFFER_SECONDS,
 } from '@ericminassian/platform-core';
 import { INGEST_ENV } from '@ericminassian/platform-engine/analytics';
+import { COMPILE_CACHE_FUNCTION } from '@ericminassian/platform-engine/compile-cache';
 import { App } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { describe, expect, it } from 'vitest';
 import config from '../../platform.config.ts';
-import { ANALYTICS_URL_OUTPUT, FOUNDATION_STACK, FoundationStack, routerFunctionName } from '../src/stack.ts';
+import {
+  ANALYTICS_URL_OUTPUT,
+  FOUNDATION_STACK,
+  FoundationStack,
+  routerFunctionName,
+  TELEMETRY_OUTPUTS,
+} from '../src/stack.ts';
 
 const account = '123456789012';
 const delegationRole = 'arn:aws:iam::210987654321:role/route53-delegation-platform-ericminassian-com';
@@ -52,6 +62,7 @@ describe('foundation stack', () => {
       platformNames.sitesBucket(account, config.region),
       platformNames.storageBucket(account, config.region),
       platformNames.replayBucket(account, config.region),
+      platformNames.telemetryBucket(account, config.region),
     ])
       template.hasResourceProperties('AWS::S3::Bucket', { BucketName: bucket });
     template.hasResourceProperties('AWS::DynamoDB::Table', { TableName: platformNames.stateTable });
@@ -68,8 +79,15 @@ describe('foundation stack', () => {
       ManagedPolicyName: platformNames.boundaryPolicy,
       Path: '/platform/',
     });
-    for (const role of [platformNames.controlPlaneRole, platformNames.ciRole])
+    for (const role of [
+      platformNames.controlPlaneRole,
+      platformNames.ciRole,
+      platformNames.telemetryLogsRole,
+    ])
       template.hasResourceProperties('AWS::IAM::Role', { RoleName: role, Path: '/platform/' });
+    template.hasResourceProperties('AWS::KinesisFirehose::DeliveryStream', {
+      DeliveryStreamName: platformNames.telemetryStream,
+    });
     template.hasResourceProperties('AWS::SNS::Topic', { TopicName: platformNames.alertsTopic });
     template.hasResourceProperties('AWS::SSM::Parameter', { Name: platformNames.runtimeConfigParameter });
     template.hasResourceProperties('AWS::AppSync::Api', { Name: platformNames.realtimeApi });
@@ -469,7 +487,7 @@ describe('foundation stack', () => {
       ...Object.keys(template.findResources('AWS::SES::EmailIdentity')),
     ];
     const resources = template.toJSON().Resources as Record<string, { DeletionPolicy?: string }>;
-    expect(retained).toHaveLength(12);
+    expect(retained).toHaveLength(13);
     for (const id of retained) expect(resources[id]?.DeletionPolicy, id).toBe('Retain');
   });
 
@@ -550,6 +568,54 @@ describe('foundation stack', () => {
         ],
       },
     });
+  });
+
+  it('holds the compile cache builder on the functions’ runtime, which can only write its own logs', () => {
+    const builder = logicalId('AWS::Lambda::Function', { FunctionName: COMPILE_CACHE_FUNCTION });
+    const resources = (template.toJSON() as { Resources: Record<string, unknown> }).Resources;
+    const { Properties: fn } = resources[builder] as {
+      Properties: { Role: { 'Fn::GetAtt': [string, string] } };
+    };
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: COMPILE_CACHE_FUNCTION,
+      Runtime: 'nodejs24.x',
+      Architectures: ['arm64'],
+      Environment: { Variables: { NODE_OPTIONS: Match.stringLikeRegexp('--experimental-vm-modules') } },
+    });
+    const role = fn.Role['Fn::GetAtt'][0];
+    // No managed policies: Lambda's basic execution role would let it write any log group.
+    template.hasResourceProperties('AWS::IAM::Role', {
+      AssumeRolePolicyDocument: Match.objectLike({
+        Statement: [Match.objectLike({ Principal: { Service: 'lambda.amazonaws.com' } })],
+      }),
+      ManagedPolicyArns: Match.absent(),
+    });
+    const policies = template.findResources('AWS::IAM::Policy', {
+      Properties: { Roles: [{ Ref: role }] },
+    });
+    const statements = Object.values(policies).flatMap(
+      (p) =>
+        (p as { Properties: { PolicyDocument: { Statement: Array<{ Action: unknown }> } } }).Properties
+          .PolicyDocument.Statement,
+    );
+    expect(
+      statements.flatMap((st) => [st.Action].flat().map(String)).toSorted((a, b) => a.localeCompare(b)),
+    ).toEqual(['logs:CreateLogStream', 'logs:PutLogEvents']);
+    const logGroup = logicalId('AWS::Logs::LogGroup', {
+      LogGroupName: `/aws/lambda/${COMPILE_CACHE_FUNCTION}`,
+    });
+    expect(JSON.stringify(statements)).toContain(logGroup);
+    // The control plane may invoke it and read its runtime version, nothing more.
+    const controlPlane = logicalId('AWS::IAM::Role', { RoleName: platformNames.controlPlaneRole });
+    const grants = JSON.stringify(resources[controlPlane]);
+    expect(grants).toContain(
+      JSON.stringify({
+        Action: ['lambda:GetFunctionConfiguration', 'lambda:InvokeFunction'],
+        Effect: 'Allow',
+        Resource: `arn:aws:lambda:${config.region}:${account}:function:${COMPILE_CACHE_FUNCTION}`,
+        Sid: 'CompileCache',
+      }),
+    );
   });
 
   it('names the router after its code, so new code arrives with the origins it needs', () => {
@@ -671,6 +737,159 @@ describe('foundation stack', () => {
     expect(JSON.stringify(policy)).toContain(`{"Fn::GetAtt":["${group}","Arn"]},":log-stream:*`);
   });
 
+  describe('telemetry', () => {
+    const bucket = () =>
+      logicalId('AWS::S3::Bucket', { BucketName: platformNames.telemetryBucket(account, config.region) });
+    const stream = () =>
+      logicalId('AWS::KinesisFirehose::DeliveryStream', {
+        DeliveryStreamName: platformNames.telemetryStream,
+      });
+    const objects = (prefix: string) => ({
+      'Fn::Join': ['', [{ 'Fn::GetAtt': [bucket(), 'Arn'] }, `/${prefix}*`]],
+    });
+    /** The statements of the policies attached to a role. */
+    const statementsOf = (role: string) =>
+      Object.values(
+        template.findResources('AWS::IAM::Policy', {
+          Properties: { Roles: Match.arrayWith([{ Ref: role }]) },
+        }),
+      ).flatMap(
+        (p) =>
+          (p as { Properties: { PolicyDocument: { Statement: unknown[] } } }).Properties.PolicyDocument
+            .Statement,
+      );
+
+    it('buffers both subscriptions’ lines for a minute into one object each, as CloudWatch Logs gzipped them', () => {
+      template.hasResourceProperties('AWS::KinesisFirehose::DeliveryStream', {
+        DeliveryStreamName: platformNames.telemetryStream,
+        DeliveryStreamType: 'DirectPut',
+        ExtendedS3DestinationConfiguration: Match.objectLike({
+          BucketARN: { 'Fn::GetAtt': [bucket(), 'Arn'] },
+          Prefix: 'batches/!{timestamp:yyyy/MM/dd}/',
+          ErrorOutputPrefix: 'failed/!{firehose:error-output-type}/!{timestamp:yyyy/MM/dd}/',
+          BufferingHints: { IntervalInSeconds: TELEMETRY_BUFFER_SECONDS, SizeInMBs: 4 },
+          CompressionFormat: 'UNCOMPRESSED',
+          CloudWatchLoggingOptions: Match.objectLike({ Enabled: true }),
+          // No transformation, conversion or partitioning: those bill by the GB.
+          ProcessingConfiguration: Match.absent(),
+          DataFormatConversionConfiguration: Match.absent(),
+          DynamicPartitioningConfiguration: Match.absent(),
+        }),
+      });
+      expect(TELEMETRY_BUFFER_SECONDS).toBe(60);
+    });
+
+    it('lets Firehose write only buffers and failed records, and its own error log', () => {
+      const role = logicalId('AWS::IAM::Role', {
+        AssumeRolePolicyDocument: Match.objectLike({
+          Statement: [
+            Match.objectLike({
+              Principal: { Service: 'firehose.amazonaws.com' },
+              Condition: { StringEquals: { 'sts:ExternalId': account } },
+            }),
+          ],
+        }),
+      });
+      const statements = statementsOf(role);
+      expect(statements).toEqual([
+        {
+          Effect: 'Allow',
+          Action: ['s3:GetBucketLocation', 's3:ListBucket', 's3:ListBucketMultipartUploads'],
+          Resource: { 'Fn::GetAtt': [bucket(), 'Arn'] },
+        },
+        {
+          Effect: 'Allow',
+          Action: ['s3:AbortMultipartUpload', 's3:GetObject', 's3:PutObject'],
+          Resource: [objects('batches/'), objects('failed/')],
+        },
+        expect.objectContaining({ Effect: 'Allow', Action: 'logs:PutLogEvents' }),
+      ]);
+      // It writes the stream's role check first.
+      const resources = template.toJSON().Resources as Record<string, { DependsOn?: string[] }>;
+      expect(resources[stream()]!.DependsOn).toEqual(expect.arrayContaining([role]));
+    });
+
+    it('lets CloudWatch Logs put records into the stream and nothing else, from this account’s log groups', () => {
+      const role = logicalId('AWS::IAM::Role', { RoleName: platformNames.telemetryLogsRole });
+      template.hasResourceProperties('AWS::IAM::Role', {
+        RoleName: platformNames.telemetryLogsRole,
+        AssumeRolePolicyDocument: Match.objectLike({
+          Statement: [
+            Match.objectLike({
+              Principal: { Service: 'logs.amazonaws.com' },
+              Condition: { StringLike: { 'aws:SourceArn': `arn:aws:logs:${config.region}:${account}:*` } },
+            }),
+          ],
+        }),
+      });
+      expect(statementsOf(role)).toEqual([
+        {
+          Effect: 'Allow',
+          Action: ['firehose:PutRecord', 'firehose:PutRecordBatch'],
+          Resource: { 'Fn::GetAtt': [stream(), 'Arn'] },
+        },
+      ]);
+    });
+
+    it('keeps buffers private for as long as a dead letter, and tells EventBridge of each without a custom resource', () => {
+      template.hasResourceProperties('AWS::S3::Bucket', {
+        BucketName: platformNames.telemetryBucket(account, config.region),
+        PublicAccessBlockConfiguration: {
+          BlockPublicAcls: true,
+          BlockPublicPolicy: true,
+          IgnorePublicAcls: true,
+          RestrictPublicBuckets: true,
+        },
+        NotificationConfiguration: { EventBridgeConfiguration: { EventBridgeEnabled: true } },
+        LifecycleConfiguration: {
+          Rules: [Match.objectLike({ ExpirationInDays: TELEMETRY_BATCH_RETENTION_DAYS, Status: 'Enabled' })],
+        },
+      });
+      expect(TELEMETRY_BATCH_RETENTION_DAYS).toBe(14);
+      template.resourceCountIs('Custom::S3BucketNotifications', 0);
+    });
+
+    it('runs the worker’s telemetry job on each buffer, naming its bucket and key', () => {
+      template.hasResourceProperties('AWS::Events::Rule', {
+        Name: platformNames.telemetryStream,
+        EventPattern: {
+          source: ['aws.s3'],
+          'detail-type': ['Object Created'],
+          detail: { bucket: { name: [{ Ref: bucket() }] }, object: { key: [{ prefix: 'batches/' }] } },
+        },
+        Targets: [
+          Match.objectLike({
+            Arn: `arn:aws:lambda:${config.region}:${account}:function:platform--prod--worker`,
+            InputTransformer: {
+              InputPathsMap: {
+                'detail-bucket-name': '$.detail.bucket.name',
+                'detail-object-key': '$.detail.object.key',
+              },
+              InputTemplate: `{"__platform":"invoke","name":"${TELEMETRY_BATCH_JOB}","payload":{"bucket":<detail-bucket-name>,"key":<detail-object-key>}}`,
+            },
+            RetryPolicy: { MaximumEventAgeInSeconds: 86_400, MaximumRetryAttempts: 185 },
+          }),
+        ],
+      });
+    });
+
+    it('lets the control plane read buffers, and names what the deploy points the subscriptions at', () => {
+      const role = logicalId('AWS::IAM::Role', { RoleName: platformNames.controlPlaneRole });
+      expect(statementsOf(role)).toEqual([
+        { Effect: 'Allow', Action: 's3:GetObject', Resource: objects('batches/') },
+        { Effect: 'Allow', Action: 's3:ListBucket', Resource: { 'Fn::GetAtt': [bucket(), 'Arn'] } },
+      ]);
+      const outputs = template.toJSON().Outputs as Record<string, { Value: unknown }>;
+      expect(outputs[TELEMETRY_OUTPUTS.stream]!.Value).toEqual({ 'Fn::GetAtt': [stream(), 'Arn'] });
+      expect(outputs[TELEMETRY_OUTPUTS.logsRole]!.Value).toEqual({
+        'Fn::GetAtt': [logicalId('AWS::IAM::Role', { RoleName: platformNames.telemetryLogsRole }), 'Arn'],
+      });
+      expect(outputs[TELEMETRY_OUTPUTS.trigger]!.Value).toEqual({
+        'Fn::GetAtt': [logicalId('AWS::Events::Rule', { Name: platformNames.telemetryStream }), 'Arn'],
+      });
+    });
+  });
+
   describe('edge floor', () => {
     const distribution = () => logicalId('AWS::CloudFront::Distribution', {});
     const worker = `arn:aws:lambda:${config.region}:${account}:function:platform--prod--worker`;
@@ -764,7 +983,12 @@ describe('foundation stack', () => {
       const { edgeRequestsPerMinute: _, edgeFloorAt: __, ...limits } = config.limits;
       const bare = synth({ config: { ...config, limits } });
       bare.resourceCountIs('AWS::CloudWatch::Alarm', 0);
-      bare.resourceCountIs('AWS::Events::Rule', 0);
+      // The telemetry buffers' trigger is the only rule left.
+      expect(Object.keys(bare.findResources('AWS::Events::Rule'))).toEqual(
+        Object.keys(
+          bare.findResources('AWS::Events::Rule', { Properties: { Name: platformNames.telemetryStream } }),
+        ),
+      );
       expect(JSON.stringify(bare.toJSON())).not.toContain('"edgeFloor\\"');
       bare.hasResourceProperties('AWS::IAM::Role', {
         RoleName: platformNames.controlPlaneRole,

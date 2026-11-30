@@ -6,14 +6,18 @@
  */
 import {
   type ArtifactFile,
+  DEPLOYMENT_HEADER,
+  DEPLOYMENT_PIN_SECONDS,
   type DeploymentEventEntry,
   ManifestError,
   type PlatformRuntimeConfig,
   parseManifest,
+  pinnable,
   type RealtimeEdgeEntry,
   type ResolvedManifest,
   type RollbackResponse,
   type RouteRecord,
+  signDeploymentPin,
   webComputeFor,
 } from '@ericminassian/platform-core';
 import type {
@@ -39,6 +43,7 @@ import {
   Queue,
   Schedule,
   Schema,
+  type Scope,
   Stream,
 } from 'effect';
 import { HttpClient } from 'effect/http';
@@ -48,7 +53,7 @@ import { analyticsRetentionDays, logRetentionDays, Settings } from './config.ts'
 import { EDGE_TIMEOUT_SECONDS, waitForEdge } from './edge.ts';
 import { type DeclaredFlags, Flags, flagsDuring } from './flags.ts';
 import { stageCompute } from './records.ts';
-import { type DeploymentItem, type Patch, type StageItem, Store } from './store.ts';
+import { type DeploymentItem, type DeploymentSummary, type Patch, type StageItem, Store } from './store.ts';
 
 /** A deployment step that can't go on; `message` lands in the deployment's record. */
 export class DeployFailed extends Schema.TaggedError<DeployFailed, { readonly brand: unique symbol }>()(
@@ -145,6 +150,45 @@ const supersededMessage = (newer: string) =>
 /** The server build a deploy put up: a Web Function revision or a request-mode function version. */
 const serverBuild = (result: DeployStageResult) =>
   result.webFunction?.revisionId ?? result.requestFunction?.version;
+
+/**
+ * The routes an edge may still hold while a new one reaches it: the stage's live route, and the one
+ * before it, which edges the live one hasn't reached yet still serve. None while a route write is
+ * pending (what the edge serves is unknown) or before the stage's first route.
+ */
+const routesServed = (stage: StageItem | undefined): ReadonlyArray<RouteRecord> =>
+  stage?.route && !stage.routePending
+    ? [stage.route, ...(stage.previousRoute ? [stage.previousRoute] : [])]
+    : [];
+
+/**
+ * A pinned deployment that succeeded but whose route the edge hasn't been seen serving yet (and the
+ * deployer still looks): edges may still serve the route before it, whose server is in the place
+ * the next deployment's goes.
+ */
+const reachingEdge = (d: DeploymentSummary, now: number): boolean =>
+  d.status === 'succeeded' &&
+  d.pin !== undefined &&
+  d.servedAt === undefined &&
+  d.finishedAt !== undefined &&
+  Date.parse(d.finishedAt) + EDGE_TIMEOUT_SECONDS * 1000 > now;
+
+/** What the deployer saw of a route reaching its nearest edge: when, and how long after the write. */
+interface EdgeSeen {
+  readonly servedAt?: string;
+  readonly seconds: number;
+}
+
+const edgeServed = (seen: EdgeSeen): Omit<DeploymentEventEntry, 'ts'> =>
+  seen.servedAt
+    ? {
+        level: 'info',
+        msg: `edge is serving this deployment (${seen.seconds.toFixed(1)}s after the route write)`,
+      }
+    : {
+        level: 'warn',
+        msg: `the edge was not serving this deployment after ${EDGE_TIMEOUT_SECONDS}s; it should catch up shortly`,
+      };
 
 /** The message a failed deployment records. */
 const failureMessage = (cause: Cause.Cause<unknown>): string => {
@@ -305,11 +349,16 @@ export class Deployer extends Context.Service<
             Effect.orDie,
           );
 
-      /** Everything up to the route flip and the edge check; the caller records the outcome. */
+      /**
+       * Everything up to the route flip and the edge check; the caller records the outcome. A
+       * pinned deployment is done once the engine is: its `edge` check goes on in `observing`, for
+       * the caller to record once it ends.
+       */
       const deployStage = Effect.fnUntraced(function* (
         dep: DeploymentItem,
         before: Option.Option<StageItem>,
         push: Push,
+        observing: Scope.Scope,
       ) {
         const { app, stage, id } = dep;
         // A compute switch runs an earlier deployment's build again, from where it was uploaded.
@@ -382,6 +431,27 @@ export class Deployer extends Context.Service<
         // starts checking from where it runs once it sees it. A stage without a server gets its
         // health answered by the edge router, from the route.
         const routed = yield* Deferred.make<DeployStageResult>();
+        // The new build is in place once its route is written. When the route differs from those
+        // edges may hold only in its build, a request with its pin is served it at any edge right
+        // away, so the deploy is done without waiting for the route to reach one.
+        const served = routesServed(previous);
+        const pin = yield* Deferred.await(routed).pipe(
+          Effect.flatMap((r) => {
+            const route = r.route;
+            if (!route?.pk || !pinnable(served, route)) return Effect.succeed(undefined);
+            const key = route.pk;
+            return Effect.flatMap(Clock.currentTimeMillis, (now) =>
+              Effect.promise(() =>
+                signDeploymentPin(key, {
+                  deployment: id,
+                  server: route.o,
+                  expires: Math.floor(now / 1000) + DEPLOYMENT_PIN_SECONDS,
+                }),
+              ),
+            );
+          }),
+          Effect.cached,
+        );
         const recorded = yield* Deferred.await(routed).pipe(
           Effect.flatMap((r) =>
             recordStage(app, stage, {
@@ -402,25 +472,39 @@ export class Deployer extends Context.Service<
           ),
           Effect.forkScoped,
         );
+        // Set once the edge check has logged its start and recorded the URL (and pin).
+        const announced = yield* Deferred.make<void>();
         const edgeCheck = yield* Deferred.await(routed).pipe(
           Effect.flatMap((r) =>
             r.route
               ? Effect.gen(function* () {
-                  push({ level: 'info', msg: 'waiting for the edge to serve this deployment' });
+                  const pinned = yield* pin;
+                  push(
+                    pinned
+                      ? {
+                          level: 'info',
+                          msg: `serving this deployment to requests with its ${DEPLOYMENT_HEADER} header; the public route reaches the edge in the background`,
+                        }
+                      : { level: 'info', msg: 'waiting for the edge to serve this deployment' },
+                  );
                   yield* store
-                    .updateDeployment(app, id, { url: r.url })
+                    .updateDeployment(app, id, { url: r.url, ...(pinned ? { pin: pinned } : {}) })
                     .pipe(
                       Effect.catchCause((cause) =>
                         Effect.logWarning("could not record the deployment's URL", cause),
                       ),
                     );
-                  return yield* waitForEdge(r.url, id).pipe(
+                  Deferred.doneUnsafe(announced, Effect.void);
+                  const start = yield* Clock.currentTimeMillis;
+                  const ok = yield* waitForEdge(r.url, id).pipe(
                     Effect.provideService(HttpClient.HttpClient, http),
                   );
+                  const seconds = ((yield* Clock.currentTimeMillis) - start) / 1000;
+                  return { ...(ok ? { servedAt: yield* nowIso } : {}), seconds } satisfies EdgeSeen;
                 })
-              : Effect.succeed(true),
+              : Effect.succeed(undefined),
           ),
-          Effect.forkScoped,
+          Effect.forkIn(observing),
         );
 
         const result = yield* engine.deploy(
@@ -450,18 +534,17 @@ export class Deployer extends Context.Service<
         Deferred.doneUnsafe(routed, Effect.succeed(result));
         yield* Fiber.join(recorded);
         yield* syncFlags(app, stage, manifest, dep.actor, push);
-        const served = yield* Fiber.join(edgeCheck);
-        if (result.route)
-          push(
-            served
-              ? { level: 'info', msg: 'edge is serving this deployment' }
-              : {
-                  level: 'warn',
-                  msg: `the edge was not serving this deployment after ${EDGE_TIMEOUT_SECONDS}s; it should catch up shortly`,
-                },
-          );
+        const pinned = yield* pin;
+        if (pinned) {
+          // The event log closes when this returns, and `plat deploy` reads the pin with the URL.
+          yield* Deferred.await(announced);
+          push({ level: 'info', msg: `live at ${result.url} as each edge picks up the route` });
+          return { result, manifest, pin: pinned, edge: edgeCheck };
+        }
+        const seen = yield* Fiber.join(edgeCheck);
+        if (seen) push(edgeServed(seen));
         push({ level: 'info', msg: `live at ${result.url}` });
-        return { result, manifest } satisfies { result: DeployStageResult; manifest: ResolvedManifest };
+        return { result, manifest, servedAt: seen?.servedAt };
       });
 
       /**
@@ -482,24 +565,31 @@ export class Deployer extends Context.Service<
         const deadline = (yield* Clock.currentTimeMillis) + TURN_TIMEOUT_MS;
         let waitingFor: string | undefined;
         for (;;) {
-          const inFlight = (yield* store.listDeployments(dep.app, 20, dep.stage)).filter(
-            (d) => d.id !== dep.id && (d.status === 'queued' || d.status === 'running'),
+          const now = yield* Clock.currentTimeMillis;
+          const others = (yield* store.listDeployments(dep.app, 20, dep.stage)).filter(
+            (d) => d.id !== dep.id,
           );
+          const running = (d: DeploymentSummary) => d.status === 'queued' || d.status === 'running';
           // Deployment ids sort by creation time.
-          const newer = inFlight.find((d) => d.id > dep.id);
+          const newer = others.find((d) => d.id > dep.id && running(d));
           if (newer) return newer.id;
-          // A queued one gives way to this one once it runs, or runs first if it already is.
-          const earlier = inFlight.find((d) => d.id < dep.id);
+          // A queued one gives way to this one once it runs, or runs first if it already is. A
+          // pinned one succeeded before its route reached the edge; this one waits for that too, as
+          // it would have before.
+          const earlier = others.find((d) => d.id < dep.id && (running(d) || reachingEdge(d, now)));
           if (!earlier) return undefined;
-          if ((yield* Clock.currentTimeMillis) > deadline)
+          const reaching = !running(earlier);
+          if (now > deadline)
             return yield* new DeployFailed({
-              message: `${earlier.id}, an earlier deployment of ${dep.stage}, is still ${earlier.status}; deploy again once it finishes`,
+              message: `${earlier.id}, an earlier deployment of ${dep.stage}, is still ${reaching ? 'reaching the edge' : earlier.status}; deploy again once it finishes`,
             });
           if (earlier.id !== waitingFor) {
             waitingFor = earlier.id;
             push({
               level: 'info',
-              msg: `waiting for ${earlier.id}, an earlier deployment of ${dep.stage}, to finish`,
+              msg: reaching
+                ? `waiting for the edge to serve ${earlier.id}, an earlier deployment of ${dep.stage}`
+                : `waiting for ${earlier.id}, an earlier deployment of ${dep.stage}, to finish`,
             });
           }
           yield* Effect.sleep(TURN_POLL);
@@ -525,6 +615,8 @@ export class Deployer extends Context.Service<
             yield* Effect.logInfo('deployment already handled').pipe(Effect.annotateLogs({ status }));
             return;
           }
+          // A pinned deployment's edge check outlives its event log, and ends before the job does.
+          const observing = yield* Effect.scope;
           // The event log is complete before the status is final: the CLI stops
           // reading events once the deployment succeeded or failed.
           const outcome = yield* Effect.scoped(
@@ -535,7 +627,7 @@ export class Deployer extends Context.Service<
                   const newer = yield* awaitTurn(found.value, push);
                   if (newer) return { superseded: newer };
                   // Read once its turn came: an earlier deployment may have just changed it.
-                  return yield* deployStage(found.value, yield* store.getStage(app, stage), push);
+                  return yield* deployStage(found.value, yield* store.getStage(app, stage), push, observing);
                 }),
               );
               if (Exit.isFailure(exit)) push({ level: 'error', msg: failureMessage(exit.cause) });
@@ -570,12 +662,34 @@ export class Deployer extends Context.Service<
                 compute: result.compute,
                 revisionId: result.webFunction?.revisionId,
                 version: result.requestFunction?.version,
+                ...(done.pin ? { pin: done.pin } : { servedAt: done.servedAt }),
               })
               .pipe(
                 Effect.catchDefect(Effect.fail),
                 Effect.retry({ schedule: Schedule.exponential('200 millis'), times: 6 }),
                 Effect.orDie,
               );
+            // Pinned: CI already tests it; the console and the next deployment learn when the
+            // public route reached the edge.
+            if (done.edge) {
+              const seen = yield* Fiber.join(done.edge);
+              if (seen) {
+                const ts = yield* Clock.currentTimeMillis;
+                yield* Effect.all(
+                  [
+                    seen.servedAt
+                      ? store.updateDeployment(app, id, { servedAt: seen.servedAt })
+                      : Effect.void,
+                    store.appendDeploymentEvents(app, id, [{ ts, ...edgeServed(seen) }]),
+                  ],
+                  { discard: true },
+                ).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning('could not record when the edge served the deployment', cause),
+                  ),
+                );
+              }
+            }
             return;
           }
           yield* Effect.logError('deployment failed', outcome.cause);
@@ -589,7 +703,7 @@ export class Deployer extends Context.Service<
           const live = Option.isSome(now) && now.value.currentDeployment !== undefined;
           yield* store.updateStage(app, stage, { status: live ? 'active' : 'failed' });
         },
-        (effect, id) => Effect.annotateLogs(effect, { deployment: id }),
+        (effect, id) => Effect.annotateLogs(Effect.scoped(effect), { deployment: id }),
       );
 
       const destroy = Effect.fn('Deployer.destroy')(

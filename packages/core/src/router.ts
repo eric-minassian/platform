@@ -1,7 +1,10 @@
 import { Schema } from 'effect';
+import { base64url } from './base64url.ts';
+import { pin } from './router/decide.js';
 
 export type { RouteDecision } from './router/decide.js';
-export { decide } from './router/decide.js';
+/** The route a request pinned to a deployment is served by at an edge holding another (decide.js). */
+export { decide, pin as pinnedRoute } from './router/decide.js';
 
 /**
  * Value stored in the CloudFront KeyValueStore under the public hostname, and
@@ -44,6 +47,13 @@ export const RouteRecordSchema = Schema.Struct({
    * share of sessions recorded for replay, when any.
    */
   an: Schema.optional(Schema.Struct({ r: Schema.optional(Schema.Finite) })),
+  /**
+   * The stage's pin key (`newPinKey`), which the router checks a
+   * `DEPLOYMENT_HEADER` against. Random, carried from each route to the next
+   * and replaced by a rollback (which so revokes the pins issued before it),
+   * and kept only here: the route store and the control plane's records.
+   */
+  pk: Schema.optional(Schema.String),
 });
 export type RouteRecord = typeof RouteRecordSchema.Type;
 
@@ -52,4 +62,61 @@ export function encodeRouteRecord(rec: RouteRecord): string {
   if (new TextEncoder().encode(json).length > 1024)
     throw new Error(`route record for ${rec.app}/${rec.stage} exceeds 1 KB`);
   return json;
+}
+
+/** How long a pin the deployer signs is honored: longer than any CI run that tests the deployment. */
+export const DEPLOYMENT_PIN_SECONDS = 3600;
+
+/** A stage's first pin key. */
+export function newPinKey(): string {
+  return base64url(globalThis.crypto.getRandomValues(new Uint8Array(16)));
+}
+
+/**
+ * The `DEPLOYMENT_HEADER` value that has the router serve `deployment`, with
+ * its server at `server` (absent for a stage without one), until `expires`
+ * (Unix seconds): `<deployment>.<expires>.<server>.<signature>`, the
+ * signature an unpadded base64url HMAC-SHA256 of the rest under the route's
+ * `pk`. The router (cloudfront-function.ts) checks it.
+ */
+export async function signDeploymentPin(
+  key: string,
+  pinned: { readonly deployment: string; readonly server?: string | undefined; readonly expires: number },
+): Promise<string> {
+  const body = `${pinned.deployment}.${Math.floor(pinned.expires)}.${pinned.server ?? ''}`;
+  const encoder = new TextEncoder();
+  const hmac = await globalThis.crypto.subtle.importKey(
+    'raw',
+    encoder.encode(key),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const signature = await globalThis.crypto.subtle.sign('HMAC', hmac, encoder.encode(body));
+  return `${body}.${base64url(new Uint8Array(signature))}`;
+}
+
+/** Plain data compared by value, whatever order its keys were written in (DynamoDB keeps none). */
+const canonical = (value: unknown): string => {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value).filter(([, v]) => v !== undefined);
+    entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+};
+
+/**
+ * Whether a pin of `next`'s deployment is served exactly as `next` itself
+ * would be, by an edge holding any of `served` (the routes an edge may still
+ * have): each must differ from it only in its deployment, files and server.
+ * Anything else (no route yet, a routing change, a compute-mode switch, a new
+ * pin key) would serve the pinned build with another route's routing, so the
+ * deploy waits for its route to reach the edge instead.
+ */
+export function pinnable(served: ReadonlyArray<RouteRecord>, next: RouteRecord): boolean {
+  if (!next.pk || served.length === 0) return false;
+  const want = canonical(next);
+  return served.every((rec) => canonical(pin(rec, next.d, next.o ?? '')) === want);
 }

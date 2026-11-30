@@ -524,7 +524,8 @@ describe('rollbackStage', () => {
     });
     // The target's recorded endpoint is stale on purpose: the engine finds the right one.
     const route = await rollback(aws, routeTo('d1', 'stale.fn.example'), 'r1');
-    expect(route).toEqual(routeTo('d1', aws.domain('live')));
+    expect(route).toEqual({ ...routeTo('d1', aws.domain('live')), pk: route.pk });
+    expect(route.pk).toBeTypeOf('string');
     expect(aws.state.route).toEqual(route);
     expect(aws.calls).not.toContain('UpdateWebFunctionEndpointCommand');
     expect(aws.calls).not.toContain('CreateWebFunctionEndpointCommand');

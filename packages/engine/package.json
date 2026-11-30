@@ -1,6 +1,6 @@
 {
   "name": "@ericminassian/platform-engine",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Idempotent AWS SDK drivers that provision and deploy platform stages (no CloudFormation).",
   "license": "MIT",
   "repository": {
@@ -15,7 +15,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./analytics": "./src/analytics/index.ts"
+    "./analytics": "./src/analytics/index.ts",
+    "./compile-cache": "./src/compile-cache/build.ts"
   },
   "publishConfig": {
     "exports": {
@@ -26,6 +27,10 @@
       "./analytics": {
         "types": "./dist/analytics/index.d.ts",
         "default": "./dist/analytics/index.js"
+      },
+      "./compile-cache": {
+        "types": "./dist/compile-cache/build.d.ts",
+        "default": "./dist/compile-cache/build.js"
       }
     },
     "access": "public"
@@ -56,6 +61,7 @@
     "@aws-sdk/client-sqs": "^3.1169.0",
     "@aws-sdk/client-ssm": "^3.1169.0",
     "@aws-sdk/client-sts": "^3.1169.0",
+    "@aws-sdk/s3-request-presigner": "^3.1169.0",
     "@aws-sdk/signature-v4a": "^3.1138.0",
     "@ericminassian/platform-core": "workspace:*",
     "@jridgewell/trace-mapping": "^0.3.31",

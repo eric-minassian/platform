@@ -116,6 +116,11 @@ export function setOutput(key: string, value: string, env: Env = process.env): v
   if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `${key}=${value}\n`);
 }
 
+/** `key=value` into `$GITHUB_ENV`, for the job's later steps (no-op outside Actions). */
+export function exportEnv(key: string, value: string, env: Env = process.env): void {
+  if (env.GITHUB_ENV) appendFileSync(env.GITHUB_ENV, `${key}=${value}\n`);
+}
+
 export function appendStepSummary(markdown: string, env: Env = process.env): void {
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${markdown}\n`);
 }

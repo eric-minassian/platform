@@ -28,7 +28,8 @@ describe('the control plane server’s cold start', () => {
 
   it('loads neither the engine nor the Lambda client, which only the worker’s jobs need', () => {
     const all = readdirSync(dir).filter((f) => f.endsWith('.mjs'));
-    const loaded = staticClosure(dir, 'index.mjs');
+    // `index.mjs` only turns the compile cache on and loads the bundle.
+    const loaded = staticClosure(dir, 'main.mjs');
     const text = (files: Iterable<string>) =>
       [...files].map((f) => readFileSync(join(dir, f), 'utf8')).join('\n');
     // An engine message and the Lambda client's invoke header: in the bundle, behind an `import()`.

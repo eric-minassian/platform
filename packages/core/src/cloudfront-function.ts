@@ -7,7 +7,14 @@ import {
   ANALYTICS_REPLAY_HEADER,
   ANALYTICS_STAGE_HEADER,
 } from './analytics.ts';
-import { HOST_HEADER, NOT_FOUND_ORIGIN_ID, ORIGIN_HEADER, SITES_ORIGIN_ID } from './constants.ts';
+import {
+  DEPLOYMENT_COOKIE,
+  DEPLOYMENT_HEADER,
+  HOST_HEADER,
+  NOT_FOUND_ORIGIN_ID,
+  ORIGIN_HEADER,
+  SITES_ORIGIN_ID,
+} from './constants.ts';
 import { APPSYNC_REALTIME_PATH, REALTIME_KVS_KEY } from './realtime.ts';
 import { PUBLIC_STORAGE_ROOT, STORAGE_CACHE_HOST, STORAGE_PATH } from './storage.ts';
 
@@ -29,21 +36,41 @@ export const ORIGIN_KEEPALIVE_SECONDS = 60;
  * A host from platform.config.ts `hosts` has a `HostRecord` instead: a
  * redirect is answered here, and an alias reads the app's own host's record
  * and goes on with it.
+ *
+ * A request with a valid pin (`DEPLOYMENT_HEADER`, or from a browser
+ * `DEPLOYMENT_COOKIE`) is routed by the record with that deployment's files
+ * and server in place of its own (`pin` in decide.js).
+ *
+ * The code is emitted without indentation or comments: CloudFront Functions
+ * are capped at 10 KB, and the comments stay here.
  */
 export function buildRouterFunctionCode(opts: { kvsId: string; originReadTimeoutSeconds?: number }): string {
   const decideSrc = readFileSync(new URL('./router/decide.js', import.meta.url), 'utf8')
-    .replace(/^\/\/.*$/gm, '')
-    .replace(/^export function decide/m, 'function decide')
+    .replace(/^export function /gm, 'function ')
     .trim();
   const readTimeout = opts.originReadTimeoutSeconds ?? 60;
   // CloudFront keeps an idle origin connection 5 s unless told otherwise, so a server or beacon
   // request after a pause paid a new TCP and TLS handshake (70–140 ms). 60 s covers the gaps of
   // someone reading a page; function URLs keep connections open longer than that.
   const timeouts = `{ readTimeout: ${readTimeout}, keepAliveTimeout: ${ORIGIN_KEEPALIVE_SECONDS} }`;
-  return `import cf from 'cloudfront';
+  return tidy(`import cf from 'cloudfront';
+import crypto from 'crypto';
 const kvs = cf.kvs(${JSON.stringify(opts.kvsId)});
 
 ${decideSrc}
+
+// A pin is \`<deployment>.<expires>.<server>.<signature>\` (signDeploymentPin in router.ts), signed
+// with the route's key. An expired, malformed or forged one leaves the request to the record as is.
+function pinned(rec, v) {
+  var a = v.indexOf('.'), b = v.indexOf('.', a + 1), z = v.lastIndexOf('.');
+  if (!rec.pk || a < 1 || b < a || z <= b || !(v.substring(a + 1, b) * 1000 > Date.now())) return rec;
+  var want = crypto.createHmac('sha256', rec.pk).update(v.substring(0, z)).digest('base64url');
+  var got = v.substring(z + 1);
+  // In constant time: the comparison never stops at the first wrong character.
+  var x = want.length ^ got.length;
+  for (var i = 0; i < want.length; i++) x |= want.charCodeAt(i) ^ got.charCodeAt(i);
+  return x ? rec : pin(rec, v.substring(0, a), v.substring(b + 1, z));
+}
 
 function health(rec) {
   var body = JSON.stringify({ ok: true, app: rec.app, stage: rec.stage, revision: rec.d });
@@ -124,6 +151,10 @@ function notFound() {
 
 async function handler(event) {
   var req = event.request;
+  // No origin ever sees a pin, valid or not.
+  var pv = req.headers[${JSON.stringify(DEPLOYMENT_HEADER)}] || req.cookies[${JSON.stringify(DEPLOYMENT_COOKIE)}];
+  delete req.headers[${JSON.stringify(DEPLOYMENT_HEADER)}];
+  delete req.cookies[${JSON.stringify(DEPLOYMENT_COOKIE)}];
   var host = ((req.headers.host && req.headers.host.value) || '').toLowerCase();
   // The CloudFront Functions runtime rejects \`await\` inside call arguments.
   var raw;
@@ -138,6 +169,8 @@ async function handler(event) {
     try { raw = await kvs.get(own); } catch (e) { return notFound(); }
     try { rec = JSON.parse(raw); } catch (e) { return notFound(); }
   }
+  var live = rec;
+  if (pv) rec = pinned(rec, pv.value);
   var d = decide(rec, req.uri, req.method);
   if (d.t === 'notfound') return notFound();
   if (d.t === 'health') return health(rec);
@@ -153,7 +186,11 @@ async function handler(event) {
     return req;
   }
   // A server sees the host the viewer asked for; an alias's files share the own host's cache entries.
-  req.headers[${JSON.stringify(HOST_HEADER)}] = { value: d.t === 'static' ? own : host };
+  // A pinned build's server responses get cache entries of their own (its files' keys name its
+  // deployment already), so it and the public route never answer for each other: the host with the
+  // pin's expiry as a port, which the SDK drops from the host it reads.
+  var key = rec === live ? host : host + ':' + pv.value.split('.')[1];
+  req.headers[${JSON.stringify(HOST_HEADER)}] = { value: d.t === 'static' ? own : key };
   // The cache policy keys on the query, which a file doesn't depend on: one entry per file (the
   // console's links carry ?range=), and no S3 response-* overrides on the signed request.
   if (d.t === 'static') {
@@ -201,5 +238,13 @@ async function handler(event) {
   });
   return req;
 }
-`;
+`);
+}
+
+/** Drops indentation, comment lines and blank lines; no line is joined to another. */
+function tidy(code: string): string {
+  return code
+    .replace(/^[ \t]+/gm, '')
+    .replace(/^\/\/.*\n/gm, '')
+    .replace(/\n{2,}/g, '\n');
 }

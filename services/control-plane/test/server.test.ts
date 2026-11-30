@@ -784,6 +784,32 @@ describe('stages and deployments', () => {
     }),
   );
 
+  it.effect('shows a deployment’s pin to its deploy’s caller alone', () =>
+    Effect.gen(function* () {
+      const pinned = { ...liveDeployment(), pin: 'd1.1700000000.internal.lambda-url.example.sig' };
+      const { request, signIn } = yield* setup({
+        store: memoryStore({ apps: [shop], stages: [prodStage()], deployments: [pinned] }),
+      });
+      const read = (github: string) =>
+        Effect.gen(function* () {
+          const res = yield* request('/v1/deployments/d1', { headers: yield* signIn(github) });
+          assert.strictEqual(res.status, 200);
+          return (yield* json(res)) as Record<string, unknown>;
+        });
+      assert.strictEqual((yield* read('bob')).pin, pinned.pin);
+      // An admin sees the deployment, not its pin.
+      assert.notProperty(yield* read('ada'), 'pin');
+      const listed = (yield* json(
+        yield* request('/v1/apps/shop/deployments', { headers: yield* signIn('bob') }),
+      )) as Array<Record<string, unknown>>;
+      assert.notProperty(listed[0], 'pin');
+      const app = (yield* json(yield* request('/v1/apps/shop', { headers: yield* signIn('bob') }))) as {
+        lastDeployment: Record<string, unknown>;
+      };
+      assert.notProperty(app.lastDeployment, 'pin');
+    }),
+  );
+
   it.effect('serves a deployment recorded with long-running services, without them', () =>
     Effect.gen(function* () {
       // Its manifest was stored before services were removed in 0.5.0.

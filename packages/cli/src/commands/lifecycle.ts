@@ -68,16 +68,24 @@ export function registerLifecycle(program: Command): void {
       .command('deploy')
       .description('build and deploy (CI derives the stage: PR → pr-<n>, main → prod)')
       .option('--stage <stage>', 'target stage (required outside CI)')
-      .option('--no-wait', "don't wait for the deployment to finish"),
+      .option('--no-wait', "don't wait for the deployment to finish")
+      .addOption(
+        // An environment variable too, which a CLI from before it ignores (a flag would fail it).
+        new Option(
+          '--pin',
+          "the next steps send the deployment's pin (PLATFORM_DEPLOYMENT_HEADER): return once it serves the new build, not the public route",
+        ).env('PLAT_DEPLOY_PIN'),
+      ),
   ).action(
-    action(async (opts: CommonOpts & { stage?: string; wait: boolean }) => {
+    action(async (opts: CommonOpts & { stage?: string; wait: boolean; pin?: boolean }) => {
       const { deploy } = await import('../deploy.ts');
       const r = await deploy(apiFor(opts), {
         cwd: process.cwd(),
         ...(opts.stage ? { stage: opts.stage } : {}),
         wait: opts.wait,
+        ...(opts.pin ? { pin: true } : {}),
       });
-      result({ deployment: r.deployment, url: r.url }, (v) => v.url);
+      result({ deployment: r.deployment, url: r.url, ...(r.pin ? { pin: r.pin } : {}) }, (v) => v.url);
     }),
   );
 

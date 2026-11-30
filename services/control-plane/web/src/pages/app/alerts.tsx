@@ -666,7 +666,7 @@ function RuleForm({
       <DrawerHeader>
         <DrawerTitle>{rule ? `Edit ${rule.name}` : 'New alert rule'}</DrawerTitle>
         <DrawerDescription className="whitespace-normal">
-          On {ruleStage}. Checked every minute over the window, two minutes behind so the window's telemetry
+          On {ruleStage}. Checked every minute over the window, three minutes behind so the window's telemetry
           has arrived.
         </DrawerDescription>
       </DrawerHeader>

@@ -128,6 +128,15 @@ export const DeploymentRecord = Schema.Struct({
    */
   computeSwitchOf: optional(Schema.String),
   url: optional(Schema.String),
+  /**
+   * Its pin, for `DEPLOYMENT_HEADER` (`signDeploymentPin`): set once its
+   * route is written, when that route differs from the ones edges may hold
+   * only in its build. The deployer then calls it succeeded without waiting
+   * for the route to reach the edge. Only its deploy's caller is shown it.
+   */
+  pin: optional(Schema.String),
+  /** When the edge nearest the control plane first served its route. */
+  servedAt: optional(Schema.String),
   error: optional(Schema.String),
   events: Schema.Array(DeploymentEventEntry),
   createdAt: Schema.String,
