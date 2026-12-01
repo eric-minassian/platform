@@ -211,8 +211,8 @@ export async function handleAuthRoute(request: Request): Promise<Response | null
   if (route === AUTH_ROUTES.login) return authorize(b, a, '/oauth2/authorize', back);
   // Managed login asks for the password (or passkey) even with a session of its own.
   if (route === AUTH_ROUTES.reauth) return authorize(b, a, '/oauth2/authorize', back, { prompt: 'login' });
-  // Managed login's page takes /oauth2/authorize's parameters, needs its own session (signing in
-  // first if there's none), and comes back through the callback with a code like a sign-in.
+  // Managed login's page takes /oauth2/authorize's parameters and comes back through the callback,
+  // which signs in again first when the page refuses the session (`callback`).
   if (route === AUTH_ROUTES.addPasskey) return authorize(b, a, '/passkeys/add', back, {}, 'passkey');
   return callback(request, b, a);
 }
@@ -228,6 +228,7 @@ function authorize(
   back: string,
   extra: Record<string, string> = {},
   kind?: FlowState['k'],
+  cookies: readonly string[] = [],
 ): Response {
   const verifier = createVerifier();
   const state = randomState();
@@ -244,6 +245,7 @@ function authorize(
     ...extra,
   }).toString();
   return redirect(target.toString(), [
+    ...cookies,
     serializeCookie(AUTH_COOKIES.flow, flow, {
       maxAge: FLOW_MAX_AGE,
       secure: secure(b),
@@ -260,10 +262,19 @@ async function callback(request: Request, b: Bindings, a: AuthBindings): Promise
   if (url.searchParams.get('error')) {
     return redirect(flow?.r ?? '/', [clearFlow]);
   }
-  // Managed login adds the passkey on its own page, which may come back without a code (or with
-  // one this flow can't vouch for): the session stays as it was, and the page reads the new list.
-  if (flow?.k === 'passkey' && (!code || url.searchParams.get('state') !== flow.s))
-    return redirect(flow.r, [clearFlow]);
+  if (flow?.k === 'passkey' || flow?.k === 'passkey-again') {
+    // Managed login's passkey page comes back with `result`: `success`, none for "Not now", or an
+    // error. The pool's apps share one managed login session, which this app's sign-in reuses
+    // without asking: one started on another app's client comes back at once with
+    // `application_error` or `invalid_session`, as does none. The first time, sign in again on
+    // this app's client, then try once more.
+    const result = url.searchParams.get('result');
+    if (flow.k === 'passkey' && result !== null && result !== 'success')
+      return authorize(b, a, '/oauth2/authorize', flow.r, { prompt: 'login' }, 'passkey-sign-in');
+    // Otherwise without a code (or with one this flow can't vouch for): the session stays as it
+    // was, and the app's page reads the new list.
+    if (!code || url.searchParams.get('state') !== flow.s) return redirect(flow.r, [clearFlow]);
+  }
   if (!flow || !code || url.searchParams.get('state') !== flow.s) {
     return new Response('Sign-in expired or was tampered with. Please try again.', {
       status: 400,
@@ -272,7 +283,10 @@ async function callback(request: Request, b: Bindings, a: AuthBindings): Promise
   }
   const callbackUrl = `${b.url}${AUTH_ROUTES.callback}`;
   const tokens = await exchangeCode(a, code, flow.v, callbackUrl);
-  return redirect(flow.r, [...sessionCookies(b, tokens), clearFlow]);
+  const session = sessionCookies(b, tokens);
+  if (flow.k === 'passkey-sign-in')
+    return authorize(b, a, '/passkeys/add', flow.r, {}, 'passkey-again', session);
+  return redirect(flow.r, [...session, clearFlow]);
 }
 
 /** What a native app signs in with (RFC 8252): public, and the same for every caller. */

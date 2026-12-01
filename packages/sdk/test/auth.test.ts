@@ -26,6 +26,10 @@ describe('cookie + pkce helpers', () => {
   it('round-trips flow state and only allows same-origin redirects', () => {
     expect(decodeFlow(encodeFlow({ v: 'a', s: 'b', r: '/x' }))).toEqual({ v: 'a', s: 'b', r: '/x' });
     expect(decodeFlow('garbage')).toBeNull();
+    expect(decodeFlow(encodeFlow({ v: 'a', s: 'b', r: '/x', k: 'passkey-again' }))?.k).toBe('passkey-again');
+    expect(
+      decodeFlow(Buffer.from(JSON.stringify({ v: 'a', s: 'b', r: '/x', k: 'other' })).toString('base64url')),
+    ).toEqual({ v: 'a', s: 'b', r: '/x' });
     expect(safeRedirect('/ok?a=1')).toBe('/ok?a=1');
     expect(safeRedirect('//evil.com')).toBe('/');
     expect(safeRedirect('https://evil.com')).toBe('/');

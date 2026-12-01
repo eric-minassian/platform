@@ -398,6 +398,41 @@ describe('account routes (cognito)', () => {
     expect(refused.status).toBe(400);
   });
 
+  it('signs in again on this app’s client when managed login’s passkey page refuses the session, then tries once more', async () => {
+    const flowOf = (res: Response) =>
+      res.headers
+        .getSetCookie()
+        .find((c) => c.startsWith('__plat_flow='))!
+        .split(';')[0]!;
+    const back = (flow: string, query: string) =>
+      f(new Request(`${ORIGIN}/__platform/auth/callback${query}`, { headers: { cookie: flow } }));
+    const start = await f(new Request(`${ORIGIN}/__platform/auth/account/add-passkey?redirect=/settings`));
+    // Added, or "Not now": back to the app.
+    for (const query of ['?result=success', '']) {
+      const res = await back(flowOf(start), query);
+      expect(res.headers.get('location'), query).toBe('/settings');
+    }
+    // Refused (a session another app's sign-in started, or none): a sign-in on this app's client.
+    const refused = await back(flowOf(start), '?result=application_error');
+    expect(refused.status).toBe(302);
+    const signIn = new URL(refused.headers.get('location')!);
+    expect(signIn.origin + signIn.pathname).toBe(`${LOGIN}/oauth2/authorize`);
+    expect(signIn.searchParams.get('prompt')).toBe('login');
+    expect(signIn.searchParams.get('client_id')).toBe('client-a');
+    expect(tokenCalls).toEqual([]);
+    // Signed in: the session is issued again, and the passkey page is next.
+    const signedIn = await back(flowOf(refused), `?code=c3&state=${signIn.searchParams.get('state')}`);
+    expect(tokenCalls.map((c) => c.get('grant_type'))).toEqual(['authorization_code']);
+    const again = new URL(signedIn.headers.get('location')!);
+    expect(again.origin + again.pathname).toBe(`${LOGIN}/passkeys/add`);
+    expect(signedIn.headers.getSetCookie().some((c) => c.startsWith('__plat_id=ey'))).toBe(true);
+    // Refused again: back to the app, not round again.
+    const gaveUp = await back(flowOf(signedIn), '?result=invalid_session');
+    expect(gaveUp.headers.get('location')).toBe('/settings');
+    expect(gaveUp.headers.getSetCookie().map((c) => c.split('=')[0])).toEqual(['__plat_flow']);
+    expect(tokenCalls).toHaveLength(1);
+  });
+
   it('answers every refusal with a body the typed client decodes', async () => {
     const http = (headers: Record<string, string>) =>
       Layer.effect(
