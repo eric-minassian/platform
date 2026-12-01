@@ -1,7 +1,7 @@
 import { screen, within } from '@testing-library/react';
 import { createAgent } from '@ui-sdk/react/agent';
 import { expect, test } from 'vitest';
-import { renderConsole } from '../../test/render.tsx';
+import { findToast, renderConsole } from '../../test/render.tsx';
 
 let approve = false;
 const agent = createAgent({ allow: (step) => !step.confirm || approve });
@@ -41,7 +41,7 @@ test('rolling back asks first, and sends the rollback only once confirmed', asyn
   });
   expect(confirmed.ok, confirmed.error?.message).toBe(true);
   // The demo API refuses changes, so the request's answer is its refusal.
-  expect(await screen.findByText("The demo API doesn't roll back stages.")).toBeTruthy();
+  expect(await findToast("The demo API doesn't roll back stages.")).toBeTruthy();
 });
 
 test('an agent needs a person to roll back', async () => {

@@ -2,7 +2,7 @@
 import { publicStores } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Layer, Option } from 'effect';
 import { Settings } from '../config.ts';
-import { type DeployFailed, StageEngine } from '../deploy.ts';
+import { type DeployFailed, StageEngine } from '../stage-engine.ts';
 import { type StageItem, Store } from '../store.ts';
 
 /** Stages whose live deployment's stores may hold files to expire (pure). */

@@ -1,5 +1,13 @@
 import { readFileSync } from 'node:fs';
 import {
+  ACCESS_COOKIE,
+  ACCESS_COOKIE_SECONDS,
+  ACCESS_GRANT_SECONDS,
+  ACCESS_PATH,
+  ACCESS_SIGNOUT_PATH,
+  CONSOLE_ACCESS_PATH,
+} from './access.ts';
+import {
   AGENT_CACHE_HOST,
   ANALYTICS_APP_HEADER,
   ANALYTICS_KVS_KEY,
@@ -10,6 +18,7 @@ import {
 import {
   DEPLOYMENT_COOKIE,
   DEPLOYMENT_HEADER,
+  HEALTH_PATH,
   HOST_HEADER,
   NOT_FOUND_ORIGIN_ID,
   ORIGIN_HEADER,
@@ -42,6 +51,13 @@ export const ORIGIN_KEEPALIVE_SECONDS = 60;
  * `DEPLOYMENT_COOKIE`) is routed by the record with that deployment's files
  * and server in place of its own (`pin` in decide.js).
  *
+ * A protected stage (its record has an access key `g`, access.ts) is served
+ * only to requests with an `ACCESS_COOKIE` signed with that key, or a valid
+ * pin; `HEALTH_PATH` stays open. Without one, a page load goes to the
+ * console's `CONSOLE_ACCESS_PATH` on `consoleHost`, and anything else gets a
+ * 401. `ACCESS_PATH` turns the grant the console sends back into the cookie;
+ * `ACCESS_SIGNOUT_PATH` clears it. No origin ever sees the cookie.
+ *
  * A server request carries the viewer's `Authorization` again in
  * `VIEWER_AUTHORIZATION_HEADER` (a viewer's own copy of that is dropped): OAC
  * overwrites `Authorization` with its signature. It is a copy, not a move, so
@@ -51,7 +67,12 @@ export const ORIGIN_KEEPALIVE_SECONDS = 60;
  * The code is emitted without indentation or comments: CloudFront Functions
  * are capped at 10 KB, and the comments stay here.
  */
-export function buildRouterFunctionCode(opts: { kvsId: string; originReadTimeoutSeconds?: number }): string {
+export function buildRouterFunctionCode(opts: {
+  kvsId: string;
+  /** Where protected stages send viewers to sign in. */
+  consoleHost: string;
+  originReadTimeoutSeconds?: number;
+}): string {
   const decideSrc = readFileSync(new URL('./router/decide.js', import.meta.url), 'utf8')
     .replace(/^export function /gm, 'function ')
     .trim();
@@ -60,54 +81,112 @@ export function buildRouterFunctionCode(opts: { kvsId: string; originReadTimeout
   // request after a pause paid a new TCP and TLS handshake (70–140 ms). 60 s covers the gaps of
   // someone reading a page; function URLs keep connections open longer than that.
   const timeouts = `{ readTimeout: ${readTimeout}, keepAliveTimeout: ${ORIGIN_KEEPALIVE_SECONDS} }`;
+  const accessUrl = `https://${opts.consoleHost}${CONSOLE_ACCESS_PATH}`;
+  const cookie = (maxAge: number) =>
+    JSON.stringify(`Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Lax`);
   return tidy(`import cf from 'cloudfront';
 import crypto from 'crypto';
 const kvs = cf.kvs(${JSON.stringify(opts.kvsId)});
+// Settings every call to an origin outside the distribution shares.
+const TLS = { port: 443, protocol: 'https', sslProtocols: ['TLSv1.2'] };
+const NO_OAC = { enabled: false };
 
 ${decideSrc}
+
+// A response the router answers itself: \`h\` its headers (\`no-store\` unless they name a cache-control).
+function res(code, desc, h, body) {
+  h['cache-control'] = h['cache-control'] || { value: 'no-store' };
+  return { statusCode: code, statusDescription: desc, headers: h, body: body };
+}
+
+// An entry of the store, parsed; null when it's missing or isn't JSON. (The CloudFront Functions
+// runtime rejects \`await\` inside call arguments.)
+async function entry(key) {
+  try {
+    var raw = await kvs.get(key);
+    return JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
+}
+
+function typed(type) {
+  return { 'content-type': { value: type } };
+}
+
+// Sends a request to an origin's \`uri\` without the viewer's query, cookies or credentials.
+function bare(req, uri) {
+  req.uri = uri;
+  req.querystring = {};
+  req.cookies = {};
+  delete req.headers.authorization;
+  return req;
+}
+
+function hmac(k, s) {
+  return crypto.createHmac('sha256', k).update(s).digest('base64url');
+}
+
+// In constant time: the comparison never stops at the first wrong character.
+function same(a, b) {
+  var x = a.length ^ b.length;
+  for (var i = 0; i < a.length; i++) x |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return !x;
+}
 
 // A pin is \`<deployment>.<expires>.<server>.<signature>\` (signDeploymentPin in router.ts), signed
 // with the route's key. An expired, malformed or forged one leaves the request to the record as is.
 function pinned(rec, v) {
   var a = v.indexOf('.'), b = v.indexOf('.', a + 1), z = v.lastIndexOf('.');
   if (!rec.pk || a < 1 || b < a || z <= b || !(v.substring(a + 1, b) * 1000 > Date.now())) return rec;
-  var want = crypto.createHmac('sha256', rec.pk).update(v.substring(0, z)).digest('base64url');
-  var got = v.substring(z + 1);
-  // In constant time: the comparison never stops at the first wrong character.
-  var x = want.length ^ got.length;
-  for (var i = 0; i < want.length; i++) x |= want.charCodeAt(i) ^ got.charCodeAt(i);
-  return x ? rec : pin(rec, v.substring(0, a), v.substring(b + 1, z));
+  return same(hmac(rec.pk, v.substring(0, z)), v.substring(z + 1)) ? pin(rec, v.substring(0, a), v.substring(b + 1, z)) : rec;
 }
 
-function health(rec) {
-  var body = JSON.stringify({ ok: true, app: rec.app, stage: rec.stage, revision: rec.d });
-  return { statusCode: 200, statusDescription: 'OK', headers: { 'content-type': { value: 'application/json' }, 'cache-control': { value: 'no-store' } }, body: body };
+// An access grant or cookie is \`<expires>.<signature>\` of \`<p><expires>\` under the stage's key
+// (signAccessGrant in access.ts), good until it expires; with \`m\`, only if that's within m seconds.
+function signed(k, p, v, m) {
+  var i = v ? v.indexOf('.') : -1, e = v ? v.substring(0, i) * 1 : 0, n = Date.now() / 1000;
+  return i > 0 && e > n && !(m && e > n + m) && same(hmac(k, p + e), v.substring(i + 1));
+}
+
+function found(to) {
+  return res(302, 'Found', { location: { value: to } });
+}
+
+// A page load without access signs in at the console; anything else is refused.
+function gate(req, host) {
+  var h = req.headers, m = h['sec-fetch-mode'], a = h.accept;
+  if ((req.method || 'GET') === 'GET' && ((m && m.value === 'navigate') || (a && a.value.indexOf('text/html') !== -1)))
+    return found(${JSON.stringify(`${accessUrl}?to=`)} + encodeURIComponent('https://' + host + req.uri + query(req.querystring)));
+  return res(401, 'Unauthorized', typed('text/plain'), 'Sign in to open ' + host + '.');
+}
+
+// The console's grant for this host becomes the cookie, and the viewer goes on to \`to\`, a path here.
+function admit(req, rec, host) {
+  var q = req.querystring, to = '/';
+  // Encoded again, so no line break reaches the header; a path here only, never \`//elsewhere\`.
+  try { to = encodeURI(decodeURIComponent(q.to.value)); } catch (e) {}
+  var r = found(to.charAt(0) === '/' && to.charAt(1) !== '/' ? to : '/');
+  if (!rec.g) return r;
+  if (!q.g || !signed(rec.g, 'g.' + host + '.', q.g.value, ${ACCESS_GRANT_SECONDS})) return res(403, 'Forbidden', typed('text/plain'), 'Sign-in expired. Open the page again.');
+  var e = Math.floor(Date.now() / 1000) + ${ACCESS_COOKIE_SECONDS};
+  r.cookies = { ${JSON.stringify(ACCESS_COOKIE)}: { value: e + '.' + hmac(rec.g, 'c.' + e), attributes: ${cookie(ACCESS_COOKIE_SECONDS)} } };
+  return r;
 }
 
 function json(body) {
-  return { statusCode: 200, statusDescription: 'OK', headers: { 'content-type': { value: 'application/json' }, 'cache-control': { value: 'no-store' } }, body: JSON.stringify(body) };
+  return res(200, 'OK', typed('application/json'), JSON.stringify(body));
 }
 
 async function realtime(req, rec) {
-  var raw;
-  try { raw = await kvs.get(${JSON.stringify(REALTIME_KVS_KEY)}); } catch (e) { return notFound(); }
-  var rt;
-  try { rt = JSON.parse(raw); } catch (e) { return notFound(); }
+  var rt = await entry(${JSON.stringify(REALTIME_KVS_KEY)});
+  if (!rt) return notFound();
   // CloudFront drops Upgrade and Connection before functions run; a WebSocket
   // handshake still carries Sec-WebSocket-Key.
   if (req.headers['sec-websocket-key']) {
-    req.uri = ${JSON.stringify(APPSYNC_REALTIME_PATH)};
-    req.querystring = {};
-    req.cookies = {};
-    delete req.headers['authorization'];
     // AppSync authenticates the subprotocol header, not a signature: no OAC.
-    cf.updateRequestOrigin({
-      domainName: rt.o,
-      originAccessControlConfig: { enabled: false },
-      customOriginConfig: { port: 443, protocol: 'https', sslProtocols: ['TLSv1.2'] },
-      timeouts: { readTimeout: ${readTimeout} }
-    });
-    return req;
+    cf.updateRequestOrigin({ domainName: rt.o, originAccessControlConfig: NO_OAC, customOriginConfig: TLS, timeouts: { readTimeout: ${readTimeout} } });
+    return bare(req, ${JSON.stringify(APPSYNC_REALTIME_PATH)});
   }
   var cfg = { v: 1, host: rt.h, namespace: rec.rt.n, subscribe: rec.rt.m === 's' ? 'signed-in' : 'public' };
   if (rec.rt.m !== 's') cfg.apiKey = rt.k;
@@ -117,21 +196,19 @@ async function realtime(req, rec) {
 // The ingest's function URL takes requests from anyone, so it answers only those carrying its
 // secret, and takes the app and stage from the route, never from the viewer.
 async function beacon(req, rec) {
-  var raw;
-  try { raw = await kvs.get(${JSON.stringify(ANALYTICS_KVS_KEY)}); } catch (e) { return notFound(); }
-  var an;
-  try { an = JSON.parse(raw); } catch (e) { return notFound(); }
+  var an = await entry(${JSON.stringify(ANALYTICS_KVS_KEY)});
+  if (!an) return notFound();
   var headers = { ${JSON.stringify(ANALYTICS_ORIGIN_HEADER)}: an.k, ${JSON.stringify(ANALYTICS_APP_HEADER)}: rec.app, ${JSON.stringify(ANALYTICS_STAGE_HEADER)}: rec.stage };
   if (rec.an.r) headers[${JSON.stringify(ANALYTICS_REPLAY_HEADER)}] = String(rec.an.r);
   delete req.headers[${JSON.stringify(ANALYTICS_ORIGIN_HEADER)}];
   delete req.headers[${JSON.stringify(ANALYTICS_APP_HEADER)}];
   delete req.headers[${JSON.stringify(ANALYTICS_STAGE_HEADER)}];
   delete req.headers[${JSON.stringify(ANALYTICS_REPLAY_HEADER)}];
-  delete req.headers['authorization'];
+  delete req.headers.authorization;
   cf.updateRequestOrigin({
     domainName: an.o,
-    originAccessControlConfig: { enabled: false },
-    customOriginConfig: { port: 443, protocol: 'https', sslProtocols: ['TLSv1.2'] },
+    originAccessControlConfig: NO_OAC,
+    customOriginConfig: TLS,
     customHeaders: headers,
     timeouts: { readTimeout: 10, keepAliveTimeout: ${ORIGIN_KEEPALIVE_SECONDS} }
   });
@@ -149,11 +226,11 @@ function query(qs) {
 }
 
 function redirect(req, host) {
-  return { statusCode: 301, statusDescription: 'Moved Permanently', headers: { location: { value: 'https://' + host + req.uri + query(req.querystring) }, 'cache-control': { value: 'public, max-age=86400' } } };
+  return res(301, 'Moved Permanently', { location: { value: 'https://' + host + req.uri + query(req.querystring) }, 'cache-control': { value: 'public, max-age=86400' } });
 }
 
 function notFound() {
-  return { statusCode: 404, statusDescription: 'Not Found', headers: { 'content-type': { value: 'text/plain' }, 'cache-control': { value: 'no-store' } }, body: 'Nothing is deployed here.' };
+  return res(404, 'Not Found', typed('text/plain'), 'Nothing is deployed here.');
 }
 
 async function handler(event) {
@@ -163,34 +240,37 @@ async function handler(event) {
   delete req.headers[${JSON.stringify(DEPLOYMENT_HEADER)}];
   delete req.cookies[${JSON.stringify(DEPLOYMENT_COOKIE)}];
   var host = ((req.headers.host && req.headers.host.value) || '').toLowerCase();
-  // The CloudFront Functions runtime rejects \`await\` inside call arguments.
-  var raw;
-  try { raw = await kvs.get(host); } catch (e) { return notFound(); }
-  var rec;
-  try { rec = JSON.parse(raw); } catch (e) { return notFound(); }
+  var rec = await entry(host);
+  if (!rec) return notFound();
   if (rec.x) return redirect(req, rec.x);
   var own = host;
   // An alias names the app's own host.
   if (rec.a) {
     own = rec.a;
-    try { raw = await kvs.get(own); } catch (e) { return notFound(); }
-    try { rec = JSON.parse(raw); } catch (e) { return notFound(); }
+    rec = await entry(own);
+    if (!rec) return notFound();
   }
   var live = rec;
   if (pv) rec = pinned(rec, pv.value);
+  var ac = req.cookies[${JSON.stringify(ACCESS_COOKIE)}];
+  delete req.cookies[${JSON.stringify(ACCESS_COOKIE)}];
+  if (req.uri === ${JSON.stringify(ACCESS_PATH)}) return admit(req, rec, host);
+  if (req.uri === ${JSON.stringify(ACCESS_SIGNOUT_PATH)}) {
+    var out = found(${JSON.stringify(`${accessUrl}/signout?to=`)} + encodeURIComponent('https://' + host + '/'));
+    out.cookies = { ${JSON.stringify(ACCESS_COOKIE)}: { value: '', attributes: ${cookie(0)} } };
+    return out;
+  }
+  // A valid pin is the deploy's own caller, who may see what it deployed.
+  if (rec.g && rec === live && req.uri !== ${JSON.stringify(HEALTH_PATH)} && !signed(rec.g, 'c.', ac && ac.value)) return gate(req, host);
   var d = decide(rec, req.uri, req.method);
   if (d.t === 'notfound') return notFound();
-  if (d.t === 'health') return health(rec);
+  if (d.t === 'health') return json({ ok: true, app: rec.app, stage: rec.stage, revision: rec.d });
   if (d.t === 'realtime') return await realtime(req, rec);
   if (d.t === 'beacon') return await beacon(req, rec);
   // Every deployment of every app loads the same few files: one cache entry each (as storage's).
   if (d.t === 'agent') {
     req.headers[${JSON.stringify(HOST_HEADER)}] = { value: ${JSON.stringify(AGENT_CACHE_HOST)} };
-    req.uri = d.key;
-    req.querystring = {};
-    req.cookies = {};
-    delete req.headers['authorization'];
-    return req;
+    return bare(req, d.key);
   }
   // A server sees the host the viewer asked for; an alias's files share the own host's cache entries.
   // A pinned build's server responses get cache entries of their own (its files' keys name its
@@ -201,10 +281,7 @@ async function handler(event) {
   // The cache policy keys on the query, which a file doesn't depend on: one entry per file (the
   // console's links carry ?range=), and no S3 response-* overrides on the signed request.
   if (d.t === 'static') {
-    req.uri = d.key;
-    req.querystring = {};
-    req.cookies = {};
-    delete req.headers['authorization'];
+    bare(req, d.key);
     // A file the build doesn't have (S3 answers 403 without ListBucket) goes to the not-found
     // origin, which serves the build's 404 page. CloudFront fails over only GET and HEAD.
     if (req.method === 'GET' || req.method === 'HEAD') {
@@ -217,11 +294,7 @@ async function handler(event) {
   // pass S3's response-* overrides through.
   if (d.t === 'storage') {
     req.headers[${JSON.stringify(HOST_HEADER)}] = { value: ${JSON.stringify(STORAGE_CACHE_HOST)} };
-    req.uri = d.key;
-    req.querystring = {};
-    req.cookies = {};
-    delete req.headers['authorization'];
-    return req;
+    return bare(req, d.key);
   }
   // A viewer's copy of the origin header never reaches a server.
   delete req.headers[${JSON.stringify(ORIGIN_HEADER)}];
@@ -233,8 +306,8 @@ async function handler(event) {
     // carrying the stage's secret. OAC would make clients hash POST bodies (x-amz-content-sha256).
     cf.updateRequestOrigin({
       domainName: rec.o,
-      originAccessControlConfig: { enabled: false },
-      customOriginConfig: { port: 443, protocol: 'https', sslProtocols: ['TLSv1.2'] },
+      originAccessControlConfig: NO_OAC,
+      customOriginConfig: TLS,
       customHeaders: { ${JSON.stringify(ORIGIN_HEADER)}: rec.k },
       timeouts: ${timeouts}
     });
@@ -243,7 +316,7 @@ async function handler(event) {
   cf.updateRequestOrigin({
     domainName: rec.o,
     originAccessControlConfig: { enabled: true, signingBehavior: 'always-amz-auth', signingProtocol: 'sigv4', originType: 'lambda' },
-    customOriginConfig: { port: 443, protocol: 'https', sslProtocols: ['TLSv1.2'] },
+    customOriginConfig: TLS,
     timeouts: ${timeouts}
   });
   return req;

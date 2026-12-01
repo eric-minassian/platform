@@ -7,7 +7,7 @@ import { App } from '../app.tsx';
 import { createConsoleRouter } from '../router.tsx';
 import { expectNamed } from '../test/agent.ts';
 import { resetDemo, signInAs } from '../test/demo-api.ts';
-import { renderConsole } from '../test/render.tsx';
+import { findToast, renderConsole } from '../test/render.tsx';
 
 // A person approves what these tests confirm.
 const agent = createAgent({ allow: () => true });
@@ -72,7 +72,7 @@ test('org: adding a member offers the platform members not in it', async () => {
     ],
   });
   expect(added.ok, added.error?.message).toBe(true);
-  expect(await screen.findByText('Added jo-marsh to kestrel')).toBeTruthy();
+  expect(await findToast('Added jo-marsh to kestrel')).toBeTruthy();
   await waitFor(() => expect(members()).toContainEqual(expect.stringMatching(/^jo-marshOwner/)));
 });
 
@@ -83,7 +83,7 @@ test('org: an org keeps an owner; the API says why when asked otherwise', async 
     steps: [{ ref: 'Actions for demo', action: 'press', args: ['Make member'] }],
   });
   expect(tried.ok, tried.error?.message).toBe(true);
-  expect(await screen.findByText('demo needs an owner: make someone else one first')).toBeTruthy();
+  expect(await findToast('demo needs an owner: make someone else one first')).toBeTruthy();
   expect(members()).toEqual([expect.stringMatching(/^demoyouOwner/)]);
 });
 
@@ -100,7 +100,7 @@ test('org: removing a member asks first, naming what they lose', async () => {
     steps: [{ ref: 'Remove sam-ferris from kestrel?', action: 'press', args: ['Remove member'] }],
   });
   expect(removed.ok, removed.error?.message).toBe(true);
-  expect(await screen.findByText('Removed sam-ferris from kestrel')).toBeTruthy();
+  expect(await findToast('Removed sam-ferris from kestrel')).toBeTruthy();
   await waitFor(() => expect(members()).toHaveLength(2));
 });
 
@@ -122,7 +122,7 @@ test('org: one without apps is deleted once its name is typed', async () => {
   });
   expect(done.ok, done.error?.message).toBe(true);
   await waitFor(() => expect(router.state.location.pathname).toBe('/orgs'));
-  expect(await screen.findByText('Deleted design-lab')).toBeTruthy();
+  expect(await findToast('Deleted design-lab')).toBeTruthy();
   await screen.findByRole('link', { name: 'kestrel' });
   expect(screen.queryByRole('link', { name: 'design-lab' })).toBeNull();
 });
@@ -144,7 +144,7 @@ test('org: a member who doesn’t own it sees it as it is, and can leave', async
   });
   expect(left.ok, left.error?.message).toBe(true);
   await waitFor(() => expect(router.state.location.pathname).toBe('/orgs'));
-  expect(await screen.findByText('Left kestrel')).toBeTruthy();
+  expect(await findToast('Left kestrel')).toBeTruthy();
   await screen.findByRole('link', { name: 'design-lab' });
   expect(screen.queryByRole('link', { name: 'kestrel' })).toBeNull();
 });

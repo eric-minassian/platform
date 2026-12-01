@@ -30,8 +30,8 @@ export const demoFetch: (request: Request) => Promise<Response> = toFetchHandler
 export { signInAs };
 
 /**
- * The demo as it starts: what its writes changed (rules, triage, flags, experiments, runs, orgs)
- * put back, signed in as its admin. Tests that share one demo call it so each file starts from
+ * The demo as it starts: what its writes changed (rules, triage, flags, experiments, runs, orgs,
+ * access) put back, signed in as its admin. Tests that share one demo call it so each file starts from
  * the same state.
  */
 export function resetDemo(): void {

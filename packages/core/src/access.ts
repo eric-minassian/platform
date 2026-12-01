@@ -1,0 +1,90 @@
+/**
+ * Access to an app's stages: which ones only some people may open
+ * (`AppAccess` in api.ts), and how the edge lets them in.
+ *
+ * A protected stage's route record carries its access key (`RouteRecord.g`).
+ * The router admits a request with a valid `ACCESS_COOKIE` signed with that
+ * key (or a valid deployment pin, which only a deploy's caller holds), and
+ * answers `HEALTH_PATH` for anyone. A page load without one goes to the
+ * console's `CONSOLE_ACCESS_PATH`, which signs the viewer in (GitHub for
+ * platform members, the shared user pool for everyone else), checks the
+ * app's policy, and sends them back to `ACCESS_PATH` on the app's host with
+ * a grant: a short-lived signature the router turns into the cookie. A new
+ * key (a changed policy, someone leaving the app's org) ends every cookie
+ * signed with the old one.
+ */
+import { base64url } from './base64url.ts';
+import { PROD_STAGE } from './constants.ts';
+
+/** Which of an app's stages only some people may open: none, every stage but prod, or all of them. */
+export const ACCESS_PROTECT = ['none', 'previews', 'all'] as const;
+export type AccessProtect = (typeof ACCESS_PROTECT)[number];
+
+/** Whether `protect` closes `stage` to everyone but those allowed. */
+export function stageProtected(protect: AccessProtect | undefined, stage: string): boolean {
+  return protect === 'all' || (protect === 'previews' && stage !== PROD_STAGE);
+}
+
+/**
+ * An address or `@domain` in an access list: lowercase, one `@`, a dot in
+ * the domain. `@example.com` admits every verified address at that domain
+ * (not its subdomains).
+ */
+export const ACCESS_EMAIL_PATTERN = /^[^\s@A-Z]*@[^\s@A-Z]+\.[^\s@A-Z]+$/;
+
+/** Whether `email` (a verified address) is on `list`, itself or by its domain. */
+export function emailAllowed(list: ReadonlyArray<string>, email: string): boolean {
+  const address = email.toLowerCase();
+  const domain = address.slice(address.lastIndexOf('@'));
+  return list.some((entry) => entry === address || (entry.startsWith('@') && entry === domain));
+}
+
+/** The router's own path on every protected host: it turns a grant into the cookie. */
+export const ACCESS_PATH = '/__platform/access';
+/** The router clears the cookie here, then sends the viewer to the console's sign-out. */
+export const ACCESS_SIGNOUT_PATH = '/__platform/access/signout';
+/** The edge's proof of access, on the app's host alone (`__Host-`), signed with the stage's key. */
+export const ACCESS_COOKIE = '__Host-plat-access';
+/** How long a grant is good for: the redirect from the console to the app's host. */
+export const ACCESS_GRANT_SECONDS = 120;
+/** How long the cookie lasts. A new key ends it sooner. */
+export const ACCESS_COOKIE_SECONDS = 7 * 24 * 3600;
+/** The console's page that signs a viewer in and grants access: `?to=<the URL they asked for>`. */
+export const CONSOLE_ACCESS_PATH = '/access';
+
+/** A new access key for a stage's route (`RouteRecord.g`). */
+export function newAccessKey(): string {
+  return base64url(globalThis.crypto.getRandomValues(new Uint8Array(24)));
+}
+
+/** An unpadded base64url HMAC-SHA256 of `body` under `key`, as the router computes it. */
+export async function accessSignature(key: string, body: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const hmac = await globalThis.crypto.subtle.importKey(
+    'raw',
+    encoder.encode(key),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  return base64url(new Uint8Array(await globalThis.crypto.subtle.sign('HMAC', hmac, encoder.encode(body))));
+}
+
+/**
+ * A grant for `host` until `expires` (Unix seconds): `<expires>.<signature>`
+ * of `g.<host>.<expires>` under the stage's key. The router checks it at
+ * `ACCESS_PATH` and sets `ACCESS_COOKIE`.
+ */
+export async function signAccessGrant(key: string, host: string, expires: number): Promise<string> {
+  const exp = Math.floor(expires);
+  return `${exp}.${await accessSignature(key, `g.${host}.${exp}`)}`;
+}
+
+/**
+ * The cookie the router sets: `<expires>.<signature>` of `c.<expires>` under
+ * the stage's key. Signed by the router; here for tests and `plat dev`.
+ */
+export async function signAccessCookie(key: string, expires: number): Promise<string> {
+  const exp = Math.floor(expires);
+  return `${exp}.${await accessSignature(key, `c.${exp}`)}`;
+}

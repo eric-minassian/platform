@@ -7,7 +7,7 @@
  * each of them. So what a file could leave behind for the next (the demo's
  * writes, toasts, dialogs, live regions) is put back here.
  */
-import { cleanup } from '@testing-library/react';
+import { cleanup, configure } from '@testing-library/react';
 import { overlays } from '@ui-sdk/core/overlays';
 import { toast } from '@ui-sdk/react/toast';
 import { afterEach, beforeEach, vi } from 'vitest';
@@ -17,6 +17,10 @@ declare global {
   var __UI_SDK_STRICT__: boolean | undefined;
 }
 globalThis.__UI_SDK_STRICT__ = true;
+
+// Pages load on demand and the demo answers in-process, which a busy machine (CI, several test
+// workers) slows past testing-library's 1 s for `findBy*` and `waitFor`.
+configure({ asyncUtilTimeout: 5_000 });
 
 HTMLElement.prototype.showPopover = function () {};
 HTMLElement.prototype.hidePopover = function () {};

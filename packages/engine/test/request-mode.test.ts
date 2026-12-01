@@ -7,7 +7,7 @@ import {
   pruneVersions,
 } from '../src/drivers/request-function.ts';
 import { createRevision, ensureEndpoint } from '../src/drivers/web-function.ts';
-import { rollbackStage } from '../src/stage.ts';
+import { rollbackStage, setStageAccess } from '../src/stage.ts';
 import type { EngineContext } from '../src/util.ts';
 
 const FUNCTION = 'shop--prod--web';
@@ -312,6 +312,42 @@ describe('rollbackStage in request mode', () => {
     const route = await rollback(aws, routeTo('d1', 'live'), '1');
     expect(aws.pinned()).toEqual({ live: '1', 'live-b': '3' });
     expect(route.o).toBe(domain('live'));
+  });
+
+  it('keeps the access key in force, never the one recorded with the deployment', async () => {
+    const aws = fakeAws({
+      versions: ['1', '2'],
+      aliases: { live: '1', 'live-b': '2' },
+      route: { ...routeTo('d2', 'live-b'), g: 'key-now' },
+    });
+    const kept = await rollback(aws, { ...routeTo('d1', 'live'), g: 'key-then' }, '1');
+    expect(kept.g).toBe('key-now');
+    // Named by the caller: a new key, or none for a stage no longer protected.
+    const named = await rollbackStage(aws.ctx, {
+      app: 'shop',
+      stage: 'prod',
+      platform,
+      route: routeTo('d1', 'live'),
+      version: '1',
+      accessKey: null,
+    });
+    expect(named.g).toBeUndefined();
+  });
+
+  it('puts an access key on the live route, writing only a change', async () => {
+    const aws = fakeAws({ versions: ['1'], aliases: { live: '1' }, route: routeTo('d1', 'live') });
+    const set = (accessKey: string | null) =>
+      setStageAccess(aws.ctx, { app: 'shop', stage: 'prod', platform, accessKey });
+    expect(await set('k1')).toEqual({ ...routeTo('d1', 'live'), g: 'k1' });
+    expect(aws.state.route).toEqual({ ...routeTo('d1', 'live'), g: 'k1' });
+    await set('k1');
+    expect(aws.sent('PutKeyCommand')).toHaveLength(1);
+    expect(await set(null)).toEqual(routeTo('d1', 'live'));
+    expect(aws.sent('PutKeyCommand')).toHaveLength(2);
+    // A stage with nothing routed has nothing to protect.
+    expect(
+      await setStageAccess(fakeAws().ctx, { app: 'shop', stage: 'pr-1', platform, accessKey: 'k' }),
+    ).toBeUndefined();
   });
 
   it('refuses a deployment whose version was cleaned up, before changing anything', async () => {

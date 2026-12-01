@@ -21,3 +21,10 @@ export async function renderConsole(path: string, heading: string | RegExp) {
   await screen.findByRole('heading', { level: 1, name: heading }, { timeout: 10_000 });
   return { ...view, router };
 }
+
+/**
+ * A toast with `text` in its title or description. ui-sdk's live region repeats a toast's words for
+ * screen readers a moment later, so a plain text query can find both.
+ */
+export const findToast = (text: string | RegExp) =>
+  screen.findByText(text, { selector: '[data-slot="toast-title"], [data-slot="toast-description"]' });

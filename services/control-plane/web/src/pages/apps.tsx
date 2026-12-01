@@ -1,7 +1,8 @@
 /**
  * Every app at a glance, trouble first: health, traffic, errors, latency,
- * alerts, cost and last deploy. With apps in more than one org, each app's
- * org, and the list narrows to one org (`?org=`).
+ * alerts, cost and last deploy, with a lock on those whose prod is protected.
+ * With apps in more than one org, each app's org, and the list narrows to
+ * one org (`?org=`).
  */
 import { useAtomValue } from '@effect/atom-react';
 import {
@@ -16,6 +17,7 @@ import { Option } from 'effect';
 import { AsyncResult, Atom } from 'effect/reactivity';
 import { Search } from 'lucide-react';
 import { type ReactNode, useMemo, useState } from 'react';
+import { isProtected, ProtectedMark } from '../components/access.tsx';
 import { Sparkline, settled } from '../components/charts/sparkline.tsx';
 import { columns, DataTable } from '../components/data-table.tsx';
 import {
@@ -89,6 +91,8 @@ const requestsOf = (s: SeriesResponse): number[] =>
 
 const col = columns<AppRow>();
 
+const PROD_PROTECTED = 'Prod is protected';
+
 const appColumn = [
   col.accessor((s) => s.app.name, {
     id: 'app',
@@ -100,14 +104,17 @@ const appColumn = [
       const prod = s.stages.find((st) => st.stage === 'prod');
       return (
         <div className="min-w-48">
-          <Link
-            to="/apps/$app"
-            params={{ app: s.app.name }}
-            className="rounded-sm font-medium outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {s.app.name}
-          </Link>
+          <span className="flex items-center gap-1.5">
+            <Link
+              to="/apps/$app"
+              params={{ app: s.app.name }}
+              className="rounded-sm font-medium outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {s.app.name}
+            </Link>
+            {isProtected(s.app, 'prod') && <ProtectedMark label={PROD_PROTECTED} />}
+          </span>
           <div className="truncate text-xs text-muted-foreground" title={blurbOf(s, prod?.host)}>
             {blurbOf(s, prod?.host)}
           </div>
@@ -243,7 +250,10 @@ function AppCards({ apps, showOrg }: { apps: readonly AppRow[]; showOrg: boolean
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <div className="truncate font-medium">{s.app.name}</div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate font-medium">{s.app.name}</span>
+                    {isProtected(s.app, 'prod') && <ProtectedMark label={PROD_PROTECTED} />}
+                  </div>
                   <div className="truncate text-xs text-muted-foreground">
                     {showOrg && `${s.app.org} · `}
                     {blurbOf(s, prod?.host)}

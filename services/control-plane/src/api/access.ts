@@ -144,7 +144,10 @@ export class Access extends Context.Service<
 }
 
 /** An app as the API shows it: `owners` are its org's members, for clients from before orgs. */
-export const appRecordOf = (app: AppItem, org: Option.Option<Pick<OrgRecord, 'members'>>): AppRecord => ({
+export const appRecordOf = (
+  { accessEpoch: _epoch, ...app }: AppItem,
+  org: Option.Option<Pick<OrgRecord, 'members'>>,
+): AppRecord => ({
   ...app,
   owners: Option.match(org, { onNone: () => [], onSome: (o) => o.members.map((m) => m.github) }),
 });

@@ -1,11 +1,15 @@
 /** Registering apps, and the summaries the console's home and `plat apps` show. */
 import {
   type AlertRule,
+  type AppAccess,
   type AppRecord,
   type AppSummary,
+  findMember,
   hostLabels,
+  OPEN_ACCESS,
   hostsOf,
   personalOrgName,
+  platformNames,
   PROD_STAGE,
   stageFeatures,
   stageHost,
@@ -22,6 +26,7 @@ import {
 } from '@ericminassian/platform-core/platform-api';
 import { DateTime, Effect, Option } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
+import { StageAccess } from '../access.ts';
 import { AlertRules } from '../alerts/rules.ts';
 import {
   canAccessApp,
@@ -66,6 +71,7 @@ export const AppsLive = HttpApiBuilder.group(
   'apps',
   Effect.fn(function* (handlers) {
     const access = yield* Access;
+    const stageAccess = yield* StageAccess;
     const alerts = yield* AlertRules;
     const dns = yield* Dns;
     const settings = yield* Settings;
@@ -285,6 +291,9 @@ export const AppsLive = HttpApiBuilder.group(
             }
             app = { ...app, org: to.value.name };
             org = to;
+            // Its old org's members lose it, protected stages included.
+            yield* stageAccess.renew(app.name).pipe(Effect.orDie);
+            app = Option.getOrElse(yield* store.getApp(app.name), () => app);
           }
           const patch: Patch<Omit<AppItem, 'name' | 'org'>> = {
             ...(payload.description !== undefined ? { description: payload.description } : {}),
@@ -296,6 +305,40 @@ export const AppsLive = HttpApiBuilder.group(
           };
           if (Object.keys(patch).length) app = yield* store.updateApp(app.name, patch);
           return appRecordOf(app, org);
+        }),
+
+      setAccess: ({ params, payload }) =>
+        Effect.gen(function* () {
+          const { app } = yield* access.memberApp(params.app);
+          // The gate signs viewers in at the console: protecting it would lock everyone out.
+          if (app.name === platformNames.controlPlaneApp) {
+            return yield* new Forbidden({
+              code: 'console',
+              message: `${app.name} is the console, where viewers of protected stages sign in: it stays open`,
+            });
+          }
+          const members: string[] = [];
+          for (const login of payload.members) {
+            const member = findMember(settings.platform, login);
+            if (!member)
+              return yield* new BadRequest({
+                code: 'not_a_platform_member',
+                message: `${login} is not a platform member`,
+              });
+            if (!members.includes(member.github)) members.push(member.github);
+          }
+          const next: AppAccess = { protect: payload.protect, members, emails: [...new Set(payload.emails)] };
+          const before = app.access ?? OPEN_ACCESS;
+          const same =
+            before.protect === next.protect &&
+            before.members.join() === next.members.join() &&
+            before.emails.join() === next.emails.join();
+          // Any change ends everyone's cookies: who lost access can't keep one.
+          const updated = same
+            ? app
+            : yield* store.updateApp(app.name, { access: next, accessEpoch: (app.accessEpoch ?? 0) + 1 });
+          yield* stageAccess.converge(updated).pipe(Effect.orDie);
+          return next;
         }),
 
       remove: ({ params }) =>

@@ -3,7 +3,7 @@ import { createAgent } from '@ui-sdk/react/agent';
 import { beforeEach, expect, test } from 'vitest';
 import { expectNamed } from '../test/agent.ts';
 import { resetDemo, signInAs } from '../test/demo-api.ts';
-import { renderConsole } from '../test/render.tsx';
+import { findToast, renderConsole } from '../test/render.tsx';
 
 // A person approves what these tests confirm.
 const agent = createAgent({ allow: () => true });
@@ -61,7 +61,7 @@ test('orgs: New org checks the name, makes the org and opens it', async () => {
   expect(made.ok, made.error?.message).toBe(true);
   // Lowercased as it's typed; the new org opens (its page loads on demand), owned by whoever made it.
   await waitFor(() => expect(router.state.location.pathname).toBe('/orgs/acme'), { timeout: 10_000 });
-  expect(await screen.findByText('Created acme')).toBeTruthy();
+  expect(await findToast('Created acme')).toBeTruthy();
   expect(await screen.findByRole('heading', { level: 1, name: /^acme/ }, { timeout: 10_000 })).toBeTruthy();
   expect(await screen.findByText('Client work')).toBeTruthy();
   expect(await screen.findByText('No apps in acme')).toBeTruthy();

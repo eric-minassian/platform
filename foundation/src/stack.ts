@@ -282,11 +282,13 @@ export class FoundationStack extends Stack {
     });
     routes.applyRemovalPolicy(RemovalPolicy.RETAIN);
     const router = new cloudfront.Function(this, 'Router', {
-      functionName: routerFunctionName(),
+      functionName: routerFunctionName(config.consoleHost),
       comment: 'platform router',
       runtime: cloudfront.FunctionRuntime.JS_2_0,
       keyValueStore: routes,
-      code: cloudfront.FunctionCode.fromInline(buildRouterFunctionCode({ kvsId: routes.keyValueStoreId })),
+      code: cloudfront.FunctionCode.fromInline(
+        buildRouterFunctionCode({ kvsId: routes.keyValueStoreId, consoleHost: config.consoleHost }),
+      ),
       autoPublish: true,
     });
     const sitesAccess = new cloudfront.S3OriginAccessControl(this, 'SitesOriginAccess', {
@@ -1368,8 +1370,8 @@ class PublicStorageOrigin extends cloudfront.OriginBase {
  * stand-in for the route store's id (a token here, which doesn't stay the same
  * string from one synth to the next; the store itself never changes).
  */
-export function routerFunctionName(): string {
-  const code = buildRouterFunctionCode({ kvsId: 'routes' });
+export function routerFunctionName(consoleHost: string): string {
+  const code = buildRouterFunctionCode({ kvsId: 'routes', consoleHost });
   return `${platformNames.routerFunction}-${createHash('sha256').update(code).digest('hex').slice(0, 10)}`;
 }
 

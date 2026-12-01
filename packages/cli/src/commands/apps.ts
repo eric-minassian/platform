@@ -4,6 +4,7 @@ import pc from 'picocolors';
 import { CliError, EXIT, result, table } from '../util/output.ts';
 import { confirmByTyping } from '../util/prompt.ts';
 import { shortTime } from '../util/time.ts';
+import { accessLine } from './access.ts';
 import { action, apiFor, type CommonOpts, withCommon, withHints } from './common.ts';
 
 const ORGS_HINT = 'plat orgs list shows the orgs you belong to';
@@ -115,6 +116,7 @@ export function registerApps(program: Command): void {
             ? []
             : [`public directory: ${v.listed ? 'listed' : 'not listed (listed: false in plat.config.ts)'}`]),
           ...(v.hosts?.length ? [`prod also at: ${v.hosts.join(', ')} (hosts in platform.config.ts)`] : []),
+          ...accessLine(v.app.name, v.app.access),
           ...v.stages.flatMap((st) =>
             st.servedElsewhere
               ? [

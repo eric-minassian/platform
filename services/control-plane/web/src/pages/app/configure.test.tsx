@@ -3,7 +3,7 @@ import { createAgent } from '@ui-sdk/react/agent';
 import { beforeEach, expect, test } from 'vitest';
 import { expectNamed } from '../../test/agent.ts';
 import { resetDemo, signInAs } from '../../test/demo-api.ts';
-import { renderConsole } from '../../test/render.tsx';
+import { findToast, renderConsole } from '../../test/render.tsx';
 
 let approve = false;
 const agent = createAgent({ allow: (step) => !step.confirm || approve });
@@ -98,7 +98,7 @@ test('settings: moving the app to another org names who gains and loses it', asy
     steps: [{ ref: 'Move atlas to kestrel?', action: 'press', args: ['Move to kestrel'] }],
   });
   expect(moved.ok, moved.error?.message).toBe(true);
-  expect(await screen.findByText('Moved atlas to kestrel')).toBeTruthy();
+  expect(await findToast('Moved atlas to kestrel')).toBeTruthy();
   await waitFor(() => expect(within(card).getByRole('link', { name: 'kestrel' })).toBeTruthy());
   // Moving it back takes it from kestrel's other members.
   await agent.act({

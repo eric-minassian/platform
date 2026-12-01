@@ -10,13 +10,17 @@ import {
   definePlatformConfig,
   type PlatformConfig,
   type PlatformRuntimeConfig,
+  type RouteRecord,
 } from '@ericminassian/platform-core';
+import type { SetStageAccessInput } from '@ericminassian/platform-engine';
 import { createPlatformFetch } from '@ericminassian/platform/testing';
 import { DateTime, Effect, Layer, Option, Ref } from 'effect';
 import { decodeJwt, SignJWT } from 'jose';
 import { vi } from 'vitest';
+import { StageAccess } from '../src/access.ts';
 import { AlertRules } from '../src/alerts/rules.ts';
 import { Analytics } from '../src/analytics/service.ts';
+import { EndUsers } from '../src/api/gate.ts';
 import { HttpLive } from '../src/api/http.ts';
 import { Artifacts } from '../src/artifacts.ts';
 import { Tokens } from '../src/auth.ts';
@@ -35,6 +39,7 @@ import { AppRealtime } from '../src/jobs/realtime.ts';
 import { Logs } from '../src/logs.ts';
 import { orgsMigration } from '../src/records.ts';
 import { AppSecrets } from '../src/secrets.ts';
+import { StageEngine } from '../src/stage-engine.ts';
 import {
   AlreadyExists,
   type AppItem,
@@ -246,6 +251,24 @@ export const memoryStore = (
           stages.set(key, next);
           return next;
         }),
+      claimRoute: (app, stage, token) =>
+        Effect.sync(() => {
+          const key = `${app}#${stage}`;
+          const current = stages.get(key);
+          if (!current || current.routePending || current.status !== 'active') return Option.none();
+          const next = { ...current, routePending: token };
+          stages.set(key, next);
+          return Option.some(next);
+        }),
+      releaseRoute: (app, stage, token, route) =>
+        Effect.gen(function* () {
+          const key = `${app}#${stage}`;
+          const current = stages.get(key);
+          if (current?.routePending !== token) return false;
+          const { routePending: _p, ...rest } = current;
+          stages.set(key, { ...rest, ...(route ? { route } : {}), updatedAt: yield* nowIso });
+          return true;
+        }),
       createDeployment: (deployment) =>
         Effect.sync(() => {
           deployments.set(deployment.id, deployment);
@@ -417,7 +440,18 @@ export const awsLayer = (clients: Partial<Aws['Service']>): Layer.Layer<Aws> => 
   );
 };
 
+/** The engine's `setStageAccess` on a route as given (`liveRoute`): its access key put on or taken off. */
+export const withAccessKey = (input: SetStageAccessInput): RouteRecord | undefined => {
+  if (!input.liveRoute) return undefined;
+  const { g: _g, ...rest } = input.liveRoute;
+  return input.accessKey ? { ...rest, g: input.accessKey } : rest;
+};
+
 export interface TestServices {
+  /** Records the routes access changes write (`StageEngine.setStageAccess`). */
+  readonly routeWrites?: Array<SetStageAccessInput>;
+  /** Who is signed in to the shared user pool on the console's host, by verified address. */
+  readonly endUser?: () => string | undefined;
   readonly settings?: Partial<Settings['Service']>;
   readonly store?: Layer.Layer<Store>;
   /** Alert rules and their history (in memory, empty, unless a test gives its own). */
@@ -484,6 +518,22 @@ export const testServices = (options: TestServices = {}) => {
       ...options.analytics,
     }),
     Flags.layer.pipe(Layer.provide([store, telemetryTable(options.telemetryWrites)])),
+    StageAccess.layer.pipe(
+      Layer.provide([
+        store,
+        Layer.mock(StageEngine, {
+          setStageAccess: (input) =>
+            Effect.sync(() => {
+              options.routeWrites?.push(input);
+              return withAccessKey(input);
+            }),
+        }),
+      ]),
+    ),
+    Layer.succeed(
+      EndUsers,
+      EndUsers.of({ email: Effect.sync(() => Option.fromNullishOr(options.endUser?.())) }),
+    ),
     Layer.mock(WorkerJobs, {
       start: ({ kind, ...payload }) =>
         options.jobs ? Ref.update(options.jobs, (jobs) => [...jobs, { name: kind, payload }]) : Effect.void,

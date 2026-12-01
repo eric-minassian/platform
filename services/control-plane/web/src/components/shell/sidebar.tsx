@@ -10,13 +10,14 @@ import { usePreference } from '@ui-sdk/react/preferences';
 import { useShortcutHint } from '@ui-sdk/react/shortcuts';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Boxes, Check, ChevronsUpDown, LogOut, PanelLeft, Search, Shield, Users } from 'lucide-react';
+import { Boxes, Check, ChevronsUpDown, Lock, LogOut, PanelLeft, Search, Shield, Users } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { appsAtom } from '../../data/atoms.ts';
 import { stageOf, useAppSummary, useFiringAlerts, useKnownApp } from '../../data/hooks.ts';
 import { colorScheme } from '../../lib/color-scheme.ts';
 import { useStage } from '../../lib/hooks.ts';
 import { cn } from '../../lib/utils.ts';
+import { isProtected, ProtectedMark } from '../access.tsx';
 import { ScrollFade, StatusDot, statusTone } from '../page.tsx';
 import { Avatar, AvatarFallback, AvatarImage } from '../ui/avatar.tsx';
 import { Button } from '../ui/button.tsx';
@@ -413,6 +414,7 @@ function ScopeSwitcher({ app, folded }: { app: string; folded: boolean }) {
   const summary = Option.getOrUndefined(AsyncResult.value(useAppSummary(app)));
   const current = stageOf(summary, stage);
   const stages = summary?.stages.filter((s) => s.status !== 'destroyed') ?? [];
+  const locked = isProtected(summary?.app, stage);
   const path = usePathname();
   const rest = path.slice(`/apps/${encodeURIComponent(app)}`.length);
   // Another app opens on the same page (its Logs for these Logs); one thing's id (a deployment,
@@ -431,7 +433,7 @@ function ScopeSwitcher({ app, folded }: { app: string; folded: boolean }) {
   };
   const trigger = (
     <PopoverTrigger
-      aria-label={`${app}, ${stage}: switch app or stage`}
+      aria-label={`${app}, ${stage}${locked ? ' (protected)' : ''}: switch app or stage`}
       className={cn(
         'flex h-10 w-full cursor-default items-center gap-2 overflow-hidden rounded-lg border bg-background text-left text-sm outline-hidden transition-[background-color,border-color,padding] duration-200 hover:border-border-strong focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring active:bg-muted data-open:border-border-strong',
         // Folded, the frame goes and the mark stays centered in the rail.
@@ -450,6 +452,8 @@ function ScopeSwitcher({ app, folded }: { app: string; folded: boolean }) {
       >
         <StatusDot tone={current ? statusTone(current.status) : 'muted'} className="size-1.5" />
         {stage}
+        {/* Named by the trigger's label. */}
+        {locked && <Lock aria-hidden className="size-3 text-subtle" />}
       </span>
       <ChevronsUpDown
         className={cn('size-3.5 shrink-0 text-subtle transition-opacity duration-150', folded && 'opacity-0')}
@@ -488,6 +492,7 @@ function ScopeSwitcher({ app, folded }: { app: string; folded: boolean }) {
                     <StatusDot tone={statusTone(s.status)} />
                     <span className="font-mono text-[13px]">{s.stage}</span>
                     {s.preview && <span className="text-xs text-subtle">preview</span>}
+                    {isProtected(summary?.app, s.stage) && <ProtectedMark />}
                     {s.stage === stage && <Check className="ml-auto text-foreground" />}
                   </CommandItem>
                 ))}

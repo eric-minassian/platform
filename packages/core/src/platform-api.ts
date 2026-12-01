@@ -48,6 +48,7 @@ import {
 import {
   AdminOverview,
   ApiErrorBody,
+  AppAccess,
   AppRecord,
   AppSummary,
   CliLoginRequest,
@@ -95,6 +96,7 @@ import {
   RouteStats,
   SecretsResponse,
   SeriesResponse,
+  SetAppAccessRequest,
   SetOrgMemberRequest,
   StageDestroyed,
   StageDestroying,
@@ -352,6 +354,16 @@ export class AppsApi extends HttpApiGroup.make('apps')
       params: app,
       payload: UpdateAppRequest,
       success: AppRecord,
+      error: errors,
+    }),
+    /**
+     * Who may open the app's stages (`AppAccess`). A change takes effect at the edge in seconds,
+     * and ends everyone's access to its protected stages until they sign in again.
+     */
+    HttpApiEndpoint.put('setAccess', '/apps/:app/access', {
+      params: app,
+      payload: SetAppAccessRequest,
+      success: AppAccess,
       error: errors,
     }),
     /** Refused (409 `has_stages`) while any stage exists. */

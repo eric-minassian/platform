@@ -1,7 +1,8 @@
 import { relative } from 'node:path';
-import { PLATFORM_DEFAULTS } from '@ericminassian/platform-core';
+import { DEPLOYMENT_HEADER_ENV, PLATFORM_DEFAULTS } from '@ericminassian/platform-core';
 import { type Command, Option } from 'commander';
 import pc from 'picocolors';
+import { exportEnv, maskValue, setOutput } from '../github.ts';
 import { initApp } from '../init.ts';
 import { CliError, EXIT, result, success } from '../util/output.ts';
 import { action, apiFor, type CommonOpts, withCommon } from './common.ts';
@@ -86,6 +87,29 @@ export function registerLifecycle(program: Command): void {
         ...(opts.pin ? { pin: true } : {}),
       });
       result({ deployment: r.deployment, url: r.url, ...(r.pin ? { pin: r.pin } : {}) }, (v) => v.url);
+    }),
+  );
+
+  withCommon(
+    program
+      .command('pin <deployment>')
+      .description(
+        "CI: a deployment's pin, for a job after the deploy's (which keeps it out of its outputs): masked, into PLATFORM_DEPLOYMENT_HEADER",
+      ),
+  ).action(
+    action(async (deployment: string, opts: CommonOpts) => {
+      // Only the deploy's own caller is shown it: in CI, the same repository and actor.
+      const { pin } = await apiFor(opts).getDeployment(deployment);
+      if (pin) {
+        maskValue(pin);
+        exportEnv(DEPLOYMENT_HEADER_ENV, pin);
+        setOutput('pinned', 'true');
+      }
+      result({ deployment, pinned: pin !== undefined }, (v) =>
+        v.pinned
+          ? `${deployment}'s pin is in ${DEPLOYMENT_HEADER_ENV} for the job's later steps`
+          : `${deployment} has no pin for this caller`,
+      );
     }),
   );
 

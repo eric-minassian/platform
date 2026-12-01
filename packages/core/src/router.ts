@@ -55,6 +55,13 @@ export const RouteRecordSchema = Schema.Struct({
    */
   pk: Schema.optional(Schema.String),
   /**
+   * The stage's access key (access.ts), present only while the app's access
+   * protects it: the router then admits only requests with an access cookie
+   * signed with it, or a valid pin. Set by the control plane, which replaces
+   * it to end everyone's cookies.
+   */
+  g: Schema.optional(Schema.String),
+  /**
    * Response headers (`web.headers`): how many pieces of the stage's header
    * set the store holds next to this record (`headersKvsKey`), which the
    * edge's viewer-response function puts on its responses. Absent: the

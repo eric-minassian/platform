@@ -1,30 +1,39 @@
 /**
  * An app's record: its description and the repository CI may deploy it
  * from, each saved on its own; the org whose members manage it, which its
- * owners can move it out of; and whether the public directory lists it,
- * which plat.config.ts decides. Deleting the app removes only that record,
- * and only once no stage is left; it asks for the app's name first.
+ * owners can move it out of; who may open its stages; and whether the
+ * public directory lists it, which plat.config.ts decides. Deleting the app
+ * removes only that record, and only once no stage is left; it asks for the
+ * app's name first.
  */
 import { useAtom, useAtomValue } from '@effect/atom-react';
 import {
+  ACCESS_EMAIL_PATTERN,
+  type AccessProtect,
   type AppSummary,
+  OPEN_ACCESS,
   type OrgRecord,
+  platformNames,
   REPO_PATTERN,
   type UpdateAppRequest,
 } from '@ericminassian/platform-core';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { type ReactElement, useState } from 'react';
+import { X } from 'lucide-react';
+import { type ReactElement, type ReactNode, useId, useState } from 'react';
 import { ApiClient } from '../../client.ts';
+import { isProtected } from '../../components/access.tsx';
 import { ConfirmAction } from '../../components/actions/confirm-action.tsx';
 import { report } from '../../components/actions/report.ts';
-import { MemberStack } from '../../components/members.tsx';
+import { MemberName, MemberStack } from '../../components/members.tsx';
 import { Fact, Facts, Loading, Mono, PageHeader, Panel } from '../../components/page.tsx';
 import { dangerPanel, SettingCard } from '../../components/setting-card.tsx';
 import { Button } from '../../components/ui/button.tsx';
-import { Field, FieldError, FieldLabel } from '../../components/ui/field.tsx';
+import { Field, FieldDescription, FieldError, FieldLabel } from '../../components/ui/field.tsx';
 import { Input } from '../../components/ui/input.tsx';
+import { Label } from '../../components/ui/label.tsx';
+import { Radio, RadioGroup } from '../../components/ui/radio.tsx';
 import {
   Select,
   SelectContent,
@@ -34,6 +43,7 @@ import {
 } from '../../components/ui/select.tsx';
 import { Skeleton } from '../../components/ui/skeleton.tsx';
 import {
+  accessChanged,
   appChanged,
   appMoved,
   appsChanged,
@@ -49,6 +59,7 @@ const updateAppAtom = ApiClient.mutation('apps', 'update');
 // The same endpoint, apart: a move in flight doesn't make the other cards read "Saving…".
 const moveAppAtom = ApiClient.mutation('apps', 'update');
 const removeAppAtom = ApiClient.mutation('apps', 'remove');
+const setAccessAtom = ApiClient.mutation('apps', 'setAccess');
 
 /** The server cuts longer descriptions to this length. */
 const DESCRIPTION_MAX = 200;
@@ -60,7 +71,7 @@ export function SettingsPage(): ReactElement {
     <>
       <PageHeader
         title="Settings"
-        description={`The record of ${app}: what it is, where it deploys from, which org manages it.`}
+        description={`The record of ${app}: what it is, where it deploys from, which org manages it and who can open it.`}
       />
       {summary ? (
         // Keyed by app: each form starts from the record once, not on every refetch.
@@ -68,6 +79,7 @@ export function SettingsPage(): ReactElement {
           <DescriptionForm summary={summary} />
           <RepositoryForm summary={summary} />
           <OrgCard summary={summary} />
+          <AccessCard summary={summary} />
           <DirectoryPanel summary={summary} />
           <DangerZone summary={summary} />
         </div>
@@ -306,7 +318,305 @@ function MoveSummary({ app, from, to }: { app: AppSummary; from: OrgRecord; to: 
   );
 }
 
-/** Read here, not set: plat.config.ts's `listed` decides, so it changes with a deploy. */
+const PROTECT_CHOICES: ReadonlyArray<{ value: AccessProtect; label: string; detail: string }> = [
+  { value: 'none', label: 'Public', detail: 'Anyone can open every stage.' },
+  {
+    value: 'previews',
+    label: 'Previews protected',
+    detail: 'Only the people let in can open previews. Prod stays public.',
+  },
+  {
+    value: 'all',
+    label: 'All stages protected',
+    detail: 'Only the people let in can open any stage, prod included.',
+  },
+];
+
+const sameList = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((v, i) => v === b[i]);
+
+/**
+ * Who may open the app's stages: which ones are protected, and who gets in
+ * beside its org's members and platform admins: other platform members, who
+ * sign in with GitHub, and anyone else by email address or domain. The
+ * console's own app keeps the platform's sign-in, so it isn't set here.
+ */
+function AccessCard({ summary }: { summary: AppSummary }) {
+  const record = summary.app;
+  const app = record.name;
+  const saved = record.access ?? OPEN_ACCESS;
+  const fixed = app === platformNames.controlPlaneApp;
+  const [saving, setAccess] = useAtom(setAccessAtom, { mode: 'promiseExit' });
+  const [protect, setProtect] = useState<AccessProtect>(saved.protect);
+  const [members, setMembers] = useState<readonly string[]>(saved.members);
+  const [emails, setEmails] = useState<readonly string[]>(saved.emails);
+  const [typed, setTyped] = useState('');
+  // The address field says what's wrong once an entry was tried (added, saved or left), not while it's typed.
+  const [tried, setTried] = useState(false);
+  const id = useId();
+  const open = protect === 'none';
+  const entry = typed.trim().toLowerCase();
+  const entryOk = ACCESS_EMAIL_PATTERN.test(entry);
+  // An address typed but not added yet is saved with the rest, as it's plainly meant to be.
+  const nextEmails = !open && entryOk && !emails.includes(entry) ? [...emails, entry] : emails;
+  const changed =
+    protect !== saved.protect || !sameList(members, saved.members) || !sameList(nextEmails, saved.emails);
+  const showError = tried && entry !== '' && !entryOk;
+  const addEmail = () => {
+    if (!entry) return;
+    if (!entryOk) {
+      setTried(true);
+      return;
+    }
+    if (!emails.includes(entry)) setEmails([...emails, entry]);
+    setTyped('');
+    setTried(false);
+  };
+  const save = async () => {
+    if (!open && entry && !entryOk) {
+      setTried(true);
+      return;
+    }
+    const done = await report(
+      setAccess({
+        params: { app },
+        payload: { protect, members: [...members], emails: [...nextEmails] },
+        reactivityKeys: accessChanged(app),
+      }),
+      `Saved ${app}'s access`,
+    );
+    if (done) {
+      setEmails(nextEmails);
+      setTyped('');
+      setTried(false);
+    }
+  };
+  return (
+    <SettingCard
+      title="Access"
+      description={`Which of the app's stages only some people can open. Members of ${record.org} and platform admins always get in.`}
+      note={
+        fixed
+          ? "The console is the platform's own app: only platform members sign in to it."
+          : 'Saving signs everyone out of protected stages until they sign in again.'
+      }
+      changed={changed}
+      invalid={false}
+      saving={saving.waiting}
+      onSave={() => void save()}
+      onDiscard={() => {
+        setProtect(saved.protect);
+        setMembers(saved.members);
+        setEmails(saved.emails);
+        setTyped('');
+        setTried(false);
+      }}
+    >
+      <div className="flex flex-col gap-6">
+        <RadioGroup
+          value={protect}
+          onValueChange={(v) => setProtect(PROTECT_CHOICES.find((c) => c.value === v)?.value ?? 'none')}
+          disabled={fixed}
+          className="gap-3"
+        >
+          {PROTECT_CHOICES.map((c) => (
+            <div key={c.value} className="flex flex-col gap-0.5">
+              <Label className="text-sm font-normal">
+                <Radio value={c.value} aria-describedby={`${id}-${c.value}`} />
+                {c.label}
+              </Label>
+              <p id={`${id}-${c.value}`} className="pl-6 text-[13px] text-pretty text-muted-foreground">
+                {c.detail}
+              </p>
+            </div>
+          ))}
+        </RadioGroup>
+        {!open && (
+          <>
+            <AccessMembers record={summary.app} members={members} onChange={setMembers} disabled={fixed} />
+            <Field invalid={showError} className="max-w-xl">
+              <FieldLabel>Email addresses</FieldLabel>
+              <FieldDescription>
+                Anyone else, signing in with that address. <code>@example.com</code> lets in every address at
+                a domain.
+              </FieldDescription>
+              {emails.length > 0 && (
+                <AccessList label="Email addresses let in">
+                  {emails.map((e) => (
+                    <AccessRow
+                      key={e}
+                      name={e}
+                      hint={e.startsWith('@') ? `every address at ${e.slice(1)}` : undefined}
+                      disabled={fixed}
+                      onRemove={() => setEmails(emails.filter((x) => x !== e))}
+                    >
+                      <span className="truncate font-mono text-[13px]">{e}</span>
+                    </AccessRow>
+                  ))}
+                </AccessList>
+              )}
+              <div className="mt-1 flex items-center gap-2">
+                <Input
+                  className="max-w-sm font-mono text-[13px]"
+                  value={typed}
+                  disabled={fixed}
+                  spellCheck={false}
+                  autoComplete="off"
+                  placeholder="name@example.com or @example.com"
+                  onValueChange={setTyped}
+                  onBlur={() => setTried(entry !== '')}
+                  onKeyDown={(e) => {
+                    // Enter adds the address, rather than saving the card.
+                    if (e.key !== 'Enter') return;
+                    e.preventDefault();
+                    addEmail();
+                  }}
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-label="Add address"
+                  disabled={fixed || !entry}
+                  onClick={addEmail}
+                >
+                  Add
+                </Button>
+              </div>
+              {showError && (
+                <FieldError match>An address (name@example.com) or a domain (@example.com).</FieldError>
+              )}
+            </Field>
+          </>
+        )}
+      </div>
+    </SettingCard>
+  );
+}
+
+/**
+ * Platform members the app lets in beside its org's, and a pick of the
+ * others: not its org's members or platform admins, who always get in.
+ */
+function AccessMembers({
+  record,
+  members,
+  onChange,
+  disabled,
+}: {
+  record: AppSummary['app'];
+  members: readonly string[];
+  onChange: (members: readonly string[]) => void;
+  disabled: boolean;
+}) {
+  const platform = Option.getOrUndefined(AsyncResult.value(useAtomValue(platformMembersAtom)));
+  const candidates = (platform ?? [])
+    .filter(
+      (m) =>
+        m.role !== 'admin' &&
+        !record.owners.some((o) => sameLogin(o, m.github)) &&
+        !members.some((x) => sameLogin(x, m.github)),
+    )
+    .toSorted((a, b) => a.github.localeCompare(b.github));
+  // Someone let in who has since joined the org, or left the platform (the API refuses a list with them).
+  const hintOf = (github: string): ReactNode =>
+    platform && !platform.some((m) => sameLogin(m.github, github)) ? (
+      <span className="text-warn">not a platform member</span>
+    ) : record.owners.some((o) => sameLogin(o, github)) ? (
+      `in ${record.org}`
+    ) : undefined;
+  return (
+    <Field className="max-w-xl">
+      <FieldLabel>Platform members</FieldLabel>
+      <FieldDescription>Beside {record.org}'s members, signing in with GitHub.</FieldDescription>
+      {members.length > 0 && (
+        <AccessList label="Platform members let in">
+          {members.map((m) => (
+            <AccessRow
+              key={m}
+              name={m}
+              hint={hintOf(m)}
+              disabled={disabled}
+              onRemove={() => onChange(members.filter((x) => x !== m))}
+            >
+              <MemberName github={m} className="text-sm" />
+            </AccessRow>
+          ))}
+        </AccessList>
+      )}
+      <Select
+        value={null}
+        onValueChange={(v, details) => {
+          // Picking adds to the list above; the field itself stays empty, ready for the next.
+          details.cancel();
+          if (typeof v === 'string') onChange([...members, v]);
+        }}
+        disabled={disabled || !platform || candidates.length === 0}
+      >
+        <SelectTrigger className="mt-1 w-64">
+          <SelectValue
+            placeholder={
+              !platform
+                ? 'Loading members…'
+                : candidates.length === 0
+                  ? 'No other platform members'
+                  : 'Add a platform member'
+            }
+          />
+        </SelectTrigger>
+        <SelectContent>
+          {candidates.map((m) => (
+            <SelectItem key={m.github} value={m.github} label={m.github}>
+              <MemberName github={m.github} />
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </Field>
+  );
+}
+
+function AccessList({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <ul aria-label={label} className="mt-1 divide-y rounded-lg border">
+      {children}
+    </ul>
+  );
+}
+
+function AccessRow({
+  name,
+  hint,
+  disabled,
+  onRemove,
+  children,
+}: {
+  name: string;
+  hint?: ReactNode;
+  disabled: boolean;
+  onRemove: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <li className="flex h-10 items-center gap-3 pr-1.5 pl-3">
+      <span className="flex min-w-0 flex-1 items-center">{children}</span>
+      {hint && <span className="shrink-0 text-xs text-muted-foreground">{hint}</span>}
+      <Button
+        variant="ghost"
+        size="icon-xs"
+        aria-label={`Remove ${name}`}
+        disabled={disabled}
+        onClick={onRemove}
+      >
+        <X />
+      </Button>
+    </li>
+  );
+}
+
+/**
+ * Read here, not set: plat.config.ts's `listed` decides, so it changes with a
+ * deploy. A protected prod is left out whatever it says.
+ */
 function DirectoryPanel({ summary }: { summary: AppSummary }) {
   const optOut = (
     <>
@@ -318,7 +628,9 @@ function DirectoryPanel({ summary }: { summary: AppSummary }) {
     <Panel>
       <h2 className="text-base font-semibold tracking-tight">Public directory</h2>
       <p className="mt-1.5 text-sm text-pretty text-muted-foreground">
-        {summary.listed === undefined ? (
+        {isProtected(summary.app, 'prod') ? (
+          <>Not listed: prod is protected, so the directory leaves it out.</>
+        ) : summary.listed === undefined ? (
           <>Prod is listed once it's deployed, unless {optOut} keeps it out.</>
         ) : summary.listed ? (
           <>

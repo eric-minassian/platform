@@ -1583,6 +1583,46 @@ the edge instead of reusing a day-old copy of their own.
     (`moveAppsIntoOrgs`, before the control plane goes live): one owner to
     their personal org, several to an org named after the app. The API's
     `AppRecord.owners` is now the org's members, for clients from before.
+- **Access** (`AppRecord.access`, `plat access`, the app's Settings) keeps
+  some or all of an app's stages to some people: private previews, a site for
+  the team, one for a few people outside it. Core `access.ts` and the
+  control plane's `access.ts` and `api/gate.ts` hold the rules.
+  - `protect` is `none`, `previews` (every stage but prod) or `all`. The
+    app's org's members and platform admins always get in; `members` lets in
+    other platform members (GitHub), `emails` anyone with a verified address
+    on the shared user pool, or `@domain` for a whole domain.
+  - The router enforces it for every path of a protected stage (files, the
+    server, public stores) but `/__platform/health`, so static sites are
+    covered too and the pinger and deploys' edge checks keep working. A
+    protected stage's route carries an access key (`g`); the router serves
+    only requests with a cookie signed with it (`__Host-plat-access`, 7 days,
+    the stage's host alone, never passed on to an origin), or a valid
+    deployment pin, which only the deploy's caller holds (CI's browser tests).
+  - Without one, a page load goes to the console's `/access?to=<url>`, which
+    signs the viewer in (GitHub for members, the control plane's own shared
+    user pool client for everyone else), checks the policy, and sends them
+    back to `/__platform/access` on the stage's host with a grant (two
+    minutes, that host only), which the router turns into the cookie. Other
+    requests get a 401. `/__platform/access/signout` clears it.
+  - Keys are derived from the session key, the app, the stage, the app's
+    `accessEpoch` and a fingerprint of the platform's members, never stored
+    apart from routes. A changed policy, someone leaving the app's org, or a
+    move to another org bumps the epoch, and a change to `members` changes
+    the fingerprint: either way every protected stage gets a new key and
+    everyone signs in again (without a prompt while their sign-in holds).
+  - Whoever writes a route writes the key the app calls for: deploys and
+    rollbacks pass it to the engine, and an access change writes the live
+    routes itself, claiming each stage as a deploy does (`routePending`) so
+    it never overwrites one in flight. Deploys converge their app's access
+    when they're done, and the watchdog converges every app every five
+    minutes (two reads when nothing's out of line).
+  - A pin opens a protected stage, and a public repo's CI logs are anyone's,
+    so `plat deploy` masks it in Actions (which also keeps it out of the job's
+    outputs) and says only that there is one (`pinned`); the browser-test job
+    fetches its own with its token (`plat pin`; the API shows a pin to its
+    deploy's caller alone).
+  - A protected prod isn't listed in the public directory. The console's own
+    app can't be protected: viewers sign in there.
 - **App end users** use one shared Cognito user pool (Essentials tier: 10k MAU
   free, managed login, passkeys) at `login.platform.ericminassian.com`.
   - Each app stage gets its own public app client.
@@ -1721,6 +1761,9 @@ the edge instead of reusing a day-old copy of their own.
   The secret is derived from the stage key and lives only in the route store
   and the control plane's records; the API never returns routes.
 - The router distribution reads the storage bucket's `_public/` prefix only.
+- A protected stage is served only to viewers with its access cookie or a
+  deployment pin (see Access under Identity); its origins never see the
+  cookie, and a request without it never reaches them.
 - CI tokens are bound to a repo and a stage (prod only from main).
 - The platform's own CI role trusts only `eric-minassian/platform` on `main`.
 - This repo is public: no account ids, ARNs or emails are committed. They
@@ -2025,6 +2068,7 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
 | No MCP; CLI only                                                                      | Eric's call. Agents use `plat … --json`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Members = GitHub usernames in config                                                  | Invite-only with a code-reviewed change, and no emails in a public repo. GitHub is already the identity for repos and CI.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Apps belong to orgs; every org member manages all its apps                            | Eric asked (2026-11-30) for apps several people share and work on. One owner per app, an org, as Vercel, Fly.io, Supabase and Neon do: one rule for access, and sharing is adding someone to the org. Two roles (owner, member) rather than viewer/developer tiers: members are invited people. Kept: invite-only membership in config; orgs are data owners change in the console or with `plat orgs`.                                                                                                                                                                                                                                                                       |
+| Access enforced at the edge, keys derived per app and stage                           | Eric asked (2026-12-01) for apps and previews only some people can open. The router is the one place every request passes, static files included, so the gate is there: a cookie signed with a key on the stage's route, checked by the CloudFront Function at no cost per request beyond the function. Keys derived (not stored) so every writer of a route agrees, and replacing them is how access ends. GitHub for members and the shared user pool for everyone else, so outsiders need no platform account.                                                                                                                                                             |
 | Shared Cognito pool for app users                                                     | SSO across apps, no per-app OAuth setup, 10k MAU free.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `<app>--<stage>` hosts                                                                | Stays one DNS label under the single wildcard certificate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Realtime on AppSync Events, same-origin through the router                            | Managed WebSocket pub/sub at $0 at rest, with no connection table or fan-out to run. API Gateway WebSocket APIs cost ~5× as much for always-on users and need a connection table and one PostToConnection per subscriber; SSE from Web Functions bills held memory and needs a backplane; IoT Core fits auth and naming poorly. Routing `/__platform/realtime` through the existing router avoids DNS, certificates and CORS.                                                                                                                                                                                                                                                 |
