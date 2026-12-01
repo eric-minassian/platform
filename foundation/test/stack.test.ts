@@ -75,7 +75,9 @@ describe('foundation stack', () => {
       ProvisionedThroughput: { ReadCapacityUnits: 25, WriteCapacityUnits: 25 },
     });
     template.hasResourceProperties('AWS::CloudFront::KeyValueStore', { Name: platformNames.keyValueStore });
-    template.hasResourceProperties('AWS::CloudFront::Function', { Name: routerFunctionName() });
+    template.hasResourceProperties('AWS::CloudFront::Function', {
+      Name: routerFunctionName(config.consoleHost),
+    });
     template.hasResourceProperties('AWS::Cognito::UserPool', { UserPoolName: platformNames.userPool });
     template.hasResourceProperties('AWS::IAM::ManagedPolicy', {
       ManagedPolicyName: platformNames.boundaryPolicy,
@@ -582,7 +584,10 @@ describe('foundation stack', () => {
     {
       EventType: 'viewer-request',
       FunctionARN: {
-        'Fn::GetAtt': [logicalId('AWS::CloudFront::Function', { Name: routerFunctionName() }), 'FunctionARN'],
+        'Fn::GetAtt': [
+          logicalId('AWS::CloudFront::Function', { Name: routerFunctionName(config.consoleHost) }),
+          'FunctionARN',
+        ],
       },
     },
     {
@@ -749,8 +754,8 @@ describe('foundation stack', () => {
   });
 
   it('names the router after its code, so new code arrives with the origins it needs', () => {
-    expect(routerFunctionName()).toMatch(/^platform-router-[0-9a-f]{10}$/);
-    expect(routerFunctionName()).toBe(routerFunctionName());
+    expect(routerFunctionName(config.consoleHost)).toMatch(/^platform-router-[0-9a-f]{10}$/);
+    expect(routerFunctionName(config.consoleHost)).toBe(routerFunctionName(config.consoleHost));
   });
 
   it('puts the apex on the certificate and the distribution only when `hosts` names it', () => {
@@ -770,7 +775,7 @@ describe('foundation stack', () => {
   });
 
   it('serves public stores from the storage bucket’s public root, and only there', () => {
-    const router = logicalId('AWS::CloudFront::Function', { Name: routerFunctionName() });
+    const router = logicalId('AWS::CloudFront::Function', { Name: routerFunctionName(config.consoleHost) });
     const storage = logicalId('AWS::S3::Bucket', {
       BucketName: platformNames.storageBucket(account, config.region),
     });

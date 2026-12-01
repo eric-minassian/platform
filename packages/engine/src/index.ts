@@ -29,7 +29,14 @@ import { ensureRealtimePlatform } from './drivers/appsync.ts';
 import { ensureHostRecords, syncPlatformEntry } from './drivers/kvs.ts';
 import { putObject } from './drivers/s3.ts';
 import { ensureLocal } from './local.ts';
-import { deployStage, destroyStage, expireStorage, listStageResources, rollbackStage } from './stage.ts';
+import {
+  deployStage,
+  destroyStage,
+  expireStorage,
+  listStageResources,
+  rollbackStage,
+  setStageAccess,
+} from './stage.ts';
 import type { EngineContext } from './util.ts';
 
 export { type AgentFile, agentBundle } from './agent-bundle.ts';
@@ -99,6 +106,12 @@ export interface DeployStageInput {
    */
   liveRoute?: RouteRecord | null;
   /**
+   * The stage's access key (`RouteRecord.g`, core access.ts): a key while
+   * the app's access protects the stage, `null` while it doesn't. Absent, the
+   * live route's stays.
+   */
+  accessKey?: string | null;
+  /**
    * Called once the new route is written, before the old builds are cleaned
    * up, with what `deployStage` will return: from here on edges pick the
    * deployment up, so the caller can start checking that they serve it.
@@ -158,6 +171,11 @@ export interface RollbackStageInput {
   version?: string;
   /** The route the stage serves now, as `DeployStageInput.liveRoute`. */
   liveRoute?: RouteRecord | null;
+  /**
+   * The stage's access key, as `DeployStageInput.accessKey`: the one in force
+   * now, never the one recorded with the deployment gone back to.
+   */
+  accessKey?: string | null;
   /** That deployment's `DeployStageResult.responseHeaders`; absent, the defaults alone. */
   responseHeaders?: Record<string, string>;
   /**
@@ -166,6 +184,16 @@ export interface RollbackStageInput {
    * left as it is. Rolling back to instance mode releases it.
    */
   reservedConcurrency?: number | null;
+}
+
+export interface SetStageAccessInput {
+  app: string;
+  stage: string;
+  platform: PlatformRuntimeConfig;
+  /** The access key to put on the stage's route (`RouteRecord.g`), or `null` to open it to everyone. */
+  accessKey: string | null;
+  /** The route the stage serves now, as `DeployStageInput.liveRoute`. */
+  liveRoute?: RouteRecord | null;
 }
 
 export interface DestroyStageInput {
@@ -196,6 +224,12 @@ export interface Engine {
   /** Returns the route record it wrote. */
   rollbackStage(input: RollbackStageInput): Promise<RouteRecord>;
   destroyStage(input: DestroyStageInput): Promise<void>;
+  /**
+   * Put an access key on the stage's live route, or take it off (one route
+   * store write, none when it's already so). Returns the route as it is now:
+   * undefined for a stage with no route.
+   */
+  setStageAccess(input: SetStageAccessInput): Promise<RouteRecord | undefined>;
   /**
    * Delete the files of the stage's stores that set `expireAfterDays` and
    * weren't written for that many days. Answers how many, by store. The
@@ -231,6 +265,7 @@ export function createEngine(opts: EngineOptions): Engine {
     deployStage: (input) => deployStage(ctx, input),
     rollbackStage: (input) => rollbackStage(ctx, input),
     destroyStage: (input) => destroyStage(ctx, input),
+    setStageAccess: (input) => setStageAccess(ctx, input),
     expireStorage: (input) => expireStorage(ctx, input),
     listStageResources: (app, stage) => listStageResources(ctx, app, stage),
     putArtifact: (platform, key, body) => putObject(ctx, { bucket: platform.artifactsBucket, key, body }),

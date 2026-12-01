@@ -37,6 +37,7 @@ import {
   Undo2,
 } from 'lucide-react';
 import type { ReactElement, ReactNode } from 'react';
+import { isProtected, ProtectedMark } from '../../components/access.tsx';
 import { SPARKLINE_POINTS, Sparkline, settled } from '../../components/charts/sparkline.tsx';
 import { columns, DataTable } from '../../components/data-table.tsx';
 import { Delta } from '../../components/delta.tsx';
@@ -627,15 +628,18 @@ function LiveDeployment({ app, stage }: { app: string; stage: string }) {
             <DeploymentState d={live} stack />
           </Detail>
           <Detail label="Domain">
-            <a
-              href={visit.url}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex max-w-full items-center gap-1 rounded-sm outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
-            >
-              <span className="truncate">{visit.host}</span>
-              <ArrowUpRight className="size-3.5 shrink-0 text-subtle" />
-            </a>
+            <span className="flex min-w-0 items-center gap-1.5">
+              <a
+                href={visit.url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex min-w-0 items-center gap-1 rounded-sm outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+              >
+                <span className="truncate">{visit.host}</span>
+                <ArrowUpRight className="size-3.5 shrink-0 text-subtle" />
+              </a>
+              {isProtected(summary?.app, stage) && <ProtectedMark />}
+            </span>
           </Detail>
           <Detail label="Compute">{current.compute ? COMPUTE_LABEL[current.compute] : '—'}</Detail>
           <Detail label="Source" className="col-span-2">

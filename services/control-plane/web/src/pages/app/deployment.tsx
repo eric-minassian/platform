@@ -4,12 +4,13 @@
  * A succeeded deployment that isn't live can be rolled back to.
  */
 import { useAtomValue } from '@effect/atom-react';
-import type { DeploymentRecord, ResolvedManifest } from '@ericminassian/platform-core';
+import type { AppRecord, DeploymentRecord, ResolvedManifest } from '@ericminassian/platform-core';
 import { Link } from '@tanstack/react-router';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { ArrowUpRight, ScrollText } from 'lucide-react';
 import { type ReactElement, useEffect, useRef } from 'react';
+import { isProtected, ProtectedMark } from '../../components/access.tsx';
 import {
   actorLabel,
   COMPUTE_LABEL,
@@ -118,7 +119,7 @@ export function DeploymentPage(): ReactElement {
         {(dep) => (
           <div className="flex flex-col gap-5">
             {dep.error && <ErrorNotice error={dep.error} />}
-            <Details d={dep} repo={repo} />
+            <Details d={dep} repo={repo} record={summary?.app} />
             <EventLog d={dep} />
             {dep.manifest && <ManifestSummary manifest={dep.manifest} />}
           </div>
@@ -128,7 +129,15 @@ export function DeploymentPage(): ReactElement {
   );
 }
 
-function Details({ d, repo }: { d: DeploymentRecord; repo: string | undefined }) {
+function Details({
+  d,
+  repo,
+  record,
+}: {
+  d: DeploymentRecord;
+  repo: string | undefined;
+  record: AppRecord | undefined;
+}) {
   const took = tookOf(d);
   return (
     <Panel>
@@ -162,15 +171,18 @@ function Details({ d, repo }: { d: DeploymentRecord; repo: string | undefined })
         <Detail label="SDK">{d.sdk ? <Mono>{d.sdk}</Mono> : 'before 0.4.0'}</Detail>
         {d.url && (
           <Detail label="URL" className="sm:col-span-2">
-            <a
-              href={d.url}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 rounded-sm outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
-            >
-              {d.url.replace(/^https?:\/\//, '')}
-              <ArrowUpRight className="size-3.5 text-subtle" />
-            </a>
+            <span className="flex min-w-0 items-center gap-1.5">
+              <a
+                href={d.url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex min-w-0 items-center gap-1 rounded-sm outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+              >
+                <span className="truncate">{d.url.replace(/^https?:\/\//, '')}</span>
+                <ArrowUpRight className="size-3.5 shrink-0 text-subtle" />
+              </a>
+              {isProtected(record, d.stage) && <ProtectedMark />}
+            </span>
           </Detail>
         )}
       </div>

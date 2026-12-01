@@ -5,13 +5,14 @@
  * it. A preview can be destroyed. The list follows a running deployment closely.
  */
 import { useAtom, useAtomValue } from '@effect/atom-react';
-import type { DeploymentRecord, StageRecord } from '@ericminassian/platform-core';
+import type { AppRecord, DeploymentRecord, StageRecord } from '@ericminassian/platform-core';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { Option } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { ArrowUpRight, Ellipsis, Layers, ScrollText, SquareArrowOutUpRight, Undo2 } from 'lucide-react';
 import { type ReactElement, useMemo } from 'react';
 import { ApiClient } from '../../client.ts';
+import { isProtected, ProtectedMark } from '../../components/access.tsx';
 import { ConfirmAction } from '../../components/actions/confirm-action.tsx';
 import { report } from '../../components/actions/report.ts';
 import {
@@ -64,7 +65,11 @@ export function DeploymentsPage(): ReactElement {
   return (
     <>
       <PageHeader title="Deployments" description="Every stage of the app, and what was deployed to each." />
-      {summary ? <Stages app={app} stage={stage} stages={summary.stages} /> : <PanelLoading rows={2} />}
+      {summary ? (
+        <Stages app={app} record={summary.app} stage={stage} stages={summary.stages} />
+      ) : (
+        <PanelLoading rows={2} />
+      )}
       <Panel flush title={`Deployments to ${stage}`} description="Newest first">
         <Loaded result={list} loading={<Loading rows={5} />}>
           {(ds) =>
@@ -88,7 +93,17 @@ export function DeploymentsPage(): ReactElement {
   );
 }
 
-function Stages({ app, stage, stages }: { app: string; stage: string; stages: readonly StageRecord[] }) {
+function Stages({
+  app,
+  record,
+  stage,
+  stages,
+}: {
+  app: string;
+  record: AppRecord;
+  stage: string;
+  stages: readonly StageRecord[];
+}) {
   const [destroy, destroyStage] = useAtom(destroyAtom, { mode: 'promiseExit' });
   const ordered = useMemo(
     () =>
@@ -142,19 +157,22 @@ function Stages({ app, stage, stages }: { app: string; stage: string; stages: re
               >
                 {STAGE_LABEL[s.status]}
               </StatusText>
-              <span className="min-w-0 truncate @max-[56rem]:col-start-1 @max-[56rem]:row-start-2">
+              <span className="flex min-w-0 items-center gap-1.5 @max-[56rem]:col-start-1 @max-[56rem]:row-start-2">
                 {s.status === 'destroyed' ? (
-                  <span className="text-muted-foreground">{s.host}</span>
+                  <span className="truncate text-muted-foreground">{s.host}</span>
                 ) : (
-                  <a
-                    href={s.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="relative z-10 inline-flex max-w-full items-center gap-1 rounded-sm outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
-                  >
-                    <span className="truncate">{s.host}</span>
-                    <ArrowUpRight className="size-3.5 shrink-0 text-subtle" />
-                  </a>
+                  <>
+                    <a
+                      href={s.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="relative z-10 inline-flex min-w-0 items-center gap-1 rounded-sm outline-hidden hover:underline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid"
+                    >
+                      <span className="truncate">{s.host}</span>
+                      <ArrowUpRight className="size-3.5 shrink-0 text-subtle" />
+                    </a>
+                    {isProtected(record, s.stage) && <ProtectedMark className="relative z-10" />}
+                  </>
                 )}
               </span>
               <span className="truncate text-muted-foreground @max-[56rem]:hidden">

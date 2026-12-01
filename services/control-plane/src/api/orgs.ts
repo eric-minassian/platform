@@ -9,6 +9,7 @@ import {
 } from '@ericminassian/platform-core/platform-api';
 import { DateTime, Effect, Option } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
+import { StageAccess } from '../access.ts';
 import {
   canCreateOrg,
   canDeleteOrg,
@@ -43,6 +44,7 @@ export const OrgsLive = HttpApiBuilder.group(
     const access = yield* Access;
     const settings = yield* Settings;
     const store = yield* Store;
+    const stageAccess = yield* StageAccess;
     const now = Effect.map(DateTime.now, DateTime.formatIso);
 
     /**
@@ -153,13 +155,17 @@ export const OrgsLive = HttpApiBuilder.group(
         ),
 
       removeMember: ({ params }) =>
-        Effect.asVoid(
-          change(params.org, (org, me) =>
+        Effect.gen(function* () {
+          const left = yield* change(params.org, (org, me) =>
             Effect.as(check(canRemoveOrgMember(me, org, params.github)), {
               members: org.members.filter((m) => m.github.toLowerCase() !== params.github.toLowerCase()),
             }),
-          ),
-        ),
+          );
+          // They may hold cookies for its apps' protected stages: new keys end them.
+          yield* Effect.forEach(left.apps, (app) => stageAccess.renew(app), { discard: true }).pipe(
+            Effect.orDie,
+          );
+        }),
     });
   }),
 );

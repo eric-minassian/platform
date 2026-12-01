@@ -36,6 +36,9 @@ export const appsChanged = ['apps'];
 /** Reactivity key of one app's summary: mutations that change its record or stages name it. */
 export const appChanged = (app: string) => [`app:${app}`];
 
+/** What a change to an app's access touches: its record, and the apps list, which marks protected prods. */
+export const accessChanged = (app: string) => [...appChanged(app), ...appsChanged];
+
 export const appsAtom = fresh(ApiClient.query('apps', 'list', { reactivityKeys: appsChanged, timeToLive }), {
   every: '60 seconds',
 });

@@ -5,8 +5,10 @@
  */
 import { Queues, toFetchHandler } from '@ericminassian/platform';
 import { Layer } from 'effect';
+import { StageAccess } from './access.ts';
 import { AlertRules } from './alerts/rules.ts';
 import { Analytics } from './analytics/service.ts';
+import { EndUsers } from './api/gate.ts';
 import { HttpLive } from './api/http.ts';
 import { Artifacts } from './artifacts.ts';
 import { Tokens } from './auth.ts';
@@ -22,6 +24,7 @@ import { AppRealtime } from './jobs/realtime.ts';
 import { BaseLive } from './layers.ts';
 import { Logs } from './logs.ts';
 import { AppSecrets } from './secrets.ts';
+import { StageEngine } from './stage-engine.ts';
 import { TelemetryQuery } from './telemetry/query.ts';
 
 /** The API on AWS. `src/dev.ts` serves the same layer locally. */
@@ -37,6 +40,7 @@ export const ServerLive = HttpLive.pipe(
       DataBrowser.layer,
       Dns.layer,
       EdgeFloor.layer,
+      EndUsers.layer,
       Flags.layer,
       GitHub.layer,
       TelemetryQuery.layer,
@@ -44,6 +48,8 @@ export const ServerLive = HttpLive.pipe(
       WorkerJobs.layer.pipe(Layer.provide(Queues.layer)),
     ),
   ),
+  // Access changes write routes, as the worker's deploys do (the engine loads only then).
+  Layer.provide(StageAccess.layer.pipe(Layer.provide(StageEngine.layer))),
   // Analytics reads Logs Insights through Logs, which the handlers use too.
   Layer.provide(Analytics.layer.pipe(Layer.provideMerge(Logs.layer))),
   Layer.provide(BaseLive),

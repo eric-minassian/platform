@@ -6,10 +6,11 @@
 import { defineWorker, Queues } from '@ericminassian/platform';
 import { EDGE_FLOOR_JOB, TELEMETRY_BATCH_JOB } from '@ericminassian/platform-core';
 import { Effect, Exit, Layer, Schema } from 'effect';
+import { StageAccess } from './access.ts';
 import { AlertEvaluator } from './alerts/evaluator.ts';
 import { AlertRules } from './alerts/rules.ts';
 import { Artifacts } from './artifacts.ts';
-import { Deployer, StageEngine } from './deploy.ts';
+import { Deployer } from './deploy.ts';
 import { Dns } from './dns.ts';
 import { EdgeFloor } from './edge-floor.ts';
 import { AppEmail } from './email.ts';
@@ -25,6 +26,7 @@ import { AnalyticsSalt } from './jobs/salt.ts';
 import { StorageExpiry } from './jobs/storage.ts';
 import { Watchdog } from './jobs/watchdog.ts';
 import { BaseLive } from './layers.ts';
+import { StageEngine } from './stage-engine.ts';
 import { Store } from './store.ts';
 import { TelemetryProcessor } from './telemetry/batch.ts';
 import { DeclaredAnalytics } from './telemetry/declared.ts';
@@ -48,7 +50,8 @@ const WorkerLive = Layer.mergeAll(
   ),
   Watchdog.layer,
 ).pipe(
-  Layer.provide(
+  // The watchdog converges access too (StageAccess), beside the jobs that take these.
+  Layer.provideMerge(
     Layer.mergeAll(
       AlertRules.layer,
       AppEmail.layer,
@@ -56,7 +59,7 @@ const WorkerLive = Layer.mergeAll(
       Dns.layer,
       Flags.layer,
       GitHub.layer,
-      StageEngine.layer,
+      StageAccess.layer.pipe(Layer.provideMerge(StageEngine.layer)),
       TelemetryQuery.layer,
       WorkerJobs.layer.pipe(Layer.provide(Queues.layer)),
     ),
@@ -103,12 +106,25 @@ export default defineWorker({
     pinger: () => Pinger.use((p) => p.run),
     // Stuck deployments, and the edge floor where its alarm says (a missed alarm event, a
     // foundation deploy that took it off, an hour back under). Also moves deployments recorded
-    // before their manifests and logs were items of their own (a read, once none is left). Each
-    // runs whether or not the others fail, and any failing fails the run.
+    // before their manifests and logs were items of their own (a read, once none is left), and
+    // brings protected stages' routes in line with their apps' access (two reads when they are).
+    // Each runs whether or not the others fail, and any failing fails the run.
     watchdog: () =>
       Effect.gen(function* () {
         const deployments = yield* Effect.exit(Watchdog.use((w) => w.run));
         const floor = yield* Effect.exit(EdgeFloor.use((f) => f.reconcile()));
+        const access = yield* Effect.exit(
+          StageAccess.use((a) => a.convergeAll).pipe(
+            Effect.tap((r) =>
+              r.changed || r.failed
+                ? Effect.logInfo('brought stages’ access keys in line').pipe(Effect.annotateLogs(r))
+                : Effect.void,
+            ),
+            Effect.flatMap((r) =>
+              r.failed ? Effect.die(new Error(`${r.failed} apps' access could not be applied`)) : Effect.void,
+            ),
+          ),
+        );
         const layout = yield* Effect.exit(
           Store.use((s) => s.migrateDeployments).pipe(
             Effect.tap((r) =>
@@ -118,7 +134,7 @@ export default defineWorker({
             ),
           ),
         );
-        return yield* Exit.asVoidAll([deployments, floor, layout]);
+        return yield* Exit.asVoidAll([deployments, floor, layout, access]);
       }),
     cost: () => CostCollector.use((c) => c.run()),
     compute: () =>

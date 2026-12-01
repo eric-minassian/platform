@@ -25,7 +25,7 @@ import {
   sumQueries,
 } from '../cloudwatch.ts';
 import { Settings } from '../config.ts';
-import { type DeployFailed, StageEngine } from '../deploy.ts';
+import { type DeployFailed, StageEngine } from '../stage-engine.ts';
 import { ALL_SERIES, type SeriesRange, seriesBuckets, type TimeRange } from '../telemetry/query.ts';
 
 // ---------------------------------------------------------------- the public key

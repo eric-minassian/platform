@@ -48,6 +48,10 @@ const PAGES: Record<string, string> = {
   secrets: '/apps/atlas/secrets',
   cost: '/apps/atlas/cost',
   settings: '/apps/atlas/settings',
+  // Every stage protected, other members and addresses let in.
+  access: '/apps/notes/settings',
+  // atlas protects its previews: pr-41 is marked in the stage switcher.
+  switcher: '/apps/atlas/deployments',
   orgs: '/orgs',
   // A shared org: members of both roles, a linked GitHub account.
   org: '/orgs/kestrel',
@@ -67,6 +71,14 @@ const LOOKUPS: Record<string, (api: string) => Promise<string>> = {
     const { sessions } = (await r.json()) as { sessions: ReadonlyArray<{ sid: string; start: string }> };
     const s = sessions[0];
     return s ? `/apps/atlas/sessions/${s.sid}?at=${Date.parse(s.start)}` : '/apps/atlas/sessions';
+  },
+};
+
+/** What to do on a page once it has loaded, before its picture: open a popup, say. */
+const STEPS: Record<string, (page: import('playwright').Page) => Promise<void>> = {
+  switcher: async (page) => {
+    await page.getByRole('button', { name: /switch app or stage$/ }).click();
+    await page.getByRole('option', { name: /pr-41/ }).waitFor();
   },
 };
 
@@ -160,6 +172,7 @@ try {
       await page.goto(`${base}${path}`, { waitUntil: 'networkidle' });
       // Charts draw after their data arrives.
       await page.waitForTimeout(1500);
+      await STEPS[name]?.(page);
       const file = join(out, themes.length > 1 ? `${name}-${theme}.png` : `${name}.png`);
       await fullPanel(page, file);
       console.log(file);

@@ -16,6 +16,7 @@ import { AppsLive } from './apps.ts';
 import { DeploymentsLive, StagesLive } from './deployments.ts';
 import { RequestValidationLive, RouterErrorsLive } from './errors.ts';
 import { FlagsLive } from './flags.ts';
+import { GateLive } from './gate.ts';
 import { ManageLive } from './manage.ts';
 import { ObserveLive } from './observe.ts';
 import { OrgsLive } from './orgs.ts';
@@ -25,6 +26,7 @@ import { ConsoleSignInLive, SessionLive } from './session.ts';
 export const HttpLive = Layer.mergeAll(
   HttpApiBuilder.layer(PlatformApi),
   ConsoleSignInLive,
+  GateLive,
   RouterErrorsLive,
 ).pipe(
   Layer.provide([

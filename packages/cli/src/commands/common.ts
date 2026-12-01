@@ -17,12 +17,20 @@ export function withCommon(cmd: Command): Command {
     .addOption(new Option('--api-url <url>', 'platform API base URL').env('PLATFORM_API_URL'));
 }
 
+const appOption = (cmd: Command): Command =>
+  cmd.option('--app <name>', 'app name (default: from plat.config.ts)');
+
 /** `--app` (defaults to plat.config.ts) and `--stage` (defaults to prod). */
 export function withTarget(cmd: Command, stageDefault: string | false = 'prod'): Command {
-  cmd.option('--app <name>', 'app name (default: from plat.config.ts)');
+  appOption(cmd);
   if (stageDefault) cmd.option('--stage <stage>', 'stage', stageDefault);
   else cmd.option('--stage <stage>', 'stage');
   return withCommon(cmd);
+}
+
+/** `--app` alone, for what applies to every stage of an app. */
+export function withApp(cmd: Command): Command {
+  return withCommon(appOption(cmd));
 }
 
 export function apiFor(opts: CommonOpts): ApiClient {

@@ -145,6 +145,7 @@ import type {
   ExpireStorageInput,
   ResourceRef,
   RollbackStageInput,
+  SetStageAccessInput,
   S3Location,
 } from './index.ts';
 import { loginBranding } from './login-branding.ts';
@@ -530,7 +531,10 @@ export async function deployStage(ctx: EngineContext, input: DeployStageInput): 
     };
     // The pin key goes from route to route: the deployer signs this deployment's pin with it, and
     // edges check the pin against the route they still hold.
-    route = withPinKey(routed, liveRoute?.pk ?? newPinKey());
+    route = withAccessKey(
+      withPinKey(routed, liveRoute?.pk ?? newPinKey()),
+      input.accessKey === undefined ? liveRoute?.g : input.accessKey,
+    );
     if (platform.kvsArn) {
       await putRoute(ctx, platform.kvsArn, host, route, headerChunks);
       routeWritten = true;
@@ -1544,6 +1548,35 @@ function withPinKey(rec: RouteRecord, pk: string): RouteRecord {
   return new TextEncoder().encode(JSON.stringify(keyed)).length <= 1024 ? keyed : rest;
 }
 
+/** `rec` with the stage's access key (`g`), or without one for `null` or `undefined`. */
+function withAccessKey(rec: RouteRecord, g: string | null | undefined): RouteRecord {
+  const { g: _old, ...rest } = rec;
+  return g ? { ...rest, g } : rest;
+}
+
+export async function setStageAccess(
+  ctx: EngineContext,
+  input: SetStageAccessInput,
+): Promise<RouteRecord | undefined> {
+  const { app, stage, platform } = input;
+  if (!platform.kvsArn) return undefined;
+  const host = hostFor(platform, app, stage);
+  const live =
+    input.liveRoute !== undefined
+      ? (input.liveRoute ?? undefined)
+      : await getRoute(ctx, platform.kvsArn, host);
+  if (!live) return undefined;
+  if ((live.g ?? null) === input.accessKey) return live;
+  const route = withAccessKey(live, input.accessKey);
+  await putRoute(ctx, platform.kvsArn, host, route);
+  ctx.log(
+    'info',
+    input.accessKey ? 'stage protected with a new access key' : 'stage open to everyone',
+    `route ${host}`,
+  );
+  return route;
+}
+
 /**
  * Point the stage back at an earlier deployment, in the compute mode it ran
  * in. Its server build usually still has an endpoint or alias pinned to it
@@ -1561,12 +1594,15 @@ export async function rollbackStage(ctx: EngineContext, input: RollbackStageInpu
   const headerChunks = encodeHeaderChunks(input.responseHeaders ?? {});
   const { h: _recorded, hs: _fingerprint, ...recorded } = input.route;
   let route: RouteRecord = { ...recorded, ...headerFields(headerChunks) };
+  // The live route is read for its access key too, unless the caller names the key.
   const live =
     input.liveRoute !== undefined
       ? (input.liveRoute ?? undefined)
-      : route.o && platform.kvsArn
+      : (route.o || input.accessKey === undefined) && platform.kvsArn
         ? await getRoute(ctx, platform.kvsArn, host)
         : undefined;
+  // Access is the app's now, not the deployment's: the key in force goes on the route.
+  route = withAccessKey(route, input.accessKey === undefined ? live?.g : input.accessKey);
   if (route.o && route.c === 'r' && input.version) {
     const url = await aliasForVersion(ctx, {
       functionName: names.requestFunction(app, stage),

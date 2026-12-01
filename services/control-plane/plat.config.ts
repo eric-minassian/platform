@@ -11,7 +11,8 @@ const app = defineApp({
     build: 'pnpm web:build',
     dev: { command: 'pnpm web:dev' },
     spa: true,
-    serverRoutes: ['/v1/', '/auth/'],
+    // `/access` signs viewers of protected stages in (src/api/gate.ts).
+    serverRoutes: ['/v1/', '/auth/', '/access/'],
     timeoutSeconds: 120,
     // Request mode: billed only while a request runs, where a Web Function bills an environment for
     // ~5 minutes after each visit. It ran in instance mode before because a Web Function scales on
@@ -36,7 +37,9 @@ const app = defineApp({
     // by deploying again, never behind the author's back.
     stages: queue<StageJob>({ memoryMb: 1024, timeoutSeconds: 900, maxAttempts: 1 }),
   },
-  auth: false,
+  // The shared user pool's sign-in, for people who open a protected stage without being platform
+  // members (src/api/gate.ts). The console's own sign-in is GitHub's.
+  auth: true,
   crons: {
     pinger: '*/5 * * * *',
     watchdog: '*/5 * * * *',

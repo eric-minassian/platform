@@ -1,4 +1,5 @@
 import { Command } from 'commander';
+import { registerAccess } from './commands/access.ts';
 import { registerAccount } from './commands/account.ts';
 import { registerAlerts } from './commands/alerts.ts';
 import { registerAnalytics } from './commands/analytics.ts';
@@ -23,6 +24,7 @@ export function createProgram(): Command {
   registerLifecycle(program);
   registerApps(program);
   registerOrgs(program);
+  registerAccess(program);
   registerAccount(program);
   registerObserve(program);
   registerAnalytics(program);

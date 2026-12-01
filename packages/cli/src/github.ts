@@ -111,6 +111,18 @@ export function canUseOidc(env: Env = process.env): boolean {
   return isGitHubActions(env) && !!env.ACTIONS_ID_TOKEN_REQUEST_URL && !!env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
 }
 
+/**
+ * Has Actions redact `value` from every later line of the job's log (and
+ * from the job's outputs, which drop it). Outside Actions, nothing.
+ */
+export function maskValue(
+  value: string,
+  env: Env = process.env,
+  write: (line: string) => unknown = (line) => process.stdout.write(line),
+): void {
+  if (isGitHubActions(env)) write(`::add-mask::${value}\n`);
+}
+
 /** `key=value` into `$GITHUB_OUTPUT` (no-op outside Actions). */
 export function setOutput(key: string, value: string, env: Env = process.env): void {
   if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `${key}=${value}\n`);

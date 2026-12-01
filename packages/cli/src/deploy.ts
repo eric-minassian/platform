@@ -20,7 +20,15 @@ import {
   edgeChecksFor,
   startEdgeCheck,
 } from './edge.ts';
-import { appendStepSummary, deriveStage, exportEnv, gitInfo, isGitHubActions, setOutput } from './github.ts';
+import {
+  appendStepSummary,
+  deriveStage,
+  exportEnv,
+  gitInfo,
+  isGitHubActions,
+  maskValue,
+  setOutput,
+} from './github.ts';
 import { appSdkVersion, loadProject } from './project.ts';
 import { CliError, EXIT, info, step, success } from './util/output.ts';
 
@@ -135,6 +143,11 @@ export async function deploy(api: ApiClient, opts: DeployOptions): Promise<Deplo
     // elsewhere): CI's smoke check runs only then.
     setOutput('served', String(elsewhere === undefined));
     if (pinned) {
+      // A pin opens a protected stage (core access.ts), and a public repo's logs are anyone's: it's
+      // masked, which also keeps it out of the job's outputs, so a later job fetches its own
+      // (`plat pin`). `pinned` says there is one.
+      maskValue(pinned);
+      setOutput('pinned', 'true');
       setOutput('deployment-header', pinned);
       exportEnv(DEPLOYMENT_HEADER_ENV, pinned);
     }

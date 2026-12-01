@@ -2,9 +2,9 @@
  * A demo of the control plane API for working on the console without AWS:
  * `pnpm web:demo` serves `PlatformApi` on http://127.0.0.1:8787 with the
  * sample apps and telemetry of `data.ts`, signed in as an admin, and the
- * console's dev server (`pnpm web:dev`) proxies to it. Alert rules, orgs
- * and which org each app is in are kept in memory; other writes answer as
- * the real API would without changing anything. Also what `pnpm web:shots` photographs, so screenshots never show
+ * console's dev server (`pnpm web:dev`) proxies to it. Alert rules, orgs,
+ * which org each app is in and who may open its stages are kept in memory;
+ * other writes answer as the real API would without changing anything. Also what `pnpm web:shots` photographs, so screenshots never show
  * real data.
  */
 import { toFetchHandler } from '@ericminassian/platform';
@@ -22,6 +22,7 @@ import {
   QUERY_RESOLUTION_MS,
   type ResolvedManifest,
   stageFeatures,
+  stageProtected,
 } from '@ericminassian/platform-core';
 import {
   Authenticated,
@@ -36,6 +37,7 @@ import { Effect, Layer, Stream } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
 import { RequestValidationLive, RouterErrorsLive } from '../api/errors.ts';
 import { directoryDays, publicApp } from '../api/public.ts';
+import { accessOf, resetAccess, setAccess } from './access.ts';
 import { AnalyticsDemo, FlagsDemo, ReplayChunksDemo } from './analytics-api.ts';
 import {
   BROWSER_METRICS,
@@ -241,9 +243,10 @@ const alertRules = new Map<string, AlertRule>(DEMO_RULES.map((r) => [r.id, r]));
 
 const errorStatus = new Map<string, 'open' | 'resolved' | 'ignored'>();
 
-/** Rules, their history, triage, runs by hand and orgs as the demo starts, undoing its writes. */
+/** Rules, their history, triage, runs by hand, orgs and access as the demo starts, undoing its writes. */
 export function resetServerState(): void {
   resetOrgs();
+  resetAccess();
   alertRules.clear();
   for (const r of DEMO_RULES) {
     alertRules.set(r.id, r);
@@ -259,12 +262,16 @@ export function resetServerState(): void {
 // Summaries
 // ---------------------------------------------------------------------------
 
-/** An app's record with its org as it is now, and that org's members as its owners. */
-const recordOf = (app: DemoApp) => ({
-  ...app.record,
-  org: orgOfApp(app.record.name),
-  owners: ownersOfApp(app.record.name),
-});
+/** An app's record with its org and access as they are now, and that org's members as its owners. */
+const recordOf = (app: DemoApp) => {
+  const access = accessOf(app.record.name);
+  return {
+    ...app.record,
+    org: orgOfApp(app.record.name),
+    owners: ownersOfApp(app.record.name),
+    ...(access ? { access } : {}),
+  };
+};
 
 /** An app the caller can see: others are as good as missing. */
 const visibleApp = (name: string): Effect.Effect<DemoApp, NotFound> =>
@@ -365,13 +372,14 @@ const SessionDemo = HttpApiBuilder.group(PlatformApi, 'session', (h) =>
   ),
 );
 
-/** Every demo app's prod, listed, with its edge traffic by day. */
+/** Every demo app's prod that anyone may open, listed, with its edge traffic by day. */
 const PublicDemo = HttpApiBuilder.group(PlatformApi, 'public', (h) =>
   Effect.succeed(
     h.handleAll({
       apps: () => {
         const days = directoryDays(Date.now());
         const apps = APPS.flatMap((app) => {
+          if (stageProtected(accessOf(app.record.name)?.protect, 'prod')) return [];
           const prod = stagesOf(app).find((s) => s.stage === 'prod');
           const live = deploymentsOf(app.record.name, 'prod').find((d) => d.id === prod?.currentDeployment);
           if (!prod || !live) return [];
@@ -408,6 +416,7 @@ const AppsDemo = HttpApiBuilder.group(PlatformApi, 'apps', (h) =>
           Effect.map(recordOf),
         );
       },
+      setAccess: ({ params, payload }) => setAccess(params.app, payload, visibleApp(params.app)),
       remove: () => readOnly('remove apps'),
     }),
   ),

@@ -15,7 +15,7 @@ describe('control plane plat.config.ts', () => {
     expect(m.web).toMatchObject({
       server: 'src/server.ts',
       static: 'web/dist',
-      serverRoutes: ['/v1/', '/auth/'],
+      serverRoutes: ['/v1/', '/auth/', '/access/'],
     });
     expect(m.worker).toMatchObject({ entry: 'src/worker.ts', timeoutSeconds: 300, memoryMb: 512 });
     // Deploys and destroys get a function of their own with the full Lambda timeout, run once.
@@ -33,6 +33,7 @@ describe('control plane plat.config.ts', () => {
       'storage-expiry',
       'watchdog',
     ]);
-    expect(m.auth.enabled).toBe(false);
+    // The shared user pool's sign-in, for viewers of protected stages who aren't members.
+    expect(m.auth).toMatchObject({ enabled: true, required: false, account: false });
   });
 });

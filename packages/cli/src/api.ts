@@ -34,6 +34,7 @@ import {
   type VitalsResponse,
   type AlertRule,
   type AlertRuleInput,
+  type AppAccess,
   type AppRecord,
   type AppSummary,
   type CliLoginRequest,
@@ -77,6 +78,7 @@ import {
   type SecretInfo,
   type SeriesQuery,
   type SeriesResponse,
+  type SetAppAccessRequest,
   type SetOrgMemberRequest,
   type StageRecord,
   type StoredObjectInfo,
@@ -252,6 +254,13 @@ export class ApiClient {
   /** Changes an app's description or repo, or moves it to another org (`org`). */
   updateApp(app: string, req: UpdateAppRequest) {
     return this.request<AppRecord>('PATCH', `/v1/apps/${enc(app)}`, { body: req });
+  }
+  /**
+   * Replaces who may open the app's stages (read it from `getApp`'s `app.access`). Every change
+   * signs everyone out of its protected stages until they sign in again.
+   */
+  setAccess(app: string, req: SetAppAccessRequest) {
+    return this.request<AppAccess>('PUT', `/v1/apps/${enc(app)}/access`, { body: req });
   }
   /** Unregister an app. The API refuses while any stage is still live. */
   deleteApp(app: string) {

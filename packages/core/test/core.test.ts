@@ -4,6 +4,17 @@ import { Schema } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { buildRouterFunctionCode, ORIGIN_KEEPALIVE_SECONDS } from '../src/cloudfront-function.ts';
 import {
+  ACCESS_COOKIE,
+  ACCESS_COOKIE_SECONDS,
+  ACCESS_EMAIL_PATTERN,
+  ACCESS_PATH,
+  ACCESS_SIGNOUT_PATH,
+  type AccessProtect,
+  CONSOLE_ACCESS_PATH,
+  emailAllowed,
+  signAccessCookie,
+  signAccessGrant,
+  stageProtected,
   ACCOUNT_SCOPE,
   addPasskeyPath,
   authScopes,
@@ -542,10 +553,12 @@ describe('router decide', () => {
   });
 
   it('builds a CloudFront Function with the decision inlined', () => {
-    const code = buildRouterFunctionCode({ kvsId: 'kvs-123' });
+    const code = buildRouterFunctionCode({ kvsId: 'kvs-123', consoleHost: 'platform.example.com' });
     expect(code).toContain('cf.kvs("kvs-123")');
     expect(code).toContain('function decide(rec, uri, method)');
-    expect(code).toContain("if (d.t === 'health') return health(rec);");
+    expect(code).toContain(
+      "if (d.t === 'health') return json({ ok: true, app: rec.app, stage: rec.stage, revision: rec.d });",
+    );
     expect(code).not.toContain('export ');
     expect(code.length).toBeLessThan(10 * 1024);
     // Runtime 2.0 rejects `await` inside call arguments ("await in arguments not supported").
@@ -554,7 +567,10 @@ describe('router decide', () => {
 
   it('leaves the router room under CloudFront Functions’ 10 KB', () => {
     // A real store's id is a UUID; past this, the next feature needs the code made smaller first.
-    const code = buildRouterFunctionCode({ kvsId: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d' });
+    const code = buildRouterFunctionCode({
+      kvsId: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d',
+      consoleHost: 'platform.ericminassian.com',
+    });
     expect(new TextEncoder().encode(code).byteLength).toBeLessThan(9_800);
   });
 
@@ -578,7 +594,7 @@ describe('router decide', () => {
         originGroups.push(g);
       },
     };
-    const code = buildRouterFunctionCode({ kvsId: 'kvs-123' })
+    const code = buildRouterFunctionCode({ kvsId: 'kvs-123', consoleHost: 'platform.example.com' })
       .replace("import cf from 'cloudfront';", '')
       .replace("import crypto from 'crypto';", '');
     // Its own global scope like the CloudFront runtime, with `cf` and `crypto` standing in for the
@@ -955,6 +971,195 @@ describe('router decide', () => {
     await request('shop.example.com', '/api/todos', {}, { method: 'GET' });
     await request('shop.example.com', `${STORAGE_PATH}public/a.png`, {}, { method: 'GET' });
     expect(originGroups).toHaveLength(2);
+  });
+
+  describe('access', () => {
+    const key = 'access-key-for-tests';
+    const gated: RouteRecord = { ...both, app: 'shop', stage: 'pr-3', d: 'd1', pk: 'pin-key', g: key };
+    const routes = {
+      'shop--pr-3.example.com': gated,
+      'open.example.com': { ...both, app: 'open' },
+      'alias.example.com': { v: 1 as const, a: 'shop--pr-3.example.com' },
+    };
+    const now = () => Math.floor(Date.now() / 1000);
+    const page = {
+      accept: { value: 'text/html,application/xhtml+xml' },
+      'sec-fetch-mode': { value: 'navigate' },
+    };
+    const cookie = async (expires = now() + 3600, k = key) => ({
+      [ACCESS_COOKIE]: { value: await signAccessCookie(k, expires) },
+    });
+    type Answer = {
+      statusCode?: number;
+      headers: Record<string, { value: string }>;
+      body?: string;
+      uri?: string;
+    };
+    type WithCookies = Answer & { cookies?: Record<string, { value: string; attributes: string }> };
+
+    it('sends a page load without access to the console, and refuses anything else', async () => {
+      const { request, origins } = edge(routes);
+      const load = await request('shop--pr-3.example.com', '/notes', page, {
+        querystring: { q: { value: 'a%20b' } },
+      });
+      expect(load.statusCode).toBe(302);
+      expect(load.headers.location?.value).toBe(
+        `https://platform.example.com${CONSOLE_ACCESS_PATH}?to=${encodeURIComponent('https://shop--pr-3.example.com/notes?q=a%20b')}`,
+      );
+      expect(load.headers['cache-control']?.value).toBe('no-store');
+      const api = await request('shop--pr-3.example.com', '/api/notes');
+      expect([api.statusCode, api.body]).toEqual([401, 'Sign in to open shop--pr-3.example.com.']);
+      // A file, the server's routes and public stores alike.
+      expect((await request('shop--pr-3.example.com', '/assets/app.js')).statusCode).toBe(401);
+      expect((await request('shop--pr-3.example.com', `${STORAGE_PATH}public/a.png`)).statusCode).toBe(401);
+      expect(origins).toEqual([]);
+      // Health stays open, and a stage without a key is everyone's.
+      expect((await request('shop--pr-3.example.com', HEALTH_PATH)).uri).toBe(HEALTH_PATH);
+      expect((await request('open.example.com', '/api/notes')).statusCode).toBeUndefined();
+    });
+
+    it('serves requests with a cookie signed with the stage’s key, which no origin sees', async () => {
+      const { request, origins } = edge(routes);
+      const api = (await request(
+        'shop--pr-3.example.com',
+        '/api/notes',
+        {},
+        { cookies: await cookie() },
+      )) as Answer & {
+        cookies: Record<string, unknown>;
+      };
+      expect(api.statusCode).toBeUndefined();
+      expect(api.cookies[ACCESS_COOKIE]).toBeUndefined();
+      expect(origins).toEqual(['fn.example']);
+      // Through an alias of its host too.
+      expect(
+        (await request('alias.example.com', '/api/notes', {}, { cookies: await cookie() })).statusCode,
+      ).toBeUndefined();
+      // Expired, signed with another key, or forged.
+      for (const cookies of [
+        await cookie(now() - 1),
+        await cookie(now() + 3600, 'old-key'),
+        { [ACCESS_COOKIE]: { value: `${now() + 3600}.forged` } },
+      ])
+        expect((await request('shop--pr-3.example.com', '/api/notes', {}, { cookies })).statusCode).toBe(401);
+    });
+
+    it('lets a valid deployment pin through, as the deploy’s own tests need', async () => {
+      const { request } = edge(routes);
+      const value = await signDeploymentPin('pin-key', { deployment: 'd2', expires: now() + 600 });
+      const pinned = await request('shop--pr-3.example.com', '/api/notes', {
+        [DEPLOYMENT_HEADER]: { value },
+      });
+      expect(pinned.statusCode).toBeUndefined();
+      const forged = await request('shop--pr-3.example.com', '/api/notes', {
+        [DEPLOYMENT_HEADER]: { value: `${value}x` },
+      });
+      expect(forged.statusCode).toBe(401);
+    });
+
+    it('turns a grant for this host into the cookie, going on to a path here', async () => {
+      const { request } = edge(routes);
+      const grant = await signAccessGrant(key, 'shop--pr-3.example.com', now() + 60);
+      const admitted = (await request(
+        'shop--pr-3.example.com',
+        ACCESS_PATH,
+        {},
+        {
+          querystring: { g: { value: grant }, to: { value: encodeURIComponent('/notes?q=a b') } },
+        },
+      )) as WithCookies;
+      expect(admitted.statusCode).toBe(302);
+      expect(admitted.headers.location?.value).toBe('/notes?q=a%20b');
+      const set = admitted.cookies?.[ACCESS_COOKIE];
+      expect(set?.attributes).toBe(
+        `Path=/; Max-Age=${ACCESS_COOKIE_SECONDS}; Secure; HttpOnly; SameSite=Lax`,
+      );
+      // The cookie it set opens the stage.
+      const api = await request(
+        'shop--pr-3.example.com',
+        '/api/notes',
+        {},
+        { cookies: { [ACCESS_COOKIE]: { value: set!.value } } },
+      );
+      expect(api.statusCode).toBeUndefined();
+
+      // Never off this host, whatever `to` says.
+      for (const to of ['https://evil.example/', '//evil.example/', '/\\evil.example', 'notes'])
+        expect(
+          (
+            await request(
+              'shop--pr-3.example.com',
+              ACCESS_PATH,
+              {},
+              {
+                querystring: { g: { value: grant }, to: { value: encodeURIComponent(to) } },
+              },
+            )
+          ).headers.location?.value,
+        ).toMatch(/^\/(?!\/)/);
+      // A grant for another host, an old one, one good for too long, or another key's: refused.
+      for (const g of [
+        await signAccessGrant(key, 'other.example.com', now() + 60),
+        await signAccessGrant(key, 'shop--pr-3.example.com', now() - 1),
+        await signAccessGrant(key, 'shop--pr-3.example.com', now() + 3600),
+        await signAccessGrant('old-key', 'shop--pr-3.example.com', now() + 60),
+      ]) {
+        const refused = (await request(
+          'shop--pr-3.example.com',
+          ACCESS_PATH,
+          {},
+          {
+            querystring: { g: { value: g }, to: { value: '/' } },
+          },
+        )) as WithCookies;
+        expect([refused.statusCode, refused.cookies]).toEqual([403, undefined]);
+      }
+      // A stage no longer protected just goes on.
+      const open = (await request(
+        'open.example.com',
+        ACCESS_PATH,
+        {},
+        {
+          querystring: { g: { value: grant }, to: { value: '/x' } },
+        },
+      )) as WithCookies;
+      expect([open.statusCode, open.headers.location?.value, open.cookies]).toEqual([302, '/x', undefined]);
+    });
+
+    it('clears the cookie and signs out at the console', async () => {
+      const { request } = edge(routes);
+      const out = (await request('shop--pr-3.example.com', ACCESS_SIGNOUT_PATH)) as WithCookies;
+      expect(out.headers.location?.value).toBe(
+        `https://platform.example.com${CONSOLE_ACCESS_PATH}/signout?to=${encodeURIComponent('https://shop--pr-3.example.com/')}`,
+      );
+      expect(out.cookies?.[ACCESS_COOKIE]).toEqual({
+        value: '',
+        attributes: 'Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax',
+      });
+    });
+
+    it('protects the stages a policy names, and admits addresses and domains', () => {
+      expect(
+        ['none', 'previews', 'all'].map((p) => [
+          stageProtected(p as AccessProtect, 'prod'),
+          stageProtected(p as AccessProtect, 'pr-1'),
+        ]),
+      ).toEqual([
+        [false, false],
+        [false, true],
+        [true, true],
+      ]);
+      expect(stageProtected(undefined, 'pr-1')).toBe(false);
+      const list = ['ana@example.com', '@team.example'];
+      expect(
+        ['Ana@Example.com', 'bo@team.example', 'bo@sub.team.example', 'bo@example.com'].map((e) =>
+          emailAllowed(list, e),
+        ),
+      ).toEqual([true, true, false, false]);
+      expect(
+        ['a@b.co', '@b.co', 'a@b', 'A@b.co', 'a b@c.co'].map((e) => ACCESS_EMAIL_PATTERN.test(e)),
+      ).toEqual([true, true, false, false, false]);
+    });
   });
 
   describe('deployment pins', () => {

@@ -10,10 +10,8 @@ import {
   DEPLOYMENT_PIN_SECONDS,
   type DeploymentEventEntry,
   ManifestError,
-  type PlatformRuntimeConfig,
   parseManifest,
   pinnable,
-  type RealtimeEdgeEntry,
   PROD_STAGE,
   type ResolvedManifest,
   type RollbackResponse,
@@ -22,15 +20,7 @@ import {
   stageHost,
   webComputeFor,
 } from '@ericminassian/platform-core';
-import type {
-  createEngine,
-  DeployStageInput,
-  DeployStageResult,
-  DestroyStageInput,
-  ExpireStorageInput,
-  EngineLogEntry,
-  RollbackStageInput,
-} from '@ericminassian/platform-engine';
+import type { DeployStageInput, DeployStageResult } from '@ericminassian/platform-engine';
 import {
   Cause,
   Clock,
@@ -49,6 +39,7 @@ import {
   Stream,
 } from 'effect';
 import { HttpClient } from 'effect/http';
+import { StageAccess } from './access.ts';
 import { type ArtifactRef, Artifacts } from './artifacts.ts';
 import { canDeclareAccountRoutes } from './authz.ts';
 import { Aws, accountConcurrency } from './aws.ts';
@@ -57,80 +48,16 @@ import { Dns, servedElsewhere } from './dns.ts';
 import { EDGE_TIMEOUT_SECONDS, waitForEdge } from './edge.ts';
 import { type DeclaredFlags, Flags, flagsDuring } from './flags.ts';
 import { stageCompute } from './records.ts';
+import { DeployFailed, StageEngine } from './stage-engine.ts';
 import { type DeploymentItem, type DeploymentSummary, type Patch, type StageItem, Store } from './store.ts';
 
-/** A deployment step that can't go on; `message` lands in the deployment's record. */
-export class DeployFailed extends Schema.TaggedError<DeployFailed, { readonly brand: unique symbol }>()(
-  'DeployFailed',
-  { message: Schema.String, cause: Schema.optional(Schema.Defect()) },
-) {}
+export { DeployFailed, StageEngine } from './stage-engine.ts';
 
 /** The stage can't be rolled back as asked; the API answers 409 with `message`. */
 export class RollbackRefused extends Schema.TaggedError<RollbackRefused, { readonly brand: unique symbol }>()(
   'RollbackRefused',
   { message: Schema.String },
 ) {}
-
-const engineFailed = (cause: unknown) =>
-  new DeployFailed({ message: cause instanceof Error ? cause.message : String(cause), cause });
-
-/**
- * Runs `use` on an engine for `region`. The engine is imported on first use: it and the AWS
- * clients it brings are ~2.4 MB, which the console's server (this file is in its imports, through
- * the realtime job) would otherwise load on every cold start, and only the worker's jobs run it.
- */
-const withEngine = <A>(
-  options: Parameters<typeof createEngine>[0],
-  use: (engine: ReturnType<typeof createEngine>) => Promise<A>,
-): Effect.Effect<A, DeployFailed> =>
-  Effect.tryPromise({
-    try: async () => use((await import('@ericminassian/platform-engine')).createEngine(options)),
-    catch: engineFailed,
-  });
-
-/** The engine (promise-based, shared with the CLI and the foundation). */
-export class StageEngine extends Context.Service<
-  StageEngine,
-  {
-    deploy(
-      input: DeployStageInput,
-      log: (entry: EngineLogEntry) => void,
-    ): Effect.Effect<DeployStageResult, DeployFailed>;
-    /** Points the stage at an earlier deployment; answers the route it now has. */
-    rollback(input: RollbackStageInput): Effect.Effect<RouteRecord, DeployFailed>;
-    destroy(
-      input: DestroyStageInput,
-      log: (entry: EngineLogEntry) => void,
-    ): Effect.Effect<void, DeployFailed>;
-    /**
-     * Makes sure realtime's public API key exists and lasts another year, and
-     * that the router's realtime entry is current. None without an Event API.
-     */
-    ensureRealtime(
-      platform: PlatformRuntimeConfig,
-      log: (entry: EngineLogEntry) => void,
-    ): Effect.Effect<Option.Option<RealtimeEdgeEntry>, DeployFailed>;
-    /** Deletes files their store's `expireAfterDays` no longer keeps; answers how many, by store. */
-    expireStorage(input: ExpireStorageInput): Effect.Effect<Record<string, number>, DeployFailed>;
-  }
->()('@ericminassian/platform-control-plane/StageEngine') {
-  static readonly layer: Layer.Layer<StageEngine> = Layer.sync(StageEngine, () =>
-    StageEngine.of({
-      deploy: (input, log) =>
-        withEngine({ region: input.platform.region, log }, (engine) => engine.deployStage(input)),
-      rollback: (input) =>
-        withEngine({ region: input.platform.region }, (engine) => engine.rollbackStage(input)),
-      destroy: (input, log) =>
-        withEngine({ region: input.platform.region, log }, (engine) => engine.destroyStage(input)),
-      ensureRealtime: (platform, log) =>
-        withEngine({ region: platform.region, log }, (engine) =>
-          engine.ensureRealtimePlatform(platform),
-        ).pipe(Effect.map(Option.fromUndefinedOr)),
-      expireStorage: (input) =>
-        withEngine({ region: input.platform.region }, (engine) => engine.expireStorage(input)),
-    }),
-  );
-}
 
 type Push = (entry: Omit<DeploymentEventEntry, 'ts'>) => void;
 
@@ -218,7 +145,7 @@ export class Deployer extends Context.Service<
   static readonly layer: Layer.Layer<
     Deployer,
     never,
-    Artifacts | Aws | Dns | Flags | HttpClient.HttpClient | Settings | StageEngine | Store
+    Artifacts | Aws | Dns | Flags | HttpClient.HttpClient | Settings | StageAccess | StageEngine | Store
   > = Layer.effect(
     Deployer,
     Effect.gen(function* () {
@@ -229,7 +156,32 @@ export class Deployer extends Context.Service<
       const http = yield* HttpClient.HttpClient;
       const settings = yield* Settings;
       const engine = yield* StageEngine;
+      const stageAccess = yield* StageAccess;
       const store = yield* Store;
+
+      /** The access key the app's record calls for on `stage`, for the route the engine writes. */
+      const accessKeyOf = (app: string, stage: string) =>
+        Effect.flatMap(
+          store.getApp(app),
+          Option.match({
+            onNone: () => Effect.succeed({}),
+            onSome: (record) => Effect.map(stageAccess.keyFor(record, stage), (accessKey) => ({ accessKey })),
+          }),
+        );
+
+      /**
+       * Once the stage is recorded: the app's access as it is now, in case it changed while this
+       * deploy or rollback had the stage (an access change skips a stage in flight). The watchdog
+       * would catch it too, five minutes later.
+       */
+      const convergeAccess = (app: string) =>
+        Effect.flatMap(store.getApp(app), (record) =>
+          Option.isSome(record) ? Effect.asVoid(stageAccess.converge(record.value)) : Effect.void,
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning('could not bring the app’s access to its routes; the watchdog will', cause),
+          ),
+        );
 
       /**
        * Progress, which the engine reports through a synchronous callback. Each
@@ -571,6 +523,7 @@ export class Deployer extends Context.Service<
             // needn't read it from the route store, which bills every read. Unless that one never
             // finished recording it.
             ...liveRouteOf(previous),
+            ...(yield* accessKeyOf(app, stage)),
             onRouteWritten: (r) => {
               Deferred.doneUnsafe(routed, Effect.succeed(r));
             },
@@ -582,6 +535,7 @@ export class Deployer extends Context.Service<
         // stage left with nothing to serve).
         Deferred.doneUnsafe(routed, Effect.succeed(result));
         yield* Fiber.join(recorded);
+        yield* convergeAccess(app);
         yield* syncFlags(app, stage, manifest, dep.actor, push);
         const pinned = yield* pin;
         if (pinned) {
@@ -838,6 +792,7 @@ export class Deployer extends Context.Service<
             platform,
             route: target.route,
             ...liveRouteOf(current),
+            ...(yield* accessKeyOf(app, stage)),
             // Its server's reservation in request mode, as its manifest declared it.
             ...(target.manifest
               ? { reservedConcurrency: target.manifest.web?.reservedConcurrency ?? null }
@@ -864,6 +819,7 @@ export class Deployer extends Context.Service<
           servedElsewhere: elsewhere,
           ...(target.url ? { url: target.url } : {}),
         });
+        yield* convergeAccess(app);
         yield* store.updateDeployment(app, current.currentDeployment, { status: 'rolled_back' });
         // The flags document follows the deployment now live: the flags it declares.
         if (target.manifest)

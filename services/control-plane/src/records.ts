@@ -50,8 +50,15 @@ import {
 } from '@ericminassian/platform-core';
 import { Schema, Struct } from 'effect';
 
-/** An app as the table keeps it: who manages it is its org's, so the API adds `owners` from the org. */
-export const AppItem = AppRecord.mapFields(Struct.omit(['owners']));
+/**
+ * An app as the table keeps it: who manages it is its org's, so the API adds
+ * `owners` from the org. `accessEpoch` goes into its stages' access keys
+ * (access.ts): a new one ends everyone's access cookies.
+ */
+export const AppItem = Schema.Struct({
+  ...AppRecord.mapFields(Struct.omit(['owners'])).fields,
+  accessEpoch: Schema.optional(Schema.Finite),
+});
 export type AppItem = typeof AppItem.Type;
 
 /**

@@ -13,7 +13,7 @@ import {
   TransactWriteCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
-import { DeploymentEventEntry, type DeploymentStatus } from '@ericminassian/platform-core';
+import { DeploymentEventEntry, type DeploymentStatus, type RouteRecord } from '@ericminassian/platform-core';
 import { Clock, Context, DateTime, Duration, Effect, Exit, Layer, Option, Predicate, Schema } from 'effect';
 import { Aws, AwsError, tryAws } from './aws.ts';
 import { Settings } from './config.ts';
@@ -137,6 +137,18 @@ export class Store extends Context.Service<
     putStage(stage: StageItem): Effect.Effect<void>;
     /** Also sets `updatedAt`. */
     updateStage(app: string, stage: string, patch: Patch<StageItem>): Effect.Effect<StageItem>;
+    /**
+     * Marks an active stage's route as pending a write of `token`'s (as a
+     * deploy marks it with its id), only while no other write is: answers the
+     * stage as it now is, or none when a deploy or rollback has it.
+     */
+    claimRoute(app: string, stage: string, token: string): Effect.Effect<Option.Option<StageItem>>;
+    /**
+     * Ends `token`'s claim: records `route` (when the write happened) and
+     * clears the mark. False when a deploy took the stage over meanwhile, whose
+     * own record then stands.
+     */
+    releaseRoute(app: string, stage: string, token: string, route?: RouteRecord): Effect.Effect<boolean>;
 
     createDeployment(deployment: DeploymentItem): Effect.Effect<void>;
     /** A deployment with its manifest and event log (`plat deploy` follows the log here), read consistently. */
@@ -491,6 +503,58 @@ export class Store extends Context.Service<
           ),
         );
         return yield* decodeStage(res.Attributes);
+      }, Effect.orDie);
+
+      const claimRoute = Effect.fn('Store.claimRoute')(function* (app: string, stage: string, token: string) {
+        const TableName = yield* table;
+        const claimed = yield* tryAws(() =>
+          aws.ddb().send(
+            new UpdateCommand({
+              TableName,
+              Key: stageKey(app, stage),
+              UpdateExpression: 'SET routePending = :token',
+              ConditionExpression: 'attribute_not_exists(routePending) AND #status = :active',
+              ExpressionAttributeNames: { '#status': 'status' },
+              ExpressionAttributeValues: { ':token': token, ':active': 'active' },
+              ReturnValues: 'ALL_NEW',
+            }),
+          ),
+        ).pipe(
+          Effect.map((r) => r.Attributes),
+          Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.succeed(undefined)),
+        );
+        return claimed ? Option.some(yield* decodeStage(claimed)) : Option.none<StageItem>();
+      }, Effect.orDie);
+
+      const releaseRoute = Effect.fn('Store.releaseRoute')(function* (
+        app: string,
+        stage: string,
+        token: string,
+        route?: RouteRecord,
+      ) {
+        const TableName = yield* table;
+        const updatedAt = DateTime.formatIso(yield* DateTime.now);
+        return yield* tryAws(() =>
+          aws.ddb().send(
+            new UpdateCommand({
+              TableName,
+              Key: stageKey(app, stage),
+              UpdateExpression: route
+                ? 'SET #route = :route, updatedAt = :at REMOVE routePending'
+                : 'SET updatedAt = :at REMOVE routePending',
+              ConditionExpression: 'routePending = :token',
+              ...(route ? { ExpressionAttributeNames: { '#route': 'route' } } : {}),
+              ExpressionAttributeValues: {
+                ':token': token,
+                ':at': updatedAt,
+                ...(route ? { ':route': route } : {}),
+              },
+            }),
+          ),
+        ).pipe(
+          Effect.as(true),
+          Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.succeed(false)),
+        );
       }, Effect.orDie);
 
       const decodeSummary = Schema.decodeUnknownEffect(DeploymentSummary);
@@ -950,6 +1014,8 @@ export class Store extends Context.Service<
         listAllStages,
         putStage,
         updateStage,
+        claimRoute,
+        releaseRoute,
         createDeployment,
         getDeployment,
         getAppDeployment,

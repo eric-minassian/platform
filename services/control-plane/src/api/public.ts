@@ -13,6 +13,7 @@ import {
   PUBLIC_DIRECTORY_DAYS,
   type PublicApp,
   RESOLUTION_MS,
+  stageProtected,
 } from '@ericminassian/platform-core';
 import { PlatformApi, PUBLIC_CACHE_CONTROL } from '@ericminassian/platform-core/platform-api';
 import { Clock, Effect, Option } from 'effect';
@@ -112,7 +113,10 @@ export const PublicLive = HttpApiBuilder.group(
           apps,
           (app) => {
             const prod = prodOf.get(app.name);
-            return prod ? entry(app, prod, days) : Effect.succeed(Option.none<PublicApp>());
+            // A site only some people may open isn't anyone's to list.
+            return prod && !stageProtected(app.access?.protect, PROD_STAGE)
+              ? entry(app, prod, days)
+              : Effect.succeed(Option.none<PublicApp>());
           },
           { concurrency: 8 },
         );

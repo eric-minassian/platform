@@ -6,8 +6,11 @@
  * owners also manage the org. Platform admins act as owners of every org.
  */
 import {
+  type AppAccess,
+  emailAllowed,
   findMember,
   isPreviewStage,
+  OPEN_ACCESS,
   type OrgRecord,
   type OrgRole,
   type PlatformConfig,
@@ -242,6 +245,24 @@ export function canCreateApp(
  */
 export function canAdoptAppName(p: MemberPrincipal): Decision {
   return p.role === 'admin' ? allow : deny('only platform admins can adopt a name');
+}
+
+/**
+ * Whether someone may open an app's protected stages: a platform member
+ * signed in with GitHub who manages the app (its org's members, admins) or
+ * whom its access names, or anyone signed in to the shared user pool with a
+ * verified address its access names.
+ */
+export function canOpenStage(
+  who: { readonly member?: MemberPrincipal | undefined; readonly email?: string | undefined },
+  app: { readonly access?: Pick<AppAccess, 'members' | 'emails'> | undefined },
+  org: Pick<OrgRef, 'members'> | undefined,
+): boolean {
+  const { member, email } = who;
+  const access = app.access ?? OPEN_ACCESS;
+  if (member && (canAccessApp(member, org) || access.members.some((m) => same(m, member.github))))
+    return true;
+  return email !== undefined && emailAllowed(access.emails, email);
 }
 
 /** Whether a platform admin is among `org`'s members. */

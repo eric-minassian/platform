@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { appendStepSummary, deriveStage, gitInfo, setOutput } from '../src/github.ts';
+import { appendStepSummary, deriveStage, gitInfo, maskValue, setOutput } from '../src/github.ts';
 import { tempDir } from './helpers.ts';
 
 function eventFile(event: unknown): string {
@@ -71,5 +71,12 @@ describe('CI metadata', () => {
     appendStepSummary('### done', env);
     expect(readFileSync(env.GITHUB_OUTPUT, 'utf8')).toBe('url=https://x.example.com\n');
     expect(readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8')).toBe('### done\n');
+  });
+
+  it('masks a value in Actions, and does nothing elsewhere', () => {
+    const lines: string[] = [];
+    maskValue('pin-value', actions({}), (line) => lines.push(line));
+    maskValue('pin-value', {}, (line) => lines.push(line));
+    expect(lines).toEqual(['::add-mask::pin-value\n']);
   });
 });

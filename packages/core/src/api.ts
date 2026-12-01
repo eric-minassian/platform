@@ -8,6 +8,7 @@
  * possibly-missing values encodes; JSON drops them either way.
  */
 import { Schema, SchemaGetter } from 'effect';
+import { ACCESS_EMAIL_PATTERN, ACCESS_PROTECT } from './access.ts';
 import { MemberRole } from './config.ts';
 import { QueryResolution } from './explore.ts';
 import { ResolvedManifest, STAGE_FEATURES } from './manifest.ts';
@@ -23,6 +24,28 @@ const optional = Schema.optional;
 /** A GitHub repository's visibility, as its Actions OIDC tokens state it. */
 export const RepoVisibility = Schema.Literals(['public', 'private', 'internal']);
 export type RepoVisibility = typeof RepoVisibility.Type;
+
+/**
+ * Who may open an app's stages. `protect` picks the stages closed to everyone
+ * else (`stageProtected`): none, every stage but prod, or all of them. Its
+ * org's members and platform admins always get in; `members` and `emails`
+ * let others in. Enforced at the edge for every path of the stage (files,
+ * server, public stores) but `HEALTH_PATH` (access.ts).
+ */
+export const AppAccess = Schema.Struct({
+  protect: Schema.Literals(ACCESS_PROTECT),
+  /** Platform members beside the org's, by GitHub username; they sign in with GitHub. */
+  members: Schema.Array(Schema.String),
+  /**
+   * Anyone else, by the verified address of their account on the shared user
+   * pool (lowercase), or `@domain` for every address at a domain.
+   */
+  emails: Schema.Array(Schema.String),
+});
+export type AppAccess = typeof AppAccess.Type;
+
+/** An app's access before anyone sets it: every stage open to anyone. */
+export const OPEN_ACCESS: AppAccess = { protect: 'none', members: [], emails: [] };
 
 export const AppRecord = Schema.Struct({
   name: Schema.String,
@@ -50,6 +73,8 @@ export const AppRecord = Schema.Struct({
    * checks (`servedElsewhere`).
    */
   adopted: optional(Schema.Boolean),
+  /** Who may open its stages; absent: `OPEN_ACCESS`. */
+  access: optional(AppAccess),
 });
 export type AppRecord = typeof AppRecord.Type;
 
@@ -287,6 +312,26 @@ const GithubLogin = Schema.Trim.check(
     message: 'a GitHub account is up to 39 letters, digits and hyphens',
   }),
 );
+
+/** An address (`x@example.com`) or a domain (`@example.com`), lowercased. */
+const AccessEmail = Schema.Trim.pipe(
+  Schema.decode({
+    decode: SchemaGetter.transform((s: string) => s.toLowerCase()),
+    encode: SchemaGetter.transform((s: string) => s),
+  }),
+).check(
+  Schema.isPattern(ACCESS_EMAIL_PATTERN, {
+    message: 'emails are addresses (x@example.com) or domains (@example.com)',
+  }),
+);
+
+/** Replaces an app's access; the server removes duplicates. */
+export const SetAppAccessRequest = Schema.Struct({
+  protect: Schema.Literals(ACCESS_PROTECT),
+  members: Schema.Array(GithubLogin),
+  emails: Schema.Array(AccessEmail),
+});
+export type SetAppAccessRequest = typeof SetAppAccessRequest.Type;
 
 export const CreateOrgRequest = Schema.Struct({
   /** Checked against the naming rules by the server (`validateOrgName`). */

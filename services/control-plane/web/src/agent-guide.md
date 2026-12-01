@@ -67,6 +67,19 @@ plat orgs show <org>
 
 `plat orgs link` lets CI deploy the org's apps from repositories that GitHub account (a user or a GitHub organization) owns. Whoever can push to such a repository's `main` can deploy its app's prod.
 
+## Private sites and previews
+
+An app's stages are open to anyone until you protect them. Run these in the app's directory, or pass `--app <name>`.
+
+```sh
+plat access                          # which stages are protected, and who gets in
+plat access protect previews         # every stage but prod; `all` includes prod, `none` opens them again
+plat access allow <who>...           # a platform member's GitHub username, an email address, or @<domain>
+plat access deny <who>...
+```
+
+The app's org's members and platform admins always get in. Other visitors sign in at the web console, platform members with GitHub and anyone else with email, and are sent back. Every change signs everyone out of the protected stages until they sign in again. CI's browser tests keep running against protected stages: the deployment pin their Playwright config carries (`storageState: deploymentState()`, as in the template) passes the check. `/__platform/health` stays open to anyone, and a protected prod is left out of the public directory.
+
 ## Observe and operate
 
 Run these in the app's directory, or pass `--app <name>`. `--stage` defaults to `prod`; previews are `pr-<n>`.

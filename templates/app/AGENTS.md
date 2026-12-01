@@ -514,6 +514,13 @@ Browser tests need Chromium once: `pnpm exec playwright install chromium`.
 - Prod is listed in the platform's public directory (`/v1/public/apps`, which ericminassian.com shows):
   its `description` from `plat.config.ts`, its address, daily page views, and its repository when that's
   public. `listed: false` in `plat.config.ts` keeps it out.
+- **Private sites and previews.** Every stage is open to anyone until `plat access protect previews` (every
+  stage but prod) or `plat access protect all`. Then only the app's org's members, platform admins and whoever
+  `plat access allow <github|email|@domain>` adds get in; other visitors sign in at the console first.
+  `plat access` shows who gets in.
+  - CI's browser tests keep running against protected stages: the deployment pin in `playwright.config.ts`'s
+    `storageState: deploymentState()` passes the check, for `page` and `request` alike. Keep it there.
+  - `/__platform/health` stays open, and a protected prod is left out of the public directory.
 
 ## Debugging (add `--json` for machine output)
 

@@ -12,6 +12,7 @@ import type { DeployStageInput, DeployStageResult, RollbackStageInput } from '@e
 import { Effect, Exit, Fiber, Layer, Option } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import { TestClock } from 'effect/testing';
+import { StageAccess } from '../src/access.ts';
 import { Artifacts } from '../src/artifacts.ts';
 import { Deployer, DeployFailed, StageEngine } from '../src/deploy.ts';
 import { Dns, type Resolver } from '../src/dns.ts';
@@ -24,6 +25,7 @@ import {
   settingsLayer,
   telemetryTable,
   type SeedApp,
+  withAccessKey,
 } from './support.ts';
 
 const shop: SeedApp = {
@@ -120,22 +122,28 @@ const deployer = (options: {
               : Option.none(),
           ),
       }),
-      Layer.mock(StageEngine, {
-        deploy:
-          options.deploy ??
-          ((_input, log) =>
-            Effect.sync(() => {
-              log({ level: 'info', msg: 'table shop--prod', resource: 'table shop--prod' });
-              return deployed;
-            })),
-        destroy: () => Effect.void,
-        // The engine answers the route it wrote, which can differ from the target's recorded one.
-        rollback: (input) =>
-          Effect.sync(() => {
-            options.rollback?.(input);
-            return { ...input.route, o: 'fn-rolled.example' };
+      StageAccess.layer.pipe(
+        Layer.provide(settingsLayer()),
+        Layer.provideMerge(
+          Layer.mock(StageEngine, {
+            setStageAccess: (input) => Effect.succeed(withAccessKey(input)),
+            deploy:
+              options.deploy ??
+              ((_input, log) =>
+                Effect.sync(() => {
+                  log({ level: 'info', msg: 'table shop--prod', resource: 'table shop--prod' });
+                  return deployed;
+                })),
+            destroy: () => Effect.void,
+            // The engine answers the route it wrote, which can differ from the target's recorded one.
+            rollback: (input) =>
+              Effect.sync(() => {
+                options.rollback?.(input);
+                return { ...input.route, o: 'fn-rolled.example' };
+              }),
           }),
-      }),
+        ),
+      ),
       FetchHttpClient.layer.pipe(
         Layer.provide(
           Layer.succeed(FetchHttpClient.Fetch, (async () => {
@@ -399,6 +407,62 @@ describe('Deployer.run', () => {
       ),
     ),
   );
+
+  describe('an app whose access protects the stage', () => {
+    const inputs: DeployStageInput[] = [];
+    const protectedShop: SeedApp = { ...shop, access: { protect: 'all', members: [], emails: [] } };
+
+    it.effect(
+      'writes the access key the app calls for, and puts it right if the policy changed meanwhile',
+      () =>
+        Effect.gen(function* () {
+          yield* Deployer.use((d) => d.run('d1'));
+          const { dep, stage } = yield* read;
+          assert.strictEqual(dep.status, 'succeeded');
+          const key = inputs[0]?.accessKey;
+          assert.match(key ?? '', /^[A-Za-z0-9_-]{43}$/);
+          // The engine here wrote the route without it (as an older policy would have): the deploy's
+          // convergence puts the key on once the stage is recorded.
+          assert.strictEqual(stage.route?.g, key);
+        }).pipe(
+          Effect.provide(
+            deployer({
+              app: protectedShop,
+              deployments: [deployment('d1')],
+              stages: [liveStage],
+              deploy: (input, log) =>
+                Effect.sync(() => {
+                  inputs.push(input);
+                  log({ level: 'info', msg: 'table shop--prod', resource: 'table shop--prod' });
+                  return deployed;
+                }),
+            }),
+          ),
+        ),
+    );
+
+    it.effect('writes none for a stage the app leaves open', () => {
+      const seen: DeployStageInput[] = [];
+      return Effect.gen(function* () {
+        yield* Deployer.use((d) => d.run('d1'));
+        assert.strictEqual(seen[0]?.accessKey, null);
+        assert.isUndefined((yield* read).stage.route?.g);
+      }).pipe(
+        Effect.provide(
+          deployer({
+            app: { ...shop, access: { protect: 'previews', members: [], emails: [] } },
+            deployments: [deployment('d1')],
+            stages: [liveStage],
+            deploy: (input) =>
+              Effect.sync(() => {
+                seen.push(input);
+                return deployed;
+              }),
+          }),
+        ),
+      );
+    });
+  });
 
   it.effect('fails a deployment whose manifest.json still declares services', () =>
     Effect.gen(function* () {

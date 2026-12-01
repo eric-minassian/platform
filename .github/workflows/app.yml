@@ -214,7 +214,10 @@ jobs:
     outputs:
       url: ${{ steps.deploy.outputs.url }}
       deployment: ${{ steps.deploy.outputs.deployment }}
-      # Set when `plat deploy` returned on the deployment's pin, which the browser tests send.
+      # Whether `plat deploy` returned on the deployment's pin, which the browser tests send. The pin
+      # itself is an output only from a CLI before 0.10, which didn't mask it: it opens a protected
+      # stage, and this job's outputs are in a public repo's logs, so a later job fetches its own.
+      pinned: ${{ steps.deploy.outputs.pinned || (steps.deploy.outputs.deployment-header != '' && 'true') || '' }}
       deployment-header: ${{ steps.deploy.outputs.deployment-header }}
     steps:
       - uses: actions/checkout@v7
@@ -272,7 +275,7 @@ jobs:
       cancel-in-progress: true
     steps:
       - name: Wait for the public route
-        if: needs.deploy-preview.outputs.deployment-header != ''
+        if: needs.deploy-preview.outputs.pinned == 'true'
         env:
           BASE_URL: ${{ needs.deploy-preview.outputs.url }}
           DEPLOYMENT: ${{ needs.deploy-preview.outputs.deployment }}
@@ -546,13 +549,19 @@ jobs:
             pnpm exec playwright install ${deps:+--with-deps} chromium
             echo $? > "$RUNNER_TEMP/chromium.exit"
           ) > "$RUNNER_TEMP/chromium.log" 2>&1 < /dev/null &
+      # The deploy job's CLI masked its pin, which keeps it out of that job's outputs: this job asks
+      # the platform for it with its own token (the same run's, so the deploy's caller), masked again,
+      # into PLATFORM_DEPLOYMENT_HEADER.
+      - name: Fetch the deployment's pin
+        if: needs.deploy-preview.outputs.pinned == 'true' && needs.deploy-preview.outputs.deployment-header == ''
+        run: pnpm exec plat pin "${{ needs.deploy-preview.outputs.deployment }}"
       # `plat deploy` returned once its own runner was served the deployment (with a pin, to requests
       # carrying it); this runner can reach a different CloudFront edge, which may lag.
       - name: Wait until this runner is served the deployment
         env:
           BASE_URL: ${{ needs.deploy-preview.outputs.url }}
           DEPLOYMENT: ${{ needs.deploy-preview.outputs.deployment }}
-          PIN: ${{ needs.deploy-preview.outputs.deployment-header }}
+          PIN: ${{ needs.deploy-preview.outputs.deployment-header || env.PLATFORM_DEPLOYMENT_HEADER }}
         uses: actions/github-script@v9
         with:
           # In the runner's own Node (no curl or jq on a plain self-hosted runner).
@@ -588,7 +597,7 @@ jobs:
       - name: Browser tests
         env:
           BASE_URL: ${{ needs.deploy-preview.outputs.url }}
-          PLATFORM_DEPLOYMENT_HEADER: ${{ needs.deploy-preview.outputs.deployment-header }}
+          PLATFORM_DEPLOYMENT_HEADER: ${{ needs.deploy-preview.outputs.deployment-header || env.PLATFORM_DEPLOYMENT_HEADER }}
         run: pnpm run test:e2e
       - name: Upload traces
         if: failure()
