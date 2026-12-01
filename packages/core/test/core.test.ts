@@ -625,6 +625,11 @@ describe('router decide', () => {
           headers: { host: { value: host }, ...headers },
           cookies: extra.cookies ?? {},
         },
+      }).then((answer) => {
+        // CloudFront answers 503 for a response it can't take: a `body` that's there but undefined.
+        if ('statusCode' in answer && 'body' in answer && answer.body === undefined)
+          throw new Error(`CloudFront rejects a ${answer.statusCode} with an undefined body`);
+        return answer;
       }) as Promise<{
         statusCode?: number;
         headers: Record<string, { value: string }>;

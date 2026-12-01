@@ -94,9 +94,12 @@ const NO_OAC = { enabled: false };
 ${decideSrc}
 
 // A response the router answers itself: \`h\` its headers (\`no-store\` unless they name a cache-control).
+// CloudFront fails a response whose \`body\` is there but undefined (a 503), so a redirect has none.
 function res(code, desc, h, body) {
   h['cache-control'] = h['cache-control'] || { value: 'no-store' };
-  return { statusCode: code, statusDescription: desc, headers: h, body: body };
+  var r = { statusCode: code, statusDescription: desc, headers: h };
+  if (body !== undefined) r.body = body;
+  return r;
 }
 
 // An entry of the store, parsed; null when it's missing or isn't JSON. (The CloudFront Functions
