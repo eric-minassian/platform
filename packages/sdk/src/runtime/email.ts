@@ -2,14 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import {
   APP_CONFIG_FILE,
-  type Bindings,
   type CapturedEmail,
   checkEmailMessage,
   EMAIL_NON_PROD_DAILY_LIMIT,
   EMAIL_USAGE_TTL_SECONDS,
   type EmailBindings,
   type EmailMessage,
-  type EmailNotSentReason,
   emailUsageDay,
   formatMailbox,
   isReservedEmailDomain,
@@ -17,10 +15,26 @@ import {
   PROD_STAGE,
   telemetryKeys,
 } from '@ericminassian/platform-core';
-import { getBindings } from './bindings.ts';
-import { client, ddbClient } from './clients.ts';
-import { currentContext } from './context.ts';
-import { log, span, uninstrumentedFetch } from './telemetry.ts';
+import { Clock, DateTime, Effect, Schema } from 'effect';
+import { Bindings, PlatformEnv } from './bindings.ts';
+import { AwsClients, aws, catchAws, AwsError, orDieAws } from './clients.ts';
+import { RequestContext } from './context.ts';
+import { sdkSpan, uninstrumentedFetch } from './tracer.ts';
+
+/**
+ * Why `Email.send` didn't send:
+ * - `daily-limit`: the stage's recipients today would pass `email.dailyLimit`.
+ * - `paused`: SES paused the stage's sending (its bounce or complaint rate,
+ *   the owner in the console, or AWS). It stays paused until resumed.
+ * - `rejected`: the message is invalid, or SES refused it.
+ *
+ * In a queue handler, letting it fail the job retries the message and then
+ * dead-letters it.
+ */
+export class EmailNotSent extends Schema.TaggedError<EmailNotSent, { readonly brand: unique symbol }>()(
+  'EmailNotSent',
+  { reason: Schema.Literals(['daily-limit', 'paused', 'rejected']), message: Schema.String },
+) {}
 
 /**
  * Transactional email on SES (see core `email.ts`). Deployed stages count
@@ -28,16 +42,6 @@ import { log, span, uninstrumentedFetch } from './telemetry.ts';
  * tenant. Under `plat dev` / `plat test` (`mode: 'local'`) the count runs the
  * same way in the emulator and the message goes to the CLI's inbox instead.
  */
-
-/** Why `sendEmail` refused a message; the `Email` service turns it into `EmailNotSent`. */
-export class EmailRefused extends Error {
-  override readonly name = 'EmailNotSent';
-  readonly reason: EmailNotSentReason;
-  constructor(reason: EmailNotSentReason, message: string) {
-    super(message);
-    this.reason = reason;
-  }
-}
 
 /** Messages shared with the in-memory `Email`, so tests see what the deployed app reports. */
 export const emailRefusals = {
@@ -49,23 +53,6 @@ export const emailRefusals = {
   },
 };
 
-/** Record messages instead of delivering them (`captureEmails` in the testing module). */
-type Capture = (mail: CapturedEmail) => void;
-let capture: Capture | undefined;
-
-/** `undefined` restores delivery (SES, or the local inbox). */
-export function setEmailCapture(c: Capture | undefined): void {
-  capture = c;
-}
-
-function emailBindings(b: Bindings): EmailBindings {
-  if (!b.email)
-    throw new Error(
-      `Email is not enabled for this app. Add \`email\` to ${APP_CONFIG_FILE} (\`email: true\`, or \`email: { name: 'My App' }\` for a display name).`,
-    );
-  return b.email;
-}
-
 interface Normalized {
   to: string[];
   replyTo: string[];
@@ -74,130 +61,208 @@ interface Normalized {
   html?: string;
 }
 
-/** Sends `message`; throws `EmailRefused` for what the app can handle, anything else is a defect. */
-export async function sendEmail(message: EmailMessage): Promise<{ id: string }> {
-  const b = getBindings();
-  const e = emailBindings(b);
-  // The tenant names the span: it's fixed per stage, and recipients don't belong in telemetry.
-  return span('email.send', e.tenant, async () => {
-    const checked = checkEmailMessage(message);
-    if (!checked.ok) throw new EmailRefused('rejected', checked.message);
-    const m: Normalized = {
-      to: checked.to,
-      replyTo: checked.replyTo,
-      subject: message.subject,
-      text: message.text,
-      ...(message.html !== undefined ? { html: message.html } : {}),
-    };
-    if (capture) {
-      const captured = capturedEmail(b, e, m);
-      capture(captured);
-      return { id: captured.id };
-    }
-    return e.mode === 'local' ? deliverLocally(b, e, m) : deliverWithSes(b, e, m);
-  });
-}
-
-function capturedEmail(b: Bindings, e: EmailBindings, m: Normalized): CapturedEmail {
-  return {
-    id: randomUUID(),
-    at: new Date().toISOString(),
-    app: b.app,
-    stage: b.stage,
-    from: formatMailbox(e.from, e.name),
-    ...m,
-  };
-}
-
-/** `plat dev` / `plat test`: counted like a send, then posted to the CLI's inbox. Nothing reaches SES. */
-async function deliverLocally(b: Bindings, e: EmailBindings, m: Normalized): Promise<{ id: string }> {
-  const url = process.env[LOCAL_MAIL_URL_ENV];
-  if (!url)
-    throw new Error(
-      `Email runs in local mode here, but ${LOCAL_MAIL_URL_ENV} is not set: run the app with \`plat dev\` or \`plat test\`, or call captureEmails() from @ericminassian/platform/testing in unit tests.`,
-    );
-  const day = await countRecipients(b, e, m.to.length);
-  const captured = capturedEmail(b, e, m);
-  try {
-    // Uninstrumented: this call is the `email.send` span, not an outgoing fetch.
-    const res = await uninstrumentedFetch()(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(captured),
-    });
-    await res.body?.cancel();
-    if (!res.ok) throw new Error(`email.send: the local inbox at ${url} answered ${res.status}`);
-  } catch (err) {
-    await returnRecipients(b, e, day, m.to.length);
-    throw err;
-  }
-  return { id: captured.id };
-}
-
-async function deliverWithSes(b: Bindings, e: EmailBindings, m: Normalized): Promise<{ id: string }> {
-  const to = m.to.filter((a) => !isReservedEmailDomain(a));
-  const reserved = m.to.filter(isReservedEmailDomain);
-  if (reserved.length)
-    log.info('email.send: skipped recipients at reserved test domains (they can never receive mail)', {
-      skipped: reserved,
-    });
-  if (to.length === 0) return { id: randomUUID() };
-
-  const day = await countRecipients(b, e, to.length);
-  try {
-    const { SendEmailCommand } = await import('@aws-sdk/client-sesv2');
-    const trace = currentContext()?.trace;
-    const out = await (
-      await client('sesv2')
-    ).send(
-      new SendEmailCommand({
-        FromEmailAddress: sesMailbox(e.from, e.name),
-        Destination: { ToAddresses: to },
-        ...(m.replyTo.length ? { ReplyToAddresses: m.replyTo } : {}),
-        Content: {
-          Simple: {
-            Subject: { Data: m.subject, Charset: 'UTF-8' },
-            Body: {
-              ...(m.text ? { Text: { Data: m.text, Charset: 'UTF-8' } } : {}),
-              ...(m.html ? { Html: { Data: m.html, Charset: 'UTF-8' } } : {}),
-            },
-          },
-        },
-        // Both, always: IAM only lets the stage role send as its tenant, and the
-        // configuration set is the resource the tenant is tied to.
-        ConfigurationSetName: e.tenant,
-        TenantName: e.tenant,
-        ...(trace && TAG_VALUE.test(trace) ? { EmailTags: [{ Name: 'trace', Value: trace }] } : {}),
-      }),
-    );
-    return { id: out.MessageId ?? randomUUID() };
-  } catch (err) {
-    await returnRecipients(b, e, day, to.length);
-    throw sesFailure(err, e.tenant, b.stage);
-  }
-}
-
 /** SES message tag values: ASCII letters, digits, `_` and `-`, up to 256. */
 const TAG_VALUE = /^[A-Za-z0-9_-]{1,256}$/;
 
-/** SES's answer as `EmailRefused` when the app can act on it; anything else stays a defect. */
-function sesFailure(err: unknown, tenant: string, stage: string): unknown {
-  const name = (err as { name?: unknown } | null)?.name;
-  const message = err instanceof Error ? err.message : String(err);
+export const makeEmail = Effect.gen(function* () {
+  const b = yield* Bindings;
+  const env = yield* PlatformEnv;
+  const clients = yield* AwsClients;
+
+  const emailBindings = (): Effect.Effect<EmailBindings> =>
+    b.email
+      ? Effect.succeed(b.email)
+      : Effect.die(
+          new Error(
+            `Email is not enabled for this app. Add \`email\` to ${APP_CONFIG_FILE} (\`email: true\`, or \`email: { name: 'My App' }\` for a display name).`,
+          ),
+        );
+
+  const captured = Effect.fnUntraced(function* (e: EmailBindings, m: Normalized) {
+    const mail: CapturedEmail = {
+      id: randomUUID(),
+      at: DateTime.formatIso(yield* DateTime.now),
+      app: b.app,
+      stage: b.stage,
+      from: formatMailbox(e.from, e.name),
+      ...m,
+    };
+    return mail;
+  });
+
+  /** Counts `k` recipients against today's limit and returns the day they were counted on. */
+  const countRecipients = Effect.fnUntraced(function* (e: EmailBindings, k: number) {
+    // A message larger than the whole limit would pass the condition on a fresh day.
+    if (k > e.dailyLimit)
+      return yield* new EmailNotSent({
+        reason: 'daily-limit',
+        message: emailRefusals.dailyLimit(e.dailyLimit, k),
+      });
+    const day = emailUsageDay(yield* Clock.currentTimeMillis);
+    const ddb = yield* clients.ddb;
+    yield* aws((signal) =>
+      ddb.send(
+        new UpdateCommand(
+          emailUsageUpdate({
+            table: e.usageTable,
+            app: b.app,
+            stage: b.stage,
+            day,
+            recipients: k,
+            limit: e.dailyLimit,
+          }),
+        ),
+        { abortSignal: signal },
+      ),
+    ).pipe(
+      catchAws(['ConditionalCheckFailedException'], () =>
+        Effect.fail(
+          new EmailNotSent({ reason: 'daily-limit', message: emailRefusals.dailyLimit(e.dailyLimit, k) }),
+        ),
+      ),
+      orDieAws,
+    );
+    return day;
+  });
+
+  /** Gives back what a failed send counted. Best effort: a failure only overcounts the day. */
+  const returnRecipients = Effect.fnUntraced(function* (e: EmailBindings, day: string, k: number) {
+    const ddb = yield* clients.ddb;
+    yield* aws((signal) =>
+      ddb.send(
+        new UpdateCommand({
+          TableName: e.usageTable,
+          Key: { pk: telemetryKeys.email(b.app, b.stage), sk: day },
+          UpdateExpression: 'ADD #n :k',
+          ExpressionAttributeNames: { '#n': 'n' },
+          ExpressionAttributeValues: { ':k': -k },
+        }),
+        { abortSignal: signal },
+      ),
+    ).pipe(
+      Effect.catchTag('AwsError', (failure) =>
+        Effect.logWarning("email.send: could not take a failed send off today's count").pipe(
+          Effect.annotateLogs({
+            error: failure.cause instanceof Error ? failure.cause.message : String(failure.cause),
+          }),
+        ),
+      ),
+    );
+  });
+
+  /** `plat dev` / `plat test`: counted like a send, then posted to the CLI's inbox. Nothing reaches SES. */
+  const deliverLocally = Effect.fnUntraced(function* (e: EmailBindings, m: Normalized) {
+    const url = env.localMailUrl;
+    if (!url)
+      return yield* Effect.die(
+        new Error(
+          `Email runs in local mode here, but ${LOCAL_MAIL_URL_ENV} is not set: run the app with \`plat dev\` or \`plat test\`, or test with Platform.layerMemory().`,
+        ),
+      );
+    const day = yield* countRecipients(e, m.to.length);
+    const mail = yield* captured(e, m);
+    // Uninstrumented: this call is the `email.send` span, not an outgoing fetch.
+    const status = yield* Effect.promise(async (signal) => {
+      const res = await uninstrumentedFetch()(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(mail),
+        signal,
+      });
+      await res.body?.cancel();
+      return res.status;
+    }).pipe(Effect.onError(() => returnRecipients(e, day, m.to.length)));
+    if (status < 200 || status >= 300) {
+      yield* returnRecipients(e, day, m.to.length);
+      return yield* Effect.die(new Error(`email.send: the local inbox at ${url} answered ${status}`));
+    }
+    return { id: mail.id };
+  });
+
+  const deliverWithSes = Effect.fnUntraced(function* (e: EmailBindings, m: Normalized) {
+    const to = m.to.filter((a) => !isReservedEmailDomain(a));
+    const reserved = m.to.filter(isReservedEmailDomain);
+    if (reserved.length)
+      yield* Effect.logInfo(
+        'email.send: skipped recipients at reserved test domains (they can never receive mail)',
+      ).pipe(Effect.annotateLogs({ skipped: reserved }));
+    if (to.length === 0) return { id: randomUUID() };
+
+    const day = yield* countRecipients(e, to.length);
+    const ses = yield* clients.sesv2;
+    const { SendEmailCommand } = yield* Effect.promise(() => import('@aws-sdk/client-sesv2'));
+    const trace = (yield* RequestContext)?.trace;
+    const out = yield* aws((signal) =>
+      ses.send(
+        new SendEmailCommand({
+          FromEmailAddress: sesMailbox(e.from, e.name),
+          Destination: { ToAddresses: to },
+          ...(m.replyTo.length ? { ReplyToAddresses: m.replyTo } : {}),
+          Content: {
+            Simple: {
+              Subject: { Data: m.subject, Charset: 'UTF-8' },
+              Body: {
+                ...(m.text ? { Text: { Data: m.text, Charset: 'UTF-8' } } : {}),
+                ...(m.html ? { Html: { Data: m.html, Charset: 'UTF-8' } } : {}),
+              },
+            },
+          },
+          // Both, always: IAM only lets the stage role send as its tenant, and the
+          // configuration set is the resource the tenant is tied to.
+          ConfigurationSetName: e.tenant,
+          TenantName: e.tenant,
+          ...(trace && TAG_VALUE.test(trace) ? { EmailTags: [{ Name: 'trace', Value: trace }] } : {}),
+        }),
+        { abortSignal: signal },
+      ),
+    ).pipe(
+      Effect.tapError(() => returnRecipients(e, day, to.length)),
+      Effect.catchTag('AwsError', (err) => sesFailure(err, e.tenant, b.stage)),
+    );
+    return { id: out.MessageId ?? randomUUID() };
+  });
+
+  /** Sends `message`; fails with `EmailNotSent` for what the app can handle, anything else is a defect. */
+  const send = (message: EmailMessage): Effect.Effect<{ readonly id: string }, EmailNotSent> =>
+    Effect.gen(function* () {
+      const e = yield* emailBindings();
+      // The tenant names the span: it's fixed per stage, and recipients don't belong in telemetry.
+      return yield* Effect.gen(function* () {
+        const checked = checkEmailMessage(message);
+        if (!checked.ok) return yield* new EmailNotSent({ reason: 'rejected', message: checked.message });
+        const m: Normalized = {
+          to: checked.to,
+          replyTo: checked.replyTo,
+          subject: message.subject,
+          text: message.text,
+          ...(message.html !== undefined ? { html: message.html } : {}),
+        };
+        return yield* e.mode === 'local' ? deliverLocally(e, m) : deliverWithSes(e, m);
+      }).pipe(sdkSpan('email.send', e.tenant));
+    });
+
+  return { send };
+});
+
+/** SES's answer as `EmailNotSent` when the app can act on it; anything else stays a defect. */
+function sesFailure(err: AwsError, tenant: string, stage: string): Effect.Effect<never, EmailNotSent> {
+  const message = err.cause instanceof Error ? err.cause.message : String(err.cause);
   // A paused tenant is `MessageRejected: Sending disabled for <tenant ARN>…` (verified 2026-11-15).
   if (
-    (name === 'MessageRejected' && /sending disabled/i.test(message)) ||
-    name === 'SendingPausedException' ||
-    name === 'AccountSuspendedException'
+    (err.code === 'MessageRejected' && /sending disabled/i.test(message)) ||
+    err.code === 'SendingPausedException' ||
+    err.code === 'AccountSuspendedException'
   )
-    return new EmailRefused('paused', emailRefusals.paused(tenant, stage));
+    return Effect.fail(new EmailNotSent({ reason: 'paused', message: emailRefusals.paused(tenant, stage) }));
   if (
-    name === 'MessageRejected' ||
-    name === 'BadRequestException' ||
-    name === 'MailFromDomainNotVerifiedException'
+    err.code === 'MessageRejected' ||
+    err.code === 'BadRequestException' ||
+    err.code === 'MailFromDomainNotVerifiedException'
   )
-    return new EmailRefused('rejected', `email.send: SES rejected the message: ${message}`);
-  return err;
+    return Effect.fail(
+      new EmailNotSent({ reason: 'rejected', message: `email.send: SES rejected the message: ${message}` }),
+    );
+  return Effect.die(err.cause);
 }
 
 // ---------------------------------------------------------------- daily limit
@@ -229,51 +294,6 @@ export function emailUsageUpdate(opts: {
       ':ttl': dayEnds + EMAIL_USAGE_TTL_SECONDS,
     },
   };
-}
-
-/** Counts `k` recipients against today's limit and returns the day they were counted on. */
-async function countRecipients(b: Bindings, e: EmailBindings, k: number): Promise<string> {
-  // A message larger than the whole limit would pass the condition on a fresh day.
-  if (k > e.dailyLimit) throw new EmailRefused('daily-limit', emailRefusals.dailyLimit(e.dailyLimit, k));
-  const day = emailUsageDay(Date.now());
-  try {
-    await ddbClient().send(
-      new UpdateCommand(
-        emailUsageUpdate({
-          table: e.usageTable,
-          app: b.app,
-          stage: b.stage,
-          day,
-          recipients: k,
-          limit: e.dailyLimit,
-        }),
-      ),
-    );
-  } catch (err) {
-    if ((err as { name?: unknown } | null)?.name === 'ConditionalCheckFailedException')
-      throw new EmailRefused('daily-limit', emailRefusals.dailyLimit(e.dailyLimit, k));
-    throw err;
-  }
-  return day;
-}
-
-/** Gives back what a failed send counted. Best effort: a failure only overcounts the day. */
-async function returnRecipients(b: Bindings, e: EmailBindings, day: string, k: number): Promise<void> {
-  try {
-    await ddbClient().send(
-      new UpdateCommand({
-        TableName: e.usageTable,
-        Key: { pk: telemetryKeys.email(b.app, b.stage), sk: day },
-        UpdateExpression: 'ADD #n :k',
-        ExpressionAttributeNames: { '#n': 'n' },
-        ExpressionAttributeValues: { ':k': -k },
-      }),
-    );
-  } catch (err) {
-    log.warn("email.send: could not take a failed send off today's count", {
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
 }
 
 // ---------------------------------------------------------------- From header

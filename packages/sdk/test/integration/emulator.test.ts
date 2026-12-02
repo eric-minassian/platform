@@ -36,25 +36,23 @@ import {
   encodeBindings,
   readDeadLetter,
 } from '@ericminassian/platform-core';
-import { Effect, Layer, Option, Redacted } from 'effect';
+import { Effect, Layer, Option, Redacted, Schema } from 'effect';
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from 'effect/http-api';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   Authentication,
   CurrentUser,
-  Db,
+  defineWorker,
   Events,
   Platform,
   Queues,
-  RateLimits,
   Secrets,
   Storage,
   toFetchHandler,
   User,
 } from '../../src/index.ts';
-import { setBindings } from '../../src/runtime/bindings.ts';
-import { afterFailure } from '../../src/runtime/jobs.ts';
-import { captureTelemetry, createPlatformFetch, resetPlatform, totpCode } from '../../src/testing.ts';
+import { edgeRuntime, type FetchHandlerLike } from '../../src/runtime/server.ts';
+import { captureTelemetry, runJob, totpCode } from '../../src/testing.ts';
 import { batchContract, countersContract, dbContract, transactContract } from '../effect-db-contract.ts';
 import { rateLimitContract } from '../rate-limit-contract.ts';
 
@@ -267,31 +265,36 @@ beforeAll(async () => {
   };
   process.env[BINDINGS_ENV] = encodeBindings(bindings);
   process.env.PLATFORM_LOCAL = '1';
-  setBindings(undefined);
 });
 
 afterAll(() => {
-  resetPlatform();
   delete process.env.PLATFORM_LOCAL_WORKER_URL;
   localWorker?.close();
 });
 
-/** Runs `effect` on the real platform services, through this stage's bindings. */
+/** Runs `effect` on the real platform services, through this stage's bindings (from the environment). */
 const run = <A, E>(effect: Effect.Effect<A, E, Platform.Services>) =>
   Effect.runPromise(effect.pipe(Effect.provide(Platform.layer)));
 
+/** The server wrapper over `app` as deployed, on the stage's infrastructure, writing to `tel`. */
+const serving = (app: FetchHandlerLike, tel: ReturnType<typeof captureTelemetry>) =>
+  edgeRuntime(app, {}, Layer.merge(Platform.infrastructure, tel.layer));
+
+class Bounced extends Schema.TaggedError<Bounced, { readonly brand: unique symbol }>()('Bounced', {
+  message: Schema.String,
+}) {}
+
 describe('against the AWS Emulator', () => {
-  it('db: behaves like the in-memory store', () =>
-    Effect.runPromise(dbContract('notes-effect').pipe(Effect.provide(Db.layer))));
+  it('db: behaves like the in-memory store', () => run(dbContract('notes-effect')));
 
   it('db: putMany/deleteMany write batches like the in-memory store', () =>
-    Effect.runPromise(batchContract('notes-batch').pipe(Effect.provide(Db.layer))));
+    run(batchContract('notes-batch')));
 
   it('db: transact applies all writes or, when one condition fails, none', () =>
-    Effect.runPromise(transactContract('notes-tx').pipe(Effect.provide(Db.layer))));
+    run(transactContract('notes-tx')));
 
   it('db: increments and conditional updates behave like the in-memory store', async () => {
-    await Effect.runPromise(countersContract('ctr').pipe(Effect.provide(Db.layer)));
+    await run(countersContract('ctr'));
     // What only the stored item shows: the TTL DynamoDB expires it by, and the
     // index attributes `create` determined, written by the increment itself.
     const ddb = new DynamoDBClient(cfg);
@@ -306,7 +309,7 @@ describe('against the AWS Emulator', () => {
   });
 
   it('rate limits: count like the in-memory counters, with exactly max of 64 racing checks', async () => {
-    await Effect.runPromise(rateLimitContract('rl').pipe(Effect.provide(RateLimits.layer)));
+    await run(rateLimitContract('rl'));
     // The counter as stored: the window's count, and an expiry once the next window ends.
     const per = 30 * 86_400_000;
     const window = Math.floor(Date.now() / per);
@@ -335,7 +338,11 @@ describe('against the AWS Emulator', () => {
     expect(Number(delivered[1]!.at)).toBeGreaterThan(Date.now() + 7_000_000);
   });
 
-  it('jobs: a job past its last attempt lands in the dead-letter queue', async () => {
+  it('jobs: a job that fails its last attempt lands in the dead-letter queue', async () => {
+    const worker = defineWorker({
+      layer: Layer.empty,
+      queues: { emails: () => Effect.fail(new Bounced({ message: 'bounced' })) },
+    });
     const job = {
       __platform: 'job' as const,
       kind: 'queue' as const,
@@ -345,7 +352,8 @@ describe('against the AWS Emulator', () => {
       sentAt: Date.now(),
       body: { to: 'x' },
     };
-    expect(await afterFailure(job, new Error('bounced'))).toBe('dead');
+    const ran = await Effect.runPromise(runJob(worker, job, Platform.infrastructure));
+    expect(ran).toMatchObject({ status: 'error', next: 'dead' });
     const out = await new SQSClient(cfg).send(
       new ReceiveMessageCommand({ QueueUrl: bindings.jobs!.dead, WaitTimeSeconds: 2 }),
     );
@@ -483,9 +491,11 @@ describe('against the AWS Emulator', () => {
     const Handlers = HttpApiBuilder.group(Api, 'me', (handlers) =>
       handlers.handle('whoami', () => CurrentUser),
     );
-    const f = createPlatformFetch(
+    const edge = serving(
       toFetchHandler(HttpApiBuilder.layer(Api).pipe(Layer.provide(Handlers), Layer.provide(Platform.layer))),
+      tel,
     );
+    const f = edge.fetch;
     const origin = bindings.url;
 
     const form = await f(new Request(`${origin}/__platform/auth/login?redirect=/api/whoami`));
@@ -530,13 +540,13 @@ describe('against the AWS Emulator', () => {
       await f(new Request(`${origin}/__platform/auth/me`, { headers: { cookie: cookie2 } }))
     ).json()) as { id: string };
     expect(me2.id).toBe(user.id);
-    tel.stop();
+    await edge.dispose();
     expect(tel.events.filter((e) => e.t === 'req').length).toBeGreaterThanOrEqual(5);
   });
 
   it('auth (local mode): an authenticator app through the account routes, then two-step sign-in', async () => {
-    const tel = captureTelemetry();
-    const f = createPlatformFetch(() => new Response('app'));
+    const edge = serving(() => new Response('app'), captureTelemetry());
+    const f = edge.fetch;
     const origin = bindings.url;
     const jar = new Map<string, string>();
     const keep = (res: Response) => {
@@ -629,6 +639,6 @@ describe('against the AWS Emulator', () => {
     expect((await call('/__platform/auth/reauth?redirect=/settings')).headers.get('location')).toBe(
       '/__platform/auth/login?redirect=%2Fsettings',
     );
-    tel.stop();
+    await edge.dispose();
   });
 });

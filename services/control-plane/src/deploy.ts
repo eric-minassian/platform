@@ -9,8 +9,6 @@ import {
   DEPLOYMENT_HEADER,
   DEPLOYMENT_PIN_SECONDS,
   type DeploymentEventEntry,
-  ManifestError,
-  parseManifest,
   pinnable,
   PROD_STAGE,
   type ResolvedManifest,
@@ -20,6 +18,7 @@ import {
   stageHost,
   webComputeFor,
 } from '@ericminassian/platform-core';
+import { parseManifest } from '@ericminassian/platform-core/parse-manifest';
 import type { DeployStageInput, DeployStageResult } from '@ericminassian/platform-engine';
 import {
   Cause,
@@ -342,16 +341,15 @@ export class Deployer extends Context.Service<
         push({ level: 'info', msg: `deploying ${app} to ${stage}` });
         const raw = yield* artifacts.readText(ref, 'manifest.json');
         const manifest = yield* Effect.try({
-          try: () => {
-            // `plat build` writes { manifest, resolved, build }; accept a bare manifest too.
-            const doc = JSON.parse(raw) as { manifest?: unknown };
-            return parseManifest(doc.manifest ?? doc);
-          },
-          catch: (e) =>
-            new DeployFailed({
-              message: e instanceof ManifestError || e instanceof Error ? e.message : String(e),
-            }),
-        });
+          // `plat build` writes { manifest, resolved, build }; accept a bare manifest too.
+          try: () => JSON.parse(raw) as { manifest?: unknown },
+          catch: (e) => new DeployFailed({ message: e instanceof Error ? e.message : String(e) }),
+        }).pipe(
+          Effect.flatMap((doc) => parseManifest(doc.manifest ?? doc)),
+          Effect.mapError((e) =>
+            e._tag === 'InvalidManifest' ? new DeployFailed({ message: e.message }) : e,
+          ),
+        );
         if (manifest.name !== app)
           return yield* new DeployFailed({
             message: `plat.config.ts name "${manifest.name}" does not match app "${app}"`,

@@ -6,8 +6,8 @@ import {
   DEPLOYMENT_HEADER,
   agentScriptTag,
   injectAgentTag,
-  parseManifest,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { describe, expect, it } from 'vitest';
 import {
   browserTestsIgnorePin,
@@ -31,7 +31,7 @@ function checksFor(web: AppConfig['web'], opts: { index?: boolean; hasStatic?: b
   }
   return edgeChecksFor({
     root,
-    manifest: parseManifest({ name: 'shop', ...(web ? { web } : {}), queues: { jobs: {} } }),
+    manifest: parseManifestSync({ name: 'shop', ...(web ? { web } : {}), queues: { jobs: {} } }),
     stage: 'prod',
     deploymentId: 'd-new',
     hasStatic: opts.hasStatic ?? !!web?.static,

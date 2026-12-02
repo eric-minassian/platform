@@ -1,5 +1,5 @@
-import type { EmailMessage } from '@ericminassian/platform-core';
-import { Context, Data, Duration, Effect, Layer, Option, Redacted, Schema } from 'effect';
+import { type EmailMessage, invokePayload } from '@ericminassian/platform-core';
+import { Context, Effect, Layer, Option, type Redacted } from 'effect';
 import { HttpServerRequest } from 'effect/http';
 import type { User } from './api.ts';
 import type {
@@ -13,16 +13,38 @@ import type {
   SecretName,
   StoreName,
 } from './register.ts';
-import { app } from './runtime/app.ts';
-import { getUser } from './runtime/auth/index.ts';
-import { EmailRefused, sendEmail } from './runtime/email.ts';
-import { events } from './runtime/events.ts';
-import { queue } from './runtime/queue.ts';
-import { realtime } from './runtime/realtime.ts';
-import { secrets } from './runtime/secrets.ts';
-import { type StoredObject, storage } from './runtime/storage.ts';
-import { metrics } from './runtime/telemetry.ts';
-import { invokeJob } from './runtime/worker.ts';
+import { AuthSessions } from './runtime/auth/index.ts';
+import { Bindings, PlatformEnv } from './runtime/bindings.ts';
+import { AwsClients } from './runtime/clients.ts';
+import { currentTrace } from './runtime/context.ts';
+import { type EmailNotSent, makeEmail } from './runtime/email.ts';
+import { makeEvents } from './runtime/events.ts';
+import { JobDelivery } from './runtime/jobs.ts';
+import { MemoryLog, PlatformMemory } from './runtime/memory-log.ts';
+import {
+  type MemoryEmailOptions,
+  memoryAppInfo,
+  memoryAuth,
+  memoryEmail,
+  memoryEvents,
+  memoryJobs,
+  memoryMetrics,
+  memoryQueues,
+  memoryRealtime,
+  memorySecrets,
+  memoryStorage,
+  type MemoryUser,
+} from './runtime/memory.ts';
+import { makeQueues, type SendOptions } from './runtime/queue.ts';
+import { makeRealtime, RealtimeTransport } from './runtime/realtime.ts';
+import { makeSecrets } from './runtime/secrets.ts';
+import { makeStorage, type PublicStore, type Store } from './runtime/storage.ts';
+import { line } from './runtime/telemetry.ts';
+
+export { EmailNotSent } from './runtime/email.ts';
+export { delaySeconds, type SendOptions } from './runtime/queue.ts';
+export type { PublicStore, Store, StoredObject } from './runtime/storage.ts';
+export type { EmailMessage } from '@ericminassian/platform-core';
 
 /** Facts about the running stage. */
 export class AppInfo extends Context.Service<
@@ -39,16 +61,25 @@ export class AppInfo extends Context.Service<
     readonly isLocal: boolean;
   }
 >()('@ericminassian/platform/AppInfo') {
-  static readonly layer: Layer.Layer<AppInfo> = Layer.sync(AppInfo, () =>
-    AppInfo.of({
-      name: app.name,
-      stage: app.stage,
-      host: app.host,
-      url: app.url,
-      revision: app.revision,
-      isLocal: app.isLocal,
+  static readonly layer: Layer.Layer<AppInfo, never, Bindings | PlatformEnv> = Layer.effect(
+    AppInfo,
+    Effect.gen(function* () {
+      const b = yield* Bindings;
+      const env = yield* PlatformEnv;
+      return AppInfo.of({
+        name: b.app,
+        stage: b.stage,
+        host: b.host,
+        url: b.url,
+        revision: b.revision,
+        isLocal: env.local,
+      });
     }),
   );
+
+  /** A local test stage (`test-app`, `test`), with `overrides`. */
+  static readonly layerMemory = (overrides: Partial<AppInfo['Service']> = {}): Layer.Layer<AppInfo> =>
+    Layer.succeed(AppInfo, AppInfo.of({ ...memoryAppInfo, ...overrides }));
 }
 
 /** The platform session behind the current HTTP request (`auth: true`). */
@@ -59,31 +90,42 @@ export class Auth extends Context.Service<
     readonly currentUser: Effect.Effect<Option.Option<User>, never, HttpServerRequest.HttpServerRequest>;
   }
 >()('@ericminassian/platform/Auth') {
-  static readonly layer: Layer.Layer<Auth> = Layer.succeed(
+  static readonly layer: Layer.Layer<Auth, never, AuthSessions> = Layer.effect(
     Auth,
-    Auth.of({
-      currentUser: HttpServerRequest.HttpServerRequest.pipe(
-        Effect.flatMap((request) => Effect.orDie(HttpServerRequest.toWeb(request))),
-        Effect.flatMap((request) => Effect.promise(() => getUser(request))),
-        Effect.map(Option.fromNullishOr),
-      ),
-    }),
+    Effect.map(AuthSessions, (sessions) =>
+      Auth.of({
+        currentUser: HttpServerRequest.HttpServerRequest.pipe(
+          Effect.flatMap((request) => Effect.orDie(HttpServerRequest.toWeb(request))),
+          Effect.flatMap((request) => sessions.user(request)),
+          Effect.map(Option.fromNullishOr),
+        ),
+      }),
+    ),
   );
-}
 
-export interface SendOptions {
   /**
-   * Run it no sooner than this, up to a year. Delays are kept to the minute:
-   * one shorter than a minute waits about a minute.
+   * In memory, with the server wrapper's sessions: a request is signed in as
+   * the user whose `id` it sends as a bearer token (`Authorization: Bearer
+   * <id>`), and the account routes answer for `users`, changing what `Auth`
+   * sees at once, as deployed.
    */
-  readonly delay?: Duration.Input;
+  static readonly layerMemory = (
+    options: { readonly users?: ReadonlyArray<MemoryUser> } = {},
+  ): Layer.Layer<Auth | AuthSessions> =>
+    Layer.effectContext(
+      Effect.sync(() => {
+        const { auth, sessions } = memoryAuth(options.users ?? []);
+        return Context.make(Auth, Auth.of(auth)).pipe(Context.add(AuthSessions, AuthSessions.of(sessions)));
+      }),
+    );
 }
 
 /**
  * Queues declared under `queues` in `plat.config.ts`; bodies have the
- * declared types. Each message is one run of the queue's handler, at least
- * once, in no set order; a failed run is retried (`maxAttempts`) and then
- * kept in the stage's dead-letter queue. Messages are at most 240 KB of JSON.
+ * declared types and are encoded with the declared schemas. Each message is
+ * one run of the queue's handler, at least once, in no set order; a failed
+ * run is retried (`maxAttempts`) and then kept in the stage's dead-letter
+ * queue. Messages are at most 240 KB of JSON.
  */
 export class Queues extends Context.Service<
   Queues,
@@ -92,38 +134,40 @@ export class Queues extends Context.Service<
     sendBatch<K extends QueueName>(queue: K, bodies: Iterable<QueueBody<K>>): Effect.Effect<void>;
   }
 >()('@ericminassian/platform/Queues') {
-  static readonly layer: Layer.Layer<Queues> = Layer.succeed(
+  static readonly layer: Layer.Layer<Queues, never, Bindings | JobDelivery> = Layer.effect(
     Queues,
-    Queues.of({
-      send: (name, body, options) =>
-        Effect.promise(() =>
-          queue(name).send(
-            body,
-            options?.delay === undefined ? undefined : { delaySeconds: delaySeconds(options.delay) },
-          ),
-        ),
-      sendBatch: (name, bodies) => Effect.promise(() => queue(name).sendBatch([...bodies])),
-    }),
+    Effect.map(makeQueues, (queues) => Queues.of(queues)),
   );
-}
 
-export const delaySeconds = (delay: Duration.Input): number => Math.round(Duration.toSeconds(delay));
+  /** In memory: each body is checked against its schema and recorded (`Platform.Memory`'s `sent`). */
+  static readonly layerMemory: Layer.Layer<Queues | PlatformMemory> = Layer.effect(
+    Queues,
+    MemoryLog.useSync((log) => Queues.of(memoryQueues(log))),
+  ).pipe(Layer.provideMerge(PlatformMemory.layer));
+}
 
 /** This stage's event bus; event types are the ones under `events` in `plat.config.ts`. */
 export class Events extends Context.Service<
   Events,
   { publish<K extends EventType>(type: K, detail: EventDetail<K>): Effect.Effect<void> }
 >()('@ericminassian/platform/Events') {
-  static readonly layer: Layer.Layer<Events> = Layer.succeed(
+  static readonly layer: Layer.Layer<Events, never, Bindings | AwsClients> = Layer.effect(
     Events,
-    Events.of({ publish: (type, detail) => Effect.promise(() => events.publish(type, detail)) }),
+    Effect.map(makeEvents, (events) => Events.of(events)),
   );
+
+  /** In memory: each detail is checked against its schema and recorded (`Platform.Memory`'s `published`). */
+  static readonly layerMemory: Layer.Layer<Events | PlatformMemory> = Layer.effect(
+    Events,
+    MemoryLog.useSync((log) => Events.of(memoryEvents(log))),
+  ).pipe(Layer.provideMerge(PlatformMemory.layer));
 }
 
 /**
  * Live updates to browsers on the channels under `realtime.channels` in
- * `plat.config.ts`; events have the declared types. Browsers subscribe with
- * `RealtimeClient` from `@ericminassian/platform/client`.
+ * `plat.config.ts`; events have the declared types and are encoded with the
+ * declared schemas. Browsers subscribe with `RealtimeClient` from
+ * `@ericminassian/platform/client`.
  */
 export class Realtime extends Context.Service<
   Realtime,
@@ -134,34 +178,30 @@ export class Realtime extends Context.Service<
     publishMany<C extends ChannelName>(channel: C, events: Iterable<ChannelEvent<C>>): Effect.Effect<void>;
   }
 >()('@ericminassian/platform/Realtime') {
-  static readonly layer: Layer.Layer<Realtime> = Layer.succeed(
+  static readonly layerNoDeps: Layer.Layer<Realtime, never, Bindings | RealtimeTransport> = Layer.effect(
     Realtime,
-    Realtime.of({
-      publish: (channel, event) => Effect.promise(() => realtime.publish(channel, event)),
-      publishMany: (channel, batch) => Effect.promise(() => realtime.publishMany(channel, batch)),
-    }),
+    Effect.map(makeRealtime, (realtime) => Realtime.of(realtime)),
   );
+
+  /** AppSync, signed with the stage role. */
+  static readonly layer: Layer.Layer<Realtime, never, Bindings> = Realtime.layerNoDeps.pipe(
+    Layer.provide(RealtimeTransport.layer),
+  );
+
+  /**
+   * In memory: events are recorded as subscribers would receive them
+   * (`Platform.Memory`'s `realtime`). With the app's `channels` patterns an
+   * undeclared channel is a defect, as deployed; without them, any
+   * well-formed channel is taken.
+   */
+  static readonly layerMemory = (
+    options: { readonly channels?: ReadonlyArray<string> } = {},
+  ): Layer.Layer<Realtime | PlatformMemory> =>
+    Layer.effect(
+      Realtime,
+      MemoryLog.useSync((log) => Realtime.of(memoryRealtime(log, options.channels))),
+    ).pipe(Layer.provideMerge(PlatformMemory.layer));
 }
-
-/**
- * Why `Email.send` didn't send:
- * - `daily-limit`: the stage's recipients today would pass `email.dailyLimit`.
- * - `paused`: SES paused the stage's sending (its bounce or complaint rate,
- *   the owner in the console, or AWS). It stays paused until resumed.
- * - `rejected`: the message is invalid, or SES refused it.
- *
- * In a queue handler, letting it fail the job retries the message and then
- * dead-letters it.
- */
-export class EmailNotSent extends Schema.TaggedError<EmailNotSent, { readonly brand: unique symbol }>()(
-  'EmailNotSent',
-  { reason: Schema.Literals(['daily-limit', 'paused', 'rejected']), message: Schema.String },
-) {}
-
-export type { EmailMessage } from '@ericminassian/platform-core';
-
-/** Any other failure of a send; becomes a defect. */
-class EmailFailure extends Data.TaggedError('EmailFailure')<{ readonly cause: unknown }> {}
 
 /**
  * Transactional email (`email` in `plat.config.ts`) from the stage's own
@@ -186,81 +226,24 @@ export class Email extends Context.Service<
     send(message: EmailMessage): Effect.Effect<{ readonly id: string }, EmailNotSent>;
   }
 >()('@ericminassian/platform/Email') {
-  static readonly layer: Layer.Layer<Email> = Layer.succeed(
+  static readonly layer: Layer.Layer<Email, never, Bindings | PlatformEnv | AwsClients> = Layer.effect(
     Email,
-    Email.of({
-      send: (message) =>
-        Effect.tryPromise({
-          try: () => sendEmail(message),
-          catch: (cause) =>
-            cause instanceof EmailRefused
-              ? new EmailNotSent({ reason: cause.reason, message: cause.message })
-              : new EmailFailure({ cause }),
-        }).pipe(Effect.catchTag('EmailFailure', (e) => Effect.die(e.cause))),
-    }),
+    Effect.map(makeEmail, (email) => Email.of(email)),
   );
-}
 
-export type { StoredObject } from './runtime/storage.ts';
-
-/** A file store declared under `storage` in `plat.config.ts`. */
-export interface Store {
   /**
-   * Writes the file. `contentType` defaults to one from the key's extension;
-   * `cacheControl` goes with the file wherever it's served, and the edge
-   * caches a public store's files by it (`public, max-age=31536000, immutable`
-   * for a key that never changes). Without it, browsers revalidate.
+   * In memory: accepted messages are recorded (`Platform.Memory`'s
+   * `emails`), and `options` refuse sends as a deployed stage would, for the
+   * app `AppInfo` names when it's provided.
    */
-  put(
-    key: string,
-    body: Uint8Array | string,
-    options?: { readonly contentType?: string; readonly cacheControl?: string },
-  ): Effect.Effect<void>;
-  get(key: string): Effect.Effect<Option.Option<Uint8Array>>;
-  getText(key: string): Effect.Effect<Option.Option<string>>;
-  delete(key: string): Effect.Effect<void>;
-  list(
-    prefix?: string,
-    options?: { readonly cursor?: string; readonly limit?: number },
-  ): Effect.Effect<{ readonly objects: ReadonlyArray<StoredObject>; readonly cursor?: string | undefined }>;
-  /**
-   * URL the browser can `PUT` the file to directly. It must send the same
-   * `Content-Type` and `Cache-Control` headers as given here.
-   *
-   * `contentType` is signed into the URL: S3 refuses (403) a PUT with any
-   * other `Content-Type`, or none, so set the header to exactly this value
-   * (a `File`'s own type, or a string body's `text/plain;charset=UTF-8`, can
-   * differ). Without it, the browser's type is stored as it sends it.
-   *
-   * `contentLength` (bytes) binds the URL to a file of exactly that size: the
-   * browser states the size when it asks for a URL, the app checks it against
-   * its maximum, and S3 refuses a body of any other size (403). A size that
-   * isn't a whole number from 0 to 5 GiB is a defect, so decode it with a
-   * schema that bounds it.
-   */
-  uploadUrl(
-    key: string,
-    options?: {
-      readonly contentType?: string;
-      readonly cacheControl?: string;
-      readonly contentLength?: number;
-      readonly expiresIn?: Duration.Input;
-    },
-  ): Effect.Effect<string>;
-  downloadUrl(
-    key: string,
-    options?: { readonly expiresIn?: Duration.Input; readonly filename?: string },
-  ): Effect.Effect<string>;
-}
-
-/** A store declared with `public: true`: the edge serves its files on the app's host. */
-export interface PublicStore extends Store {
-  /**
-   * `https://<host>/__platform/storage/<store>/<key>`: anyone with it can read
-   * the file. Browsers can build the same path with `storageUrl` from
-   * `@ericminassian/platform/client`.
-   */
-  publicUrl(key: string): Effect.Effect<string>;
+  static readonly layerMemory = (options: MemoryEmailOptions = {}): Layer.Layer<Email | PlatformMemory> =>
+    Layer.effect(
+      Email,
+      Effect.gen(function* () {
+        const app = Option.getOrElse(yield* Effect.serviceOption(AppInfo), () => memoryAppInfo);
+        return Email.of(memoryEmail(yield* MemoryLog, app, options));
+      }),
+    ).pipe(Layer.provideMerge(PlatformMemory.layer));
 }
 
 /** What `Storage.store(name)` gives: a `PublicStore` for a store declared `public: true`. */
@@ -270,48 +253,26 @@ export class Storage extends Context.Service<
   Storage,
   { store<Name extends StoreName>(name: Name): StoreFor<Name> }
 >()('@ericminassian/platform/Storage') {
-  static readonly layer: Layer.Layer<Storage> = Layer.succeed(
+  static readonly layer: Layer.Layer<Storage, never, Bindings | PlatformEnv | AwsClients> = Layer.effect(
     Storage,
-    Storage.of({
-      store: (name) => {
-        const s = storage(name);
-        const store: PublicStore = {
-          put: (key, body, options) => Effect.promise(() => s.put(key, body, options)),
-          get: (key) =>
-            Effect.map(
-              Effect.promise(() => s.get(key)),
-              Option.fromUndefinedOr,
-            ),
-          getText: (key) =>
-            Effect.map(
-              Effect.promise(() => s.getText(key)),
-              Option.fromUndefinedOr,
-            ),
-          delete: (key) => Effect.promise(() => s.delete(key)),
-          list: (prefix, options) => Effect.promise(() => s.list(prefix, options)),
-          uploadUrl: (key, options) =>
-            Effect.promise(() =>
-              s.uploadUrl(key, {
-                ...(options?.contentType ? { contentType: options.contentType } : {}),
-                ...(options?.cacheControl ? { cacheControl: options.cacheControl } : {}),
-                ...(options?.contentLength !== undefined ? { contentLength: options.contentLength } : {}),
-                ...(options?.expiresIn ? { expiresInSeconds: Duration.toSeconds(options.expiresIn) } : {}),
-              }),
-            ),
-          downloadUrl: (key, options) =>
-            Effect.promise(() =>
-              s.downloadUrl(key, {
-                ...(options?.filename ? { filename: options.filename } : {}),
-                ...(options?.expiresIn ? { expiresInSeconds: Duration.toSeconds(options.expiresIn) } : {}),
-              }),
-            ),
-          // A private store has no `publicUrl` in its type; called anyway, it's a defect.
-          publicUrl: (key) => Effect.sync(() => s.publicUrl(key)),
-        };
-        return store;
-      },
-    }),
+    Effect.map(makeStorage, ({ store }) =>
+      // A private store has no `publicUrl` in its type; called anyway, it's a defect.
+      Storage.of({ store }),
+    ),
   );
+
+  /**
+   * In memory, with public URLs on the app's URL (`AppInfo`'s when it's
+   * provided). `Platform.Memory`'s `upload` answers a browser's `PUT` to an
+   * `uploadUrl` as S3 would.
+   */
+  static readonly layerMemory: Layer.Layer<Storage | PlatformMemory> = Layer.effect(
+    Storage,
+    Effect.gen(function* () {
+      const app = Option.getOrElse(yield* Effect.serviceOption(AppInfo), () => memoryAppInfo);
+      return Storage.of(yield* memoryStorage(yield* MemoryLog, app.url));
+    }),
+  ).pipe(Layer.provideMerge(PlatformMemory.layer));
 }
 
 /** Secrets declared under `secrets` in `plat.config.ts` (`plat secrets set`, `.env.local` locally). */
@@ -323,21 +284,16 @@ export class Secrets extends Context.Service<
     getOptional(name: SecretName): Effect.Effect<Option.Option<Redacted.Redacted>>;
   }
 >()('@ericminassian/platform/Secrets') {
-  static readonly layer: Layer.Layer<Secrets> = Layer.succeed(
+  /** SSM, each value kept 5 minutes. */
+  static readonly layer: Layer.Layer<Secrets, never, Bindings | AwsClients> = Layer.effect(
     Secrets,
-    Secrets.of({
-      get: (name) =>
-        Effect.map(
-          Effect.promise(() => secrets.get(name)),
-          (v) => Redacted.make(v),
-        ),
-      getOptional: (name) =>
-        Effect.map(
-          Effect.promise(() => secrets.getOptional(name)),
-          (v) => Option.map(Option.fromUndefinedOr(v), (s) => Redacted.make(s)),
-        ),
-    }),
+    Effect.map(makeSecrets, (secrets) => Secrets.of(secrets)),
   );
+
+  /** In memory, holding `secrets`; reading one it doesn't hold with `get` is a defect naming it. */
+  static readonly layerMemory = (
+    options: { readonly secrets?: Readonly<Record<string, string>> } = {},
+  ): Layer.Layer<Secrets> => Layer.sync(Secrets, () => Secrets.of(memorySecrets(options.secrets ?? {})));
 }
 
 /** Direct jobs on this stage's worker: the `invoke` handlers in `defineWorker`. */
@@ -352,10 +308,22 @@ export class Jobs extends Context.Service<
     invoke(name: string, payload: unknown): Effect.Effect<void>;
   }
 >()('@ericminassian/platform/Jobs') {
-  static readonly layer: Layer.Layer<Jobs> = Layer.succeed(
+  static readonly layer: Layer.Layer<Jobs, never, JobDelivery> = Layer.effect(
     Jobs,
-    Jobs.of({ invoke: (name, payload) => Effect.promise(() => invokeJob(name, payload)) }),
+    Effect.map(JobDelivery, (delivery) =>
+      Jobs.of({
+        // `plat jobs invoke` sends the same (core's `invokePayload`), so a handler can't tell the two apart.
+        invoke: (name, payload) =>
+          Effect.flatMap(currentTrace, (trace) => delivery.invoke(invokePayload(name, payload, trace))),
+      }),
+    ),
   );
+
+  /** In memory: invocations are recorded (`Platform.Memory`'s `invoked`); nothing runs them. */
+  static readonly layerMemory: Layer.Layer<Jobs | PlatformMemory> = Layer.effect(
+    Jobs,
+    MemoryLog.useSync((log) => Jobs.of(memoryJobs(log))),
+  ).pipe(Layer.provideMerge(PlatformMemory.layer));
 }
 
 /** Custom metrics: free, and shown in the console and `plat metrics`. */
@@ -366,11 +334,18 @@ export class Metrics extends Context.Service<
     value(name: string, value: number, unit?: string): Effect.Effect<void>;
   }
 >()('@ericminassian/platform/Metrics') {
+  /** `metric` lines with the stage's telemetry. */
   static readonly layer: Layer.Layer<Metrics> = Layer.succeed(
     Metrics,
     Metrics.of({
-      count: (name, n = 1) => Effect.sync(() => metrics.count(name, n)),
-      value: (name, value, unit) => Effect.sync(() => metrics.value(name, value, unit)),
+      count: (name, n = 1) => line('metric', { name, value: n, unit: 'count' }),
+      value: (name, value, unit) => line('metric', { name, value, ...(unit ? { unit } : {}) }),
     }),
   );
+
+  /** In memory: values are recorded (`Platform.Memory`'s `metrics`). */
+  static readonly layerMemory: Layer.Layer<Metrics | PlatformMemory> = Layer.effect(
+    Metrics,
+    MemoryLog.useSync((log) => Metrics.of(memoryMetrics(log))),
+  ).pipe(Layer.provideMerge(PlatformMemory.layer));
 }

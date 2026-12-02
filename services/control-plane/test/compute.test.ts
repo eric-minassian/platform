@@ -1,6 +1,7 @@
 import type { CloudWatchClient, GetMetricDataCommand } from '@aws-sdk/client-cloudwatch';
 import { assert, describe, it } from '@effect/vitest';
-import { type MinuteTraffic, parseManifest } from '@ericminassian/platform-core';
+import type { MinuteTraffic } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { Effect, Layer, Option } from 'effect';
 import { TestClock } from 'effect/testing';
 import { stageComputeCost } from '../src/api/observe.ts';
@@ -29,7 +30,7 @@ const live = (over: Partial<DeploymentItem> = {}): DeploymentItem => ({
   status: 'succeeded',
   actor: 'bob',
   commit: 'abc1234',
-  manifest: parseManifest({ name: 'shop', web: { server: 'src/server.ts' } }),
+  manifest: parseManifestSync({ name: 'shop', web: { server: 'src/server.ts' } }),
   sdk: '0.4.0',
   compute: 'request',
   events: [],
@@ -105,7 +106,7 @@ describe('decideCompute', () => {
     const fixed = decideCompute({
       stage: prod({ compute: 'instance', computeStreak: { to: 'request', days: 2, day: '2026-11-15' } }),
       live: live({
-        manifest: parseManifest({ name: 'shop', web: { server: 'src/server.ts', compute: 'instance' } }),
+        manifest: parseManifestSync({ name: 'shop', web: { server: 'src/server.ts', compute: 'instance' } }),
       }),
       traffic: { minutes: quiet },
       now,
@@ -123,7 +124,7 @@ describe('decideCompute', () => {
       skip(
         decideCompute({
           stage: prod(),
-          live: live({ manifest: parseManifest({ name: 'shop', web: { static: 'dist' } }) }),
+          live: live({ manifest: parseManifestSync({ name: 'shop', web: { static: 'dist' } }) }),
           traffic: { minutes: busy },
           now,
         }),
@@ -292,7 +293,11 @@ describe('ComputeChooser.run', () => {
       ],
       deployments: [
         live(),
-        live({ id: 'd9', app: 'docs', manifest: parseManifest({ name: 'docs', web: { static: 'dist' } }) }),
+        live({
+          id: 'd9',
+          app: 'docs',
+          manifest: parseManifestSync({ name: 'docs', web: { static: 'dist' } }),
+        }),
       ],
       minutes: busy,
     });
@@ -328,7 +333,10 @@ describe('the Cost tab', () => {
       [{ stage: 'prod', setting: 'auto', compute: 'instance' }],
     );
     assert.deepStrictEqual(
-      stageComputeCost(prod(), live({ manifest: parseManifest({ name: 'shop', web: { static: 'dist' } }) })),
+      stageComputeCost(
+        prod(),
+        live({ manifest: parseManifestSync({ name: 'shop', web: { static: 'dist' } }) }),
+      ),
       [],
     );
   });

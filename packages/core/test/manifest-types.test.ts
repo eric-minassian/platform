@@ -1,13 +1,17 @@
+import { assert, it as effect } from '@effect/vitest';
+import { Effect, Schema } from 'effect';
 import { describe, expect, it } from 'vitest';
 import {
   type AppConfig,
+  channel,
   defineApp,
   event,
   type ManifestInput,
   type PayloadOf,
-  parseManifest,
+  payloadSchemaOf,
   queue,
 } from '../src/index.ts';
+import { parseManifest, parseManifestSync } from '../src/parse-manifest.ts';
 
 // AppConfig (what authors write) and ManifestSchema (what the CLI and API
 // validate) are declared separately; these fail `pnpm typecheck` if they drift.
@@ -26,15 +30,13 @@ export const _checks = [
   (c: ManifestInput): AppConfig => c,
 ];
 
-interface EmailJob {
-  to: string;
-}
+const EmailJob = Schema.Struct({ to: Schema.String });
 
 describe('defineApp', () => {
   const app = defineApp({
     name: 'todo',
-    queues: { emails: queue<EmailJob>({ maxAttempts: 2 }), plain: {} },
-    events: { 'todo.created': event<{ id: string }>() },
+    queues: { emails: queue(EmailJob, { maxAttempts: 2 }), plain: {} },
+    events: { 'todo.created': event(Schema.Struct({ id: Schema.String })) },
     crons: { cleanup: '0 3 * * *' },
     storage: ['uploads'],
   });
@@ -46,8 +48,25 @@ describe('defineApp', () => {
     expect([store, body, plain]).toEqual(['uploads', { to: 'a' }, true]);
   });
 
+  it('types payloads as their schemas decode them', () => {
+    const counted = defineApp({
+      name: 'todo',
+      queues: { counts: queue(Schema.Struct({ n: Schema.NumberFromString })) },
+      realtime: { channels: { board: channel(Schema.Struct({ at: Schema.DateTimeUtcFromString })) } },
+    });
+    const n: Same<PayloadOf<typeof counted.queues.counts>, { readonly n: number }> = true;
+    const at: PayloadOf<typeof counted.realtime.channels.board>['at'] = new Date(0) as never;
+    expect([n, at]).toEqual([true, new Date(0)]);
+  });
+
+  it('carries the schema, which the JSON form leaves out', () => {
+    expect(payloadSchemaOf(app.queues.emails)).toBe(EmailJob);
+    expect(payloadSchemaOf(app.queues.plain)).toBeUndefined();
+    expect(JSON.parse(JSON.stringify(app.queues.emails))).toEqual({ maxAttempts: 2 });
+  });
+
   it('serializes to a manifest the schema accepts', () => {
-    const m = parseManifest(JSON.parse(JSON.stringify(app)));
+    const m = parseManifestSync(JSON.parse(JSON.stringify(app)));
     expect(m.queues.emails?.maxAttempts).toBe(2);
     expect(m.events).toEqual(['todo.created']);
     expect(m.worker?.entry).toBe('src/worker.ts');
@@ -82,13 +101,13 @@ describe('handler settings', () => {
   it('keep payload types', () => {
     const app = defineApp({
       name: 'atlas',
-      queues: { ais: queue<EmailJob>({ memoryMb: 256, timeoutSeconds: 90 }) },
-      events: { 'ship.seen': event<{ mmsi: number }>({ memoryMb: 256 }) },
+      queues: { ais: queue(EmailJob, { memoryMb: 256, timeoutSeconds: 90 }) },
+      events: { 'ship.seen': event(Schema.Struct({ mmsi: Schema.Number }), { memoryMb: 256 }) },
       crons: { ais: { schedule: 'rate(1 minute)', memoryMb: 256, timeoutSeconds: 90 } },
     });
     const body: PayloadOf<typeof app.queues.ais> = { to: 'a' };
     const detail: PayloadOf<(typeof app.events)['ship.seen']> = { mmsi: 1 };
-    const m = parseManifest(JSON.parse(JSON.stringify(app)));
+    const m = parseManifestSync(JSON.parse(JSON.stringify(app)));
     expect([body, detail, m.eventOptions['ship.seen'], m.crons.ais?.timeoutSeconds]).toEqual([
       { to: 'a' },
       { mmsi: 1 },
@@ -100,6 +119,27 @@ describe('handler settings', () => {
 
 describe('events', () => {
   it('accepts the array form stored by earlier deployments', () => {
-    expect(parseManifest({ name: 'todo', events: ['a.b', 'a.b'] }).events).toEqual(['a.b']);
+    expect(parseManifestSync({ name: 'todo', events: ['a.b', 'a.b'] }).events).toEqual(['a.b']);
   });
+});
+
+describe('parseManifest', () => {
+  effect.effect('fails with InvalidManifest naming every issue', () =>
+    Effect.gen(function* () {
+      const error = yield* Effect.flip(parseManifest({ name: 'X', queues: { emails: { maxAttempts: 0 } } }));
+      assert.strictEqual(error._tag, 'InvalidManifest');
+      assert.strictEqual(error.code, 'invalid_manifest');
+      assert.match(
+        error.message,
+        /^Invalid plat\.config\.ts:\n {2}- name: .+\n {2}- queues\.emails\.maxAttempts: /,
+      );
+    }),
+  );
+
+  effect.effect('resolves a valid one', () =>
+    Effect.gen(function* () {
+      const m = yield* parseManifest({ name: 'todo', events: ['a.b'] });
+      assert.deepStrictEqual(m.events, ['a.b']);
+    }),
+  );
 });

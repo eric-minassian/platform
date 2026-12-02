@@ -10,10 +10,9 @@ import {
   vitalAttr,
   vitalBucket,
 } from '@ericminassian/platform-core';
-import { captureTelemetry, resetPlatform, useTestBindings } from '@ericminassian/platform/testing';
 import { Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
-import { afterEach, beforeEach, describe, it } from 'vitest';
+import { describe, it } from 'vitest';
 import {
   breakdownQuery,
   checkFilters,
@@ -1256,16 +1255,6 @@ describe('visitor salts', () => {
 });
 
 // ------------------------------------------------------------------ the API
-
-let telemetry: ReturnType<typeof captureTelemetry>;
-beforeEach(() => {
-  useTestBindings({ app: 'platform', stage: 'prod' });
-  telemetry = captureTelemetry();
-});
-afterEach(() => {
-  telemetry.stop();
-  resetPlatform();
-});
 
 const shop: SeedApp = {
   name: 'shop',

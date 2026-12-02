@@ -5,7 +5,7 @@
  *
  *   import { RealtimeClient, storageUrl, track, flag } from '@ericminassian/platform/client';
  *
- *   RealtimeClient.subscribe('board').pipe(Stream.runForEach(draw));
+ *   RealtimeClient.subscribe('board', BoardEvent).pipe(Stream.runForEach(draw));
  *   RealtimeClient.status.pipe(Stream.filter((s) => s === 'connected'), Stream.runForEach(refetch));
  *   fetch(storageUrl('snapshots', 'fires/latest.json'));
  *   track('list.shared', { size: 3 });
@@ -19,15 +19,16 @@
  */
 import { AGENT_PATH_PREFIX } from '@ericminassian/platform-core/analytics';
 import { storagePath } from '@ericminassian/platform-core/storage';
-import { Effect, Queue, Stream } from 'effect';
+import { Effect, Queue, Schema, Stream } from 'effect';
 import { type AgentCall, FLAG_TIMEOUT_MS, MAX_QUEUED_CALLS, type PlatformGlobal } from './agent/protocol.ts';
+import { payloadCodec } from './payload.ts';
 import { createRealtimeClient, type RealtimeEnv, type RealtimeStatus } from './realtime-client.ts';
 import type {
-  ChannelEvent,
   ChannelSubscription,
   FlagName,
   FlagValue,
   PublicStoreName,
+  SubscriptionEvent,
   TrackArgs,
   TrackedEventName,
 } from './register.ts';
@@ -39,6 +40,7 @@ export type {
   FlagName,
   FlagValue,
   PublicStoreName,
+  SubscriptionEvent,
   TrackedEventName,
   TrackedProps,
 } from './register.ts';
@@ -83,16 +85,36 @@ const page = () => {
 export const RealtimeClient = {
   /**
    * Events published to `channel` (or below a declared `prefix/*`) while the
-   * stream runs; it subscribes when it starts and unsubscribes when it ends.
-   * Events aren't stored: pair it with `status` to re-read on reconnect.
+   * stream runs, decoded with `schema`: the one `plat.config.ts` declares for
+   * the channel (`channel(BoardEvent)`). It subscribes when it starts and
+   * unsubscribes when it ends. An event that doesn't decode is reported and
+   * skipped. Events aren't stored: pair it with `status` to re-read on reconnect.
    */
-  subscribe: <C extends ChannelSubscription>(channel: C): Stream.Stream<ChannelEvent<C>> =>
-    Stream.callback<ChannelEvent<C>>((queue) =>
+  subscribe: <C extends ChannelSubscription, S extends Schema.Codec<SubscriptionEvent<C>, unknown>>(
+    channel: C,
+    schema: S,
+  ): Stream.Stream<S['Type']> => {
+    const decode = Schema.decodeUnknownEffect(payloadCodec(schema));
+    return Stream.callback<unknown>((queue) =>
       Effect.acquireRelease(
         Effect.sync(() => page().subscribe(channel, (event) => void Queue.offerUnsafe(queue, event))),
         (unsubscribe) => Effect.sync(unsubscribe),
       ),
-    ),
+    ).pipe(
+      Stream.mapEffect((event) =>
+        decode(event).pipe(
+          Effect.map((decoded) => [decoded as S['Type']]),
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              browserEnv().report(`realtime: an event on ${channel} doesn't match its schema`, error);
+              return [];
+            }),
+          ),
+        ),
+      ),
+      Stream.flatMap(Stream.fromIterable),
+    );
+  },
 
   /**
    * The connection's status: the current one first, then every change.

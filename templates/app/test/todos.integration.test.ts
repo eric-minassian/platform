@@ -1,9 +1,10 @@
 import { assert, layer } from '@effect/vitest';
 import { Platform, type User } from '@ericminassian/platform';
 import { createPlatformFetch } from '@ericminassian/platform/server';
-import { waitForEmail } from '@ericminassian/platform/testing';
+import { PlatformTest, waitForEmail } from '@ericminassian/platform/testing';
 import { Effect, Layer } from 'effect';
-import app from '../src/server.ts';
+import app from '../plat.config.ts';
+import server from '../src/server.ts';
 import { Todos } from '../src/todos.ts';
 
 // Runs under `plat test`: the real platform services against the AWS Emulator
@@ -11,11 +12,16 @@ import { Todos } from '../src/todos.ts';
 // worker runs too, and the mail it sends lands in `plat test`'s inbox.
 const user: User = { id: `it-${Date.now()}`, email: `it-${Date.now()}@example.com`, groups: [], mfa: false };
 
-// `excludeTestServices`: the real clock, which ids and timestamps come from.
-layer(Todos.layer.pipe(Layer.provide(Platform.layer)), { excludeTestServices: true })('integration', (it) => {
+// `excludeTestServices`: the real clock, which ids and timestamps come from. `payloads`: what
+// `Todos` sends is encoded with plat.config.ts's schemas, as the server does.
+const services = Todos.layer.pipe(
+  Layer.provide(Platform.layer),
+  Layer.provideMerge(PlatformTest.payloads(app)),
+);
+layer(services, { excludeTestServices: true })('integration', (it) => {
   it.effect('serves health through the platform wrapper', () =>
     Effect.gen(function* () {
-      const fetch = createPlatformFetch(app);
+      const fetch = createPlatformFetch(server);
       const res = yield* Effect.promise(() => fetch(new Request('http://localhost/api/health')));
       assert.strictEqual(res.status, 200);
     }),

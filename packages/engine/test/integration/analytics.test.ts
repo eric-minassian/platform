@@ -29,7 +29,6 @@ import {
   names,
   newDeploymentId,
   type PlatformRuntimeConfig,
-  parseManifest,
   parseSessionListView,
   REPLAY_PATH,
   routeHash,
@@ -37,6 +36,7 @@ import {
   utcDay,
   type ViewResponse,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { agentBundle } from '../../src/agent-bundle.ts';
 import {
@@ -132,7 +132,7 @@ describe.skipIf(!hasEmulator)('the analytics ingest on the AWS Emulator', () => 
   it('deploys the browser log group and the agent, and the local platform has a replay bucket', async () => {
     deploymentId = newDeploymentId();
     const result = await engine.deployStage({
-      manifest: parseManifest({
+      manifest: parseManifestSync({
         name: app,
         web: { static: 'dist' },
         analytics: { replay: true },

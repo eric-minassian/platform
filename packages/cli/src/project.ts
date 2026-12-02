@@ -2,12 +2,9 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import {
-  APP_CONFIG_FILE,
-  ManifestError,
-  parseManifest,
-  type ResolvedManifest,
-} from '@ericminassian/platform-core';
+import { APP_CONFIG_FILE, type ResolvedManifest } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
+import { InvalidManifest } from '@ericminassian/platform-core/platform-api';
 import { build as esbuild } from 'esbuild';
 import { buildFailureList } from './util/esbuild.ts';
 import { CliError, EXIT } from './util/output.ts';
@@ -60,9 +57,9 @@ export async function loadProject(cwd: string): Promise<Project> {
   // The platform receives JSON, so validate (and later deploy) the JSON form.
   const raw = JSON.parse(JSON.stringify(exported)) as Record<string, unknown>;
   try {
-    return { root, raw, manifest: parseManifest(raw) };
+    return { root, raw, manifest: parseManifestSync(raw) };
   } catch (err) {
-    if (err instanceof ManifestError) throw new CliError(err.message, { exitCode: EXIT.usage });
+    if (err instanceof InvalidManifest) throw new CliError(err.message, { exitCode: EXIT.usage });
     throw err;
   }
 }

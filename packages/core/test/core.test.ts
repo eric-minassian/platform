@@ -1,9 +1,10 @@
 import * as nodeCrypto from 'node:crypto';
 import { runInNewContext } from 'node:vm';
-import { Schema } from 'effect';
+import { Result, Schema } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { buildRouterFunctionCode, ORIGIN_KEEPALIVE_SECONDS } from '../src/cloudfront-function.ts';
 import {
+  checkManifest,
   ACCESS_COOKIE,
   ACCESS_COOKIE_SECONDS,
   ACCESS_EMAIL_PATTERN,
@@ -48,7 +49,6 @@ import {
   handlerFunctionName,
   handlerSettings,
   type HostRecord,
-  type ManifestError,
   hostLabels,
   hostRecords,
   hostsOf,
@@ -59,7 +59,6 @@ import {
   normalizeErrorMessage,
   ORIGIN_HEADER,
   ownFunctionHandlers,
-  parseManifest,
   parseStageHost,
   pinnedRoute,
   pinnable,
@@ -85,6 +84,7 @@ import {
   validateStageName,
   VIEWER_AUTHORIZATION_HEADER,
 } from '../src/index.ts';
+import { parseManifestSync } from '../src/parse-manifest.ts';
 
 describe('naming', () => {
   it('validates app and stage names', () => {
@@ -184,7 +184,7 @@ describe('auth contract', () => {
 
 describe('manifest', () => {
   it('applies defaults and derives the worker', () => {
-    const m = parseManifest({
+    const m = parseManifestSync({
       name: 'todo',
       db: true,
       queues: { emails: {} },
@@ -200,7 +200,7 @@ describe('manifest', () => {
 
   it('takes auth with account routes and native callbacks, which need a server', () => {
     const server = { server: 'src/server.ts' };
-    expect(parseManifest({ name: 'todo', web: server, auth: true }).auth).toEqual({
+    expect(parseManifestSync({ name: 'todo', web: server, auth: true }).auth).toEqual({
       enabled: true,
       required: false,
       account: false,
@@ -208,16 +208,12 @@ describe('manifest', () => {
     });
     const callbacks = ['com.example.orbit:/callback', '/native/callback'];
     expect(
-      parseManifest({ name: 'orbit', web: server, auth: { account: true, native: { callbacks } } }).auth,
+      parseManifestSync({ name: 'orbit', web: server, auth: { account: true, native: { callbacks } } }).auth,
     ).toEqual({ enabled: true, required: false, account: true, native: callbacks });
 
     const issues = (auth: unknown, web: unknown = server) => {
-      try {
-        parseManifest({ name: 'orbit', web, auth });
-        return [];
-      } catch (e) {
-        return (e as ManifestError).issues;
-      }
+      const result = checkManifest({ name: 'orbit', web, auth });
+      return Result.isFailure(result) ? result.failure : [];
     };
     expect(issues({ account: true }, { static: 'dist' })).toEqual([
       "auth.account: needs web.server: the platform serves it from the app's server",
@@ -248,52 +244,54 @@ describe('manifest', () => {
 
   it('decodes stored manifests from before account routes and native callbacks', () => {
     const stored = Schema.decodeUnknownSync(ResolvedManifest)({
-      ...parseManifest({ name: 'todo', auth: { required: true } }),
+      ...parseManifestSync({ name: 'todo', auth: { required: true } }),
       auth: { enabled: true, required: true },
     });
     expect(stored.auth).toEqual({ enabled: true, required: true, account: false, native: [] });
   });
 
   it('takes how the server runs', () => {
-    const m = parseManifest({
+    const m = parseManifestSync({
       name: 'todo',
       web: { server: 'src/server.ts', compute: 'instance', memoryMb: 512, maxEnvironments: 40 },
     });
     expect(m.web).toMatchObject({ compute: 'instance', memoryMb: 512, maxEnvironments: 40 });
-    expect(() => parseManifest({ name: 'todo', web: { server: 's.ts', compute: 'lambda' } })).toThrow(
+    expect(() => parseManifestSync({ name: 'todo', web: { server: 's.ts', compute: 'lambda' } })).toThrow(
       /web\.compute/,
     );
-    expect(() => parseManifest({ name: 'todo', web: { server: 's.ts', maxEnvironments: 1 } })).toThrow(
+    expect(() => parseManifestSync({ name: 'todo', web: { server: 's.ts', maxEnvironments: 1 } })).toThrow(
       /web\.maxEnvironments/,
     );
     // Deployments recorded before the setting existed decode as `auto`.
     const stored = Schema.decodeUnknownSync(ResolvedManifest)({
-      ...parseManifest({ name: 'todo', web: { server: 's.ts' } }),
+      ...parseManifestSync({ name: 'todo', web: { server: 's.ts' } }),
       web: { server: 's.ts', spa: true, serverRoutes: ['/api/'], timeoutSeconds: 30, concurrency: 64 },
     });
     expect(stored.web).toMatchObject({ compute: 'auto', memoryMb: 1024 });
   });
 
   it('lists apps in the public directory unless they say otherwise', () => {
-    expect(parseManifest({ name: 'todo' }).listed).toBe(true);
-    expect(parseManifest({ name: 'todo', listed: false }).listed).toBe(false);
-    expect(() => parseManifest({ name: 'todo', listed: 'no' })).toThrow(/listed/);
+    expect(parseManifestSync({ name: 'todo' }).listed).toBe(true);
+    expect(parseManifestSync({ name: 'todo', listed: false }).listed).toBe(false);
+    expect(() => parseManifestSync({ name: 'todo', listed: 'no' })).toThrow(/listed/);
     // Deployments recorded before the setting existed were listed.
-    const { listed: _, ...stored } = parseManifest({ name: 'todo' });
+    const { listed: _, ...stored } = parseManifestSync({ name: 'todo' });
     expect(Schema.decodeUnknownSync(ResolvedManifest)(stored).listed).toBe(true);
   });
 
   it('reports readable errors', () => {
-    expect(() => parseManifest({ name: 'x', crons: { nightly: 'nope' } })).toThrow(/name.*crons\.nightly/s);
+    expect(() => parseManifestSync({ name: 'x', crons: { nightly: 'nope' } })).toThrow(
+      /name.*crons\.nightly/s,
+    );
   });
 
   it('takes stores as a list or with options', () => {
-    const listed = parseManifest({ name: 'todo', storage: ['uploads', 'uploads', 'avatars'] });
+    const listed = parseManifestSync({ name: 'todo', storage: ['uploads', 'uploads', 'avatars'] });
     expect(listed.storage).toEqual(['uploads', 'avatars']);
     expect(listed.storageOptions).toEqual({ uploads: { public: false }, avatars: { public: false } });
     expect(publicStores(listed)).toEqual([]);
 
-    const m = parseManifest({
+    const m = parseManifestSync({
       name: 'atlas',
       storage: { uploads: {}, snapshots: { public: true, expireAfterDays: 7 } },
     });
@@ -304,14 +302,14 @@ describe('manifest', () => {
     });
     expect(publicStores(m)).toEqual(['snapshots']);
 
-    expect(() => parseManifest({ name: 'atlas', storage: { Snap: {} } })).toThrow(/storage.*Snap/s);
-    expect(() => parseManifest({ name: 'atlas', storage: { snapshots: { expireAfterDays: 0 } } })).toThrow(
-      /storage.*snapshots.*expireAfterDays/s,
-    );
+    expect(() => parseManifestSync({ name: 'atlas', storage: { Snap: {} } })).toThrow(/storage.*Snap/s);
+    expect(() =>
+      parseManifestSync({ name: 'atlas', storage: { snapshots: { expireAfterDays: 0 } } }),
+    ).toThrow(/storage.*snapshots.*expireAfterDays/s);
   });
 
   it('takes a handler’s own memory, timeout and attempts', () => {
-    const m = parseManifest({
+    const m = parseManifestSync({
       name: 'atlas',
       worker: { timeoutSeconds: 300, memoryMb: 1024 },
       queues: { refresh: { maxAttempts: 2 }, ais: { memoryMb: 256, timeoutSeconds: 90 } },
@@ -350,50 +348,50 @@ describe('manifest', () => {
     expect(handlerFunctionName('atlas', 'prod', m, 'cron', 'tick')).toBe('atlas--prod--worker');
 
     // Without a worker block, the defaults stand in for the worker's settings.
-    const bare = parseManifest({
+    const bare = parseManifestSync({
       name: 'atlas',
       crons: { ais: { schedule: 'rate(1 minute)', memoryMb: 256 } },
     });
     expect(handlerSettings(bare, 'cron', 'ais')).toMatchObject({ memoryMb: 256, timeoutSeconds: 60 });
 
-    expect(() => parseManifest({ name: 'atlas', queues: { ais: { memoryMb: 64 } } })).toThrow(
+    expect(() => parseManifestSync({ name: 'atlas', queues: { ais: { memoryMb: 64 } } })).toThrow(
       /queues\.ais\.memoryMb/,
     );
-    expect(() => parseManifest({ name: 'atlas', events: { 'ship.seen': { timeoutSeconds: 901 } } })).toThrow(
-      /events\.ship\.seen\.timeoutSeconds/,
-    );
     expect(() =>
-      parseManifest({ name: 'atlas', crons: { ais: { schedule: 'rate(1 minute)', memoryMb: 100.5 } } }),
+      parseManifestSync({ name: 'atlas', events: { 'ship.seen': { timeoutSeconds: 901 } } }),
+    ).toThrow(/events\.ship\.seen\.timeoutSeconds/);
+    expect(() =>
+      parseManifestSync({ name: 'atlas', crons: { ais: { schedule: 'rate(1 minute)', memoryMb: 100.5 } } }),
     ).toThrow(/crons\.ais/);
   });
 
   it('runs a queue with a concurrency cap in a function of its own', () => {
-    const m = parseManifest({ name: 'atlas', queues: { ais: { concurrency: 2 } } });
+    const m = parseManifestSync({ name: 'atlas', queues: { ais: { concurrency: 2 } } });
     expect(handlerSettings(m, 'queue', 'ais')).toMatchObject({ concurrency: 2, own: true, maxAttempts: 5 });
     expect(handlerFunctionName('atlas', 'prod', m, 'queue', 'ais')).toBe('atlas--prod--worker--queue-ais');
   });
 
   it('refuses the queue settings that went away with SQS', () => {
-    expect(() => parseManifest({ name: 'atlas', queues: { refresh: { batchSize: 1 } } })).toThrow(
+    expect(() => parseManifestSync({ name: 'atlas', queues: { refresh: { batchSize: 1 } } })).toThrow(
       /queues\.refresh\.batchSize: removed in 0\.4\.0/,
     );
-    expect(() => parseManifest({ name: 'atlas', queues: { refresh: { maxReceiveCount: 2 } } })).toThrow(
+    expect(() => parseManifestSync({ name: 'atlas', queues: { refresh: { maxReceiveCount: 2 } } })).toThrow(
       /queues\.refresh\.maxReceiveCount: renamed to maxAttempts/,
     );
     expect(() =>
-      parseManifest({ name: 'atlas', queues: { refresh: { visibilityTimeoutSeconds: 60 } } }),
+      parseManifestSync({ name: 'atlas', queues: { refresh: { visibilityTimeoutSeconds: 60 } } }),
     ).toThrow(/visibilityTimeoutSeconds/);
   });
 
   it('refuses long-running services, which went away with Fargate', () => {
-    expect(() => parseManifest({ name: 'atlas', services: { ships: { entry: 'src/ships.ts' } } })).toThrow(
-      /services: removed in 0\.5\.0/,
-    );
+    expect(() =>
+      parseManifestSync({ name: 'atlas', services: { ships: { entry: 'src/ships.ts' } } }),
+    ).toThrow(/services: removed in 0\.5\.0/);
   });
 
   it('decodes deployments recorded with long-running services', () => {
     const stored = {
-      ...parseManifest({ name: 'atlas' }),
+      ...parseManifestSync({ name: 'atlas' }),
       services: {
         ships: { entry: 'src/ships.ts', cpu: 0.25, memoryMb: 512, spot: true, previewMinutes: 30 },
       },
@@ -403,7 +401,7 @@ describe('manifest', () => {
 
   it('decodes deployments recorded when queues were SQS queues', () => {
     const stored = {
-      ...parseManifest({ name: 'atlas', queues: { refresh: {} } }),
+      ...parseManifestSync({ name: 'atlas', queues: { refresh: {} } }),
       queues: { refresh: { batchSize: 1, maxReceiveCount: 2, visibilityTimeoutSeconds: 360 } },
     };
     const m = Schema.decodeUnknownSync(ResolvedManifest)(JSON.parse(JSON.stringify(stored)));
@@ -412,7 +410,7 @@ describe('manifest', () => {
 
   it('decodes deployments recorded before handlers had settings', () => {
     const stored = {
-      ...parseManifest({ name: 'todo', events: ['a.b'], crons: { nightly: '0 3 * * *' } }),
+      ...parseManifestSync({ name: 'todo', events: ['a.b'], crons: { nightly: '0 3 * * *' } }),
       eventOptions: undefined,
     };
     const m = Schema.decodeUnknownSync(ResolvedManifest)(JSON.parse(JSON.stringify(stored)));
@@ -423,7 +421,7 @@ describe('manifest', () => {
 
   it('decodes deployments recorded before stores had options', () => {
     const stored = {
-      ...parseManifest({ name: 'todo', storage: ['uploads'] }),
+      ...parseManifestSync({ name: 'todo', storage: ['uploads'] }),
       storageOptions: undefined,
     };
     const m = Schema.decodeUnknownSync(ResolvedManifest)(JSON.parse(JSON.stringify(stored)));

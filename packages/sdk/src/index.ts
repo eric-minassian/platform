@@ -7,10 +7,13 @@
  * Emulator, and email goes to a local inbox.
  *
  *   // src/server.ts
- *   export default toFetchHandler(HttpLive.pipe(Layer.provide(Platform.layer)));
+ *   export default toFetchHandler(HttpLive.pipe(Layer.provide(Platform.layer)), { app });
  *
  *   // src/worker.ts
- *   export default defineWorker({ layer: Platform.layer, queues: { ... }, ... });
+ *   export default defineWorker({ app, layer: Platform.layer, queues: { ... }, ... });
+ *
+ * `app` is the default export of `plat.config.ts`: its queue, event and
+ * channel schemas encode what the app sends and decode what it receives.
  *
  * The browser-safe pieces an `HttpApi` definition needs (`Authentication`,
  * `CurrentUser`, `User`) are in `@ericminassian/platform/api`; browsers
@@ -49,7 +52,7 @@ export {
   type TransactWrite,
   type TransactWrites,
 } from './db.ts';
-export { AuthenticationLayer, toFetchHandler } from './http.ts';
+export { AuthenticationLayer, type PlatformApp, toFetchHandler } from './http.ts';
 export { observability } from './observability.ts';
 export * as Platform from './platform.ts';
 export {
@@ -75,10 +78,17 @@ export type {
   Register,
   SecretName,
   StoreName,
+  SubscriptionEvent,
   TrackedEventName,
   TrackedProps,
 } from './register.ts';
-export type { JobContext, LogsBatch, PlatformEvent, QueueMessage } from './runtime/worker.ts';
+export {
+  type JobContext,
+  type LogsBatch,
+  PermanentFailure,
+  type PlatformEvent,
+  type QueueMessage,
+} from './runtime/worker.ts';
 export {
   AppInfo,
   Auth,
@@ -98,5 +108,4 @@ export {
   type StoredObject,
   type StoreFor,
 } from './services.ts';
-export { traced } from './traced.ts';
-export { defineWorker, type WorkerDefinition } from './worker.ts';
+export { defineWorker, type Worker, type WorkerDefinition } from './worker.ts';

@@ -3,8 +3,9 @@
  * sign-in (`/auth/*`). The console SPA itself is static (web/dist) and served
  * by the router; the platform's server wrapper adds health, telemetry and traces.
  */
-import { Queues, toFetchHandler } from '@ericminassian/platform';
+import { Platform, Queues, toFetchHandler } from '@ericminassian/platform';
 import { Layer } from 'effect';
+import controlPlane from '../plat.config.ts';
 import { StageAccess } from './access.ts';
 import { AlertRules } from './alerts/rules.ts';
 import { Analytics } from './analytics/service.ts';
@@ -45,7 +46,7 @@ export const ServerLive = HttpLive.pipe(
       GitHub.layer,
       TelemetryQuery.layer,
       Tokens.layer,
-      WorkerJobs.layer.pipe(Layer.provide(Queues.layer)),
+      WorkerJobs.layer.pipe(Layer.provide(Queues.layer), Layer.provide(Platform.infrastructure)),
     ),
   ),
   // Access changes write routes, as the worker's deploys do (the engine loads only then).
@@ -55,4 +56,4 @@ export const ServerLive = HttpLive.pipe(
   Layer.provide(BaseLive),
 );
 
-export default toFetchHandler(ServerLive);
+export default toFetchHandler(ServerLive, { app: controlPlane });

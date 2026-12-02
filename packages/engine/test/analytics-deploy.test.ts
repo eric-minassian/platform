@@ -4,10 +4,10 @@ import {
   type Bindings,
   names,
   type PlatformRuntimeConfig,
-  parseManifest,
   type RouteRecord,
   telemetryKeys,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { strFromU8, strToU8, zipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import { agentBundle } from '../src/agent-bundle.ts';
@@ -110,7 +110,7 @@ function fakeAws(opts: { existing?: string[]; logGroups?: string[] } = {}) {
 }
 
 const manifest = (config: Record<string, unknown>) =>
-  parseManifest({ name: 'site', web: { static: 'dist' }, ...config });
+  parseManifestSync({ name: 'site', web: { static: 'dist' }, ...config });
 
 const deploy = (
   aws: ReturnType<typeof fakeAws>,

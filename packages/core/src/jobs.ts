@@ -13,30 +13,59 @@
  * dead-letter queue (a retry or cron it couldn't deliver) and EventBridge's (an
  * event it couldn't deliver). `readDeadLetter` reads all four.
  */
+import { Option, Predicate, Schema } from 'effect';
 import { fingerprint } from './fingerprint.ts';
 import type { HandlerKind } from './manifest.ts';
 
 /** Marker on every job payload the platform sends to a worker function. */
 export const JOB_MARKER = 'job';
 
+/** `HandlerKind`'s values, here rather than imported: the manifest imports this module. */
+const JobKind = Schema.Literals(['queue', 'event', 'cron'] as const satisfies readonly HandlerKind[]);
+
 /** What a worker function receives for a queue message, a retry, or a delayed send. */
-export interface JobPayload {
-  __platform: typeof JOB_MARKER;
-  kind: HandlerKind;
+export const JobPayload = Schema.Struct({
+  __platform: Schema.Literal(JOB_MARKER),
+  kind: JobKind,
   /** Queue or cron key, or event type. */
-  name: string;
+  name: Schema.String,
   /** Stable across retries: the message's id, the event's id, or the cron run's. */
-  id: string;
+  id: Schema.String,
   /** Which delivery this is, from 1. */
-  attempt: number;
+  attempt: Schema.Finite,
   /** Epoch ms when the message was sent, the event published or the cron fired. */
-  sentAt: number;
-  /** A queue message's body. */
-  body?: unknown;
-  /** An event's detail. */
-  detail?: unknown;
-  trace?: string;
-}
+  sentAt: Schema.Finite,
+  /** A queue message's body: the JSON its queue's schema encodes to. */
+  body: Schema.optionalKey(Schema.Unknown),
+  /** An event's detail: the JSON its event's schema encodes to. */
+  detail: Schema.optionalKey(Schema.Unknown),
+  trace: Schema.optionalKey(Schema.String),
+});
+export type JobPayload = typeof JobPayload.Type;
+
+/** What EventBridge Scheduler sends for a cron firing (the engine sets it as the schedule's input). */
+export const CronFiring = Schema.Struct({
+  __platform: Schema.Literal('cron'),
+  name: Schema.String,
+  trace: Schema.optionalKey(Schema.String),
+});
+export type CronFiring = typeof CronFiring.Type;
+
+/** An event as an EventBridge rule delivers it to a function. */
+export const EventBridgeEvent = Schema.Struct({
+  'detail-type': Schema.String,
+  id: Schema.optionalKey(Schema.String),
+  time: Schema.optionalKey(Schema.String),
+  detail: Schema.optionalKey(Schema.Unknown),
+});
+export type EventBridgeEvent = typeof EventBridgeEvent.Type;
+
+/** What the SDK publishes as an event's detail, so the trace survives the hop. */
+export const EventEnvelope = Schema.Struct({
+  data: Schema.Unknown,
+  trace: Schema.optionalKey(Schema.String),
+});
+export type EventEnvelope = typeof EventEnvelope.Type;
 
 /**
  * The largest job payload, in bytes of JSON. Retries and delayed sends go
@@ -50,12 +79,13 @@ export const JOB_PAYLOAD_MAX_BYTES = 240 * 1024;
  * of the worker with this, from `Jobs.invoke` in app code or `plat jobs
  * invoke`, so the handler can't tell which.
  */
-export interface InvokePayload {
-  __platform: 'invoke';
-  name: string;
-  payload: unknown;
-  trace?: string;
-}
+export const InvokePayload = Schema.Struct({
+  __platform: Schema.Literal('invoke'),
+  name: Schema.String,
+  payload: Schema.Unknown,
+  trace: Schema.optionalKey(Schema.String),
+});
+export type InvokePayload = typeof InvokePayload.Type;
 
 /**
  * What `plat jobs invoke` takes as a handler's name: an `invoke` key as code
@@ -120,13 +150,14 @@ export function atExpression(at: Date): string {
 }
 
 /** What the SDK writes to the dead-letter queue when a handler failed its last attempt. */
-export interface DeadLetter {
-  v: 1;
-  job: JobPayload;
+export const DeadLetter = Schema.Struct({
+  v: Schema.Literal(1),
+  job: JobPayload,
   /** Epoch ms. */
-  failedAt: number;
-  error: { name: string; message: string };
-}
+  failedAt: Schema.Finite,
+  error: Schema.Struct({ name: Schema.String, message: Schema.String }),
+});
+export type DeadLetter = typeof DeadLetter.Type;
 
 /** A dead-letter queue message, whoever wrote it, in the terms the console shows. */
 export interface DeadLetterView {
@@ -147,95 +178,102 @@ export interface DeadLetterView {
 /** SQS message attributes as the SDK returns them. */
 type Attributes = Record<string, { StringValue?: string } | undefined>;
 
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+/** Anything a worker function receives that stands for a job. */
+const JobInput = Schema.Union([JobPayload, CronFiring, EventBridgeEvent]);
+const decodeJobInput = Schema.decodeUnknownOption(JobInput);
+const decodeEnvelope = Schema.decodeUnknownOption(EventEnvelope);
 
 /**
  * Normalizes anything a worker function can receive into the job it stands
  * for: a job payload as is, an EventBridge event, or a cron firing. `id` is
- * used when the input carries none (a cron firing). Undefined for anything
- * else, such as a direct `invoke`.
+ * used when the input carries none (a cron firing). None for anything else,
+ * such as a direct `invoke`.
  */
 export function toJob(input: unknown, id: string, now: number): JobPayload | undefined {
-  if (!isObject(input)) return undefined;
-  if (input.__platform === JOB_MARKER && typeof input.kind === 'string' && typeof input.name === 'string') {
-    return input as unknown as JobPayload;
-  }
-  if (input.__platform === 'cron' && typeof input.name === 'string') {
+  const decoded = Option.getOrUndefined(decodeJobInput(input));
+  if (decoded === undefined) return undefined;
+  if ('kind' in decoded) return decoded;
+  if ('__platform' in decoded) {
     return {
       __platform: JOB_MARKER,
       kind: 'cron',
-      name: input.name,
+      name: decoded.name,
       id,
       attempt: 1,
       sentAt: now,
-      ...(typeof input.trace === 'string' ? { trace: input.trace } : {}),
+      ...(decoded.trace !== undefined ? { trace: decoded.trace } : {}),
     };
   }
-  if (typeof input['detail-type'] === 'string') {
-    // The SDK publishes `{ data, trace }` as an event's detail; events from elsewhere are bare.
-    const detail = input.detail;
-    const envelope = isObject(detail) && 'data' in detail ? detail : undefined;
-    return {
-      __platform: JOB_MARKER,
-      kind: 'event',
-      name: input['detail-type'],
-      id: typeof input.id === 'string' ? input.id : id,
-      attempt: 1,
-      sentAt: typeof input.time === 'string' ? Date.parse(input.time) || now : now,
-      detail: envelope ? envelope.data : detail,
-      ...(envelope && typeof envelope.trace === 'string' ? { trace: envelope.trace } : {}),
-    };
-  }
-  return undefined;
+  // The SDK publishes `{ data, trace }` as an event's detail; events from elsewhere are bare.
+  const envelope = Option.getOrUndefined(decodeEnvelope(decoded.detail));
+  return {
+    __platform: JOB_MARKER,
+    kind: 'event',
+    name: decoded['detail-type'],
+    id: decoded.id ?? id,
+    attempt: 1,
+    sentAt: (decoded.time !== undefined && Date.parse(decoded.time)) || now,
+    detail: envelope ? envelope.data : decoded.detail,
+    ...(envelope?.trace !== undefined ? { trace: envelope.trace } : {}),
+  };
 }
+
+/** Lambda's on-failure destination record. */
+const LambdaFailure = Schema.Struct({
+  requestContext: Schema.Struct({
+    condition: Schema.optionalKey(Schema.String),
+    approximateInvokeCount: Schema.optionalKey(Schema.Finite),
+  }),
+  requestPayload: Schema.Unknown,
+  responsePayload: Schema.optionalKey(Schema.Unknown),
+  timestamp: Schema.optionalKey(Schema.String),
+});
+
+/** What a failed invocation answered: the error it threw. */
+const FunctionError = Schema.Struct({
+  errorType: Schema.optionalKey(Schema.String),
+  errorMessage: Schema.optionalKey(Schema.String),
+});
+
+const parseJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const decodeDeadLetter = Schema.decodeUnknownOption(DeadLetter);
+const decodeLambdaFailure = Schema.decodeUnknownOption(LambdaFailure);
+const decodeFunctionError = Schema.decodeUnknownOption(FunctionError);
+const decodeInvoke = Schema.decodeUnknownOption(InvokePayload);
 
 /** Reads a dead-letter queue message; null for one the platform didn't write. */
 export function readDeadLetter(body: string, attributes: Attributes = {}): DeadLetterView | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    return null;
-  }
-  if (!isObject(parsed)) return null;
+  const parsed = Option.getOrUndefined(parseJson(body));
+  if (!Predicate.isObject(parsed)) return null;
   const attr = (name: string) => attributes[name]?.StringValue;
 
   // The SDK's own.
-  if (parsed.v === 1 && isObject(parsed.job) && isObject(parsed.error)) {
-    const d = parsed as unknown as DeadLetter;
+  const letter = Option.getOrUndefined(decodeDeadLetter(parsed));
+  if (letter) {
     return {
-      kind: d.job.kind,
-      name: d.job.name,
-      attempts: d.job.attempt,
-      error: d.error,
-      failedAt: d.failedAt,
+      kind: letter.job.kind,
+      name: letter.job.name,
+      attempts: letter.job.attempt,
+      error: letter.error,
+      failedAt: letter.failedAt,
       source: 'sdk',
-      redrive: { ...d.job, attempt: 1 },
+      redrive: { ...letter.job, attempt: 1 },
     };
   }
 
-  // Lambda's on-failure destination record.
-  if (isObject(parsed.requestContext) && 'requestPayload' in parsed) {
-    const ctx = parsed.requestContext;
-    const response = isObject(parsed.responsePayload) ? parsed.responsePayload : {};
-    const condition = typeof ctx.condition === 'string' ? ctx.condition : 'RetriesExhausted';
+  const failure = Option.getOrUndefined(decodeLambdaFailure(parsed));
+  if (failure) {
+    const condition = failure.requestContext.condition ?? 'RetriesExhausted';
+    const response = Option.getOrUndefined(decodeFunctionError(failure.responsePayload));
     const error = {
-      name:
-        typeof response.errorType === 'string'
-          ? response.errorType
-          : condition === 'EventAgeExceeded'
-            ? 'EventAgeExceeded'
-            : 'FunctionError',
+      name: response?.errorType ?? (condition === 'EventAgeExceeded' ? 'EventAgeExceeded' : 'FunctionError'),
       message:
-        typeof response.errorMessage === 'string'
-          ? response.errorMessage
-          : condition === 'EventAgeExceeded'
-            ? 'the event waited longer than six hours (throttled)'
-            : condition,
+        response?.errorMessage ??
+        (condition === 'EventAgeExceeded' ? 'the event waited longer than six hours (throttled)' : condition),
     };
-    const failedAt = typeof parsed.timestamp === 'string' ? Date.parse(parsed.timestamp) || null : null;
-    const attempts = typeof ctx.approximateInvokeCount === 'number' ? ctx.approximateInvokeCount : null;
-    return fromPayload(parsed.requestPayload, error, failedAt, 'lambda', attempts);
+    const failedAt = failure.timestamp === undefined ? null : Date.parse(failure.timestamp) || null;
+    const attempts = failure.requestContext.approximateInvokeCount ?? null;
+    return fromPayload(failure.requestPayload, error, failedAt, 'lambda', attempts);
   }
 
   // Scheduler (a retry, delayed send or cron it couldn't deliver) and EventBridge (an event it
@@ -267,20 +305,16 @@ function fromPayload(
       redrive: { ...job, attempt: 1 },
     };
   }
-  if (isObject(payload) && payload.__platform === 'invoke' && typeof payload.name === 'string') {
+  const invoke = Option.getOrUndefined(decodeInvoke(payload));
+  if (invoke) {
     return {
       kind: 'invoke',
-      name: payload.name,
+      name: invoke.name,
       attempts,
       error,
       failedAt,
       source,
-      redrive: {
-        __platform: 'invoke',
-        name: payload.name,
-        payload: payload.payload,
-        ...(typeof payload.trace === 'string' ? { trace: payload.trace } : {}),
-      },
+      redrive: invoke,
     };
   }
   return null;

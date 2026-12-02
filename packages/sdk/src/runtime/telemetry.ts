@@ -2,7 +2,6 @@ import { format } from 'node:util';
 import {
   type ErrorEvent,
   errorFingerprint,
-  newSpanId,
   SLOW_TRACE_MS,
   type TelemetryEvent,
   type TelemetryKind,
@@ -10,8 +9,16 @@ import {
   type Vital,
   vitalRating,
 } from '@ericminassian/platform-core';
-import { tryBindings } from './bindings.ts';
-import { currentContext, type HeldSpans, type RequestContext, type SpanFields } from './context.ts';
+import { Clock, Context, Effect, Fiber, Layer, Predicate } from 'effect';
+import { Bindings, PlatformEnv } from './bindings.ts';
+import {
+  currentContext,
+  type HeldSpans,
+  RequestContext,
+  type RootContext,
+  type Sink,
+  type SpanFields,
+} from './context.ts';
 
 /**
  * Telemetry writer. Every line is one core `TelemetryEvent` as JSON on stdout
@@ -24,26 +31,43 @@ import { currentContext, type HeldSpans, type RequestContext, type SpanFields } 
  * them only when they're worth their bytes; see core's `TRACE_SAMPLE_RATE`.
  */
 
-type Sink = (event: TelemetryEvent) => void;
+export type { Sink } from './context.ts';
 
 // Captured before console is patched so telemetry never recurses through it.
 const rawWrite = process.stdout.write.bind(process.stdout);
-let sink: Sink | null = null;
 
-/** Replace the output (tests). `null` restores stdout. */
-export function setTelemetrySink(s: Sink | null): void {
-  sink = s;
+/** Lines on stdout: JSON for the pipeline, or for people under `plat dev`. */
+export const stdoutSink = (who: Pick<Sink, 'app' | 'stage' | 'rev'>, pretty: boolean): Sink => ({
+  ...who,
+  pretty,
+  sampled: traceSampled,
+  write: (line) => void rawWrite(`${pretty ? prettyLine(line) : JSON.stringify(line)}\n`),
+});
+
+/**
+ * Where the current fiber's telemetry goes. Entry points install the stage's
+ * (`TelemetryLive`); tests install one that keeps lines (`captureTelemetry`).
+ */
+export const TelemetrySink = Context.Reference<Sink>('@ericminassian/platform/TelemetrySink', {
+  defaultValue: () => stdoutSink({ app: 'unknown', stage: 'unknown', rev: 'unknown' }, false),
+});
+
+/** The stage's telemetry on stdout, its lines naming the app, stage and deployment its bindings do. */
+export const TelemetryLive: Layer.Layer<never, never, Bindings | PlatformEnv> = Layer.effect(
+  TelemetrySink,
+  Effect.gen(function* () {
+    const b = yield* Bindings;
+    const env = yield* PlatformEnv;
+    return stdoutSink({ app: b.app, stage: b.stage, rev: b.revision }, env.pretty);
+  }),
+);
+
+/** The sink for code that runs outside fibers: the request's or job's, else `fallback`. */
+export function currentSink(fallback: Sink): Sink {
+  const fiber = Fiber.getCurrent();
+  if (fiber) return fiber.getRef(TelemetrySink);
+  return currentContext()?.sink ?? fallback;
 }
-
-let sampled: (trace: string) => boolean = traceSampled;
-
-/** Replace which traces keep their spans (tests). `null` restores core's `traceSampled`. */
-export function setTraceSampler(s: ((trace: string) => boolean) | null): void {
-  sampled = s ?? traceSampled;
-}
-
-/** Under `plat dev` a person reads every line and nothing is billed, so spans aren't held. */
-const isPretty = () => process.env.PLATFORM_LOG_PRETTY === '1';
 
 type Fields<K extends TelemetryKind> = Omit<
   Extract<TelemetryEvent, { t: K }>,
@@ -52,27 +76,39 @@ type Fields<K extends TelemetryKind> = Omit<
   ts?: number;
 };
 
-export function emit<K extends TelemetryKind>(t: K, fields: Fields<K>): void {
+/** Writes one line to `sink`, with the trace of `ctx` when there is one. */
+export function emit<K extends TelemetryKind>(
+  sink: Sink,
+  ctx: RootContext | undefined,
+  t: K,
+  fields: Fields<K>,
+): void {
   try {
-    const b = tryBindings();
-    const ctx = currentContext();
     const event = {
       _p: 1,
       t,
       ts: Date.now(),
-      app: b?.app ?? process.env.PLATFORM_APP ?? 'unknown',
-      stage: b?.stage ?? process.env.PLATFORM_STAGE ?? 'unknown',
-      rev: b?.revision ?? 'unknown',
+      app: sink.app,
+      stage: sink.stage,
+      rev: sink.rev,
       ...(ctx ? { trace: ctx.trace } : {}),
       ...fields,
     } as unknown as TelemetryEvent;
-    const line = compact(event);
-    if (sink) sink(line);
-    else rawWrite(`${isPretty() ? pretty(line) : JSON.stringify(line)}\n`);
+    sink.write(compact(event));
   } catch {
     // never throw from telemetry
   }
 }
+
+/** `emit` from Effect code: the fiber's sink and request or job, at its clock's time. */
+export const line = <K extends TelemetryKind>(t: K, fields: Fields<K>): Effect.Effect<void> =>
+  Effect.withFiber((fiber) => {
+    emit(fiber.getRef(TelemetrySink), fiber.getRef(RequestContext), t, {
+      ts: fiber.getRef(Clock.Clock).currentTimeMillisUnsafe(),
+      ...fields,
+    });
+    return Effect.void;
+  });
 
 /** Leaves out what a reader can tell without it: a `path` that is its `route`, a first `attempt`. */
 function compact(event: TelemetryEvent): TelemetryEvent {
@@ -87,63 +123,29 @@ function compact(event: TelemetryEvent): TelemetryEvent {
   return event;
 }
 
-/** Time `fn` as a span (`db.get`, `queue.send`, ...) under the current trace. */
-export async function span<T>(op: string, name: string | undefined, fn: () => Promise<T>): Promise<T> {
-  const t0 = performance.now();
-  const ctx = currentContext();
-  let status: 'ok' | 'error' = 'ok';
-  try {
-    return await fn();
-  } catch (e) {
-    status = 'error';
-    throw e;
-  } finally {
-    // Spans only matter as part of a trace; skip them outside a request/job.
-    if (ctx) emitSpan(ctx, op, name, t0, status);
-  }
-}
-
 /** A request or job holds at most this many spans; it only counts the rest. */
 export const MAX_HELD_SPANS = 500;
 
 /**
- * A finished span of `ctx`'s trace that started at `t0` (`performance.now()`).
- * A request or job (`startRoot`) holds it until `endRoot`; any other context
- * writes it now.
+ * A finished span of `ctx`'s trace. A request or job (`startRoot`) holds it
+ * until `endRoot`; any other context writes it now.
  */
-export function emitSpan(
-  ctx: RequestContext,
-  op: string,
-  name: string | undefined,
-  t0: number,
-  status: 'ok' | 'error',
-): void {
-  const line: SpanFields = {
-    ts: Date.now(),
-    trace: ctx.trace,
-    op,
-    ...(name ? { name } : {}),
-    dur: round(performance.now() - t0),
-    status,
-    span: newSpanId(),
-    parent: ctx.span,
-    start: round(t0 - ctx.startedAt),
-  };
+export function emitSpan(ctx: RootContext, span: SpanFields): void {
   const held = ctx.spans;
-  if (!held || held.keep || isPretty()) return emit('span', line);
+  if (!held || held.keep || ctx.sink.pretty) return emit(ctx.sink, ctx, 'span', span);
   // One that ends after its request or job (work it didn't wait for) follows the choice made then.
   if (held.ended) return;
-  if (held.lines.length < MAX_HELD_SPANS) held.lines.push(line);
+  if (held.lines.length < MAX_HELD_SPANS) held.lines.push(span);
   else {
     held.unwritten += 1;
-    held.unwrittenMs += line.dur;
+    held.unwrittenMs += span.dur;
   }
 }
 
 /** Keeps a request's or job's spans: writes those it holds, and the rest as they end. */
-function keepSpans(held: HeldSpans): void {
+function keepSpans(ctx: RootContext, held: HeldSpans): void {
   held.keep = true;
-  for (const line of held.lines) emit('span', line);
+  for (const span of held.lines) emit(ctx.sink, ctx, 'span', span);
   held.lines = [];
 }
 
@@ -156,42 +158,43 @@ function keepSpans(held: HeldSpans): void {
  * point to it are written.
  */
 export function endRoot<K extends 'req' | 'job'>(
-  ctx: RequestContext,
+  ctx: RootContext,
   t: K,
   fields: Fields<K> & { readonly status: number | 'ok' | 'error'; readonly dur: number },
 ): void {
   const held = ctx.spans;
-  if (!held) return emit(t, { ...fields, span: ctx.span });
+  if (!held) return emit(ctx.sink, ctx, t, { ...fields, span: ctx.span });
   if (!held.ended) {
     held.ended = true;
     const failed = typeof fields.status === 'number' ? fields.status >= 500 : fields.status === 'error';
-    if (failed || fields.dur >= SLOW_TRACE_MS || sampled(ctx.trace)) keepSpans(held);
-    for (const line of held.lines) {
+    if (failed || fields.dur >= SLOW_TRACE_MS || ctx.sink.sampled(ctx.trace)) keepSpans(ctx, held);
+    for (const span of held.lines) {
       held.unwritten += 1;
-      held.unwrittenMs += line.dur;
+      held.unwrittenMs += span.dur;
     }
     held.lines = [];
   }
-  emit(t, {
+  emit(ctx.sink, ctx, t, {
     ...fields,
-    ...(held.keep || isPretty() ? { span: ctx.span } : {}),
+    ...(held.keep || ctx.sink.pretty ? { span: ctx.span } : {}),
     // The caller's span (a page view): the trace draws this request under it.
     ...(ctx.parent ? { parent: ctx.parent } : {}),
     ...(held.unwritten > 0 ? { calls: held.unwritten, callMs: Math.round(held.unwrittenMs) } : {}),
   });
 }
 
-/** Emit an `err` event for a thrown value. */
+/** Writes an `err` line for a thrown value, keeping the spans of the request or job it happened in. */
 export function emitError(
+  sink: Sink,
+  ctx: RootContext | undefined,
   err: unknown,
   source: ErrorEvent['source'],
-  extra: { route?: string; job?: string } = {},
+  extra: { route?: string; job?: string; ts?: number } = {},
 ): void {
   const e = toError(err);
-  // An error keeps the spans of the request or job it happened in, written before it.
-  const held = currentContext()?.spans;
-  if (held && !held.keep) keepSpans(held);
-  emit('err', {
+  const held = ctx?.spans;
+  if (ctx && held && !held.keep) keepSpans(ctx, held);
+  emit(sink, ctx, 'err', {
     source,
     name: e.name,
     message: e.message,
@@ -201,63 +204,43 @@ export function emitError(
   });
 }
 
+/** `emitError` from Effect code. */
+export const errorLine = (
+  err: unknown,
+  source: ErrorEvent['source'],
+  extra: { route?: string; job?: string } = {},
+): Effect.Effect<void> =>
+  Effect.withFiber((fiber) => {
+    emitError(fiber.getRef(TelemetrySink), fiber.getRef(RequestContext), err, source, {
+      ts: fiber.getRef(Clock.Clock).currentTimeMillisUnsafe(),
+      ...extra,
+    });
+    return Effect.void;
+  });
+
 export function toError(err: unknown): Error {
   if (err instanceof Error) return err;
-  return new Error(typeof err === 'string' ? err : safeStringify(err));
+  return new Error(Predicate.isString(err) ? err : safeStringify(err));
 }
 
-// ---------------------------------------------------------------- metrics & log
-
-export const metrics = {
-  count(name: string, n = 1): void {
-    emit('metric', { name, value: n, unit: 'count' });
-  },
-  value(name: string, value: number, unit?: string): void {
-    emit('metric', { name, value, ...(unit ? { unit } : {}) });
-  },
-};
-
-type Level = 'debug' | 'info' | 'warn' | 'error';
-
-function logAt(level: Level, msg: string, fields?: unknown): void {
-  if (
-    level === 'error' &&
-    (fields instanceof Error || (fields && typeof fields === 'object' && 'stack' in fields))
-  ) {
-    const e = toError(fields);
-    emit('log', { level, msg, error: { name: e.name, message: e.message, stack: e.stack } });
-    emitError(e, 'log', jobOrRoute());
-    return;
-  }
-  const extra =
-    fields && typeof fields === 'object'
-      ? (fields as Record<string, unknown>)
-      : fields === undefined
-        ? {}
-        : { value: fields };
-  emit('log', { ...extra, level, msg });
-}
-
-export const log = {
-  debug: (msg: string, fields?: Record<string, unknown>) => logAt('debug', msg, fields),
-  info: (msg: string, fields?: Record<string, unknown>) => logAt('info', msg, fields),
-  warn: (msg: string, fields?: Record<string, unknown>) => logAt('warn', msg, fields),
-  error: (msg: string, fields?: unknown) => logAt('error', msg, fields),
-};
-
-function jobOrRoute(): { route?: string; job?: string } {
-  const ctx = currentContext();
+/** Where an error happened, for its `err` line: the request's route or the job. */
+export function jobOrRoute(ctx: RootContext | undefined): { route?: string; job?: string } {
   if (!ctx) return {};
   return { ...(ctx.route ? { route: ctx.route } : {}), ...(ctx.job ? { job: ctx.job } : {}) };
 }
 
 // ---------------------------------------------------------------- console capture
 
+type Level = 'debug' | 'info' | 'warn' | 'error';
+
 let consolePatched = false;
 const originalConsole: Partial<Record<keyof Console, unknown>> = {};
 
-/** Route console.* through telemetry so app logs carry the trace id. */
-export function installConsoleCapture(): void {
+/**
+ * Routes console.* through telemetry so app logs carry the trace id, to the
+ * sink of whatever calls it: a fiber's, a request's or job's, else `fallback`.
+ */
+export function installConsoleCapture(fallback: Sink): void {
   if (consolePatched) return;
   consolePatched = true;
   const map: Array<[keyof Console, Level]> = [
@@ -270,53 +253,17 @@ export function installConsoleCapture(): void {
   for (const [method, level] of map) {
     originalConsole[method] = console[method];
     (console as unknown as Record<string, (...a: unknown[]) => void>)[method] = (...args: unknown[]) => {
-      emit('log', { level, msg: format(...args) });
+      emit(currentSink(fallback), currentContext(), 'log', { level, msg: format(...args) });
     };
   }
 }
 
-// ---------------------------------------------------------------- fetch spans
-
-let fetchPatched = false;
-let originalFetch: typeof fetch | undefined;
-
-/** Record outgoing `fetch` calls as spans (method + host only; no URLs with secrets). */
-export function installFetchInstrumentation(): void {
-  if (fetchPatched || typeof globalThis.fetch !== 'function') return;
-  fetchPatched = true;
-  originalFetch = globalThis.fetch;
-  const original = globalThis.fetch.bind(globalThis);
-  globalThis.fetch = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-    if (!currentContext()) return original(input, init);
-    let name = 'fetch';
-    try {
-      const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
-      const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
-      name = `${method.toUpperCase()} ${url.host}`;
-    } catch {}
-    return span('fetch', name, () => original(input, init));
-  };
-}
-
-/**
- * `fetch` without the span wrapper, for SDK calls that record their own span
- * (`realtime.publish`), so a trace doesn't show the same request twice.
- */
-export function uninstrumentedFetch(): typeof fetch {
-  return fetchPatched && originalFetch ? originalFetch : globalThis.fetch;
-}
-
-/** Undo console/fetch patching (tests). */
-export function uninstallInstrumentation(): void {
-  if (consolePatched) {
-    for (const [k, v] of Object.entries(originalConsole))
-      (console as unknown as Record<string, unknown>)[k] = v;
-    consolePatched = false;
-  }
-  if (fetchPatched && originalFetch) {
-    globalThis.fetch = originalFetch;
-    fetchPatched = false;
-  }
+/** Undo console patching (tests). */
+export function uninstallConsoleCapture(): void {
+  if (!consolePatched) return;
+  for (const [k, v] of Object.entries(originalConsole))
+    (console as unknown as Record<string, unknown>)[k] = v;
+  consolePatched = false;
 }
 
 // ---------------------------------------------------------------- pretty printing
@@ -331,7 +278,7 @@ const COLORS = {
 };
 
 /** One telemetry line for humans (`PLATFORM_LOG_PRETTY=1`). */
-export function pretty(e: TelemetryEvent): string {
+export function prettyLine(e: TelemetryEvent): string {
   const time = new Date(e.ts).toISOString().slice(11, 23);
   const c = (color: keyof typeof COLORS, s: string) => `${COLORS[color]}${s}${COLORS.reset}`;
   switch (e.t) {
@@ -406,10 +353,6 @@ function duration(ms: number): string {
   const minutes = Math.floor(ms / 60_000);
   if (minutes < 60) return `${minutes}m ${String(Math.floor((ms % 60_000) / 1_000)).padStart(2, '0')}s`;
   return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, '0')}m`;
-}
-
-function round(ms: number): number {
-  return Math.round(ms * 10) / 10;
 }
 
 function safeStringify(v: unknown): string {

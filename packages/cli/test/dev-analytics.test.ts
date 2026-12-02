@@ -12,10 +12,10 @@ import {
   agentPath,
   BEACON_PATH,
   evaluateFlags,
-  parseManifest,
   REPLAY_PATH,
   type TelemetryEvent,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import type { IngestRequest, IngestResponse } from '@ericminassian/platform-engine/analytics';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { localFlagsDocument, localFlagValues, localIssuers } from '../src/dev/analytics.ts';
@@ -205,7 +205,7 @@ describe('the local router with analytics', () => {
 });
 
 describe('plat dev --flag', () => {
-  const m = parseManifest({
+  const m = parseManifestSync({
     name: 'shop',
     web: { static: 'dist' },
     analytics: true,
@@ -218,7 +218,7 @@ describe('plat dev --flag', () => {
       'new-board': true,
       pricing: 'cheap',
     });
-    expect(localFlagValues(parseManifest({ name: 'plain' }), [])).toBeUndefined();
+    expect(localFlagValues(parseManifestSync({ name: 'plain' }), [])).toBeUndefined();
   });
 
   it('refuses flags and values the app doesn’t declare', () => {
@@ -226,7 +226,9 @@ describe('plat dev --flag', () => {
     expect(() => localFlagValues(m, ['pricing=free'])).toThrow(/has no variant "free"/);
     expect(() => localFlagValues(m, ['new-board=yes'])).toThrow(/on or off/);
     expect(() => localFlagValues(m, ['new-board'])).toThrow(/on or off/);
-    expect(() => localFlagValues(parseManifest({ name: 'plain' }), ['x=true'])).toThrow(/declares no flags/);
+    expect(() => localFlagValues(parseManifestSync({ name: 'plain' }), ['x=true'])).toThrow(
+      /declares no flags/,
+    );
   });
 
   it('answers every browser with the run’s values', () => {

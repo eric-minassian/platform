@@ -10,9 +10,9 @@ import {
   names,
   newDeploymentId,
   type PlatformRuntimeConfig,
-  parseManifest,
   type ResolvedManifest,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { strToU8, zipSync } from 'fflate';
 import { listEventSourceMappings, listPermissionIds } from '../../src/drivers/lambda.ts';
 import { type Engine, engineContext } from '../../src/index.ts';
@@ -38,7 +38,7 @@ export const handler = async (event) => {
 `;
 
 /** An app with a worker: a queue, an event, a cron, and what they use. */
-export const manifest = parseManifest({
+export const manifest = parseManifestSync({
   name: 'itest',
   db: true,
   auth: true,
@@ -50,7 +50,7 @@ export const manifest = parseManifest({
   env: { GREETING: 'hi' },
 });
 /** The same app, with a queue, an event and a cron that each set their own memory or timeout. */
-export const ownFunctions = parseManifest({
+export const ownFunctions = parseManifestSync({
   name: 'itest',
   db: true,
   auth: true,

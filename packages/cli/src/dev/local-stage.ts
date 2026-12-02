@@ -76,7 +76,7 @@ export async function startLocalStage(opts: StartLocalStageOptions): Promise<Loc
     const worker = opts.manifest.worker
       ? await uploadWorker(engine, platform, opts.root, opts.manifest, opts.stage, deploymentId)
       : undefined;
-    const result = await engine.deployStage({
+    const deployed = await engine.deployStage({
       manifest: opts.manifest,
       stage: opts.stage,
       deploymentId,
@@ -85,8 +85,13 @@ export async function startLocalStage(opts: StartLocalStageOptions): Promise<Loc
       webMode: 'external',
       logRetentionDays: 1,
     });
-    if (result.bindings.flags && opts.flags)
-      result.bindings.flags = { ...result.bindings.flags, local: opts.flags };
+    const result =
+      deployed.bindings.flags && opts.flags
+        ? {
+            ...deployed,
+            bindings: { ...deployed.bindings, flags: { ...deployed.bindings.flags, local: opts.flags } },
+          }
+        : deployed;
     await seedSecrets(conn, result.bindings, opts.root);
     const realtime = await setUpRealtime(engine, platform, opts.manifest, result.bindings);
     return {

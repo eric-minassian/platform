@@ -1,9 +1,8 @@
 import type { MetricDataResult } from '@aws-sdk/client-cloudwatch';
 import { assert, it as effect } from '@effect/vitest';
 import type { AlertRule, AppSummary, SeriesQuery } from '@ericminassian/platform-core';
-import { captureTelemetry, resetPlatform, useTestBindings } from '@ericminassian/platform/testing';
 import { Effect } from 'effect';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { AlertRules } from '../src/alerts/rules.ts';
 import { cloudWatchSeriesRes } from '../src/cloudwatch.ts';
 import { toRealtimeSeriesResponse } from '../src/jobs/realtime.ts';
@@ -385,16 +384,6 @@ describe('series from CloudWatch', () => {
 });
 
 // ------------------------------------------------------------------ the endpoints
-
-let telemetry: ReturnType<typeof captureTelemetry>;
-beforeEach(() => {
-  useTestBindings({ app: 'platform', stage: 'prod' });
-  telemetry = captureTelemetry();
-});
-afterEach(() => {
-  telemetry.stop();
-  resetPlatform();
-});
 
 const shop: SeedApp = {
   name: 'shop',

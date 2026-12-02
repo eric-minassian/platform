@@ -13,10 +13,11 @@ import {
   type RouteRecord,
 } from '@ericminassian/platform-core';
 import type { SetStageAccessInput } from '@ericminassian/platform-engine';
-import { createPlatformFetch } from '@ericminassian/platform/testing';
-import { DateTime, Effect, Layer, Option, Ref } from 'effect';
+import { PlatformTest, type TelemetryCapture } from '@ericminassian/platform/testing';
+import { Clock, DateTime, Effect, Layer, Option, Ref } from 'effect';
 import { decodeJwt, SignJWT } from 'jose';
 import { vi } from 'vitest';
+import controlPlane from '../plat.config.ts';
 import { StageAccess } from '../src/access.ts';
 import { AlertRules } from '../src/alerts/rules.ts';
 import { Analytics } from '../src/analytics/service.ts';
@@ -376,13 +377,22 @@ export const ciToken = (claims: GithubOidcClaims) =>
 
 /**
  * The API on the given services, behind the platform's server wrapper (as on
- * Lambda), answering requests for `https://platform.example.com`.
+ * Lambda), answering requests for `https://platform.example.com`, its request
+ * telemetry written to `options.telemetry` when given.
  */
-export const api = (services: Layer.Layer<Layer.Success<ReturnType<typeof testServices>>>) =>
+export const api = (
+  services: Layer.Layer<Layer.Success<ReturnType<typeof testServices>>>,
+  options: { readonly telemetry?: TelemetryCapture } = {},
+) =>
   Effect.gen(function* () {
-    const handler = toFetchHandler(HttpLive.pipe(Layer.provide(services)));
-    yield* Effect.addFinalizer(() => Effect.promise(handler.dispose));
-    const fetch = createPlatformFetch(handler);
+    const handler = toFetchHandler(HttpLive.pipe(Layer.provide(services)), { app: controlPlane });
+    const { fetch } = yield* PlatformTest.fetch(handler, {
+      bindings: { app: 'platform', stage: 'prod' },
+      ...(options.telemetry && { telemetry: options.telemetry }),
+    }).pipe(
+      // The handler reads the live clock (which `wallClockAt` sets), as on Lambda, whatever the test's is.
+      Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+    );
     return (path: string, init?: RequestInit & { readonly json?: unknown }) => {
       const { json, ...rest } = init ?? {};
       const headers = new Headers(rest.headers);
@@ -400,8 +410,8 @@ export const api = (services: Layer.Layer<Layer.Success<ReturnType<typeof testSe
   });
 
 /**
- * The wall clock reads `ms` until the test's scope closes. `api`'s handler runs on its own
- * runtime with the live clock, which `TestClock` doesn't reach.
+ * The wall clock reads `ms` until the test's scope closes. `api`'s handler runs on the live
+ * clock, which `TestClock` doesn't reach.
  */
 export const wallClockAt = (ms: number) =>
   Effect.acquireRelease(

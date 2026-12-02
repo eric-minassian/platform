@@ -10,10 +10,10 @@ import {
   type EmailSending,
   invokePayload,
   type ManifestInput,
-  parseManifest,
   type ResolvedManifest,
   telemetryKeys,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { type Duration, Effect, Layer, Option, Ref } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import { TestClock } from 'effect/testing';
@@ -73,7 +73,7 @@ describe('run cron now', () => {
           return {};
         },
       } as unknown as LambdaClient;
-      const manifest = parseManifest({
+      const manifest = parseManifestSync({
         name: 'atlas',
         crons: { tick: 'rate(1 minute)', listen: { schedule: 'rate(1 minute)', memoryMb: 256 } },
       });
@@ -190,7 +190,7 @@ describe('dead letters', () => {
       failedAt: Date.parse('2026-11-16T10:00:00Z'),
       error: { name: 'Bounced', message: 'no such mailbox' },
     });
-  const manifest = parseManifest({
+  const manifest = parseManifestSync({
     name: 'atlas',
     queues: { emails: {}, slow: { memoryMb: 2048 } },
     crons: { tick: 'rate(1 minute)' },
@@ -942,7 +942,7 @@ describe('pinger', () => {
     return { rows, published, fetched, telemetry, fetch, aws };
   };
   const server = (app: string) =>
-    deployment(app, `${app}-d1`, parseManifest({ name: app, web: { server: 'src/server.ts' } }));
+    deployment(app, `${app}-d1`, parseManifestSync({ name: app, web: { server: 'src/server.ts' } }));
   const now = Date.parse('2026-11-16T12:00:20.000Z');
   const rowAt = (app: string, ms: number, row: Record<string, unknown>) => ({
     pk: `u#${app}#prod`,
@@ -986,12 +986,12 @@ describe('pinger', () => {
             server('blog'),
             server('wiki'),
             // Static files only: the router answers its health.
-            deployment('docs', 'docs-d1', parseManifest({ name: 'docs', web: { static: 'dist' } })),
+            deployment('docs', 'docs-d1', parseManifestSync({ name: 'docs', web: { static: 'dist' } })),
             server('platform'),
             deployment(
               'ticker',
               'ticker-d1',
-              parseManifest({ name: 'ticker', crons: { tick: 'rate(1 minute)' } }),
+              parseManifestSync({ name: 'ticker', crons: { tick: 'rate(1 minute)' } }),
             ),
           ],
         }),
@@ -1332,7 +1332,7 @@ describe('storage expiry', () => {
     actor: 'bob',
     events: [],
     createdAt: '2026-11-01T00:00:00Z',
-    manifest: parseManifest({ name: 'atlas', storage }),
+    manifest: parseManifestSync({ name: 'atlas', storage }),
   });
 
   it('picks stages that have a live deployment', () => {

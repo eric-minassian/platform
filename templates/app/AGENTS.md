@@ -14,11 +14,13 @@ reference over anything you remember about Effect 2 or 3.
    it through `@ericminassian/platform`. No CDK, CloudFormation, Terraform or `@aws-sdk/*` imports.
 2. **`plat.config.ts` is the source of truth for names and payload types.** `pnpm typecheck` fails unless
    `src/worker.ts` handles exactly its queues, events and crons, and every queue, event, store, secret and
-   realtime channel name used in code is declared with the declared payload type. Declare message types there
-   (`queue<EmailJob>()`, `event<TodoCreated>()`) rather than annotating handlers, and keep the `Register`
-   block at the end of the file.
+   realtime channel name used in code is declared with the declared payload type. Declare messages there with
+   their schemas from `src/domain.ts` (`queue(EmailJob)`, `event(TodoCreated)`, `channel(BoardEvent)`)
+   rather than annotating handlers, and keep the `Register` block at the end of the file.
 3. **All data has a schema.** Request bodies, responses, documents and messages are `Schema`s in
-   `src/domain.ts`. Decode anything from outside (queue messages, event details) with them; never cast.
+   `src/domain.ts`. The SDK encodes queue messages, event details and realtime events with the schemas
+   `plat.config.ts` declares for them and decodes them before a handler sees them; decode anything else from
+   outside (a webhook, another API) with a schema too. Never cast.
 4. **Never commit secrets.** Use `plat secrets set NAME` for deployed stages and `.env.local` (git-ignored)
    for `plat dev`. Declare each name under `secrets`.
 5. **Run `pnpm format && pnpm typecheck && pnpm lint && pnpm test` before you push.** CI runs the same
@@ -36,8 +38,8 @@ reference over anything you remember about Effect 2 or 3.
 | `src/api.ts`                 | The HTTP API as an `HttpApi` definition. The web app imports it: no server-only code                     |
 | `src/todos.ts`               | The `Todos` service: the app's rules, over the platform's services                                       |
 | `src/http.ts`                | Handlers for `src/api.ts` (`HttpLive`)                                                                   |
-| `src/server.ts`              | `export default toFetchHandler(HttpLive.pipe(Layer.provide(Platform.layer)))`                            |
-| `src/worker.ts`              | Background handlers: `defineWorker({ layer, queues, events, crons })`                                    |
+| `src/server.ts`              | `export default toFetchHandler(HttpLive.pipe(Layer.provide(Platform.layer)), { app })`                   |
+| `src/worker.ts`              | Background handlers: `defineWorker({ app, layer, queues, events, crons })`                               |
 | `web/`                       | React SPA (Vite) on a client generated from `src/api.ts`; built into `web/dist`                          |
 | `web/src/ErrorBoundary.tsx`  | Reports render errors with `captureError` and shows a fallback                                           |
 | `test/*.test.ts`             | Unit tests on the in-memory platform (`pnpm test`)                                                       |
@@ -118,7 +120,7 @@ import { captureError, flag, RealtimeClient, track } from '@ericminassian/platfo
 | `Secrets`                        | `yield* secrets.get('STRIPE_KEY')` → `Redacted` (a defect naming the fix if unset), `getOptional`         |
 | `Realtime`                       | `yield* realtime.publish('boards/b1', event)`, `publishMany`: to browsers subscribed right now            |
 | `Email`                          | `yield* email.send({ to, subject, text, html, replyTo })` → `{ id }`; fails `EmailNotSent`                |
-| `RealtimeClient` (browser)       | `RealtimeClient.subscribe('boards/b1')` → `Stream` of events; `.status` → `Stream` of connection states   |
+| `RealtimeClient` (browser)       | `RealtimeClient.subscribe('boards/b1', BoardEvent)` → `Stream` of decoded events; `.status` → its states  |
 | `storageUrl` (browser)           | `fetch(storageUrl('exports', 'fires/latest.json'))`: a public store's file, from the edge                 |
 | `track` (browser)                | `track('todo.completed', { open: 3 })`: an event declared under `analytics.events`, with its props        |
 | `flag` (browser)                 | `await flag('open-count')` → `true`/`false` or a variant; `undefined` where there's no agent (tests)      |
@@ -130,16 +132,17 @@ import { captureError, flag, RealtimeClient, track } from '@ericminassian/platfo
 | `user.mfa`                       | `true` when the user has an authenticator app on (two-step sign-in)                                       |
 | `loginUrl/logoutUrl`             | `loginUrl('/dashboard')` → `/__platform/auth/login?redirect=...`                                          |
 | `reauthUrl/addPasskeyUrl`        | `reauthUrl('/settings')`: sign in again; `addPasskeyUrl('/settings')`: managed login adds a passkey       |
-| `AccountClient` (browser)        | `yield* AccountClient.status`, `beginAuthenticator`, `confirmAuthenticator(code)`, `deletePasskey(id)`    |
+| `AccountClient` (browser)        | `const account = yield* AccountClient` (`AccountClient.layer`): `account.status()`, `deletePasskey(...)`  |
 | `clientInfo`                     | `const client = yield* clientInfo`: `client.network` to rate-limit by, `client.ip`, `client.country`      |
 | `RateLimits`                     | `yield* limits.enforce('signups', { max: 5, per: '1 hour' })`: per client network; fails `RateLimited`    |
 | `RateLimits.middleware`          | `RateLimits.middleware(WriteLimit, { max: 120, per: '1 minute' })`: 429 for every request behind it       |
 | `Jobs`                           | `yield* jobs.invoke('reindex', { id })`: runs the worker's `invoke.reindex` handler asynchronously        |
 | `Metrics`                        | `yield* metrics.count('signups')`, `metrics.value('cart.total', 42.5, 'usd')`: free, shown in the console |
 | `Effect.log*`                    | `Effect.logInfo('charged').pipe(Effect.annotateLogs({ orderId }))`: structured, traced, searchable        |
-| `defineWorker`                   | `defineWorker({ layer: Platform.layer, queues: { emails: (msg) => Effect... }, events, crons, invoke })`  |
-| `traced`                         | `save(batch).pipe(traced('save'))`: a unit of work in a request or job, as a span of its trace            |
-| `toFetchHandler`                 | `export default toFetchHandler(layer)` in `src/server.ts`                                                 |
+| `defineWorker`                   | `defineWorker({ app, layer: Platform.layer, queues: { emails: (msg) => ... }, events, crons, invoke })`   |
+| `PermanentFailure`               | `Effect.fail(new PermanentFailure({ message }))` in a handler: dead-letter the job now, without retries   |
+| `Effect.withSpan`                | `save(batch).pipe(Effect.withSpan('save'))`: a unit of work in a request or job, as a span of its trace   |
+| `toFetchHandler`                 | `export default toFetchHandler(layer, { app })` in `src/server.ts`                                        |
 | `Platform.layer` / `layerMemory` | Every service for real, or in memory for tests; `Platform.Memory` shows what was sent and published       |
 
 User ids (`user.id`) are stable and shared across all platform apps. Every request, job, database call,
@@ -182,10 +185,11 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
     another query fails with `InvalidCursor`; list it in the endpoint's `error` to answer with a 400.
   - On the server, `queryAll` follows the pages for you.
 - **Queue.**
-  1. Add `thumbnails: queue<ThumbnailJob>()` under `queues` in `plat.config.ts`, with the `ThumbnailJob`
+  1. Add `thumbnails: queue(ThumbnailJob)` under `queues` in `plat.config.ts`, with the `ThumbnailJob`
      schema and type in `src/domain.ts`.
-  2. Add a `queues.thumbnails` handler in `src/worker.ts` that decodes `message.body` with the schema.
-  3. Send with `queues.send('thumbnails', job)`.
+  2. Add a `queues.thumbnails` handler in `src/worker.ts`: `message.body` is already decoded with the schema.
+  3. Send with `queues.send('thumbnails', job)`: `job` is the schema's type, and the send encodes it (a body
+     the schema refuses is a defect at the send). The message on the wire is the encoded JSON.
 
   Each message is one run of its handler, at least once and in no set order, so handlers must be safe to
   run twice. A failed run is tried again 1, 2, 4 … minutes later, up to `maxAttempts` (default 5; events
@@ -194,8 +198,14 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
   in a store and send its key. `delay` is kept to the minute (up to a year). `concurrency: n` caps the
   handler's runs at once; leave it out unless something downstream needs the cap.
 
-- **Event subscription.** Add `'order.paid': event<OrderPaid>()` under `events`, then an
-  `events['order.paid']` handler. Publish with `events.publish('order.paid', detail)`.
+  A message that doesn't decode (sent before a schema change) goes to the dead letters at once, without
+  retries: keep a changed schema able to decode what's still queued. So does a run that fails with
+  `PermanentFailure`, for work no retry can fix (an address the mail service refused). A run still going
+  when its function's timeout nears is interrupted, its finalizers run, and it's tried again like a failure.
+
+- **Event subscription.** Add `'order.paid': event(OrderPaid)` under `events`, then an
+  `events['order.paid']` handler, which gets `event.detail` decoded. Publish with
+  `events.publish('order.paid', detail)`.
 - **Cron.** Add `digest: '0 8 * * 1-5'` under `crons` (5-field cron, UTC; or
   `{ schedule: '...', timezone: 'America/Los_Angeles' }`, or `'rate(15 minutes)'`), then a `crons.digest`
   handler.
@@ -256,15 +266,15 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
 - **Account security settings.** Set `auth: { account: true }` (needs `web.server`). The platform deploys
   it only for an app a platform admin owns: its sign-ins hold tokens that act on the user's account on
   every app. The platform serves the routes under `/__platform/auth/account`; a page calls them with
-  `AccountClient` from
-  `@ericminassian/platform/api` (needs an `HttpClient`: `FetchHttpClient.layer`), or a client generated
-  from its `AccountApi`.
-  1. `yield* AccountClient.status` → `{ email, mfa, passkeys: [{ id, name, createdAt, attachment }], recentSignIn }`.
+  the `AccountClient` service from `@ericminassian/platform/api` (provide `AccountClient.layer`, which
+  needs an `HttpClient`: `FetchHttpClient.layer`), or a client generated from its `AccountApi`. With
+  `const account = yield* AccountClient`:
+  1. `yield* account.status()` → `{ email, mfa, passkeys: [{ id, name, createdAt, attachment }], recentSignIn }`.
   2. Passkeys: navigate to `addPasskeyUrl('/settings')` (managed login's page, which comes back signed in);
-     `AccountClient.deletePasskey(id)` removes one.
-  3. Authenticator app: `const { secret, uri } = yield* AccountClient.beginAuthenticator`, then show `uri`
-     as a QR code and `secret` to type in. `AccountClient.confirmAuthenticator(code)` with its 6-digit code
-     turns it on (a wrong code fails `InvalidCode`); `AccountClient.disableAuthenticator` turns it off.
+     `account.deletePasskey({ params: { id } })` removes one.
+  3. Authenticator app: `const { secret, uri } = yield* account.beginAuthenticator()`, then show `uri` as a
+     QR code and `secret` to type in. `account.confirmAuthenticator({ payload: { code } })` with its 6-digit
+     code turns it on (a wrong code fails `InvalidCode`); `account.disableAuthenticator()` turns it off.
   4. Changes need a sign-in within the last 15 minutes and fail `ReauthRequired` otherwise, as they do for
      a session from before `auth.account`. Send the browser to its `loginUrl` (`reauthUrl('/settings')`),
      which comes back once the user has signed in again; `status.recentSignIn` says so ahead of time.
@@ -346,18 +356,19 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
 - **Live updates (realtime).** For anything browsers should see without polling: shared boards, presence,
   notifications.
   1. Declare the channels and their event types under `realtime` in `plat.config.ts`:
-     `realtime: { channels: { 'boards/*': channel<BoardEvent>() } }` (`boards/<id>`; a plain `board` is one
+     `realtime: { channels: { 'boards/*': channel(BoardEvent) } }` (`boards/<id>`; a plain `board` is one
      channel). Names are 1-4 segments of a-z, 0-9 and hyphens: no underscores, dots or capitals.
   2. After the change is saved, publish from an endpoint or a worker handler:
      ``yield* realtime.publish(`boards/${id}`, { type: 'stroke', id: stroke.id })``.
-  3. In the browser, run ``RealtimeClient.subscribe(`boards/${id}`)`` (a `Stream`, e.g. in an atom) and re-read
-     the data whenever `RealtimeClient.status` becomes `connected`: events aren't stored, so a browser that
-     was offline or reconnecting missed them.
+  3. In the browser, run ``RealtimeClient.subscribe(`boards/${id}`, BoardEvent)`` (a `Stream` of events
+     decoded with the channel's schema, e.g. in an atom; one that doesn't decode is reported and skipped) and
+     re-read the data whenever `RealtimeClient.status` becomes `connected`: events aren't stored, so a
+     browser that was offline or reconnecting missed them.
 
   Who may subscribe:
   - `subscribe: 'public'` (the default): anyone, on every channel.
   - `subscribe: 'signed-in'` (needs `auth`): signed-in users of this app. Channels under `user/<user id>`
-    (declare `'user/*': channel<Notice>()`) reach only that user: ``realtime.publish(`user/${user.id}`, …)``.
+    (declare `'user/*': channel(Notice)`) reach only that user: ``realtime.publish(`user/${user.id}`, …)``.
     For anything finer (rooms, teams), publish a hint and let the browser fetch through an endpoint that
     checks access.
 
@@ -442,8 +453,11 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
 ## Testing
 
 - **Unit tests** (`test/*.test.ts`, `@effect/vitest`) run the whole app on `Platform.layerMemory()`: the
-  platform's server wrapper, routing, validation, sign-in and handlers, with no emulator. In memory,
-  `Authorization: Bearer <id>` signs a request in as the user with that id (`layerMemory({ users })`).
+  platform's server wrapper, routing, validation, sign-in and handlers, with no emulator.
+  `PlatformTest.client(Api, HttpLive, { app, users })` from `@ericminassian/platform/testing` serves the app
+  that way and gives a typed client per user (`yield* client(alice)`; `client()` is signed out), `fetch`
+  for raw requests, `memory` (`Platform.Memory`) and the request `telemetry` (see `test/server.test.ts`).
+  In memory, `Authorization: Bearer <id>` signs a request in as the user with that id.
   `Platform.Memory` returns what was sent (queue messages and `emails`), published (events and realtime)
   and counted; its `upload(url, body, { contentType })` answers a browser's `PUT` to an `uploadUrl` as S3
   does (200 with the file stored, or 403 for another size or type).
@@ -452,16 +466,22 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
   and cursor rules. `layerMemory({ flags: { 'open-count': true } })` sets what `Flags.get` reads (an
   unset flag is a defect); `Platform.Memory`'s `tracked` and `exposures` list `Analytics.track` events
   and flag reads. A user in `users` takes `mfa`, `passkeys` and `recentSignIn: false`, and the account
-  routes answer for them once the layer is built (as `test/server.test.ts` builds it); the authenticator
-  app takes `totpCode(secret)` from `@ericminassian/platform/testing`.
+  routes answer for them; the authenticator app takes `totpCode(secret)` from
+  `@ericminassian/platform/testing`. Each service has its own `layerMemory` too (`Queues.layerMemory`,
+  `Flags.layerMemory({ flags })`, `Secrets.layerMemory({ secrets })`) for testing one service of the app
+  alone; services built together share one `Platform.Memory`.
 - **Browser code** needs no setup: without the agent, `track()` and `captureError()` do nothing and
   `flag()` resolves `undefined`. `overrideFlags({ 'open-count': true })` fixes values for a test or story.
-- **Worker tests** run the handlers as Lambda does (`createWorkerHandler`), fed `queueJob('emails', body)`.
-  From `@ericminassian/platform/testing`, `captureEmails()` records what they send and `captureJobs()` what
-  a failed run retries (`scheduled`) or dead-letters (`dead`) (see `test/worker.test.ts`).
+- **Worker tests** run a job through the worker as deployed with `runJob(worker, queueJob('emails', body))`
+  from `@ericminassian/platform/testing`: the body decoded with the config's schemas, the handler run, and
+  a failure retried or dead-lettered. It returns the run (`status`, and `next`: `'retry'` or `'dead'`); on
+  `Platform.layerMemory()`, `Platform.Memory` has the `emails` sent and the `deadLetters` (see
+  `test/worker.test.ts`).
 - **Integration tests** (`test/*.integration.test.ts`, `plat test`) use `Platform.layer` against the AWS
-  Emulator with a provisioned `test` stage. Mail goes to `plat test`'s inbox: `waitForEmail((m) => …)`
-  from `@ericminassian/platform/testing` waits for a message the worker sends.
+  Emulator with a provisioned `test` stage. A test that calls the app's services directly provides
+  `PlatformTest.payloads(app)` too, so sends are encoded as the server's are. Mail goes to `plat test`'s
+  inbox: `waitForEmail((m) => …)` from `@ericminassian/platform/testing` waits for a message the worker
+  sends.
 - `it.effect` runs on a test clock that starts at 0; use `it.live` or `layer(..., { excludeTestServices:
   true })` where real time matters.
 

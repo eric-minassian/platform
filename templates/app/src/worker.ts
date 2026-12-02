@@ -1,21 +1,28 @@
-import { defineWorker, Email, Metrics, Platform } from '@ericminassian/platform';
-import { Effect, Schema } from 'effect';
-import { EmailJob, TodoCreated } from './domain.ts';
+import { defineWorker, Email, Metrics, PermanentFailure, Platform } from '@ericminassian/platform';
+import { Effect } from 'effect';
+import app from '../plat.config.ts';
 
 // Handles exactly the `queues`, `events` and `crons` in plat.config.ts (a missing
-// or extra handler is a type error). Payloads are decoded again here: a message
-// sent by an older deploy that no longer matches fails, retries, and then goes to
-// the dead-letter queue, instead of half-running. A failed handler retries the job,
-// so an email that wasn't sent (`EmailNotSent`) is tried again before it dead-letters.
+// or extra handler is a type error). Payloads arrive decoded with the config's
+// schemas: a message that no longer matches (sent by an older deploy) goes to the
+// dead-letter queue at once instead of half-running. A failed handler retries the
+// job, so an email that wasn't sent (`EmailNotSent`) is tried again before it
+// dead-letters, unless the address was refused, which no retry changes.
 export default defineWorker({
+  app,
   layer: Platform.layer,
 
   queues: {
     emails: (message) =>
       Effect.gen(function* () {
-        const job = yield* Schema.decodeEffect(EmailJob)(message.body);
         const email = yield* Email;
-        yield* email.send({ to: job.to, subject: job.subject, text: job.body });
+        yield* email
+          .send({ to: message.body.to, subject: message.body.subject, text: message.body.body })
+          .pipe(
+            Effect.catchTag('EmailNotSent', (e) =>
+              Effect.fail(e.reason === 'rejected' ? new PermanentFailure({ message: e.message }) : e),
+            ),
+          );
         const metrics = yield* Metrics;
         yield* metrics.count('emails.sent');
       }),
@@ -23,10 +30,9 @@ export default defineWorker({
 
   events: {
     'todo.created': (event) =>
-      Effect.gen(function* () {
-        const todo = yield* Schema.decodeEffect(TodoCreated)(event.detail);
-        yield* Effect.logInfo('todo created').pipe(Effect.annotateLogs({ id: todo.id, userId: todo.userId }));
-      }),
+      Effect.logInfo('todo created').pipe(
+        Effect.annotateLogs({ id: event.detail.id, userId: event.detail.userId }),
+      ),
   },
 
   crons: {

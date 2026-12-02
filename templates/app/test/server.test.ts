@@ -1,15 +1,8 @@
 import { assert, describe, it } from '@effect/vitest';
-import { Platform, toFetchHandler, type User } from '@ericminassian/platform';
-import {
-  captureTelemetry,
-  createPlatformFetch,
-  resetPlatform,
-  useTestBindings,
-} from '@ericminassian/platform/testing';
-import { Context, Effect, Layer, Schema } from 'effect';
-import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http';
-import { HttpApiClient } from 'effect/http-api';
-import { afterEach, beforeEach } from 'vitest';
+import type { User } from '@ericminassian/platform';
+import { PlatformTest } from '@ericminassian/platform/testing';
+import { Effect, Schema } from 'effect';
+import app from '../plat.config.ts';
 import { Api } from '../src/api.ts';
 import { HttpLive } from '../src/http.ts';
 
@@ -20,29 +13,15 @@ import { HttpLive } from '../src/http.ts';
 const alice: User = { id: 'alice', email: 'alice@example.com', groups: [], mfa: false };
 const bob: User = { id: 'bob', groups: [], mfa: false };
 
-/** The app on a fresh in-memory platform, where `Authorization: Bearer <id>` signs in as that user. */
-const setup = Effect.gen(function* () {
-  const platform = yield* Layer.build(Platform.layerMemory({ users: [alice, bob] }));
-  const app = toFetchHandler(HttpLive.pipe(Layer.provide(Layer.succeedContext(platform))));
-  yield* Effect.addFinalizer(() => Effect.promise(app.dispose));
-  const fetch = createPlatformFetch(app);
-
-  /** A client generated from `Api`, sending requests through `fetch`. */
-  const clientAs = (user?: User) =>
-    HttpApiClient.make(Api, {
-      baseUrl: 'http://test-app.localhost',
-      ...(user && { transformClient: HttpClient.mapRequest(HttpClientRequest.bearerToken(user.id)) }),
-    }).pipe(
-      Effect.provide(
-        FetchHttpClient.layer.pipe(
-          Layer.provide(
-            Layer.succeed(FetchHttpClient.Fetch)((input, init) => fetch(new Request(input, init))),
-          ),
-        ),
-      ),
-    );
-
-  return { fetch, clientAs, memory: Context.get(platform, Platform.Memory) };
+/**
+ * The app on a fresh in-memory platform, with a client generated from `Api`
+ * per user (`client()` is signed out), and `fetch` for raw requests, where
+ * `Authorization: Bearer <id>` signs in as that user.
+ */
+const setup = PlatformTest.client(Api, HttpLive, {
+  app,
+  users: [alice, bob],
+  bindings: { app: 'template-app' },
 });
 
 const post = (body: string, user = alice) =>
@@ -53,39 +32,28 @@ const post = (body: string, user = alice) =>
   });
 
 describe('api', () => {
-  let telemetry: ReturnType<typeof captureTelemetry>;
-  beforeEach(() => {
-    useTestBindings({ app: 'template-app' });
-    telemetry = captureTelemetry();
-  });
-  afterEach(() => {
-    telemetry.stop();
-    resetPlatform();
-  });
-  const errors = () => telemetry.events.filter((e) => e.t === 'err');
-
   it.effect('reports health and the signed-in user', () =>
     Effect.gen(function* () {
-      const { clientAs } = yield* setup;
-      const anonymous = yield* clientAs();
-      assert.deepStrictEqual(yield* anonymous.health(), { ok: true, app: 'test-app', stage: 'test' });
+      const { client } = yield* setup;
+      const anonymous = yield* client();
+      assert.deepStrictEqual(yield* anonymous.health(), { ok: true, app: 'template-app', stage: 'test' });
       assert.isNull(yield* anonymous.me());
-      assert.deepStrictEqual(yield* (yield* clientAs(alice)).me(), alice);
+      assert.deepStrictEqual(yield* (yield* client(alice)).me(), alice);
     }),
   );
 
   it.effect('requires sign-in for todos', () =>
     Effect.gen(function* () {
-      const { clientAs } = yield* setup;
-      const error = yield* Effect.flip((yield* clientAs()).todos.list());
+      const { client } = yield* setup;
+      const error = yield* Effect.flip((yield* client()).todos.list());
       assert.strictEqual(error._tag, 'Unauthorized');
     }),
   );
 
   it.effect('creates, lists, updates and removes todos', () =>
     Effect.gen(function* () {
-      const { clientAs, memory } = yield* setup;
-      const api = yield* clientAs(alice);
+      const { client, memory } = yield* setup;
+      const api = yield* client(alice);
 
       const todo = yield* api.todos.create({ payload: { title: 'Buy milk' } });
       assert.isFalse(todo.done);
@@ -97,7 +65,7 @@ describe('api', () => {
       ]);
 
       assert.deepStrictEqual(yield* api.todos.list(), [todo]);
-      assert.deepStrictEqual(yield* (yield* clientAs(bob)).todos.list(), []);
+      assert.deepStrictEqual(yield* (yield* client(bob)).todos.list(), []);
 
       const done = yield* api.todos.update({ params: { id: todo.id }, payload: { done: true } });
       assert.isTrue(done.done);
@@ -110,12 +78,12 @@ describe('api', () => {
 
   it.effect("keeps users' todos apart, and each test starts empty", () =>
     Effect.gen(function* () {
-      const { clientAs } = yield* setup;
-      const api = yield* clientAs(alice);
+      const { client } = yield* setup;
+      const api = yield* client(alice);
       const todo = yield* api.todos.create({ payload: { title: 'Mine' } });
       assert.deepStrictEqual(yield* api.todos.list(), [todo]);
       const error = yield* Effect.flip(
-        (yield* clientAs(bob)).todos.update({ params: { id: todo.id }, payload: { done: true } }),
+        (yield* client(bob)).todos.update({ params: { id: todo.id }, payload: { done: true } }),
       );
       assert.strictEqual(error._tag, 'TodoNotFound');
     }),
@@ -136,19 +104,22 @@ describe('api', () => {
 
   it.effect('rejects invalid bodies with a 400 and records no error', () =>
     Effect.gen(function* () {
-      const { fetch } = yield* setup;
+      const { fetch, telemetry } = yield* setup;
       for (const body of ['{"title":"   "}', JSON.stringify({ title: 'x'.repeat(201) }), '{bad']) {
         const res = yield* Effect.promise(() => fetch(post(body)));
         assert.strictEqual(res.status, 400, body);
       }
-      assert.deepStrictEqual(errors(), []);
+      assert.deepStrictEqual(
+        telemetry.events.filter((e) => e.t === 'err'),
+        [],
+      );
     }),
   );
 
   it.effect('records the route pattern of each request', () =>
     Effect.gen(function* () {
-      const { clientAs } = yield* setup;
-      const api = yield* clientAs(alice);
+      const { client, telemetry } = yield* setup;
+      const api = yield* client(alice);
       const todo = yield* api.todos.create({ payload: { title: 'Route' } });
       yield* api.todos.update({ params: { id: todo.id }, payload: { done: true } });
       const routes = telemetry.events.flatMap((e) =>

@@ -21,7 +21,7 @@ import {
   reauthPath,
   UNAUTHORIZED_BODY,
 } from '@ericminassian/platform-core/auth';
-import { Context, Duration, Effect, Schema } from 'effect';
+import { Context, Duration, Effect, Layer, Schema } from 'effect';
 import { HttpApi, HttpApiClient, HttpApiEndpoint, HttpApiGroup, HttpApiMiddleware } from 'effect/http-api';
 
 /** A signed-in user. `id` is stable and shared across all platform apps. */
@@ -248,33 +248,26 @@ export class AccountApiGroup extends HttpApiGroup.make('account').add(
 
 export class AccountApi extends HttpApi.make('platform-account').add(AccountApiGroup) {}
 
-/** Calls the routes with a client made when the call runs. */
-const account = <A, E, R>(
-  use: (client: HttpApiClient.ForApi<typeof AccountApi>['account']) => Effect.Effect<A, E, R>,
-) => Effect.flatMap(HttpApiClient.make(AccountApi), (client) => use(client.account));
-
 /**
  * The account routes from the app's own pages, with the session cookie (same
- * origin, so relative URLs). Each needs an `HttpClient`, e.g.
- * `FetchHttpClient.layer`, and fails with the route's errors (`Unauthorized`,
+ * origin, so relative URLs): a client generated from `AccountApi`, made once
+ * by its layer. Its calls fail with the route's errors (`Unauthorized`,
  * `ReauthRequired`, `CrossOriginRequest`, `AccountRoutesOff`,
  * `MethodNotAllowed`, `RateLimited`, `InvalidCode`) or the client's.
  *
- *   const status = yield* AccountClient.status;
- *   const { uri } = yield* AccountClient.beginAuthenticator;   // show `uri` as a QR code
- *   yield* AccountClient.confirmAuthenticator(code);           // the session's `mfa` is true now
+ *   const account = yield* AccountClient;
+ *   const status = yield* account.status();
+ *   const { uri } = yield* account.beginAuthenticator();       // show `uri` as a QR code
+ *   yield* account.confirmAuthenticator({ payload: { code } }); // the session's `mfa` is true now
  *
- * Built purely, so a server bundle that imports this module for `User` leaves the HTTP client out.
+ * Provide `AccountClient.layer` with an `HttpClient` (`FetchHttpClient.layer`).
  */
-export const AccountClient = {
-  /** Email, whether an authenticator app is on, the passkeys, and whether the sign-in is recent. */
-  status: /* @__PURE__ */ account((c) => c.status()),
-  /** Removes a passkey (`Passkey.id`). Removing one that's gone succeeds. */
-  deletePasskey: (id: string) => account((c) => c.deletePasskey({ params: { id } })),
-  /** A new secret for an authenticator app; it's on only once `confirmAuthenticator` takes one of its codes. */
-  beginAuthenticator: /* @__PURE__ */ account((c) => c.beginAuthenticator()),
-  /** Turns the authenticator app on with its current 6-digit code; fails `InvalidCode` for another. */
-  confirmAuthenticator: (code: string) => account((c) => c.confirmAuthenticator({ payload: { code } })),
-  /** Turns the authenticator app off. */
-  disableAuthenticator: /* @__PURE__ */ account((c) => c.disableAuthenticator()),
-};
+export class AccountClient extends Context.Service<
+  AccountClient,
+  HttpApiClient.ForApi<typeof AccountApi>['account']
+>()('@ericminassian/platform/AccountClient') {
+  static readonly layer = /* @__PURE__ */ Layer.effect(
+    AccountClient,
+    Effect.map(HttpApiClient.make(AccountApi), (client) => client.account),
+  );
+}

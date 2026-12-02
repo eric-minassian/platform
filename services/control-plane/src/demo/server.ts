@@ -35,6 +35,7 @@ import {
 import { startServer } from '@ericminassian/platform/server';
 import { Effect, Layer, Stream } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
+import controlPlane from '../../plat.config.ts';
 import { RequestValidationLive, RouterErrorsLive } from '../api/errors.ts';
 import { directoryDays, publicApp } from '../api/public.ts';
 import { accessOf, resetAccess, setAccess } from './access.ts';
@@ -1356,6 +1357,6 @@ if (import.meta.main) {
       names: [],
     },
   } satisfies Bindings);
-  await startServer(toFetchHandler(DemoLive));
+  await startServer(toFetchHandler(DemoLive, { app: controlPlane }));
   console.log(`demo API on http://127.0.0.1:${port} (sample data; run \`pnpm web:dev\` for the console)`);
 }

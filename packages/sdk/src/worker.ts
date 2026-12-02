@@ -1,7 +1,17 @@
+import type { AppConfig } from '@ericminassian/platform-core';
 import { Cause, type Effect, Exit, Layer, ManagedRuntime } from 'effect';
 import { observability } from './observability.ts';
-import type { AnyPayload } from './register.ts';
-import type { AppWorkerHandlers, JobContext, JobHandlers, LogsBatch } from './runtime/worker.ts';
+import type { AnyPayload, AppOptions } from './register.ts';
+import { payloadsLayer } from './runtime/payloads.ts';
+import {
+  type AppWorkerHandlers,
+  type EffectHandlers,
+  type JobContext,
+  type JobHandlers,
+  type LogsBatch,
+  WorkerId,
+  type WorkerSpec,
+} from './runtime/worker.ts';
 
 type Job<R> = Effect.Effect<unknown, unknown, R>;
 
@@ -15,42 +25,73 @@ export type WorkerDefinition<R, E> = {
    * telemetry processor). A failure fails the delivery, which Lambda retries.
    */
   readonly logs?: (batch: LogsBatch, ctx: JobContext) => Job<NoInfer<R>>;
-} & AppWorkerHandlers<Job<NoInfer<R>>>;
+} & AppWorkerHandlers<Job<NoInfer<R>>> &
+  AppOptions[0];
 
-type Handlers<R> = Readonly<Record<string, (...args: never[]) => Job<R>>>;
+/** What `defineWorker` returns: the worker's `JobHandlers`, and its handlers as Effects for `runJob`. */
+export type Worker<R, E> = JobHandlers & {
+  readonly [WorkerId]: WorkerSpec<R, E>;
+  /** The handlers as written, their requirements left open: `runJob` runs them on any layer. */
+  readonly handlers: EffectHandlers<R>;
+};
 
 /**
- * The worker's entry: `export default defineWorker({ layer, queues, events, crons })`.
+ * The worker's entry: `export default defineWorker({ app, layer, queues, events, crons })`.
  * It must handle exactly the queues, events and crons in `plat.config.ts`, and
- * handlers get the declared payload types. A handler that fails (an error or a
- * defect) fails the job: queues retry it and then dead-letter it, events and
- * crons retry it. `Effect.log*` writes platform log lines.
+ * handlers get the declared payload types, decoded with `app`'s schemas before
+ * they run (`app` is the default export of `plat.config.ts`). A handler that
+ * fails (an error or a defect) fails the job: it is retried, then
+ * dead-lettered; a payload that doesn't decode, or a `PermanentFailure`, is
+ * dead-lettered at once. `Effect.log*` writes platform log lines.
+ *
+ * Nothing is built until the worker runs a job: tests run its handlers with
+ * `runJob` from the testing module, on the layer they choose.
  */
-export function defineWorker<R, E>(definition: WorkerDefinition<R, E>): JobHandlers {
-  const runtime = ManagedRuntime.make(definition.layer.pipe(Layer.provideMerge(observability)));
+export function defineWorker<R, E>(definition: WorkerDefinition<R, E>): Worker<R, E> {
+  const app: AppConfig | undefined = (definition as { readonly app?: AppConfig }).app;
+  const d = definition as unknown as EffectHandlers<R>;
+  const handlers: EffectHandlers<R> = {
+    ...(d.queues ? { queues: d.queues } : {}),
+    ...(d.events ? { events: d.events } : {}),
+    ...(d.crons ? { crons: d.crons } : {}),
+    ...(d.invoke ? { invoke: d.invoke } : {}),
+    ...(d.logs ? { logs: d.logs } : {}),
+  };
+  const spec: WorkerSpec<R, E> = {
+    layer: definition.layer,
+    handlers,
+    app,
+    memoMap: Layer.makeMemoMapUnsafe(),
+  };
 
-  const run = (job: Job<R>): Promise<unknown> =>
-    runtime.runPromiseExit(job).then((exit) => {
+  // The `JobHandlers` shape: each handler as a promise, on a runtime built when one is first called.
+  let runtime: ManagedRuntime.ManagedRuntime<R, E> | undefined;
+  const run = (job: Job<R>): Promise<unknown> => {
+    runtime ??= ManagedRuntime.make(
+      definition.layer.pipe(Layer.provideMerge(Layer.mergeAll(observability, payloadsLayer(app)))),
+      { memoMap: spec.memoMap },
+    );
+    return runtime.runPromiseExit(job).then((exit) => {
       if (Exit.isSuccess(exit)) return exit.value;
       throw Cause.prettyErrors(exit.cause)[0] ?? Cause.squash(exit.cause);
     });
-
-  const wrap = (handlers: Handlers<R> | undefined) =>
-    handlers &&
+  };
+  const wrap = <F extends (...args: never[]) => Job<R>>(table: Readonly<Record<string, F>> | undefined) =>
+    table &&
     Object.fromEntries(
-      Object.entries(handlers).map(([name, handler]) => [name, (...args: never[]) => run(handler(...args))]),
+      Object.entries(table).map(([name, handler]) => [
+        name,
+        (...args: Parameters<F>) => run(handler(...args)),
+      ]),
     );
-
-  const d = definition as unknown as Record<
-    'queues' | 'events' | 'crons' | 'invoke',
-    Handlers<R> | undefined
-  >;
-  const logs = definition.logs;
+  const logs = handlers.logs;
   return {
-    ...(d.queues ? { queues: wrap(d.queues) } : {}),
-    ...(d.events ? { events: wrap(d.events) } : {}),
-    ...(d.crons ? { crons: wrap(d.crons) } : {}),
-    ...(d.invoke ? { invoke: wrap(d.invoke) } : {}),
+    ...(handlers.queues ? { queues: wrap(handlers.queues) } : {}),
+    ...(handlers.events ? { events: wrap(handlers.events) } : {}),
+    ...(handlers.crons ? { crons: wrap(handlers.crons) } : {}),
+    ...(handlers.invoke ? { invoke: wrap(handlers.invoke) } : {}),
     ...(logs ? { logs: (batch: LogsBatch, ctx: JobContext) => run(logs(batch, ctx)) } : {}),
-  } as JobHandlers;
+    handlers,
+    [WorkerId]: spec,
+  };
 }

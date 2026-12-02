@@ -3,9 +3,10 @@
  * (each buffer of the log subscriptions' Firehose stream). Deploys and destroys
  * are the `stages` queue's, which runs in a function of its own (plat.config.ts).
  */
-import { defineWorker, Queues } from '@ericminassian/platform';
+import { defineWorker, Platform, Queues } from '@ericminassian/platform';
 import { EDGE_FLOOR_JOB, TELEMETRY_BATCH_JOB } from '@ericminassian/platform-core';
 import { Effect, Exit, Layer, Schema } from 'effect';
+import controlPlane from '../plat.config.ts';
 import { StageAccess } from './access.ts';
 import { AlertEvaluator } from './alerts/evaluator.ts';
 import { AlertRules } from './alerts/rules.ts';
@@ -16,7 +17,7 @@ import { EdgeFloor } from './edge-floor.ts';
 import { AppEmail } from './email.ts';
 import { Flags } from './flags.ts';
 import { GitHub } from './github.ts';
-import { StageJob, WorkerJobs } from './jobs/call.ts';
+import { WorkerJobs } from './jobs/call.ts';
 import { ComputeChooser } from './jobs/compute.ts';
 import { CostCollector } from './jobs/cost.ts';
 import { Pinger } from './jobs/pinger.ts';
@@ -61,7 +62,7 @@ const WorkerLive = Layer.mergeAll(
       GitHub.layer,
       StageAccess.layer.pipe(Layer.provideMerge(StageEngine.layer)),
       TelemetryQuery.layer,
-      WorkerJobs.layer.pipe(Layer.provide(Queues.layer)),
+      WorkerJobs.layer.pipe(Layer.provide(Queues.layer), Layer.provide(Platform.infrastructure)),
     ),
   ),
   Layer.provideMerge(BaseLive),
@@ -78,14 +79,14 @@ const RollbackJob = Schema.Struct({
 const TelemetryBatchJob = Schema.Struct({ bucket: Schema.String, key: Schema.String });
 
 export default defineWorker({
+  app: controlPlane,
   layer: WorkerLive,
   queues: {
-    stages: (message) =>
-      Effect.flatMap(Schema.decodeUnknownEffect(StageJob)(message.body), (job) =>
-        job.kind === 'deploy'
-          ? Deployer.use((d) => d.run(job.id))
-          : Deployer.use((d) => d.destroy(job.app, job.stage)),
-      ),
+    // Decoded with `StageJob` (plat.config.ts) before it runs.
+    stages: ({ body: job }) =>
+      job.kind === 'deploy'
+        ? Deployer.use((d) => d.run(job.id))
+        : Deployer.use((d) => d.destroy(job.app, job.stage)),
   },
   invoke: {
     // Called synchronously by the API (see jobs/call.ts for why it runs here).

@@ -4,8 +4,11 @@ import type { HttpServerRequest } from 'effect/http';
 import type { HttpApiMiddleware } from 'effect/http-api';
 import { RateLimited } from './api.ts';
 import { clientInfo } from './client-info.ts';
-import { addToCounter, type CounterWrite, readCounter } from './runtime/rate-limit.ts';
-import { emit } from './runtime/telemetry.ts';
+import { Bindings } from './runtime/bindings.ts';
+import { AwsClients } from './runtime/clients.ts';
+import { appendTo, MemoryLog, PlatformMemory } from './runtime/memory-log.ts';
+import { type CounterWrite, makeDynamoCounters } from './runtime/rate-limit.ts';
+import { line } from './runtime/telemetry.ts';
 
 export interface RateLimitOptions {
   /** Uses allowed in any span of `per`: a positive integer. */
@@ -91,13 +94,24 @@ export class RateLimits extends Context.Service<
   }
 >()('@ericminassian/platform/RateLimits') {
   /** Counts in the stage's table, through its bindings; each check writes a `limit` telemetry line. */
-  static readonly layer: Layer.Layer<RateLimits> = Layer.sync(RateLimits, () =>
-    makeRateLimits(dynamoCounters, ({ name, ok }) => emit('limit', { name, ok })),
+  static readonly layer: Layer.Layer<RateLimits, never, Bindings | AwsClients> = Layer.effect(
+    RateLimits,
+    Effect.map(makeDynamoCounters, (counters) =>
+      makeRateLimits(counters, ({ name, ok }) => line('limit', { name, ok })),
+    ),
   );
 
-  /** In memory, with the same windows, rounding and refusals. Each layer starts empty. */
-  static readonly layerMemory = (): Layer.Layer<RateLimits> =>
-    Layer.sync(RateLimits, () => makeRateLimits(memoryCounters(), () => {}));
+  /**
+   * In memory, with the same windows, rounding and refusals; each check is
+   * recorded (`Platform.Memory`'s `rateLimits`). Each layer starts empty.
+   */
+  static readonly layerMemory = (): Layer.Layer<RateLimits | PlatformMemory> =>
+    Layer.effect(
+      RateLimits,
+      MemoryLog.useSync((log) =>
+        makeRateLimits(memoryCounters(), (check) => appendTo(log.rateLimits, check)),
+      ),
+    ).pipe(Layer.provideMerge(PlatformMemory.layer));
 
   /**
    * Implements `middleware` (declared with `{ error: RateLimited }` in the
@@ -117,7 +131,7 @@ export class RateLimits extends Context.Service<
         const name = policy.name ?? middleware.key;
         const options = { max: policy.max, per: policy.per };
         // Refuse a bad policy when the server starts, not on its first request.
-        yield* Effect.sync(() => limitOf(name, options));
+        yield* limitOf(name, options);
         return (httpEffect) => Effect.andThen(limits.enforce(name, options), httpEffect);
       }),
     );
@@ -138,33 +152,38 @@ interface Limit {
   readonly cost: number;
 }
 
-/** The limit `options` describe; throws (a defect) naming what's wrong. */
-function limitOf(name: string, options: RateLimitOptions): Limit {
-  const what = `RateLimits "${name}"`;
-  if (!LIMIT_NAME.test(name))
-    throw new Error(
-      `RateLimits: "${name}" is not a valid limit name: start with a letter, then up to 63 letters, digits, "_", "." or "-"`,
-    );
-  const { max, cost = 1 } = options;
-  if (!Number.isSafeInteger(max) || max < 1)
-    throw new Error(`${what}: max must be a positive integer, not ${max}`);
-  if (!Number.isSafeInteger(cost) || cost < 1)
-    throw new Error(`${what}: cost must be a positive integer, not ${cost}`);
-  if (cost > max)
-    throw new Error(
-      `${what}: a use costing ${cost} can never fit under max ${max}. Bound what sets the cost (the payload's schema) so it stays within max.`,
-    );
-  const length = Duration.toMillis(Duration.fromInputUnsafe(options.per));
-  if (!Number.isInteger(length) || length < MIN_PER_MS || length > MAX_PER_MS)
-    throw new Error(`${what}: per must be whole milliseconds from 1 second to 30 days`);
-  return { name, length, max, cost };
-}
+/** The limit `options` describe; a defect naming what's wrong. */
+const limitOf = (name: string, options: RateLimitOptions): Effect.Effect<Limit> =>
+  Effect.suspend(() => {
+    const what = `RateLimits "${name}"`;
+    const bad = (message: string) => Effect.die(new Error(message));
+    if (!LIMIT_NAME.test(name))
+      return bad(
+        `RateLimits: "${name}" is not a valid limit name: start with a letter, then up to 63 letters, digits, "_", "." or "-"`,
+      );
+    const { max, cost = 1 } = options;
+    if (!Number.isSafeInteger(max) || max < 1)
+      return bad(`${what}: max must be a positive integer, not ${max}`);
+    if (!Number.isSafeInteger(cost) || cost < 1)
+      return bad(`${what}: cost must be a positive integer, not ${cost}`);
+    if (cost > max)
+      return bad(
+        `${what}: a use costing ${cost} can never fit under max ${max}. Bound what sets the cost (the payload's schema) so it stays within max.`,
+      );
+    const length = Duration.toMillis(Duration.fromInputUnsafe(options.per));
+    if (!Number.isInteger(length) || length < MIN_PER_MS || length > MAX_PER_MS)
+      return bad(`${what}: per must be whole milliseconds from 1 second to 30 days`);
+    return Effect.succeed({ name, length, max, cost });
+  });
 
-function checkKey(name: string, key: string): void {
-  if (key === '') throw new Error(`RateLimits "${name}": key must not be empty`);
-  if (new TextEncoder().encode(key).length > MAX_KEY_BYTES)
-    throw new Error(`RateLimits "${name}": key must be at most ${MAX_KEY_BYTES} bytes; hash a longer one`);
-}
+const checkKey = (name: string, key: string): Effect.Effect<void> =>
+  key === ''
+    ? Effect.die(new Error(`RateLimits "${name}": key must not be empty`))
+    : new TextEncoder().encode(key).length > MAX_KEY_BYTES
+      ? Effect.die(
+          new Error(`RateLimits "${name}": key must be at most ${MAX_KEY_BYTES} bytes; hash a longer one`),
+        )
+      : Effect.void;
 
 // ---------------------------------------------------------------- windows
 
@@ -222,7 +241,7 @@ const SEEN_MAX = 10_000;
 
 export function makeRateLimits(
   counters: Counters,
-  report: (check: RateLimitCheck) => void,
+  report: (check: RateLimitCheck) => Effect.Effect<void>,
 ): RateLimits['Service'] {
   const seen = new Map<string, Seen>();
   const remember = (id: string, s: Seen) => {
@@ -285,11 +304,11 @@ export function makeRateLimits(
 
   const check = (name: string, options: RateLimitOptions) =>
     Effect.gen(function* () {
-      const limit = yield* Effect.sync(() => limitOf(name, options));
+      const limit = yield* limitOf(name, options);
       const key = options.key ?? (yield* clientInfo).network;
-      yield* Effect.sync(() => checkKey(name, key));
+      yield* checkKey(name, key);
       const result = yield* decide(limit, key, yield* Clock.currentTimeMillis);
-      report({ name, key, ok: result.ok });
+      yield* report({ name, key, ok: result.ok });
       return result;
     });
 
@@ -307,11 +326,6 @@ export function makeRateLimits(
     enforce: enforce as RateLimits['Service']['enforce'],
   });
 }
-
-const dynamoCounters: Counters = {
-  read: (limit, pk, sk) => Effect.promise(() => readCounter(limit, pk, sk)),
-  add: (limit, write) => Effect.promise(() => addToCounter(limit, write)),
-};
 
 /** Counters in a map, applying the same condition as the table's write. */
 export function memoryCounters(): Counters {

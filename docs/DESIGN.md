@@ -76,7 +76,7 @@ Status: scaffold (November 2026). Decisions below were made with Eric; the
 
 ```ts
 import { channel, defineApp, event, flag, queue, tracked } from '@ericminassian/platform/config';
-import type { EmailJob, TodoCreated, TodoChanged } from './src/domain.ts';
+import { EmailJob, TodoChanged, TodoCreated } from './src/domain.ts'; // Effect Schemas
 
 const app = defineApp({
   name: 'todo',
@@ -93,8 +93,8 @@ const app = defineApp({
   auth: true, // or { required, account, native: { callbacks } } (see Identity)
   db: true, // one document DB per stage; collections are declared in code
   worker: { timeoutSeconds: 120, memoryMb: 1024 }, // every handler's, unless it sets its own
-  queues: { emails: queue<EmailJob>({ maxAttempts: 3 }) },
-  events: { 'todo.created': event<TodoCreated>() }, // event types the worker subscribes to
+  queues: { emails: queue(EmailJob, { maxAttempts: 3 }) },
+  events: { 'todo.created': event(TodoCreated) }, // event types the worker subscribes to
   crons: {
     cleanup: '0 3 * * *', // 5-field UTC cron or rate(...)
     listen: { schedule: 'rate(1 minute)', memoryMb: 256, timeoutSeconds: 90 }, // its own function
@@ -104,7 +104,7 @@ const app = defineApp({
   env: { FEATURE_X: 'on' },
   realtime: {
     subscribe: 'signed-in', // or 'public' (the default)
-    channels: { 'user/*': channel<TodoChanged>() }, // browsers subscribe; server and worker publish
+    channels: { 'user/*': channel(TodoChanged) }, // browsers subscribe; server and worker publish
   },
   email: { name: 'Todo', dailyLimit: 500 }, // or `true`; sends from todo@mail.platform.ericminassian.com
   analytics: { events: { 'todo.completed': tracked<{ list: string }>() }, replay: 0.25 }, // or `true`
@@ -132,31 +132,40 @@ declare module '@ericminassian/platform/config' {
   `@ericminassian/platform/config`, the one SDK module every app imports.
   - Queue, event, store and secret names must be declared ones, and only a
     `public` store has a public URL.
-  - Bodies and details must match `queue<T>()` / `event<T>()`.
+  - Bodies and details must be the types of the schemas `queue(Schema)` /
+    `event(Schema)` declare.
   - Realtime channels must match a declared pattern (`board`, or `boards/*`
-    for every channel below it), and their events `channel<T>()`, both where
-    the server publishes and where the browser subscribes.
+    for every channel below it), and their events the type of `channel(Schema)`,
+    both where the server publishes and where the browser subscribes.
   - `defineWorker` must handle exactly the declared queues, events and crons.
+- **Payload schemas.** A queue's, event's or channel's schema stays in the
+  evaluated config, which the SDK reads through `app` (the default export,
+  given to `toFetchHandler` and `defineWorker`; their types require it once
+  the config declares a schema). Sends encode with it (a value it refuses is a
+  defect at the send), the worker decodes before a handler runs, and the
+  browser's `RealtimeClient.subscribe(channel, Schema)` decodes each event.
+  The JSON form drops the schemas: the wire and the manifest stay JSON, and a
+  queue or event declared as `{}` carries untyped JSON as before.
 
 ### Code
 
-- **Server**: the default export of `web.server` is `toFetchHandler(layer)`,
-  which serves an `HttpApi` and passes route patterns, logs and the error
-  behind a 500 to the platform's telemetry. `plat build` bundles it with the
+- **Server**: the default export of `web.server` is
+  `toFetchHandler(layer, { app })`, which serves an `HttpApi` and passes route
+  patterns, logs and the error behind a 500 to the platform's telemetry. `plat build` bundles it with the
   SDK's `serve`, which adds the platform routes and request telemetry around
   it and runs either way the platform runs a server (see
   [Compute](#compute)): it listens on `AWS_LAMBDA_HTTP_ENDPOINT` (a Web
   Function, and `plat dev`), and otherwise exports the streaming handler a
   request-mode function calls per request. App code is the same in both.
-- **Worker**: `export default defineWorker({ layer, queues, events, crons })`.
+- **Worker**: `export default defineWorker({ app, layer, queues, events, crons })`.
   One bundle per stage handles all of them; the wrapper dispatches on event
   shape, and retries or dead-letters a failed run (see [Jobs](#jobs)).
-  Handlers get the payload types declared in `plat.config.ts` and run on
-  `layer`.
+  Handlers get payloads decoded with the schemas declared in `plat.config.ts`
+  and run on `layer`.
   - The worker's Lambda runs every handler with `worker.memoryMb` and
     `worker.timeoutSeconds`.
   - A queue, event or cron that sets its own `memoryMb` or `timeoutSeconds`
-    (`queue<T>({ memoryMb })`, `event<T>({ timeoutSeconds })`, a cron's
+    (`queue(Job, { memoryMb })`, `event(Detail, { timeoutSeconds })`, a cron's
     object form), or a queue that sets `concurrency`, runs in a Lambda of
     its own: the same bundle, environment and log group, with its triggers
     pointed there. A setting it leaves out is the worker's.
@@ -183,14 +192,26 @@ declare module '@ericminassian/platform/config' {
 - **Storage**: the `Storage` service's stores; browsers fetch a public store's
   files with `storageUrl` from `@ericminassian/platform/client`. See
   [Storage](#storage).
-- **Unit tests**: `Platform.layerMemory()` runs every resource in memory. Its
+- **Unit tests**: `Platform.layerMemory()` runs every resource in memory: the
+  merge of each service's own `layerMemory`, which record to one log that
+  `Platform.Memory` reads. Its
   `Db` stores items exactly as DynamoDB holds them, and one test scenario runs
-  against both it and DynamoDB in the emulator.
+  against both it and DynamoDB in the emulator. From the testing module,
+  `PlatformTest.client(Api, HttpLive, { app, users })` serves the app behind
+  the server wrapper on it with a typed client per user, and
+  `runJob(worker, job)` runs a job through the worker as deployed.
+- **Infrastructure as services.** The SDK reads the stage's bindings and
+  environment through Effect's `Config` into services (`Bindings`, the AWS
+  clients, telemetry), built once per server or worker instance and shared by
+  the wrapper and the app; nothing is a process-wide global, so tests run
+  side by side on bindings of their own.
 
 ### Bindings
 
 The engine passes resource names to the runtime in one environment variable,
-`PLATFORM_BINDINGS` (JSON, `packages/core/src/bindings.ts`): account, table,
+`PLATFORM_BINDINGS` (JSON, decoded with the `Bindings` schema in
+`packages/core/src/bindings.ts`, so a stage whose bindings are missing or
+broken fails while it starts, not on first use): account, table,
 jobs (declared queues, handlers' own functions and attempts, the dead-letter
 queue, the schedule group and role), bus, storage prefix, secrets paths, auth
 settings, realtime namespace and
@@ -639,7 +660,9 @@ jobs.invoke(name, payload) / plat jobs invoke → lambda:Invoke (Event) on the w
 worker wrapper  run the handler ─ ok ─────────────────────────────► done
                                 └ failed, attempts left ─► schedule attempt n+1 (1, 2, 4 … min, ≤ 1 h)
                                 └ failed, last attempt ──► SQS `<app>--<stage>--jobs--dead`
-Lambda          crash / timeout ─► 2 retries ─► on-failure destination ─► the same queue
+worker wrapper  payload doesn't decode, or PermanentFailure ─► SQS `…--jobs--dead` at once
+                timeout nearing ─► interrupt the run, finalizers run ─► counts as a failed run
+Lambda          crash ─► 2 retries ─► on-failure destination ─► the same queue
 Scheduler, EventBridge  couldn't deliver ─► their dead-letter config ─► the same queue
 console, plat jobs      list · redrive (from attempt 1, to the handler's function now) · discard
 ```
@@ -652,9 +675,17 @@ console, plat jobs      list · redrive (from attempt 1, to the handler's functi
 - **Retries are the SDK's.** A failed run schedules the next attempt and the
   invocation succeeds, so Lambda doesn't retry it as well; `maxAttempts`
   (queues 5, events and crons 3, which is what Lambda's two retries gave them
-  before) decides. Lambda's own retries are left for crashes and timeouts,
-  where the wrapper never got to decide. If scheduling the next attempt
-  fails, the invocation fails, and Lambda retries it.
+  before) decides. Lambda's own retries are left for crashes, where the
+  wrapper never got to decide. If scheduling the next attempt fails, the
+  invocation fails, and Lambda retries it.
+- **Deadline.** A run still going 1.5 s before its function's timeout (Lambda's
+  remaining time) is interrupted, so its finalizers run and the wrapper
+  retries or dead-letters it like any failed run. Before, Lambda's timeout
+  killed the run, Lambda retried it twice and its on-failure destination
+  dead-lettered it.
+- **Runs that can't succeed** go to the dead letters at once: a body or detail
+  the declared schema can't decode (sent before a schema change), and a run
+  that fails with `PermanentFailure`.
 - **Dead letters** live in one SQS queue per stage that nothing polls ($0 at
   rest, 14 days). Four writers share it and `readDeadLetter` reads them all:
   the SDK (its own record, with the error), Lambda's on-failure destination
@@ -1104,7 +1135,12 @@ writing any instrumentation:
   - `limit`: every `RateLimits` check, with the limit's name and whether it fit
   - All carry `trace`. Traces propagate through job payloads (queue
     messages, retries) and event detail.
-  - **Spans when they matter.** A request, job or `traced` unit holds its
+  - **Spans are Effect's.** The SDK's tracer writes the spans Effect makes:
+    its own calls, `fetch` and `HttpClient` requests, and `Effect.withSpan`
+    in app code, each under the span it ran in (the request, the job, or an
+    enclosing `withSpan`). The HTTP server's own span is off: the request
+    is the `req` line.
+  - **Spans when they matter.** A request, job or `Effect.withSpan` unit holds its
     spans until it ends, then writes them if it failed (a 5xx, a failed job,
     or an `err` line while it ran), took 1 s or longer, or its trace is one of
     1 in 20 (`TRACE_SAMPLE_RATE`, a hash of the trace id, so every hop of a
@@ -2060,6 +2096,7 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
 | Control plane provisions with direct AWS SDK calls; apps ship code + `plat.config.ts` | Eric rejected app-owned CDK stacks: they couple apps to AWS and to CloudFormation. Direct calls deploy in seconds, and the platform owns a small, fixed resource vocabulary.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | App config is TypeScript (`plat.config.ts`), evaluated by the CLI                     | Eric's call. The config is type-checked with editor docs, and the SDK checks resource names and payload types against it, so a misspelled queue or a missing worker handler fails `tsc`. The CLI sends the evaluated JSON, so the control plane never runs app code. Not `platform.config.ts`: that's this repo's own settings, and the CLI looks up through parent directories.                                                                                                                                                                                                                                                                                              |
 | Apps are written with Effect v4 (the template, the SDK's Effect API)                  | Eric's call (2026-11-15). One `HttpApi` definition gives the server, the typed web client and OpenAPI. Services and layers make every resource swappable, so unit tests run the whole app on an in-memory platform, and failures are typed instead of thrown `Response`s. The SDK is Effect-only, and so is every app (the control plane included).                                                                                                                                                                                                                                                                                                                           |
+| Queue, event and channel payloads are declared with Schemas                           | Eric's call (2026-12-02): the SDK encodes and validates both ends, a payload that can't decode dead-letters at once, and the wire stays JSON.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | Foundation is one CDK stack; stages stay on the engine                                | Eric's call (2026-11-15). The shared resources are one fixed set that rarely changes and serves every app, which suits CloudFormation: `cdk diff`, rollback on failure, removal of resources dropped from code, drift-aware deploys. Stages keep the engine: many, short-lived, deployed in seconds. The engine's resources were imported into the stack, not recreated.                                                                                                                                                                                                                                                                                                      |
 | Lambda Web Functions for HTTP                                                         | A normal HTTP server, multi-concurrency per environment, scale to zero, and OAC with unsigned bodies. GA Oct 12, 2026 in 5 regions including us-east-1. CDK 2.277 has L1s only, which doesn't matter here.                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | One router distribution + KVS                                                         | Zero per-app DNS, certificate or distribution work, and instant rollbacks. CloudFront flat-rate plans stay an upgrade path for a big app (only 3 free plans per account).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |

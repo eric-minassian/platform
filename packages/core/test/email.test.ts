@@ -11,23 +11,23 @@ import {
   formatMailbox,
   isEmailAddress,
   isReservedEmailDomain,
-  ManifestError,
   names,
-  parseManifest,
   telemetryKeys,
 } from '../src/index.ts';
+import { parseManifestSync } from '../src/parse-manifest.ts';
+import { InvalidManifest } from '../src/platform-api.ts';
 
 describe('email manifest', () => {
   it('is off unless declared', () => {
-    expect(parseManifest({ name: 'todo' }).email).toBeUndefined();
-    expect(parseManifest({ name: 'todo', email: false }).email).toBeUndefined();
+    expect(parseManifestSync({ name: 'todo' }).email).toBeUndefined();
+    expect(parseManifestSync({ name: 'todo', email: false }).email).toBeUndefined();
   });
 
   it('defaults the daily limit and keeps the display name', () => {
-    expect(parseManifest({ name: 'todo', email: true }).email).toEqual({
+    expect(parseManifestSync({ name: 'todo', email: true }).email).toEqual({
       dailyLimit: EMAIL_DEFAULT_DAILY_LIMIT,
     });
-    expect(parseManifest({ name: 'todo', email: { name: 'Todo', dailyLimit: 500 } }).email).toEqual({
+    expect(parseManifestSync({ name: 'todo', email: { name: 'Todo', dailyLimit: 500 } }).email).toEqual({
       name: 'Todo',
       dailyLimit: 500,
     });
@@ -35,8 +35,8 @@ describe('email manifest', () => {
 
   it('rejects display names that would break the From header, and bad limits', () => {
     for (const name of ['Bad "quote"', 'a<b>', 'two\nlines', '', 'x'.repeat(65)])
-      expect(() => parseManifest({ name: 'todo', email: { name } })).toThrow(ManifestError);
-    expect(() => parseManifest({ name: 'todo', email: { dailyLimit: 0 } })).toThrow(/email\.dailyLimit/);
+      expect(() => parseManifestSync({ name: 'todo', email: { name } })).toThrow(InvalidManifest);
+    expect(() => parseManifestSync({ name: 'todo', email: { dailyLimit: 0 } })).toThrow(/email\.dailyLimit/);
   });
 });
 

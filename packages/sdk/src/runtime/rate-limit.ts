@@ -1,8 +1,9 @@
 import { GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { APP_CONFIG_FILE } from '@ericminassian/platform-core';
-import { getBindings } from './bindings.ts';
-import { ddbClient } from './clients.ts';
-import { span } from './telemetry.ts';
+import { Effect } from 'effect';
+import { Bindings } from './bindings.ts';
+import { AwsClients, aws, catchAws, orDieAws } from './clients.ts';
+import { sdkSpan } from './tracer.ts';
 
 /**
  * Rate-limit counters on the stage's table, for `RateLimits`. One item per
@@ -16,15 +17,6 @@ import { span } from './telemetry.ts';
  * Items are never read past their `_ttl`, so the lag of DynamoDB's TTL
  * deletes doesn't matter.
  */
-
-function table(): string {
-  const t = getBindings().table;
-  if (!t)
-    throw new Error(
-      `RateLimits keeps its counts in the stage's database. Add \`db: true\` to ${APP_CONFIG_FILE}.`,
-    );
-  return t;
-}
 
 /** One check's write: add `cost` to the window `sk` of counter `pk` while its count is at most `room`. */
 export interface CounterWrite {
@@ -41,22 +33,6 @@ function countOf(value: unknown): number {
   if (typeof value === 'number') return value;
   const n = (value as { N?: unknown } | null | undefined)?.N;
   return typeof n === 'string' ? Number(n) : 0;
-}
-
-/** The uses counted in one window (0 when it has none), read consistently. */
-export function readCounter(limit: string, pk: string, sk: string): Promise<number> {
-  return span('rateLimit.read', limit, async () => {
-    const out = await ddbClient().send(
-      new GetCommand({
-        TableName: table(),
-        Key: { pk, sk },
-        ConsistentRead: true,
-        ProjectionExpression: '#n',
-        ExpressionAttributeNames: { '#n': 'n' },
-      }),
-    );
-    return countOf(out.Item?.n);
-  });
 }
 
 /**
@@ -77,15 +53,55 @@ export function counterUpdate(opts: CounterWrite & { readonly table: string }) {
   };
 }
 
-/** Runs `counterUpdate`: the count after the add, or the count that refused it. */
-export function addToCounter(limit: string, opts: CounterWrite): Promise<{ added: boolean; count: number }> {
-  return span('rateLimit.add', limit, async () => {
-    try {
-      const out = await ddbClient().send(new UpdateCommand(counterUpdate({ table: table(), ...opts })));
-      return { added: true, count: countOf(out.Attributes?.n) };
-    } catch (e) {
-      if ((e as { name?: unknown } | null)?.name !== 'ConditionalCheckFailedException') throw e;
-      return { added: false, count: countOf((e as { Item?: { n?: unknown } }).Item?.n) };
-    }
-  });
-}
+/** The stage's counters: reads and conditional adds on its table. */
+export const makeDynamoCounters = Effect.gen(function* () {
+  const b = yield* Bindings;
+  const clients = yield* AwsClients;
+  const table = (): Effect.Effect<string> =>
+    b.table
+      ? Effect.succeed(b.table)
+      : Effect.die(
+          new Error(
+            `RateLimits keeps its counts in the stage's database. Add \`db: true\` to ${APP_CONFIG_FILE}.`,
+          ),
+        );
+
+  /** The uses counted in one window (0 when it has none), read consistently. */
+  const read = (limit: string, pk: string, sk: string): Effect.Effect<number> =>
+    Effect.gen(function* () {
+      const TableName = yield* table();
+      const ddb = yield* clients.ddb;
+      const out = yield* aws((signal) =>
+        ddb.send(
+          new GetCommand({
+            TableName,
+            Key: { pk, sk },
+            ConsistentRead: true,
+            ProjectionExpression: '#n',
+            ExpressionAttributeNames: { '#n': 'n' },
+          }),
+          { abortSignal: signal },
+        ),
+      ).pipe(orDieAws);
+      return countOf(out.Item?.n);
+    }).pipe(sdkSpan('rateLimit.read', limit));
+
+  /** Runs `counterUpdate`: the count after the add, or the count that refused it. */
+  const add = (
+    limit: string,
+    write: CounterWrite,
+  ): Effect.Effect<{ readonly added: boolean; readonly count: number }> =>
+    Effect.gen(function* () {
+      const update = counterUpdate({ table: yield* table(), ...write });
+      const ddb = yield* clients.ddb;
+      return yield* aws((signal) => ddb.send(new UpdateCommand(update), { abortSignal: signal })).pipe(
+        Effect.map((out) => ({ added: true, count: countOf(out.Attributes?.n) })),
+        catchAws(['ConditionalCheckFailedException'], (e) =>
+          Effect.succeed({ added: false, count: countOf((e.cause as { Item?: { n?: unknown } }).Item?.n) }),
+        ),
+        orDieAws,
+      );
+    }).pipe(sdkSpan('rateLimit.add', limit));
+
+  return { read, add };
+});

@@ -5,52 +5,44 @@ import {
   AUTH_ROUTES,
   type AuthBindings,
   authScopes,
-  type Bindings,
+  type Bindings as StageBindings,
   loginPath,
   type NativeAuthConfig,
   type PlatformUser,
   safeRedirect,
   UNAUTHORIZED_BODY,
 } from '@ericminassian/platform-core';
-import { getBindings } from '../bindings.ts';
-import { currentContext } from '../context.ts';
-import { log } from '../telemetry.ts';
+import { Context, Effect, Layer } from 'effect';
+import { Bindings } from '../bindings.ts';
+import { AwsClients } from '../clients.ts';
+import { RequestContext } from '../context.ts';
 import { accountRoute, cognitoAccountRoutes, handleAccountRoute, type SessionCookies } from './account.ts';
 import { clearCookie, parseCookies, serializeCookie } from './cookies.ts';
 import { challengeFor, createVerifier, decodeFlow, encodeFlow, type FlowState, randomState } from './pkce.ts';
 import {
-  errorName,
-  exchangeCode,
-  isExpiredError,
+  type Cognito,
+  failureReason,
   isRefreshRefused,
-  localAnswerCode,
-  localSignIn,
-  refreshTokens,
+  makeTokens,
+  type StageTokens,
   type Tokens,
-  verifyToken,
 } from './tokens.ts';
 
 const SESSION_MAX_AGE = 30 * 24 * 3600;
 const FLOW_MAX_AGE = 600;
 
-function authBindings(): AuthBindings {
-  const a = getBindings().auth;
-  if (!a) throw new Error(`Auth is not enabled for this app. Add \`auth: true\` to ${APP_CONFIG_FILE}.`);
-  return a;
-}
-
-function secure(b: Bindings): boolean {
+function secure(b: StageBindings): boolean {
   return b.url.startsWith('https:');
 }
 
-export function sessionCookies(b: Bindings, tokens: Tokens): string[] {
+export function sessionCookies(b: StageBindings, tokens: Tokens): string[] {
   const opts = { maxAge: SESSION_MAX_AGE, secure: secure(b) };
   const out = [serializeCookie(AUTH_COOKIES.id, tokens.idToken, opts)];
   if (tokens.refreshToken) out.push(serializeCookie(AUTH_COOKIES.refresh, tokens.refreshToken, opts));
   return out;
 }
 
-export function clearSessionCookies(b: Bindings): string[] {
+export function clearSessionCookies(b: StageBindings): string[] {
   return [
     clearCookie(AUTH_COOKIES.id, { secure: secure(b) }),
     clearCookie(AUTH_COOKIES.refresh, { secure: secure(b) }),
@@ -63,103 +55,208 @@ function bearer(request: Request): string | undefined {
   return m?.[1];
 }
 
-async function resolveUser(request: Request): Promise<PlatformUser | null> {
-  const ctx = currentContext();
-  if (ctx && ctx.user !== undefined) return ctx.user;
-  const b = getBindings();
-  const a = authBindings();
-  const cookies = parseCookies(request.headers.get('cookie'));
-  const idToken = cookies[AUTH_COOKIES.id] ?? bearer(request);
-  const refresh = cookies[AUTH_COOKIES.refresh];
-  let user: PlatformUser | null = null;
-  let expired = !idToken;
-  if (idToken) {
-    try {
-      user = await verifyToken(a, idToken);
-    } catch (e) {
-      expired = isExpiredError(e);
-      if (!expired) log.debug('auth: rejected session token', { reason: (e as Error).message });
-    }
-  }
-  if (!user && expired && refresh) {
-    try {
-      const tokens = await refreshTokens(a, refresh);
-      user = await verifyToken(a, tokens.idToken);
-      ctx?.cookies.push(...sessionCookies(b, tokens));
-    } catch (e) {
-      // Signed out for this request either way; the session is over only if its token is no good.
-      if (isRefreshRefused(e)) {
-        log.debug('auth: refresh refused', { reason: (e as Error).message });
-        ctx?.cookies.push(...clearSessionCookies(b));
-      } else log.warn('auth: refresh failed, keeping the session', { reason: (e as Error).message });
-    }
-  }
-  if (ctx) ctx.user = user;
-  return user;
-}
-
 export function unauthorized(): Response {
   return Response.json(UNAUTHORIZED_BODY, { status: 401, headers: { 'cache-control': 'no-store' } });
 }
 
-/** The signed-in user for this request (session cookie or bearer ID token), or null. */
-export const getUser = (request: Request): Promise<PlatformUser | null> => resolveUser(request);
-
-/**
- * `auth.required`: redirect signed-out browsers to sign-in and 401 everything
- * else. Returns a Response to short-circuit, or null to continue.
- */
-export async function authGate(request: Request): Promise<Response | null> {
-  const a = getBindings().auth;
-  if (!a?.required) return null;
-  if (await resolveUser(request)) return null;
-  const url = new URL(request.url);
-  const wantsHtml = request.method === 'GET' && (request.headers.get('accept') ?? '').includes('text/html');
-  if (wantsHtml) return redirect(loginPath(url.pathname + url.search));
-  return unauthorized();
-}
-
-function redirect(location: string, cookies: string[] = [], status = 302): Response {
+function redirect(location: string, cookies: ReadonlyArray<string> = [], status = 302): Response {
   const headers = new Headers({ location, 'cache-control': 'no-store' });
   for (const c of cookies) headers.append('set-cookie', c);
   return new Response(null, { status, headers });
 }
 
+/** Set-Cookie values for the request's response (the server wrapper appends them). */
+const setCookies = (cookies: ReadonlyArray<string>): Effect.Effect<void> =>
+  Effect.map(RequestContext, (ctx) => void ctx?.cookies.push(...cookies));
+
+/**
+ * Sessions: who a request is signed in as, the `auth.required` gate, and the
+ * `/__platform/auth/*` routes (sign-in, sign-out, the account routes). The
+ * server wrapper answers its routes, and `Auth` reads its users; a request's
+ * user is looked up once and kept on the request.
+ */
+export class AuthSessions extends Context.Service<
+  AuthSessions,
+  {
+    /** The signed-in user for this request (session cookie or bearer ID token), or null. Refreshes an expired session. */
+    user(request: Request): Effect.Effect<PlatformUser | null>;
+    /**
+     * `auth.required`: redirect signed-out browsers to sign-in and 401
+     * everything else. A Response short-circuits; undefined continues.
+     */
+    gate(request: Request): Effect.Effect<Response | undefined>;
+    /** The auth routes; undefined for other paths. */
+    route(request: Request): Effect.Effect<Response | undefined>;
+  }
+>()('@ericminassian/platform/AuthSessions') {
+  /** The stage's user pool (the emulator's under `plat dev`), through its bindings. */
+  static readonly layer: Layer.Layer<AuthSessions, never, Bindings | AwsClients> = Layer.effect(
+    AuthSessions,
+    Effect.gen(function* () {
+      const b = yield* Bindings;
+      const clients = yield* AwsClients;
+      const cognito: Cognito = Effect.all([
+        clients.cognito,
+        Effect.promise(() => import('@aws-sdk/client-cognito-identity-provider')),
+      ]);
+      const tokens = b.auth ? makeTokens(b.auth, cognito) : undefined;
+      // Read while the server starts; a request that needs the keys joins or retries it.
+      if (tokens) yield* Effect.forkDetach(tokens.prefetch);
+      return AuthSessions.of(sessions(b, tokens, cognito));
+    }),
+  );
+}
+
+/** Where `AuthSessions` answers from: the stage's user pool. */
+function sessions(
+  b: StageBindings,
+  tokens: StageTokens | undefined,
+  cognito: Cognito,
+): AuthSessions['Service'] {
+  const cookieWriter: SessionCookies = {
+    set: (t) => setCookies(sessionCookies(b, t)),
+    clear: setCookies(clearSessionCookies(b)),
+  };
+
+  const resolve = Effect.fnUntraced(function* (request: Request, t: StageTokens) {
+    const cookies = parseCookies(request.headers.get('cookie'));
+    const idToken = cookies[AUTH_COOKIES.id] ?? bearer(request);
+    const refresh = cookies[AUTH_COOKIES.refresh];
+    let user: PlatformUser | null = null;
+    let expired = !idToken;
+    if (idToken) {
+      const verified = yield* Effect.result(t.verify(idToken));
+      if (verified._tag === 'Success') user = verified.success;
+      else {
+        expired = verified.failure.expired;
+        if (!expired)
+          yield* Effect.logDebug('auth: rejected session token').pipe(
+            Effect.annotateLogs({ reason: verified.failure.reason }),
+          );
+      }
+    }
+    if (!user && expired && refresh) {
+      user = yield* t.refresh(refresh).pipe(
+        Effect.flatMap((fresh) =>
+          Effect.tap(t.verify(fresh.idToken), () => setCookies(sessionCookies(b, fresh))),
+        ),
+        // Signed out for this request either way; the session is over only if its token is no good.
+        Effect.catchTag('TokenRejected', (e) =>
+          Effect.as(
+            Effect.logWarning('auth: refresh failed, keeping the session').pipe(
+              Effect.annotateLogs({ reason: e.reason }),
+            ),
+            null,
+          ),
+        ),
+        Effect.catchTags({
+          TokenEndpointError: (e) => refreshFailed(e),
+          AwsError: (e) => refreshFailed(e),
+        }),
+      );
+    }
+    return user;
+  });
+
+  const refreshFailed = (e: Parameters<typeof isRefreshRefused>[0]) =>
+    isRefreshRefused(e)
+      ? Effect.logDebug('auth: refresh refused').pipe(
+          Effect.annotateLogs({ reason: failureReason(e) }),
+          Effect.andThen(setCookies(clearSessionCookies(b))),
+          Effect.as(null),
+        )
+      : Effect.logWarning('auth: refresh failed, keeping the session').pipe(
+          Effect.annotateLogs({ reason: failureReason(e) }),
+          Effect.as(null),
+        );
+
+  const user = (request: Request): Effect.Effect<PlatformUser | null> =>
+    Effect.gen(function* () {
+      const ctx = yield* RequestContext;
+      if (ctx && ctx.user !== undefined) return ctx.user;
+      if (!b.auth || !tokens)
+        return yield* Effect.die(
+          new Error(`Auth is not enabled for this app. Add \`auth: true\` to ${APP_CONFIG_FILE}.`),
+        );
+      const found = yield* resolve(request, tokens);
+      if (ctx) ctx.user = found;
+      return found;
+    });
+
+  const gate = (request: Request): Effect.Effect<Response | undefined> =>
+    Effect.gen(function* () {
+      if (!b.auth?.required) return undefined;
+      if (yield* user(request)) return undefined;
+      const url = new URL(request.url);
+      const wantsHtml =
+        request.method === 'GET' && (request.headers.get('accept') ?? '').includes('text/html');
+      return wantsHtml ? redirect(loginPath(url.pathname + url.search)) : unauthorized();
+    });
+
+  const route = (request: Request): Effect.Effect<Response | undefined> =>
+    Effect.gen(function* () {
+      const url = new URL(request.url);
+      if (!url.pathname.startsWith(AUTH_PREFIX)) return undefined;
+      const account = accountRoute(url.pathname);
+      const pageRoute = account ? undefined : PAGE_ROUTES.find((p) => p === url.pathname);
+      if (!pageRoute && !account) return undefined;
+      const a = b.auth;
+      const accountRoutesOff = () =>
+        Response.json(ACCOUNT_ROUTES_OFF_BODY, { status: 404, headers: { 'cache-control': 'no-store' } });
+      if (!a || !tokens)
+        return account || pageRoute === AUTH_ROUTES.addPasskey
+          ? accountRoutesOff()
+          : notFound('Auth is not enabled');
+
+      if (pageRoute === AUTH_ROUTES.me) {
+        const u = yield* user(request);
+        return u ? Response.json(u, { headers: { 'cache-control': 'no-store' } }) : unauthorized();
+      }
+      if (pageRoute === AUTH_ROUTES.logout) {
+        const back = safeRedirect(url.searchParams.get('redirect'));
+        if (a.mode === 'local') return redirect(back, clearSessionCookies(b));
+        const target = new URL(`${a.loginUrl.replace(/\/$/, '')}/logout`);
+        target.searchParams.set('client_id', a.clientId);
+        target.searchParams.set('logout_uri', `${b.url}/`);
+        return redirect(target.toString(), clearSessionCookies(b));
+      }
+      if (pageRoute === AUTH_ROUTES.config) return nativeConfig(a);
+      if (account || pageRoute === AUTH_ROUTES.addPasskey) {
+        if (!a.account) return accountRoutesOff();
+        if (account)
+          return yield* handleAccountRoute(
+            request,
+            account,
+            cognitoAccountRoutes(a, tokens, cognito, cookieWriter),
+          );
+      }
+      if (!pageRoute) return undefined;
+      if (a.mode === 'local') return yield* localRoute(request, b, tokens, pageRoute);
+
+      const back = safeRedirect(url.searchParams.get('redirect'));
+      if (pageRoute === AUTH_ROUTES.login) return authorize(b, a, '/oauth2/authorize', back);
+      // Managed login asks for the password (or passkey) even with a session of its own.
+      if (pageRoute === AUTH_ROUTES.reauth)
+        return authorize(b, a, '/oauth2/authorize', back, { prompt: 'login' });
+      // Managed login's page takes /oauth2/authorize's parameters and comes back through the callback,
+      // which signs in again first when the page refuses the session (`callback`).
+      if (pageRoute === AUTH_ROUTES.addPasskey) return authorize(b, a, '/passkeys/add', back, {}, 'passkey');
+      return yield* callback(request, b, a, tokens);
+    });
+
+  return { user, gate, route };
+}
+
 // ---------------------------------------------------------------- /__platform/auth/*
 
 /** Every auth route's path starts with it. */
-const AUTH_PREFIX = '/__platform/auth/';
-
-/**
- * Answers the auth routes in place of the stage's (`Platform.layerMemory`
- * sets it, for unit tests). Returns null for paths it doesn't answer.
- */
-export type AuthRoutesOverride = (request: Request) => Promise<Response | null>;
-
-let override: AuthRoutesOverride | undefined;
-
-/**
- * Answer the auth routes with `routes` instead of the stage's; `undefined`
- * restores them, if `owner` (when given) is what answers them still.
- */
-export function setAuthRoutes(routes: AuthRoutesOverride | undefined, owner?: AuthRoutesOverride): void {
-  if (routes === undefined && owner !== undefined && override !== owner) return;
-  override = routes;
-}
+export const AUTH_PREFIX = '/__platform/auth/';
 
 const notFound = (message: string) =>
   Response.json(
     { error: { code: 'not_found', message } },
     { status: 404, headers: { 'cache-control': 'no-store' } },
   );
-
-/** The cookies a route sets, into the response (`finalize` appends the context's). */
-function sessionCookieWriter(b: Bindings): SessionCookies {
-  return {
-    set: (tokens) => void currentContext()?.cookies.push(...sessionCookies(b, tokens)),
-    clear: () => void currentContext()?.cookies.push(...clearSessionCookies(b)),
-  };
-}
 
 /** The auth routes that aren't account routes (`accountRoute`). */
 const PAGE_ROUTES = [
@@ -172,57 +269,12 @@ const PAGE_ROUTES = [
   AUTH_ROUTES.addPasskey,
 ] as const;
 
-/** Handles the auth routes; returns null for other paths. */
-export async function handleAuthRoute(request: Request): Promise<Response | null> {
-  const url = new URL(request.url);
-  if (!url.pathname.startsWith(AUTH_PREFIX)) return null;
-  if (override) return override(request);
-  const account = accountRoute(url.pathname);
-  const route = account ? undefined : PAGE_ROUTES.find((p) => p === url.pathname);
-  if (!route && !account) return null;
-  const b = getBindings();
-  const a = b.auth;
-  const accountRoutesOff = () =>
-    Response.json(ACCOUNT_ROUTES_OFF_BODY, { status: 404, headers: { 'cache-control': 'no-store' } });
-  if (!a)
-    return account || route === AUTH_ROUTES.addPasskey ? accountRoutesOff() : notFound('Auth is not enabled');
-
-  if (route === AUTH_ROUTES.me) {
-    const user = await resolveUser(request);
-    return user ? Response.json(user, { headers: { 'cache-control': 'no-store' } }) : unauthorized();
-  }
-  if (route === AUTH_ROUTES.logout) {
-    const back = safeRedirect(url.searchParams.get('redirect'));
-    if (a.mode === 'local') return redirect(back, clearSessionCookies(b));
-    const target = new URL(`${a.loginUrl.replace(/\/$/, '')}/logout`);
-    target.searchParams.set('client_id', a.clientId);
-    target.searchParams.set('logout_uri', `${b.url}/`);
-    return redirect(target.toString(), clearSessionCookies(b));
-  }
-  if (route === AUTH_ROUTES.config) return nativeConfig(a);
-  if (account || route === AUTH_ROUTES.addPasskey) {
-    if (!a.account) return accountRoutesOff();
-    if (account) return handleAccountRoute(request, account, cognitoAccountRoutes(a, sessionCookieWriter(b)));
-  }
-  if (!route) return null;
-  if (a.mode === 'local') return localRoute(request, b, a, route);
-
-  const back = safeRedirect(url.searchParams.get('redirect'));
-  if (route === AUTH_ROUTES.login) return authorize(b, a, '/oauth2/authorize', back);
-  // Managed login asks for the password (or passkey) even with a session of its own.
-  if (route === AUTH_ROUTES.reauth) return authorize(b, a, '/oauth2/authorize', back, { prompt: 'login' });
-  // Managed login's page takes /oauth2/authorize's parameters and comes back through the callback,
-  // which signs in again first when the page refuses the session (`callback`).
-  if (route === AUTH_ROUTES.addPasskey) return authorize(b, a, '/passkeys/add', back, {}, 'passkey');
-  return callback(request, b, a);
-}
-
 /**
  * A round trip through managed login: PKCE and state in the flow cookie,
  * back at the callback, which sets the session and goes to `back`.
  */
 function authorize(
-  b: Bindings,
+  b: StageBindings,
   a: AuthBindings,
   path: '/oauth2/authorize' | '/passkeys/add',
   back: string,
@@ -254,7 +306,12 @@ function authorize(
   ]);
 }
 
-async function callback(request: Request, b: Bindings, a: AuthBindings): Promise<Response> {
+const callback = Effect.fnUntraced(function* (
+  request: Request,
+  b: StageBindings,
+  a: AuthBindings,
+  tokens: StageTokens,
+) {
   const url = new URL(request.url);
   const flow = decodeFlow(parseCookies(request.headers.get('cookie'))[AUTH_COOKIES.flow]);
   const code = url.searchParams.get('code');
@@ -282,12 +339,14 @@ async function callback(request: Request, b: Bindings, a: AuthBindings): Promise
     });
   }
   const callbackUrl = `${b.url}${AUTH_ROUTES.callback}`;
-  const tokens = await exchangeCode(a, code, flow.v, callbackUrl);
-  const session = sessionCookies(b, tokens);
+  const exchanged = yield* tokens
+    .exchangeCode(code, flow.v, callbackUrl)
+    .pipe(Effect.catchTag('TokenEndpointError', (e) => Effect.die(new Error(e.message))));
+  const session = sessionCookies(b, exchanged);
   if (flow.k === 'passkey-sign-in')
     return authorize(b, a, '/passkeys/add', flow.r, {}, 'passkey-again', session);
   return redirect(flow.r, [...session, clearFlow]);
-}
+});
 
 /** What a native app signs in with (RFC 8252): public, and the same for every caller. */
 function nativeConfig(a: AuthBindings): Response {
@@ -316,11 +375,16 @@ function nativeConfig(a: AuthBindings): Response {
   return Response.json(body, { headers: { 'cache-control': 'public, max-age=300' } });
 }
 
-async function localRoute(request: Request, b: Bindings, a: AuthBindings, route: string): Promise<Response> {
+const localRoute = Effect.fnUntraced(function* (
+  request: Request,
+  b: StageBindings,
+  tokens: StageTokens,
+  route: string,
+) {
   const url = new URL(request.url);
   if (route === AUTH_ROUTES.login && request.method === 'POST') {
     // The login page's form posts application/x-www-form-urlencoded.
-    const form = new URLSearchParams(await request.text());
+    const form = new URLSearchParams(yield* Effect.promise(() => request.text()));
     const email = (form.get('email') ?? '').trim().toLowerCase();
     const name = (form.get('name') ?? '').trim();
     const back = safeRedirect(form.get('redirect') ?? '/');
@@ -328,20 +392,22 @@ async function localRoute(request: Request, b: Bindings, a: AuthBindings, route:
     const session = form.get('session');
     if (session) {
       const code = (form.get('code') ?? '').trim();
-      try {
-        const tokens = await localAnswerCode(a, email, session, code);
-        return redirect(back, sessionCookies(b, tokens), 303);
-      } catch (e) {
+      return yield* tokens.localAnswerCode(email, session, code).pipe(
+        Effect.map((t) => redirect(back, sessionCookies(b, t), 303)),
         // A wrong (or already used) code can be tried again in the same sign-in; an expired one starts over.
-        if (errorName(e) === 'NotAuthorizedException')
-          return html(loginPage(b, { back }, 'That sign-in expired. Sign in again.'), 400);
-        return html(
-          loginPage(b, { back, email, session }, "That code didn't match. Enter the current code."),
-          400,
-        );
-      }
+        Effect.catchTag('AwsError', (e) =>
+          Effect.succeed(
+            e.code === 'NotAuthorizedException'
+              ? html(loginPage(b, { back }, 'That sign-in expired. Sign in again.'), 400)
+              : html(
+                  loginPage(b, { back, email, session }, "That code didn't match. Enter the current code."),
+                  400,
+                ),
+          ),
+        ),
+      );
     }
-    const signedIn = await localSignIn(a, email, name || undefined);
+    const signedIn = yield* tokens.localSignIn(email, name || undefined);
     if ('challenge' in signedIn) return html(loginPage(b, { back, email, session: signedIn.session }));
     return redirect(back, sessionCookies(b, signedIn.tokens), 303);
   }
@@ -354,7 +420,7 @@ async function localRoute(request: Request, b: Bindings, a: AuthBindings, route:
     return html(passkeysUnavailablePage(b, safeRedirect(url.searchParams.get('redirect'))), 501);
   // No hosted UI locally; callback is never used.
   return redirect('/');
-}
+});
 
 function html(body: string, status = 200): Response {
   return new Response(body, {
@@ -381,7 +447,7 @@ interface LoginStep {
  * console's greys, and the device's light or dark mode. A user with an
  * authenticator app on is asked for its code next, as managed login does.
  */
-function loginPage(b: Bindings, step: LoginStep, error?: string): string {
+function loginPage(b: StageBindings, step: LoginStep, error?: string): string {
   const app = escapeHtml(b.app);
   const fields = step.session
     ? `<h1>Enter your code</h1><p>Two-step sign-in is on for ${escapeHtml(step.email ?? '')}: enter the code from the authenticator app.</p>
@@ -403,7 +469,7 @@ ${error ? `<p class="err" role="alert">${escapeHtml(error)}</p>` : ''}
 }
 
 /** `plat dev`'s answer to adding a passkey: managed login holds passkeys, and the emulator has none. */
-function passkeysUnavailablePage(b: Bindings, back: string): string {
+function passkeysUnavailablePage(b: StageBindings, back: string): string {
   const app = escapeHtml(b.app);
   return page(
     `Passkeys · ${app} (local)`,

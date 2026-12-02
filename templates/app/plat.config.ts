@@ -1,9 +1,10 @@
 import { defineApp, event, flag, queue, tracked } from '@ericminassian/platform/config';
-import type { EmailJob, TodoCreated } from './src/domain.ts';
+import { EmailJob, TodoCreated } from './src/domain.ts';
 
 // Everything this app needs from the platform. `plat` evaluates this file and
 // provisions what it declares; the SDK checks names and payload types in code
-// against it (see `Register` below).
+// against it (see `Register` below), and encodes and decodes queue and event
+// payloads with their schemas.
 const app = defineApp({
   name: 'template-app',
   description: 'A todo app on the platform',
@@ -16,8 +17,8 @@ const app = defineApp({
   },
   auth: true,
   db: true,
-  queues: { emails: queue<EmailJob>() },
-  events: { 'todo.created': event<TodoCreated>() },
+  queues: { emails: queue(EmailJob) },
+  events: { 'todo.created': event(TodoCreated) },
   crons: { cleanup: '0 3 * * *' },
   storage: ['uploads'],
   email: { name: 'Todo' },

@@ -1,7 +1,9 @@
 import { runInNewContext } from 'node:vm';
+import { Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { buildHeadersFunctionCode } from '../src/headers-function.ts';
 import {
+  checkManifest,
   applyResponseHeaders,
   cspIssues,
   DEFAULT_RESPONSE_HEADERS,
@@ -12,11 +14,10 @@ import {
   headerNeeds,
   headerSetFingerprint,
   headersKvsKey,
-  ManifestError,
   mergeCsp,
-  parseManifest,
   resolveResponseHeaders,
 } from '../src/index.ts';
+import { parseManifestSync } from '../src/parse-manifest.ts';
 
 const ORIGIN = 'https://orbit.example.com';
 const AGENT = '/__platform/page.6f8009b337.js';
@@ -308,15 +309,16 @@ describe('response headers', () => {
 });
 
 describe('web.headers in plat.config.ts', () => {
+  const input = (headers: Record<string, string>, extra: Record<string, unknown> = {}) => ({
+    name: 'orbit',
+    web: { static: 'dist', headers },
+    ...extra,
+  });
   const manifest = (headers: Record<string, string>, extra: Record<string, unknown> = {}) =>
-    parseManifest({ name: 'orbit', web: { static: 'dist', headers }, ...extra });
+    parseManifestSync(input(headers, extra));
   const issues = (headers: Record<string, string>, extra: Record<string, unknown> = {}) => {
-    try {
-      manifest(headers, extra);
-      return [];
-    } catch (e) {
-      return (e as ManifestError).issues;
-    }
+    const result = checkManifest(input(headers, extra));
+    return Result.isFailure(result) ? result.failure : [];
   };
 
   it('keeps them as written', () => {

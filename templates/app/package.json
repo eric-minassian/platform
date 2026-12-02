@@ -17,12 +17,12 @@
   },
   "dependencies": {
     "@ericminassian/platform": "workspace:*",
-    "effect": "^4.1.4"
+    "effect": "~4.1.7"
   },
   "devDependencies": {
-    "@effect/atom-react": "^4.1.4",
-    "@effect/tsgo": "^0.69.0",
-    "@effect/vitest": "^4.1.4",
+    "@effect/atom-react": "~4.1.7",
+    "@effect/tsgo": "^0.73.7",
+    "@effect/vitest": "~4.1.7",
     "@ericminassian/plat": "workspace:*",
     "@playwright/test": "^1.65.1",
     "@types/node": "^24.19.2",
