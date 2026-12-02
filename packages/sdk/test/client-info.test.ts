@@ -1,15 +1,10 @@
-import { Layer, Schema } from 'effect';
+import { it } from '@effect/vitest';
+import { Effect, Layer, Schema } from 'effect';
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from 'effect/http-api';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { describe, expect } from 'vitest';
 import { clientInfoFromHeaders } from '../src/client-info.ts';
 import { clientInfo, Platform, toFetchHandler } from '../src/index.ts';
-import {
-  captureTelemetry,
-  clientHeaders,
-  createPlatformFetch,
-  resetPlatform,
-  useTestBindings,
-} from '../src/testing.ts';
+import { clientHeaders, PlatformTest } from '../src/testing.ts';
 
 const from = (address: string, country?: string) =>
   clientInfoFromHeaders({
@@ -87,38 +82,41 @@ describe('clientInfo', () => {
       HttpApiEndpoint.get('whoami', '/api/whoami', { success: ClientSchema }),
     ),
   );
-  const app = () =>
-    createPlatformFetch(
-      toFetchHandler(
+  /** Asks the app who it is serving, through the server wrapper, with `headers`. */
+  const whoami = (headers?: Record<string, string>) =>
+    Effect.gen(function* () {
+      const app = toFetchHandler(
         HttpApiBuilder.layer(Api).pipe(
           Layer.provide(
             HttpApiBuilder.group(Api, 'client', (handlers) => handlers.handle('whoami', () => clientInfo)),
           ),
           Layer.provide(Platform.layerMemory()),
         ),
-      ),
-    );
-  const whoami = (headers?: Record<string, string>) =>
-    app()(new Request('http://localhost/api/whoami', headers ? { headers } : {}));
+      );
+      const { fetch, telemetry } = yield* PlatformTest.fetch(app);
+      const res = yield* Effect.promise(() =>
+        fetch(new Request('http://localhost/api/whoami', headers ? { headers } : {})),
+      );
+      return { res, telemetry };
+    });
 
-  let telemetry: ReturnType<typeof captureTelemetry>;
-  beforeEach(() => {
-    useTestBindings();
-    telemetry = captureTelemetry();
-  });
-  afterEach(() => {
-    telemetry.stop();
-    resetPlatform();
-  });
+  it.effect('is the client the edge saw', () =>
+    Effect.gen(function* () {
+      const { res } = yield* whoami(clientHeaders('2001:db8:1:2::7', { country: 'DE' }));
+      expect(yield* Effect.promise(() => res.json())).toEqual({
+        ip: '2001:db8:1:2::7',
+        network: '2001:db8:1:2::/64',
+        country: 'DE',
+      });
+    }),
+  );
 
-  it('is the client the edge saw', async () => {
-    const res = await whoami(clientHeaders('2001:db8:1:2::7', { country: 'DE' }));
-    expect(await res.json()).toEqual({ ip: '2001:db8:1:2::7', network: '2001:db8:1:2::/64', country: 'DE' });
-  });
-
-  it('is a defect, naming the fix, on a request without a client address', async () => {
-    expect((await whoami()).status).toBe(500);
-    const error = telemetry.events.find((e) => e.t === 'err');
-    expect(error?.t === 'err' && error.message).toContain("clientHeaders('203.0.113.7')");
-  });
+  it.effect('is a defect, naming the fix, on a request without a client address', () =>
+    Effect.gen(function* () {
+      const { res, telemetry } = yield* whoami();
+      expect(res.status).toBe(500);
+      const error = telemetry.events.find((e) => e.t === 'err');
+      expect(error?.t === 'err' && error.message).toContain("clientHeaders('203.0.113.7')");
+    }),
+  );
 });

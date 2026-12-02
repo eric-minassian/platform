@@ -1,10 +1,9 @@
 import type { PublishCommandInput } from '@aws-sdk/client-sns';
 import { assert, it as effect } from '@effect/vitest';
 import type { AlertEvent, AlertRule, AlertRuleInput, SeriesQuery } from '@ericminassian/platform-core';
-import { captureTelemetry, resetPlatform, useTestBindings } from '@ericminassian/platform/testing';
 import { Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   AlertEvaluator,
   alertNotification,
@@ -350,16 +349,6 @@ describe('alert evaluator', () => {
 });
 
 // ------------------------------------------------------------------ the API
-
-let telemetry: ReturnType<typeof captureTelemetry>;
-beforeEach(() => {
-  useTestBindings({ app: 'platform', stage: 'prod' });
-  telemetry = captureTelemetry();
-});
-afterEach(() => {
-  telemetry.stop();
-  resetPlatform();
-});
 
 const atlas: SeedApp = {
   name: 'atlas',

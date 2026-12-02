@@ -1,10 +1,6 @@
 import { ListObjectsV2Command, PutObjectCommand } from '@aws-sdk/client-s3';
-import {
-  names,
-  newDeploymentId,
-  type PlatformRuntimeConfig,
-  parseManifest,
-} from '@ericminassian/platform-core';
+import { names, newDeploymentId, type PlatformRuntimeConfig } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { type Engine, engineContext } from '../../src/index.ts';
 import { hasEmulator, useEmulator } from './emulator.ts';
@@ -24,7 +20,7 @@ describe.skipIf(!hasEmulator)('public stores on the AWS Emulator', () => {
 
   const deploy = (stores: Record<string, { public?: boolean; expireAfterDays?: number }>) =>
     engine.deployStage({
-      manifest: parseManifest({ name: app, storage: stores }),
+      manifest: parseManifestSync({ name: app, storage: stores }),
       stage,
       deploymentId: newDeploymentId(),
       platform,
@@ -59,7 +55,7 @@ describe.skipIf(!hasEmulator)('public stores on the AWS Emulator', () => {
     const pub = names.publicStoragePrefix(app, stage, 'snapshots');
     const priv = names.storagePrefix(app, stage, 'uploads');
     await Promise.all([put(`${pub}a.json`), put(`${pub}b/c.json`), put(`${priv}kept.png`)]);
-    const manifest = parseManifest({ name: app, storage });
+    const manifest = parseManifestSync({ name: app, storage });
 
     expect(
       await engine.expireStorage({ app, stage, platform, manifest, now: new Date(Date.now() + DAY) }),

@@ -1,4 +1,4 @@
-import { Auth } from '@ericminassian/platform';
+import { Auth, Platform } from '@ericminassian/platform';
 /**
  * The console's side of access to protected stages (core access.ts). The
  * router sends a viewer without access to `CONSOLE_ACCESS_PATH?to=<url>`,
@@ -22,7 +22,7 @@ import {
   signAccessGrant,
   stageProtected,
 } from '@ericminassian/platform-core';
-import { Clock, Context, Effect, Layer, Option } from 'effect';
+import { Clock, type Config, Context, Effect, Layer, Option } from 'effect';
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
 import { CONSOLE_COOKIE, Tokens } from '../auth.ts';
 import { canOpenStage, memberFor } from '../authz.ts';
@@ -35,7 +35,7 @@ export class EndUsers extends Context.Service<
   { readonly email: Effect.Effect<Option.Option<string>, never, HttpServerRequest.HttpServerRequest> }
 >()('@ericminassian/platform-control-plane/EndUsers') {
   /** The SDK's session (the control plane's `auth`): only a verified address counts. */
-  static readonly layer: Layer.Layer<EndUsers> = Layer.effect(
+  static readonly layer: Layer.Layer<EndUsers, Config.ConfigError> = Layer.effect(
     EndUsers,
     Effect.gen(function* () {
       const auth = yield* Auth;
@@ -47,7 +47,7 @@ export class EndUsers extends Context.Service<
         ),
       });
     }),
-  ).pipe(Layer.provide(Auth.layer));
+  ).pipe(Layer.provide(Auth.layer.pipe(Layer.provide(Platform.infrastructure))));
 }
 
 /** The app and stage a URL the router sent belongs to; none for one this platform doesn't serve. */

@@ -1,13 +1,20 @@
 import { gzipSync } from 'node:zlib';
-import { invokePayload } from '@ericminassian/platform-core';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  createWorkerHandler,
-  invokeJob,
-  type PlatformEvent,
-  type QueueMessage,
-} from '../src/runtime/worker.ts';
-import { captureTelemetry, mockClient, resetPlatform, useTestBindings } from '../src/testing.ts';
+import { assert, describe, it } from '@effect/vitest';
+import { invokePayload, type TelemetryEvent } from '@ericminassian/platform-core';
+import { DateTime, Effect, Fiber, Layer, Schema } from 'effect';
+import { TestClock } from 'effect/testing';
+import { defineApp, queue } from '../src/config.ts';
+import { observability } from '../src/observability.ts';
+import { dispatch, PermanentFailure, type PlatformEvent, type QueueMessage } from '../src/runtime/worker.ts';
+import { Jobs } from '../src/services.ts';
+import { captureTelemetry } from '../src/testing.ts';
+import { defineWorker } from '../src/worker.ts';
+import { type Fakes, recorder, stage } from './support.ts';
+
+/** How a handler's job fails. */
+class Bounced extends Schema.TaggedError<Bounced, { readonly brand: unique symbol }>()('Bounced', {
+  message: Schema.String,
+}) {}
 
 const QUEUE_ARN = 'arn:aws:sqs:us-east-1:000000000000:app--test--emails';
 const DEAD = 'https://sqs.us-east-1.amazonaws.com/000000000000/app--test--jobs--dead';
@@ -28,205 +35,347 @@ function job(kind: 'queue' | 'event' | 'cron', name: string, attempt: number, ex
   return { __platform: 'job', kind, name, id: `id-${name}`, attempt, sentAt: 1_700_000_000_000, ...extra };
 }
 
+const bindings = {
+  app: 'app',
+  worker: 'app--test--worker',
+  jobs: {
+    queues: ['emails'],
+    fns: { 'event:order.failed': 'app--test--worker--event-order_failed' },
+    attempts: { 'queue:emails': 2 },
+    dead: DEAD,
+    group: 'app--test',
+    role: 'arn:aws:iam::000000000000:role/platform/apps/app--test',
+  },
+};
+
+/** A worker run as Lambda delivers to it, on test bindings with fake AWS clients. */
+function harness(aws: Fakes = {}) {
+  const tel = captureTelemetry({ bindings });
+  const scheduler = recorder();
+  const sqs = recorder();
+  const services = Layer.mergeAll(
+    stage({ bindings, aws: { scheduler: scheduler.fake, sqs: sqs.fake, ...aws } }),
+    observability,
+    tel.layer,
+  );
+  const deliver = (worker: ReturnType<typeof defineWorker<never, never>>, event: unknown, context = {}) =>
+    dispatch(worker.handlers, undefined, event, context).pipe(Effect.provide(services));
+  const scheduled = () => scheduler.inputs('CreateScheduleCommand');
+  const dead = () => sqs.inputs('SendMessageCommand');
+  const jobLines = () => tel.events.filter((e): e is Extract<TelemetryEvent, { t: 'job' }> => e.t === 'job');
+  return { tel, deliver, scheduled, dead, jobLines, services };
+}
+
+const inputOf = (s: Record<string, unknown>) =>
+  JSON.parse((s.Target as { Input: string }).Input) as Record<string, unknown>;
+
 describe('worker dispatch', () => {
-  let tel: ReturnType<typeof captureTelemetry>;
-  let scheduled: Array<Record<string, unknown>>;
-  let dead: Array<Record<string, unknown>>;
-  beforeEach(() => {
-    useTestBindings({
-      app: 'app',
-      worker: 'app--test--worker',
-      jobs: {
-        queues: ['emails'],
-        fns: { 'event:order.failed': 'app--test--worker--event-order_failed' },
-        attempts: { 'queue:emails': 2 },
-        dead: DEAD,
-        group: 'app--test',
-        role: 'arn:aws:iam::000000000000:role/platform/apps/app--test',
-      },
-    });
-    tel = captureTelemetry();
-    scheduled = [];
-    dead = [];
-    mockClient('scheduler', (cmd) => void scheduled.push(cmd.input));
-    mockClient('sqs', (cmd) => void dead.push(cmd.input));
-  });
-  afterEach(() => {
-    tel.stop();
-    resetPlatform();
-  });
-
-  const jobLines = () => tel.events.filter((e) => e.t === 'job') as Array<Record<string, unknown>>;
-  const input = (s: Record<string, unknown>) =>
-    JSON.parse((s.Target as { Input: string }).Input) as Record<string, unknown>;
-
-  it('runs a queue message, retries a failed one later, then dead-letters it', async () => {
-    const seen: unknown[] = [];
-    const handler = createWorkerHandler({
-      queues: {
-        emails: (msg: QueueMessage<{ to?: string; fail?: boolean }>, ctx) => {
-          seen.push({ id: msg.id, body: msg.body, attempt: msg.attempt, trace: ctx.trace });
-          if (msg.body.fail) throw new Error('boom');
+  it.effect('runs a queue message, retries a failed one later, then dead-letters it', () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const seen: unknown[] = [];
+      const worker = defineWorker({
+        layer: Layer.empty,
+        queues: {
+          emails: (msg: QueueMessage<{ to?: string; fail?: boolean }>, ctx) =>
+            Effect.suspend(() => {
+              seen.push({ id: msg.id, body: msg.body, attempt: msg.attempt, trace: ctx.trace });
+              return msg.body.fail ? Effect.fail(new Bounced({ message: 'boom' })) : Effect.void;
+            }),
         },
-      },
-    });
-    await expect(
-      handler(job('queue', 'emails', 1, { body: { to: 'a' }, trace: 'a'.repeat(32) }), {}),
-    ).resolves.toBeUndefined();
-    expect(seen[0]).toEqual({ id: 'id-emails', body: { to: 'a' }, attempt: 1, trace: 'a'.repeat(32) });
+      });
+      assert.isUndefined(
+        yield* h.deliver(worker, job('queue', 'emails', 1, { body: { to: 'a' }, trace: 'a'.repeat(32) })),
+      );
+      assert.deepStrictEqual(seen[0], {
+        id: 'id-emails',
+        body: { to: 'a' },
+        attempt: 1,
+        trace: 'a'.repeat(32),
+      });
 
-    // Attempt 1 of 2 fails: attempt 2 is scheduled a minute out on the same function.
-    await expect(handler(job('queue', 'emails', 1, { body: { fail: true } }), {})).resolves.toBeUndefined();
-    expect(scheduled[0]).toMatchObject({ GroupName: 'app--test', ActionAfterCompletion: 'DELETE' });
-    expect(scheduled[0]!.Name).toMatch(/^_q-emails-/);
-    expect((scheduled[0]!.Target as { Arn: string }).Arn).toBe(
-      'arn:aws:lambda:us-east-1:000000000000:function:app--test--worker',
-    );
-    expect(input(scheduled[0]!)).toMatchObject({ id: 'id-emails', attempt: 2, body: { fail: true } });
+      // Attempt 1 of 2 fails: attempt 2 is scheduled a minute out on the same function.
+      yield* h.deliver(worker, job('queue', 'emails', 1, { body: { fail: true } }));
+      const [retry] = h.scheduled();
+      assert.include(retry, { GroupName: 'app--test', ActionAfterCompletion: 'DELETE' });
+      assert.match(retry!.Name as string, /^_q-emails-/);
+      assert.strictEqual(
+        (retry!.Target as { Arn: string }).Arn,
+        'arn:aws:lambda:us-east-1:000000000000:function:app--test--worker',
+      );
+      assert.deepInclude(inputOf(retry!), { id: 'id-emails', attempt: 2, body: { fail: true } });
 
-    // Attempt 2 of 2 fails: the job goes to the dead-letter queue, and the invocation still succeeds.
-    await expect(handler(job('queue', 'emails', 2, { body: { fail: true } }), {})).resolves.toBeUndefined();
-    expect(dead[0]!.QueueUrl).toBe(DEAD);
-    expect(JSON.parse(dead[0]!.MessageBody as string)).toMatchObject({
-      v: 1,
-      job: { kind: 'queue', name: 'emails', attempt: 2 },
-      error: { name: 'Error', message: 'boom' },
-    });
-    // A first attempt isn't written (compact lines).
-    expect(jobLines().map((j) => [j.status, j.attempt, j.next])).toEqual([
-      ['ok', undefined, undefined],
-      ['error', undefined, 'retry'],
-      ['error', 2, 'dead'],
-    ]);
-    expect(tel.events.find((e) => e.t === 'err')).toMatchObject({
-      source: 'job',
-      job: 'queue:emails',
-      message: 'boom',
-    });
-  });
+      // Attempt 2 of 2 fails: the job goes to the dead-letter queue, and the invocation still succeeds.
+      yield* h.deliver(worker, job('queue', 'emails', 2, { body: { fail: true } }));
+      const [letter] = h.dead();
+      assert.strictEqual(letter!.QueueUrl, DEAD);
+      const body = JSON.parse(letter!.MessageBody as string) as Record<string, unknown>;
+      assert.deepInclude(body, { v: 1, error: { name: 'Bounced', message: 'boom' } });
+      assert.deepInclude(body.job as object, { kind: 'queue', name: 'emails', attempt: 2 });
+      // A first attempt isn't written (compact lines).
+      assert.deepStrictEqual(
+        h.jobLines().map((j) => [j.status, j.attempt, j.next]),
+        [
+          ['ok', undefined, undefined],
+          ['error', undefined, 'retry'],
+          ['error', 2, 'dead'],
+        ],
+      );
+      assert.deepInclude(
+        h.tel.events.find((e) => e.t === 'err'),
+        { source: 'job', job: 'queue:emails', message: 'boom' },
+      );
+    }),
+  );
 
-  it('fails the invocation when the next attempt can’t be scheduled, so Lambda retries it', async () => {
-    mockClient('scheduler', () => {
-      throw new Error('throttled');
-    });
-    const handler = createWorkerHandler({
-      queues: {
-        emails: () => {
-          throw new Error('boom');
+  it.effect('decodes payloads with the app’s schemas, and dead-letters at once what doesn’t decode', () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const Job = Schema.Struct({ count: Schema.FiniteFromString, at: Schema.DateTimeUtcFromString });
+      const app = defineApp({ name: 'app', queues: { emails: queue(Job, { maxAttempts: 5 }) } });
+      const seen: Array<typeof Job.Type> = [];
+      const worker = defineWorker({
+        app,
+        layer: Layer.empty,
+        queues: {
+          emails: (msg: QueueMessage<typeof Job.Type>) => Effect.sync(() => void seen.push(msg.body)),
         },
-      },
-    });
-    await expect(handler(job('queue', 'emails', 1, { body: {} }), {})).rejects.toThrow('throttled');
-    expect(jobLines()).toMatchObject([{ status: 'error', kind: 'queue', name: 'emails' }]);
-    expect(jobLines()[0]!.next).toBeUndefined();
-  });
+      });
+      const deliver = (event: unknown) =>
+        dispatch(worker.handlers, app, event, {}).pipe(Effect.provide(h.services));
+      yield* deliver(job('queue', 'emails', 1, { body: { count: '3', at: '2026-01-01T00:00:00.000Z' } }));
+      assert.strictEqual(seen[0]?.count, 3);
+      assert.strictEqual(DateTime.toEpochMillis(seen[0]!.at), Date.parse('2026-01-01T00:00:00.000Z'));
 
-  it('dead-letters a job whose handler is gone', async () => {
-    await createWorkerHandler({})(job('queue', 'emails', 1, { body: {} }), {});
-    expect(JSON.parse(dead[0]!.MessageBody as string)).toMatchObject({ error: { name: 'NoHandler' } });
-  });
+      // A first attempt of five, yet no retry: no later attempt would decode either.
+      yield* deliver(job('queue', 'emails', 1, { body: { count: 'three' } }));
+      assert.deepStrictEqual(h.scheduled(), []);
+      const letter = JSON.parse(h.dead()[0]!.MessageBody as string) as {
+        error: { name: string; message: string };
+      };
+      assert.strictEqual(letter.error.name, 'PermanentFailure');
+      assert.match(letter.error.message, /^queue "emails": the body doesn't match its schema: /);
+      assert.deepStrictEqual(
+        h.jobLines().map((j) => [j.status, j.next]),
+        [
+          ['ok', undefined],
+          ['error', 'dead'],
+        ],
+      );
+    }),
+  );
 
-  it('runs EventBridge events as jobs, retrying failures on the handler’s own function', async () => {
-    const got: unknown[] = [];
-    const handler = createWorkerHandler({
-      events: {
-        'order.created': (evt: PlatformEvent, ctx) => {
-          got.push({ id: evt.id, detail: evt.detail, trace: ctx.trace, time: evt.time.toISOString() });
+  it.effect('dead-letters at once a job that fails with PermanentFailure', () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const worker = defineWorker({
+        layer: Layer.empty,
+        queues: { emails: () => new PermanentFailure({ message: 'the account is gone' }) },
+      });
+      yield* h.deliver(worker, job('queue', 'emails', 1, { body: {} }));
+      assert.deepStrictEqual(h.scheduled(), []);
+      assert.deepInclude(JSON.parse(h.dead()[0]!.MessageBody as string), {
+        error: { name: 'PermanentFailure', message: 'the account is gone' },
+      });
+    }),
+  );
+
+  it.effect('stops a run short of the function’s timeout, so its finalizers run and it retries', () =>
+    Effect.gen(function* () {
+      const h = harness();
+      let released = false;
+      const worker = defineWorker({
+        layer: Layer.empty,
+        queues: {
+          emails: () =>
+            Effect.acquireRelease(Effect.void, () => Effect.sync(() => (released = true))).pipe(
+              Effect.andThen(Effect.sleep('10 minutes')),
+              Effect.scoped,
+            ),
         },
-        'order.failed': () => {
-          throw new Error('nope');
+      });
+      // 3 s left: the run gets 1.5 s, and the rest is for its retry and its line.
+      const fiber = yield* h
+        .deliver(worker, job('queue', 'emails', 1, { body: {} }), { getRemainingTimeInMillis: () => 3_000 })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust('1500 millis');
+      yield* Fiber.join(fiber);
+      assert.isTrue(released);
+      assert.deepInclude(
+        h.tel.events.find((e) => e.t === 'err'),
+        { name: 'JobTimedOut' },
+      );
+      assert.deepStrictEqual(
+        h.jobLines().map((j) => [j.status, j.dur, j.next]),
+        [['error', 1500, 'retry']],
+      );
+      assert.deepInclude(inputOf(h.scheduled()[0]!), { attempt: 2 });
+    }),
+  );
+
+  it.effect('fails the invocation when the next attempt can’t be scheduled, so Lambda retries it', () =>
+    Effect.gen(function* () {
+      const h = harness({
+        scheduler: () => {
+          throw new Error('throttled');
         },
-      },
-    });
-    const base = { id: 'e1', source: 'platform.app', time: '2026-01-01T00:00:00Z' };
-    await handler(
-      { ...base, 'detail-type': 'order.created', detail: { data: { id: 7 }, trace: 'b'.repeat(32) } },
-      {},
-    );
-    expect(got).toEqual([
-      { id: 'e1', detail: { id: 7 }, trace: 'b'.repeat(32), time: '2026-01-01T00:00:00.000Z' },
-    ]);
-    await expect(
-      handler({ ...base, 'detail-type': 'order.failed', detail: { data: {} } }, {}),
-    ).resolves.toBeUndefined();
-    expect(scheduled[0]!.Name).toMatch(/^_e-[0-9a-f]{8}-/);
-    expect((scheduled[0]!.Target as { Arn: string }).Arn).toMatch(
-      /function:app--test--worker--event-order_failed$/,
-    );
-    expect(input(scheduled[0]!)).toMatchObject({ kind: 'event', name: 'order.failed', id: 'e1', attempt: 2 });
-  });
+      });
+      const worker = defineWorker({
+        layer: Layer.empty,
+        queues: { emails: () => Effect.fail(new Bounced({ message: 'boom' })) },
+      });
+      const exit = yield* Effect.exit(h.deliver(worker, job('queue', 'emails', 1, { body: {} })));
+      assert.isTrue(exit._tag === 'Failure');
+      assert.deepStrictEqual(
+        h.jobLines().map((j) => [j.status, j.kind, j.name, j.next]),
+        [['error', 'queue', 'emails', undefined]],
+      );
+    }),
+  );
 
-  it('drains a queue created before 0.4.0, reporting partial batch failures', async () => {
-    const seen: unknown[] = [];
-    const handler = createWorkerHandler({
-      queues: {
-        emails: (msg: QueueMessage<{ to?: string; fail?: boolean }>, ctx) => {
-          seen.push({ body: msg.body, attempt: msg.attempt, trace: ctx.trace });
-          if (msg.body.fail) throw new Error('boom');
+  it.effect('dead-letters a job whose handler is gone', () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.deliver(defineWorker({ layer: Layer.empty }), job('queue', 'emails', 1, { body: {} }));
+      const letter = JSON.parse(h.dead()[0]!.MessageBody as string) as { error: { name: string } };
+      assert.strictEqual(letter.error.name, 'NoHandler');
+    }),
+  );
+
+  it.effect('runs EventBridge events as jobs, retrying failures on the handler’s own function', () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const got: unknown[] = [];
+      const worker = defineWorker({
+        layer: Layer.empty,
+        events: {
+          'order.created': (evt: PlatformEvent, ctx) =>
+            Effect.sync(() =>
+              got.push({ id: evt.id, detail: evt.detail, trace: ctx.trace, time: evt.time.toISOString() }),
+            ),
+          'order.failed': () => Effect.fail(new Bounced({ message: 'nope' })),
         },
-      },
-    });
-    const out = await handler(
-      { Records: [sqsRecord('m1', { to: 'a' }), sqsRecord('m2', { fail: true })] },
-      {},
-    );
-    expect(out).toEqual({ batchItemFailures: [{ itemIdentifier: 'm2' }] });
-    expect(seen[0]).toEqual({ body: { to: 'a' }, attempt: 2, trace: 'a'.repeat(32) });
-    const other = await handler({ Records: [sqsRecord('m3', {}, { eventSourceARN: 'arn:other' })] }, {});
-    expect(other).toEqual({ batchItemFailures: [{ itemIdentifier: 'm3' }] });
-  });
+      });
+      const base = { id: 'e1', source: 'platform.app', time: '2026-01-01T00:00:00Z' };
+      yield* h.deliver(worker, {
+        ...base,
+        'detail-type': 'order.created',
+        detail: { data: { id: 7 }, trace: 'b'.repeat(32) },
+      });
+      assert.deepStrictEqual(got, [
+        { id: 'e1', detail: { id: 7 }, trace: 'b'.repeat(32), time: '2026-01-01T00:00:00.000Z' },
+      ]);
+      yield* h.deliver(worker, { ...base, 'detail-type': 'order.failed', detail: { data: {} } });
+      const [retry] = h.scheduled();
+      assert.match(retry!.Name as string, /^_e-[0-9a-f]{8}-/);
+      assert.match((retry!.Target as { Arn: string }).Arn, /function:app--test--worker--event-order_failed$/);
+      assert.deepInclude(inputOf(retry!), { kind: 'event', name: 'order.failed', id: 'e1', attempt: 2 });
+    }),
+  );
 
-  it('runs crons and returns invoke results', async () => {
-    let ran = false;
-    const handler = createWorkerHandler({
-      crons: {
-        nightly: () => {
-          ran = true;
+  it.effect('drains a queue created before 0.4.0, reporting partial batch failures', () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const seen: unknown[] = [];
+      const worker = defineWorker({
+        layer: Layer.empty,
+        queues: {
+          emails: (msg: QueueMessage<{ to?: string; fail?: boolean }>, ctx) =>
+            Effect.suspend(() => {
+              seen.push({ body: msg.body, attempt: msg.attempt, trace: ctx.trace });
+              return msg.body.fail ? Effect.fail(new Bounced({ message: 'boom' })) : Effect.void;
+            }),
         },
-      },
-      invoke: { add: (p: { a: number; b: number }) => p.a + p.b },
-    });
-    await handler({ __platform: 'cron', name: 'nightly' }, { getRemainingTimeInMillis: () => 1000 });
-    expect(ran).toBe(true);
-    expect(await handler({ __platform: 'invoke', name: 'add', payload: { a: 2, b: 3 } }, {})).toBe(5);
-    await expect(handler({ __platform: 'invoke', name: 'missing', payload: {} }, {})).rejects.toThrow(
-      /no invoke handler/,
-    );
-    const line = tel.events.find((e) => e.t === 'job' && (e as { kind: string }).kind === 'invoke');
-    expect(line).toMatchObject({ name: 'add', status: 'ok' });
-  });
+      });
+      const out = yield* h.deliver(worker, {
+        Records: [sqsRecord('m1', { to: 'a' }), sqsRecord('m2', { fail: true })],
+      });
+      assert.deepStrictEqual(out, { batchItemFailures: [{ itemIdentifier: 'm2' }] });
+      assert.deepStrictEqual(seen[0], { body: { to: 'a' }, attempt: 2, trace: 'a'.repeat(32) });
+      const other = yield* h.deliver(worker, {
+        Records: [sqsRecord('m3', {}, { eventSourceARN: 'arn:other' })],
+      });
+      assert.deepStrictEqual(other, { batchItemFailures: [{ itemIdentifier: 'm3' }] });
+    }),
+  );
 
-  it('decodes CloudWatch Logs subscription batches', async () => {
-    const batches: unknown[] = [];
-    const handler = createWorkerHandler({ logs: (b) => void batches.push(b) });
-    const payload = {
-      messageType: 'DATA_MESSAGE',
-      logGroup: '/platform/apps/x/prod/web',
-      logStream: 's',
-      logEvents: [{ id: '1', timestamp: 1, message: '{"_p":1}' }],
-    };
-    await handler({ awslogs: { data: gzipSync(JSON.stringify(payload)).toString('base64') } }, {});
-    expect(batches).toEqual([{ logGroup: payload.logGroup, logStream: 's', logEvents: payload.logEvents }]);
-    const control = { ...payload, messageType: 'CONTROL_MESSAGE' };
-    await handler({ awslogs: { data: gzipSync(JSON.stringify(control)).toString('base64') } }, {});
-    expect(batches).toHaveLength(1);
-  });
+  it.effect('runs crons and returns invoke results', () =>
+    Effect.gen(function* () {
+      const h = harness();
+      let ran = false;
+      const worker = defineWorker({
+        layer: Layer.empty,
+        crons: { nightly: () => Effect.sync(() => (ran = true)) },
+        invoke: { add: (p: { a: number; b: number }) => Effect.succeed(p.a + p.b) },
+      });
+      yield* h.deliver(
+        worker,
+        { __platform: 'cron', name: 'nightly' },
+        { getRemainingTimeInMillis: () => 10_000 },
+      );
+      assert.isTrue(ran);
+      assert.strictEqual(
+        yield* h.deliver(worker, { __platform: 'invoke', name: 'add', payload: { a: 2, b: 3 } }),
+        5,
+      );
+      const missing = yield* Effect.exit(
+        h.deliver(worker, { __platform: 'invoke', name: 'missing', payload: {} }),
+      );
+      assert.isTrue(missing._tag === 'Failure');
+      assert.deepInclude(
+        h.jobLines().find((e) => e.kind === 'invoke'),
+        { name: 'add', status: 'ok' },
+      );
+    }),
+  );
 
-  it('rejects unrecognized events', async () => {
-    await expect(createWorkerHandler({})({ hello: 1 }, {})).rejects.toThrow(/Unrecognized/);
-  });
+  it.effect('decodes CloudWatch Logs subscription batches', () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const batches: unknown[] = [];
+      const worker = defineWorker({
+        layer: Layer.empty,
+        logs: (b) => Effect.sync(() => void batches.push(b)),
+      });
+      const payload = {
+        messageType: 'DATA_MESSAGE',
+        logGroup: '/platform/apps/x/prod/web',
+        logStream: 's',
+        logEvents: [{ id: '1', timestamp: 1, message: '{"_p":1}' }],
+      };
+      yield* h.deliver(worker, { awslogs: { data: gzipSync(JSON.stringify(payload)).toString('base64') } });
+      assert.deepStrictEqual(batches, [payload]);
+      const control = { ...payload, messageType: 'CONTROL_MESSAGE' };
+      yield* h.deliver(worker, { awslogs: { data: gzipSync(JSON.stringify(control)).toString('base64') } });
+      assert.lengthOf(batches, 1);
+    }),
+  );
 
-  it('invokeJob sends an async invoke payload to the worker', async () => {
-    const calls: Record<string, unknown>[] = [];
-    mockClient('lambda', (cmd) => {
-      calls.push(cmd.input);
-      return { StatusCode: 202 };
-    });
-    await invokeJob('deploy', { id: 'd1' });
-    expect(calls[0]).toMatchObject({ FunctionName: 'app--test--worker', InvocationType: 'Event' });
-    const body = JSON.parse(new TextDecoder().decode(calls[0]!.Payload as Uint8Array)) as { trace: string };
-    expect(body.trace).toMatch(/^[0-9a-f]{32}$/);
-    // `plat jobs invoke` builds the same with core's `invokePayload`, so a handler can't tell them apart.
-    expect(body).toEqual(invokePayload('deploy', { id: 'd1' }, body.trace));
-  });
+  it.effect('rejects unrecognized events', () =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(harness().deliver(defineWorker({ layer: Layer.empty }), { hello: 1 }));
+      assert.isTrue(exit._tag === 'Failure' && String(exit.cause).includes('Unrecognized worker event'));
+    }),
+  );
+});
+
+describe('Jobs.invoke', () => {
+  it.effect('sends an async invoke payload to the worker', () =>
+    Effect.gen(function* () {
+      const lambda = recorder(() => ({ StatusCode: 202 }));
+      const jobs = yield* Effect.provide(
+        Jobs,
+        Jobs.layer.pipe(Layer.provide(stage({ bindings, aws: { lambda: lambda.fake } }))),
+      );
+      yield* jobs.invoke('deploy', { id: 'd1' });
+      const [call] = lambda.inputs();
+      assert.include(call, { FunctionName: 'app--test--worker', InvocationType: 'Event' });
+      const body = JSON.parse(new TextDecoder().decode(call!.Payload as Uint8Array)) as ReturnType<
+        typeof invokePayload
+      >;
+      assert.match(body.trace ?? '', /^[0-9a-f]{32}$/);
+      // `plat jobs invoke` builds the same with core's `invokePayload`, so a handler can't tell them apart.
+      assert.deepStrictEqual(body, invokePayload('deploy', { id: 'd1' }, body.trace!));
+    }),
+  );
 });

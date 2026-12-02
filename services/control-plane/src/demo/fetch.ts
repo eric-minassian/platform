@@ -4,6 +4,7 @@
  */
 import { toFetchHandler } from '@ericminassian/platform';
 import { BINDINGS_ENV, type Bindings, names } from '@ericminassian/platform-core';
+import controlPlane from '../../plat.config.ts';
 import { resetFlags } from './analytics.ts';
 import { signInAs } from './orgs.ts';
 import { DemoLive, resetServerState } from './server.ts';
@@ -24,7 +25,9 @@ process.env[BINDINGS_ENV] ??= JSON.stringify({
   },
 } satisfies Bindings);
 
-export const demoFetch: (request: Request) => Promise<Response> = toFetchHandler(DemoLive).fetch;
+export const demoFetch: (request: Request) => Promise<Response> = toFetchHandler(DemoLive, {
+  app: controlPlane,
+}).fetch;
 
 /** Signs the demo in as another of its members (`orgs.ts`), until `resetDemo`. */
 export { signInAs };

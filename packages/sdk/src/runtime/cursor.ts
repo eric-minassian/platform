@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
-import { getBindings } from './bindings.ts';
+import { Effect } from 'effect';
+import { InvalidCursor } from '../api.ts';
 
 /**
  * Opaque `db` query cursors. A cursor is DynamoDB's `LastEvaluatedKey`
@@ -16,73 +17,63 @@ const VERSION = 1;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
 
-/**
- * A query got a cursor it didn't issue: malformed, edited, or from another
- * query. The server wrapper answers it with a 400 `invalid_cursor` and records
- * no error, since it's the caller's input. Catch it to answer differently.
- */
-export class InvalidCursorError extends Error {
-  override name = 'InvalidCursorError';
-  readonly status = 400;
-  readonly code = 'invalid_cursor';
-  constructor() {
-    super('Invalid cursor: pass back a cursor this query returned, with the same partition and conditions');
-  }
-}
-
-let derived: { stageKey: string; key: Buffer } | undefined;
-
-function cursorKey(): Buffer {
-  const { stageKey } = getBindings();
-  if (!stageKey) {
-    throw new Error(
-      'This stage has no stage key, so db query cursors are unavailable. Redeploy it (under `plat dev`, upgrade @ericminassian/plat).',
-    );
-  }
-  if (derived?.stageKey !== stageKey) {
-    const key = hkdfSync(
-      'sha256',
-      Buffer.from(stageKey, 'base64url'),
-      Buffer.alloc(0),
-      'platform:db-cursor:v1',
-      32,
-    );
-    derived = { stageKey, key: Buffer.from(key) };
-  }
-  return derived.key;
-}
+const invalid = () =>
+  new InvalidCursor({
+    message: 'Invalid cursor: pass back a cursor this query returned, with the same partition and conditions',
+  });
 
 function aad(scope: string): Buffer {
   return Buffer.concat([Buffer.of(VERSION), Buffer.from(scope, 'utf8')]);
 }
 
-/** Seal `lastKey` for the query identified by `scope`. */
-export function sealCursor(lastKey: Record<string, unknown>, scope: string): string {
-  const iv = randomBytes(IV_BYTES);
-  const cipher = createCipheriv('aes-256-gcm', cursorKey(), iv);
-  cipher.setAAD(aad(scope));
-  const body = Buffer.concat([cipher.update(JSON.stringify(lastKey), 'utf8'), cipher.final()]);
-  return Buffer.concat([Buffer.of(VERSION), iv, body, cipher.getAuthTag()]).toString('base64url');
-}
+/** Sealing and opening cursors under `stageKey`'s derived key. */
+export function makeCursors(stageKey: string | undefined) {
+  let derived: Buffer | undefined;
+  const key = Effect.suspend(() => {
+    if (!stageKey)
+      return Effect.die(
+        new Error(
+          'This stage has no stage key, so db query cursors are unavailable. Redeploy it (under `plat dev`, upgrade @ericminassian/plat).',
+        ),
+      );
+    derived ??= Buffer.from(
+      hkdfSync('sha256', Buffer.from(stageKey, 'base64url'), Buffer.alloc(0), 'platform:db-cursor:v1', 32),
+    );
+    return Effect.succeed(derived);
+  });
 
-/** The `ExclusiveStartKey` inside a cursor sealed for `scope`; throws {@link InvalidCursorError} otherwise. */
-export function openCursor(cursor: unknown, scope: string): Record<string, unknown> {
-  const key = cursorKey();
-  if (typeof cursor !== 'string') throw new InvalidCursorError();
-  const raw = Buffer.from(cursor, 'base64url');
-  if (raw.length < 1 + IV_BYTES + TAG_BYTES + 1 || raw[0] !== VERSION) throw new InvalidCursorError();
-  try {
-    const decipher = createDecipheriv('aes-256-gcm', key, raw.subarray(1, 1 + IV_BYTES), {
-      authTagLength: TAG_BYTES,
+  /** `lastKey` sealed for the query identified by `scope`. */
+  const seal = (lastKey: Record<string, unknown>, scope: string): Effect.Effect<string> =>
+    Effect.map(key, (k) => {
+      const iv = randomBytes(IV_BYTES);
+      const cipher = createCipheriv('aes-256-gcm', k, iv);
+      cipher.setAAD(aad(scope));
+      const body = Buffer.concat([cipher.update(JSON.stringify(lastKey), 'utf8'), cipher.final()]);
+      return Buffer.concat([Buffer.of(VERSION), iv, body, cipher.getAuthTag()]).toString('base64url');
     });
-    decipher.setAAD(aad(scope));
-    decipher.setAuthTag(raw.subarray(raw.length - TAG_BYTES));
-    const plain = Buffer.concat([
-      decipher.update(raw.subarray(1 + IV_BYTES, raw.length - TAG_BYTES)),
-      decipher.final(),
-    ]);
-    return JSON.parse(plain.toString('utf8')) as Record<string, unknown>;
-  } catch {
-    throw new InvalidCursorError();
-  }
+
+  /** The `ExclusiveStartKey` inside a cursor sealed for `scope`; `InvalidCursor` otherwise. */
+  const open = (cursor: unknown, scope: string): Effect.Effect<Record<string, unknown>, InvalidCursor> =>
+    Effect.flatMap(key, (k) => {
+      if (typeof cursor !== 'string') return Effect.fail(invalid());
+      const raw = Buffer.from(cursor, 'base64url');
+      if (raw.length < 1 + IV_BYTES + TAG_BYTES + 1 || raw[0] !== VERSION) return Effect.fail(invalid());
+      return Effect.try({
+        try: () => {
+          const decipher = createDecipheriv('aes-256-gcm', k, raw.subarray(1, 1 + IV_BYTES), {
+            authTagLength: TAG_BYTES,
+          });
+          decipher.setAAD(aad(scope));
+          decipher.setAuthTag(raw.subarray(raw.length - TAG_BYTES));
+          const plain = Buffer.concat([
+            decipher.update(raw.subarray(1 + IV_BYTES, raw.length - TAG_BYTES)),
+            decipher.final(),
+          ]);
+          return JSON.parse(plain.toString('utf8')) as Record<string, unknown>;
+        },
+        catch: invalid,
+      });
+    });
+
+  return { seal, open };
 }

@@ -2,10 +2,21 @@ import { randomBytes } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { brotliDecompressSync, constants, gunzipSync } from 'node:zlib';
 import { ORIGIN_HEADER, originSecret } from '@ericminassian/platform-core';
+import type { Bindings as StageBindings } from '@ericminassian/platform-core';
+import { Layer } from 'effect';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { observability } from '../src/observability.ts';
 import type { FunctionUrlEvent, LambdaStreaming, ResponsePrelude } from '../src/runtime/lambda-http.ts';
-import { requestModeHandler } from '../src/runtime/server.ts';
-import { captureTelemetry, resetPlatform, useTestBindings } from '../src/testing.ts';
+import {
+  edgeRuntime,
+  type FetchHandlerLike,
+  requestModeHandler as serverRequestModeHandler,
+  requestModeOn,
+} from '../src/runtime/server.ts';
+import { uninstallConsoleCapture } from '../src/runtime/telemetry.ts';
+import { uninstallFetchInstrumentation } from '../src/runtime/tracer.ts';
+import { captureTelemetry, testBindings } from '../src/testing.ts';
+import { stage } from './support.ts';
 
 /**
  * The Lambda runtime's response streaming, as far as the handler can tell: like the real one, it
@@ -46,15 +57,23 @@ const event = (over: Partial<FunctionUrlEvent> & { method?: string } = {}): Func
 describe('request mode', () => {
   let tel: ReturnType<typeof captureTelemetry>;
   let secret: string;
+  let bindings: Partial<StageBindings>;
   beforeEach(async () => {
-    const bindings = useTestBindings({ url: 'https://todo.example.com', host: 'todo.example.com' });
-    secret = await originSecret(bindings.stageKey!);
+    bindings = { url: 'https://todo.example.com', host: 'todo.example.com' };
+    secret = await originSecret(testBindings(bindings).stageKey!);
     tel = captureTelemetry();
   });
   afterEach(() => {
-    tel.stop();
-    resetPlatform();
+    uninstallConsoleCapture();
+    uninstallFetchInstrumentation();
   });
+
+  /** The request-mode handler as `serve` makes it, on test bindings, writing to `tel`. */
+  const requestModeHandler = (app: FetchHandlerLike, streaming: LambdaStreaming) =>
+    requestModeOn(
+      edgeRuntime(app, {}, Layer.mergeAll(stage({ bindings }), observability, tel.layer)),
+      streaming,
+    );
 
   const fromEdge = (headers: Record<string, string> = {}) => ({
     host: 'abc.lambda-url.us-east-1.on.aws',
@@ -67,7 +86,7 @@ describe('request mode', () => {
     let seen: Request | undefined;
     let body: string | undefined;
     const { streaming } = fakeStreaming();
-    const handler = requestModeHandler(async (req) => {
+    const handler = await requestModeHandler(async (req) => {
       seen = req;
       body = await req.text();
       return new Response('ok');
@@ -97,7 +116,7 @@ describe('request mode', () => {
   it('streams status, headers, cookies and a binary body back', async () => {
     const { streaming, sent } = fakeStreaming();
     const bytes = new Uint8Array([0, 255, 1, 254, 10, 13]);
-    const handler = requestModeHandler(() => {
+    const handler = await requestModeHandler(() => {
       const headers = new Headers({ 'content-type': 'application/octet-stream', vary: 'accept' });
       headers.append('vary', 'cookie');
       headers.append('set-cookie', 'a=1; Path=/; HttpOnly');
@@ -119,7 +138,7 @@ describe('request mode', () => {
 
   it('sends the status of a response without a body', async () => {
     const { streaming, sent } = fakeStreaming();
-    const handler = requestModeHandler(() => new Response(null, { status: 204 }), streaming);
+    const handler = await requestModeHandler(() => new Response(null, { status: 204 }), streaming);
     await handler(event({ headers: fromEdge() }), new Writable(), {});
     expect(sent[0]?.prelude?.statusCode).toBe(204);
     expect(sent[0]?.body.length).toBe(0);
@@ -128,7 +147,7 @@ describe('request mode', () => {
   it('answers 403 to requests that did not come through the router, before any app code', async () => {
     const { streaming, sent } = fakeStreaming();
     let called = false;
-    const handler = requestModeHandler(() => {
+    const handler = await requestModeHandler(() => {
       called = true;
       return new Response('ok');
     }, streaming);
@@ -151,12 +170,12 @@ describe('request mode', () => {
 
   it('derives the origin secret while the function starts, and once', async () => {
     const stageKey = randomBytes(32).toString('base64url');
-    useTestBindings({ url: 'https://todo.example.com', host: 'todo.example.com', stageKey });
+    bindings = { url: 'https://todo.example.com', host: 'todo.example.com', stageKey };
     const own = await originSecret(stageKey);
     const derive = vi.spyOn(globalThis.crypto.subtle, 'importKey');
     try {
       const { streaming, sent } = fakeStreaming();
-      const handler = requestModeHandler(() => new Response('ok'), streaming);
+      const handler = await requestModeHandler(() => new Response('ok'), streaming);
       expect(derive).toHaveBeenCalledTimes(1);
       await handler(event({ headers: fromEdge({ [ORIGIN_HEADER]: own }) }), new Writable(), {});
       await handler(event({ headers: fromEdge({ [ORIGIN_HEADER]: own }) }), new Writable(), {});
@@ -168,13 +187,13 @@ describe('request mode', () => {
   });
 
   it('fails only a request, not the start, when the secret can’t be derived', async () => {
-    useTestBindings({ stageKey: randomBytes(32).toString('base64url') });
+    bindings = { stageKey: randomBytes(32).toString('base64url') };
     const derive = vi
       .spyOn(globalThis.crypto.subtle, 'importKey')
       .mockRejectedValueOnce(new Error('no HKDF here'));
     try {
       const { streaming } = fakeStreaming();
-      const handler = requestModeHandler(() => new Response('ok'), streaming);
+      const handler = await requestModeHandler(() => new Response('ok'), streaming);
       // Nothing awaits the derivation until a request comes: no unhandled rejection meanwhile.
       await new Promise((r) => setTimeout(r, 10));
       await expect(handler(event({ headers: fromEdge() }), new Writable(), {})).rejects.toThrow(
@@ -187,7 +206,7 @@ describe('request mode', () => {
 
   it('reports its start, and its first request as cold', async () => {
     const { streaming } = fakeStreaming();
-    const handler = requestModeHandler(() => new Response('ok'), streaming);
+    const handler = await requestModeHandler(() => new Response('ok'), streaming);
     expect(tel.events.find((e) => e.t === 'env')).toMatchObject({
       event: 'start',
       runtime: 'web',
@@ -204,7 +223,7 @@ describe('request mode', () => {
   it('compresses text for viewers that take it, as CloudFront can’t without a length', async () => {
     const { streaming, sent } = fakeStreaming();
     const rows = JSON.stringify(Array.from({ length: 200 }, (_, i) => ({ id: i, name: `row ${i}` })));
-    const handler = requestModeHandler(
+    const handler = await requestModeHandler(
       () => new Response(rows, { headers: { 'content-type': 'application/json', etag: '"v1"' } }),
       streaming,
     );
@@ -236,7 +255,7 @@ describe('request mode', () => {
         end = () => controller.close();
       },
     });
-    const handler = requestModeHandler(
+    const handler = await requestModeHandler(
       () => new Response(body, { headers: { 'content-type': 'application/x-ndjson' } }),
       streaming,
     );
@@ -253,7 +272,7 @@ describe('request mode', () => {
     expect(sent[0]?.prelude?.headers['content-encoding']).toBe('gzip');
     expect(gunzipSync(sent[0]!.body).toString()).toBe('{"line":1}\n{"line":2}\n');
 
-    const events = requestModeHandler(
+    const events = await requestModeHandler(
       () => new Response('data: x\n\n'.repeat(200), { headers: { 'content-type': 'text/event-stream' } }),
       streaming,
     );
@@ -261,7 +280,9 @@ describe('request mode', () => {
     expect(sent[1]?.prelude?.headers['content-encoding']).toBeUndefined();
   });
 
-  it('refuses to run outside Lambda’s streaming runtime', () => {
-    expect(() => requestModeHandler(() => new Response('ok'), undefined)).toThrow(/response streaming/);
+  it('refuses to run outside Lambda’s streaming runtime', async () => {
+    await expect(serverRequestModeHandler(() => new Response('ok'), undefined)).rejects.toThrow(
+      /response streaming/,
+    );
   });
 });

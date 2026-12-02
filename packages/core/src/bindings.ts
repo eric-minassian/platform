@@ -3,152 +3,171 @@
  * Serialized as JSON into the `PLATFORM_BINDINGS` environment variable of the
  * Web Function and the worker. Event Function env vars are capped at 4 KB in
  * total, so keep this compact (names, not policies).
+ *
+ * Decoding ignores fields it doesn't know, so an SDK reads bindings written by
+ * a newer engine.
  */
-export const BINDINGS_ENV = 'PLATFORM_BINDINGS';
+import { Schema } from 'effect';
 
-export interface Bindings {
-  /** 2 since jobs were pushed (SDK 0.4.0): `queues` gave way to `jobs`. */
-  v: 2;
-  app: string;
-  stage: string;
-  /** Public hostname, e.g. `foo.ericminassian.com` or `foo.localhost:3000`. */
-  host: string;
-  /** Public origin, e.g. `https://foo.ericminassian.com`. */
-  url: string;
-  /** Deployment id currently running. */
-  revision: string;
-  region: string;
-  /** Account id, so the SDK can build ARNs from the names below. */
-  account: string;
-  /** DynamoDB table backing `db` (present when `db: true`). */
-  table?: string;
-  /** Queues, events and crons (present when the stage has a worker). */
-  jobs?: JobBindings;
-  bus?: { name: string; arn: string };
-  storage?: StorageBindings;
-  secrets: { path: string; sharedPath: string; names: readonly string[] };
-  auth?: AuthBindings;
-  realtime?: RealtimeBindings;
-  email?: EmailBindings;
-  /** Worker function name: direct `invoke` jobs, and every handler not in `jobs.fns`. */
-  worker?: string;
-  analytics?: AnalyticsBindings;
-  /** Present when the app declares `flags`. */
-  flags?: FlagsBindings;
-  /**
-   * The stage's secret (32 random bytes, base64url), kept in SSM at
-   * `names.stageKeyParameter`. The SDK derives a key per purpose from it, e.g.
-   * to seal `db` query cursors. Absent on stages deployed before it existed.
-   */
-  stageKey?: string;
-}
+export const BINDINGS_ENV = 'PLATFORM_BINDINGS';
 
 /**
  * Where jobs go and how often they're tried. Handlers are keyed `kind:name`
  * (`handlerKey`); only what differs from the default is listed, since Lambda
  * caps a function's environment at 4 KB.
  */
-export interface JobBindings {
+export const JobBindings = Schema.Struct({
   /** Declared queues. */
-  queues: readonly string[];
+  queues: Schema.Array(Schema.String),
   /** Handlers that run in a function of their own, by key: its name. The rest run on `worker`. */
-  fns: Record<string, string>;
+  fns: Schema.Record(Schema.String, Schema.String),
   /** Handlers whose attempts aren't their kind's `DEFAULT_ATTEMPTS`, by key. */
-  attempts: Record<string, number>;
+  attempts: Schema.Record(Schema.String, Schema.Finite),
   /** The stage's dead-letter queue's URL (`names.deadLetters`). */
-  dead: string;
+  dead: Schema.String,
   /** The stage's schedule group, where retries and delayed sends are one-shot schedules. */
-  group: string;
+  group: Schema.String,
   /** The role Scheduler invokes them as: the stage's own. */
-  role: string;
-}
+  role: Schema.String,
+});
+export type JobBindings = typeof JobBindings.Type;
 
-export interface AuthBindings {
+export const AuthBindings = Schema.Struct({
   /** `cognito` in AWS; `local` under `plat dev` (local sign-in page, emulator Cognito). */
-  mode: 'cognito' | 'local';
-  userPoolId: string;
-  clientId: string;
+  mode: Schema.Literals(['cognito', 'local']),
+  userPoolId: Schema.String,
+  clientId: Schema.String,
   /** Token issuer (`https://cognito-idp.<region>.amazonaws.com/<pool>`). */
-  issuer: string;
+  issuer: Schema.String,
   /** Where to fetch signing keys; the emulator serves them on its own endpoint. */
-  jwksUri: string;
+  jwksUri: Schema.String,
   /** Hosted login origin, e.g. `https://login.platform.ericminassian.com`. */
-  loginUrl: string;
-  required: boolean;
+  loginUrl: Schema.String,
+  required: Schema.Boolean,
   /** `auth.account`: the account routes are on, and sign-ins request `ACCOUNT_SCOPE`. */
-  account?: boolean;
+  account: Schema.optionalKey(Schema.Boolean),
   /** `auth.native.callbacks` as the stage's client lists them (paths made https URLs on its host). */
-  native?: readonly string[];
+  native: Schema.optionalKey(Schema.Array(Schema.String)),
   /** The platform's domain (`ericminassian.com`): an authenticator app's issuer for the shared account. */
-  domain?: string;
-}
+  domain: Schema.optionalKey(Schema.String),
+});
+export type AuthBindings = typeof AuthBindings.Type;
 
 /** The shared storage bucket: a private store is `prefix + <name>/`, a public one `publicPrefix + <name>/`. */
-export interface StorageBindings {
-  bucket: string;
-  prefix: string;
+export const StorageBindings = Schema.Struct({
+  bucket: Schema.String,
+  prefix: Schema.String,
   /** Every store's name. */
-  stores: readonly string[];
+  stores: Schema.Array(Schema.String),
   /** The stores the edge serves at `STORAGE_PATH` (absent on stages deployed before there were any). */
-  public?: readonly string[];
-  publicPrefix?: string;
-}
+  public: Schema.optionalKey(Schema.Array(Schema.String)),
+  publicPrefix: Schema.optionalKey(Schema.String),
+});
+export type StorageBindings = typeof StorageBindings.Type;
 
-export interface RealtimeBindings {
+export const RealtimeBindings = Schema.Struct({
   /** The stage's channel namespace. */
-  namespace: string;
+  namespace: Schema.String,
   /** AppSync's HTTP publish endpoint (`https://<domain>/event`; `http://127.0.0.1:<port>/event` locally). */
-  publishUrl: string;
-  subscribe: 'public' | 'signed-in';
+  publishUrl: Schema.String,
+  subscribe: Schema.Literals(['public', 'signed-in']),
   /** Declared channel patterns (`board`, `boards/*`): the SDK publishes only to these. */
-  channels: readonly string[];
-}
+  channels: Schema.Array(Schema.String),
+});
+export type RealtimeBindings = typeof RealtimeBindings.Type;
 
-export interface EmailBindings {
+export const EmailBindings = Schema.Struct({
   /** `ses` when deployed; `local` under `plat dev` / `plat test`, where the CLI captures mail and nothing is sent. */
-  mode: 'ses' | 'local';
+  mode: Schema.Literals(['ses', 'local']),
   /** The stage's address, e.g. `todo@mail.platform.ericminassian.com`. */
-  from: string;
+  from: Schema.String,
   /** Display name (`email.name`). */
-  name?: string;
+  name: Schema.optionalKey(Schema.String),
   /** SES tenant and configuration set (both `names.emailTenant`). */
-  tenant: string;
+  tenant: Schema.String,
   /** Recipients per UTC day. */
-  dailyLimit: number;
+  dailyLimit: Schema.Finite,
   /** Table holding the stage's usage rows (the platform's telemetry table; `telemetryKeys.email`). */
-  usageTable: string;
-}
+  usageTable: Schema.String,
+});
+export type EmailBindings = typeof EmailBindings.Type;
 
-export interface AnalyticsBindings {
+export const AnalyticsBindings = Schema.Struct({
   /** The agent's script path (`agentPath`): server-rendered HTML gets the same tag the deploy puts in static pages. */
-  agent: string;
+  agent: Schema.String,
   /** Share of sessions recorded for replay (absent: none). */
-  replay?: number;
+  replay: Schema.optionalKey(Schema.Finite),
   /**
    * The replay recorder's script path, which the agent loads, when the stage
    * records sessions: a CSP names both scripts (`headerNeeds`).
    */
-  recorder?: string;
-}
+  recorder: Schema.optionalKey(Schema.String),
+});
+export type AnalyticsBindings = typeof AnalyticsBindings.Type;
 
-export interface FlagsBindings {
+export const FlagsBindings = Schema.Struct({
   /** Table holding the stage's `FlagsDocument` (the platform's telemetry table; `telemetryKeys.flags`). */
-  table: string;
+  table: Schema.String,
   /** Under `plat dev`: fixed values (`plat dev --flag name=value`), and no table read. */
-  local?: Record<string, boolean | string>;
-}
+  local: Schema.optionalKey(Schema.Record(Schema.String, Schema.Union([Schema.Boolean, Schema.String]))),
+});
+export type FlagsBindings = typeof FlagsBindings.Type;
+
+export const Bindings = Schema.Struct({
+  /** 2 since jobs were pushed (SDK 0.4.0): `queues` gave way to `jobs`. */
+  v: Schema.Literal(2),
+  app: Schema.String,
+  stage: Schema.String,
+  /** Public hostname, e.g. `foo.ericminassian.com` or `foo.localhost:3000`. */
+  host: Schema.String,
+  /** Public origin, e.g. `https://foo.ericminassian.com`. */
+  url: Schema.String,
+  /** Deployment id currently running. */
+  revision: Schema.String,
+  region: Schema.String,
+  /** Account id, so the SDK can build ARNs from the names below. */
+  account: Schema.String,
+  /** DynamoDB table backing `db` (present when `db: true`). */
+  table: Schema.optionalKey(Schema.String),
+  /** Queues, events and crons (present when the stage has a worker). */
+  jobs: Schema.optionalKey(JobBindings),
+  bus: Schema.optionalKey(Schema.Struct({ name: Schema.String, arn: Schema.String })),
+  storage: Schema.optionalKey(StorageBindings),
+  secrets: Schema.Struct({
+    path: Schema.String,
+    sharedPath: Schema.String,
+    names: Schema.Array(Schema.String),
+  }),
+  auth: Schema.optionalKey(AuthBindings),
+  realtime: Schema.optionalKey(RealtimeBindings),
+  email: Schema.optionalKey(EmailBindings),
+  /** Worker function name: direct `invoke` jobs, and every handler not in `jobs.fns`. */
+  worker: Schema.optionalKey(Schema.String),
+  analytics: Schema.optionalKey(AnalyticsBindings),
+  /** Present when the app declares `flags`. */
+  flags: Schema.optionalKey(FlagsBindings),
+  /**
+   * The stage's secret (32 random bytes, base64url), kept in SSM at
+   * `names.stageKeyParameter`. The SDK derives a key per purpose from it, e.g.
+   * to seal `db` query cursors. Absent on stages deployed before it existed.
+   */
+  stageKey: Schema.optionalKey(Schema.String),
+});
+export type Bindings = typeof Bindings.Type;
+
+/** `PLATFORM_BINDINGS` as the environment holds it: JSON of `Bindings`. */
+export const BindingsFromJson = Schema.fromJsonString(Bindings);
 
 export function encodeBindings(b: Bindings): string {
   return JSON.stringify(b);
 }
 
+/** Bindings from `PLATFORM_BINDINGS`; throws naming what's missing or wrong. */
 export function decodeBindings(raw: string | undefined): Bindings {
   if (!raw) {
     throw new Error(
       `${BINDINGS_ENV} is not set. This code must run on the platform (deployed, or under \`plat dev\` / \`plat test\`).`,
     );
   }
-  const b = JSON.parse(raw) as Bindings;
-  if (b.v !== 2) throw new Error(`Unsupported ${BINDINGS_ENV} version ${String((b as { v?: unknown }).v)}`);
-  return b;
+  return Schema.decodeUnknownSync(BindingsFromJson)(raw);
 }

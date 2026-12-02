@@ -16,6 +16,7 @@ import { decodeBindings } from '@ericminassian/platform-core';
 import { Config, Context, Effect, Layer, Option, Schema } from 'effect';
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { Aws, sdk, tryAwsWith } from '../aws.ts';
+import type { StageJob } from './stage-job.ts';
 
 /** Loaded on the first rollback: the API's cold start needn't import it. */
 const lambda = sdk(() => import('@aws-sdk/client-lambda'));
@@ -34,13 +35,6 @@ const LocalReply = Schema.Struct({
 });
 
 const LambdaError = Schema.fromJsonString(Schema.Struct({ errorMessage: Schema.optional(Schema.String) }));
-
-/** A deploy or a destroy, as the `stages` queue carries it. */
-export const StageJob = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal('deploy'), id: Schema.String }),
-  Schema.Struct({ kind: Schema.Literal('destroy'), app: Schema.String, stage: Schema.String }),
-]);
-export type StageJob = typeof StageJob.Type;
 
 export class WorkerJobs extends Context.Service<
   WorkerJobs,

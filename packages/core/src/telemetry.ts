@@ -76,7 +76,7 @@ const Unbounce = Schema.optional(
 );
 
 /**
- * On a `req` or `job` line: the spans it made (SDK calls, `fetch`es, `traced`
+ * On a `req` or `job` line: the spans it made (SDK calls, `fetch`es, `Effect.withSpan`
  * units) that weren't written as `span` lines, how many and their total ms.
  * Absent when every span was written. See `TRACE_SAMPLE_RATE`.
  */

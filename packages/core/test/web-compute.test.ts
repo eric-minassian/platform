@@ -3,13 +3,13 @@ import {
   type MinuteTraffic,
   nextComputeStreak,
   originSecret,
-  parseManifest,
   simulateWebCompute,
   supportsRequestMode,
   requestModeBlocked,
   webComputeFor,
   webMaxEnvironments,
 } from '../src/index.ts';
+import { parseManifestSync } from '../src/parse-manifest.ts';
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -196,7 +196,7 @@ describe('origin secret', () => {
 describe('web.reservedConcurrency', () => {
   it('reserves concurrency for a server that may run in request mode, and none by default', () => {
     const web = (w: Record<string, unknown>) =>
-      parseManifest({ name: 'console', web: { server: 'src/server.ts', ...w } }).web;
+      parseManifestSync({ name: 'console', web: { server: 'src/server.ts', ...w } }).web;
     expect(web({})?.reservedConcurrency).toBeUndefined();
     expect(web({ compute: 'request', reservedConcurrency: 50 })?.reservedConcurrency).toBe(50);
     // `auto` may run it in request mode.
@@ -204,7 +204,7 @@ describe('web.reservedConcurrency', () => {
   });
 
   it('refuses one out of range, without a server, or for a server that only runs instance mode', () => {
-    const parse = (web: Record<string, unknown>) => () => parseManifest({ name: 'console', web });
+    const parse = (web: Record<string, unknown>) => () => parseManifestSync({ name: 'console', web });
     expect(parse({ server: 's.ts', reservedConcurrency: 0 })).toThrow(/web\.reservedConcurrency/);
     expect(parse({ server: 's.ts', reservedConcurrency: 1001 })).toThrow(/web\.reservedConcurrency/);
     expect(parse({ server: 's.ts', reservedConcurrency: 2.5 })).toThrow(/web\.reservedConcurrency/);

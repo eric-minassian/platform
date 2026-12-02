@@ -20,7 +20,7 @@ import {
   Realtime,
   Secrets,
   Storage,
-  traced,
+  toFetchHandler,
 } from '@ericminassian/platform';
 import {
   captureError,
@@ -31,23 +31,27 @@ import {
   storageUrl,
   track,
 } from '@ericminassian/platform/client';
-import { Context, Effect, Layer, Schema, Stream } from 'effect';
+import { Context, DateTime, Effect, Layer, Schema, Stream } from 'effect';
 import type { HttpServerRequest } from 'effect/http';
 import { HttpApiMiddleware } from 'effect/http-api';
-import type { BoardEvent, Cursor, EmailJob, Notice } from './plat.config.ts';
+import app, { BoardEvent, Cursor, type EmailJob, Notice } from './plat.config.ts';
 
 export const usage = Effect.gen(function* () {
   const queues = yield* Queues;
   yield* queues.send('emails', { to: 'a@example.com' }, { delay: '30 seconds' });
   yield* queues.sendBatch('plain', [1, 'two']);
-  // @ts-expect-error body doesn't match queue<EmailJob>()
+  // @ts-expect-error body doesn't match queue(EmailJob)
   yield* queues.send('emails', { email: 'a@example.com' });
+  // A body is the schema's type; the SDK encodes it.
+  yield* queues.send('reminders', { at: DateTime.makeUnsafe(0) });
+  // @ts-expect-error not its encoded form
+  yield* queues.send('reminders', { at: '1970-01-01T00:00:00.000Z' });
   // @ts-expect-error undeclared queue
   yield* queues.send('emailz', {});
 
   const events = yield* Events;
   yield* events.publish('todo.created', { id: '1' });
-  // @ts-expect-error detail doesn't match event<TodoCreated>()
+  // @ts-expect-error detail doesn't match event(TodoCreated)
   yield* events.publish('todo.created', { id: 1 });
   // @ts-expect-error undeclared event
   yield* events.publish('todo.deleted', {});
@@ -72,9 +76,9 @@ export const usage = Effect.gen(function* () {
   yield* realtime.publish('board', { stroke: [1, 2] });
   yield* realtime.publish(`boards/${'b1' as string}`, { stroke: [] });
   yield* realtime.publishMany(`user/${'u1' as string}`, [{ text: 'hi' }]);
-  // @ts-expect-error event doesn't match channel<BoardEvent>()
+  // @ts-expect-error event doesn't match channel(BoardEvent)
   yield* realtime.publish('board', { text: 'hi' });
-  // @ts-expect-error event doesn't match channel<Notice>()
+  // @ts-expect-error event doesn't match channel(Notice)
   yield* realtime.publish('user/u1', { stroke: [] });
   // @ts-expect-error undeclared channel
   yield* realtime.publish('boardz', { stroke: [] });
@@ -87,13 +91,17 @@ export const usage = Effect.gen(function* () {
 });
 
 export const browserStreams = Effect.gen(function* () {
-  const board: Stream.Stream<BoardEvent> = RealtimeClient.subscribe('board');
-  const below: Stream.Stream<BoardEvent | Cursor> = RealtimeClient.subscribe('boards/*');
-  const notices: Stream.Stream<Notice> = RealtimeClient.subscribe('user/u1');
-  // @ts-expect-error the stream's type disagrees with channel<BoardEvent>()
-  const wrong: Stream.Stream<Notice> = RealtimeClient.subscribe('board');
+  // Decoded with the schema `plat.config.ts` declares for the channel.
+  const board: Stream.Stream<BoardEvent> = RealtimeClient.subscribe('board', BoardEvent);
+  const below: Stream.Stream<BoardEvent | Cursor> = RealtimeClient.subscribe(
+    'boards/*',
+    Schema.Union([BoardEvent, Cursor]),
+  );
+  const notices: Stream.Stream<Notice> = RealtimeClient.subscribe('user/u1', Notice);
+  // @ts-expect-error the schema disagrees with channel(BoardEvent)
+  const wrong = RealtimeClient.subscribe('board', Notice);
   // @ts-expect-error undeclared channel
-  RealtimeClient.subscribe('nowhere');
+  RealtimeClient.subscribe('nowhere', Notice);
   const status: Stream.Stream<RealtimeStatus> = RealtimeClient.status;
   yield* Stream.runDrain(Stream.merge(Stream.merge(board, below), notices));
   yield* Stream.runDrain(status);
@@ -109,6 +117,7 @@ export const browserFiles = (): string[] => [
 const handlers = {
   queues: {
     emails: (message: QueueMessage<EmailJob>) => Effect.succeed(message.body.to.toUpperCase()),
+    reminders: () => Effect.void,
     plain: () => Effect.void,
   },
   events: { 'todo.created': () => Effect.void },
@@ -116,9 +125,12 @@ const handlers = {
 };
 
 export const complete = defineWorker({
+  app,
   layer: Platform.layer,
   queues: {
     emails: (message) => Effect.map(Queues, () => message.body.to),
+    // Decoded before the handler runs.
+    reminders: (message) => Effect.succeed(DateTime.toEpochMillis(message.body.at)),
     plain: () => Effect.void,
   },
   events: { 'todo.created': (event) => Effect.succeed(event.detail.id) },
@@ -127,9 +139,10 @@ export const complete = defineWorker({
 });
 
 export const missingHandler = defineWorker({
+  app,
   layer: Platform.layer,
   // @ts-expect-error `plain` has no handler
-  queues: { emails: () => Effect.void },
+  queues: { emails: () => Effect.void, reminders: () => Effect.void },
   events: handlers.events,
   crons: handlers.crons,
 });
@@ -137,6 +150,7 @@ export const missingHandler = defineWorker({
 class Unknown extends Context.Service<Unknown, object>()('Unknown') {}
 
 export const unprovided = defineWorker({
+  app,
   layer: Platform.layerMemory(),
   ...handlers,
   // @ts-expect-error the layer doesn't provide `Unknown`
@@ -144,14 +158,23 @@ export const unprovided = defineWorker({
 });
 
 export const wrongPayload = defineWorker({
+  app,
   layer: Platform.layer,
   ...handlers,
   queues: {
-    // @ts-expect-error the handler's type disagrees with queue<EmailJob>()
+    // @ts-expect-error the handler's type disagrees with queue(EmailJob)
     emails: (message: QueueMessage<{ email: string }>) => Effect.succeed(message.body.email),
+    reminders: () => Effect.void,
     plain: () => Effect.void,
   },
 });
+
+// @ts-expect-error a config with payload schemas needs `app`, whose schemas decode what handlers get
+export const withoutApp = defineWorker({ layer: Platform.layer, ...handlers });
+
+export const server = toFetchHandler(Layer.empty, { app });
+// @ts-expect-error and to encode what the server sends
+export const serverWithoutApp = toFetchHandler(Layer.empty);
 
 export const email = Effect.gen(function* () {
   const mail = yield* Email;
@@ -180,13 +203,6 @@ export const email = Effect.gen(function* () {
   );
   return [unchecked, handled];
 });
-
-class Dropped extends Schema.TaggedError<Dropped>()('Dropped', {}) {}
-
-// `traced` keeps the effect's success, error and requirement types.
-export const tracedTypes: Effect.Effect<string, Dropped, Queues> = Effect.flatMap(Queues, () =>
-  Effect.fail(new Dropped()),
-).pipe(Effect.as('done'), traced('typed'));
 
 const Note = Schema.Struct({ ownerId: Schema.String, noteId: Schema.String });
 

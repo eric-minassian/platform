@@ -1,5 +1,7 @@
 import { stripVTControlCharacters } from 'node:util';
+import { it } from '@effect/vitest';
 import {
+  type Bindings as StageBindings,
   fingerprint,
   FLAGS_CACHE_MS,
   type FlagsDocument,
@@ -8,24 +10,20 @@ import {
   SESSION_HEADER,
   type TelemetryEvent,
 } from '@ericminassian/platform-core';
-import { Cause, Context, Effect, Exit, Layer, Schema } from 'effect';
+import { Cause, Effect, Exit, Layer, Schema } from 'effect';
 import { HttpServerRequest } from 'effect/http';
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from 'effect/http-api';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TestClock } from 'effect/testing';
+import { describe, expect } from 'vitest';
 import { Analytics, Flags } from '../src/analytics.ts';
 import type { User } from '../src/api.ts';
-import { toFetchHandler } from '../src/http.ts';
+import { observability } from '../src/observability.ts';
 import * as Platform from '../src/platform.ts';
-import { currentContext, runWithContext, startRoot } from '../src/runtime/context.ts';
-import { resetFlagsCache } from '../src/runtime/flags.ts';
-import { pretty } from '../src/runtime/telemetry.ts';
-import {
-  captureTelemetry,
-  createPlatformFetch,
-  mockClient,
-  resetPlatform,
-  useTestBindings,
-} from '../src/testing.ts';
+import { RequestContext, startRoot } from '../src/runtime/context.ts';
+import type { FetchHandlerLike } from '../src/runtime/server.ts';
+import { prettyLine } from '../src/runtime/telemetry.ts';
+import { captureTelemetry, PlatformTest, type TelemetryCapture } from '../src/testing.ts';
+import { stage } from './support.ts';
 
 const SID = 'a1b2c3d4e5f60718';
 const alice: User = { id: 'alice', email: 'Alice@Example.com', groups: [], mfa: false };
@@ -39,177 +37,227 @@ const on = (rollout: number, variants?: string[]) => ({
   rollout,
 });
 
-let tel: ReturnType<typeof captureTelemetry>;
-beforeEach(() => {
-  tel = captureTelemetry();
-});
-afterEach(() => {
-  tel.stop();
-  resetFlagsCache();
-  resetPlatform();
-  vi.useRealTimers();
-});
-
-const ofKind = <T extends TelemetryEvent['t']>(t: T) =>
+const ofKind = <T extends TelemetryEvent['t']>(tel: TelemetryCapture, t: T) =>
   tel.events.filter((e): e is Extract<TelemetryEvent, { t: T }> => e.t === t);
 
-/** Runs `effect` as a request with these headers would, inside the server wrapper's context. */
-function inRequest<A>(
-  effect: Effect.Effect<A, never, HttpServerRequest.HttpServerRequest>,
-  options: { sid?: string; user?: PlatformUser } = {},
-): Promise<A> {
-  const ctx = startRoot();
-  if (options.sid) ctx.sid = options.sid;
-  if (options.user) ctx.user = options.user;
-  const request = HttpServerRequest.fromWeb(new Request('https://todo.example.com/api/x'));
-  return runWithContext(ctx, () =>
-    Effect.runPromise(effect.pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request))),
+/** `Analytics` and `Flags` on a stage with `bindings`, DynamoDB answered by `ddb`. */
+const services = (
+  bindings: Partial<StageBindings>,
+  ddb?: (command: { input: Record<string, unknown> }) => unknown,
+) =>
+  Layer.mergeAll(Analytics.layer, Flags.layer).pipe(
+    Layer.provide(stage({ bindings, aws: ddb ? { ddb } : {} })),
   );
-}
+
+/**
+ * Runs `effect` as a request (or, without `request`, a job) would, inside the server
+ * wrapper's context, writing to `tel`.
+ */
+const within = <A, E, R>(
+  tel: TelemetryCapture,
+  effect: Effect.Effect<A, E, R>,
+  options: { sid?: string; user?: PlatformUser } = {},
+) =>
+  Effect.suspend(() =>
+    effect.pipe(
+      Effect.provideService(RequestContext, {
+        ...startRoot(tel.sink, 0n),
+        ...(options.sid ? { sid: options.sid } : {}),
+        ...(options.user ? { user: options.user } : {}),
+      }),
+      Effect.provide(Layer.merge(observability, tel.layer)),
+    ),
+  );
+const inRequest = <A, E, R>(
+  tel: TelemetryCapture,
+  effect: Effect.Effect<A, E, R>,
+  options: { sid?: string; user?: PlatformUser } = {},
+) =>
+  within(
+    tel,
+    effect.pipe(
+      Effect.provideService(
+        HttpServerRequest.HttpServerRequest,
+        HttpServerRequest.fromWeb(new Request('https://todo.example.com/api/x')),
+      ),
+    ),
+    options,
+  );
 
 describe('Analytics.track', () => {
-  beforeEach(() => {
-    useTestBindings({ app: 'todo', stage: 'prod' });
-  });
+  const bindings = { app: 'todo', stage: 'prod' };
 
-  it("writes a server track line with the request's user and session", async () => {
-    await inRequest(
-      Effect.gen(function* () {
-        const analytics = yield* Analytics;
-        yield* analytics.track('list.shared', { size: 3, nested: { no: 1 } as never });
-      }).pipe(Effect.provide(Analytics.layer)),
-      { sid: SID, user: signedIn },
-    );
-    expect(ofKind('track')).toEqual([
-      expect.objectContaining({
-        t: 'track',
-        app: 'todo',
-        stage: 'prod',
-        name: 'list.shared',
-        props: { size: 3 },
-        src: 'server',
-        user: fingerprint(['alice']),
-        sid: SID,
-      }),
-    ]);
-  });
+  it.effect("writes a server track line with the request's user and session", () =>
+    Effect.gen(function* () {
+      const tel = captureTelemetry({ bindings });
+      yield* inRequest(
+        tel,
+        Analytics.use((analytics) => analytics.track('list.shared', { size: 3, nested: { no: 1 } as never })),
+        { sid: SID, user: signedIn },
+      );
+      expect(ofKind(tel, 'track')).toEqual([
+        expect.objectContaining({
+          t: 'track',
+          app: 'todo',
+          stage: 'prod',
+          name: 'list.shared',
+          props: { size: 3 },
+          src: 'server',
+          user: fingerprint(['alice']),
+          sid: SID,
+        }),
+      ]);
+    }).pipe(Effect.provide(services(bindings))),
+  );
 
-  it('works in a worker job, with neither', async () => {
-    await runWithContext(startRoot(), () =>
-      Effect.runPromise(
-        Effect.flatMap(Analytics, (a) => a.track('signup')).pipe(Effect.provide(Analytics.layer)),
-      ),
-    );
-    const [line] = ofKind('track');
-    expect(line).toMatchObject({ name: 'signup', src: 'server' });
-    expect(line).not.toHaveProperty('user');
-    expect(line).not.toHaveProperty('sid');
-  });
+  it.effect('works in a worker job, with neither', () =>
+    Effect.gen(function* () {
+      const tel = captureTelemetry({ bindings });
+      yield* within(
+        tel,
+        Analytics.use((a) => a.track('signup')),
+      );
+      const [line] = ofKind(tel, 'track');
+      expect(line).toMatchObject({ name: 'signup', src: 'server' });
+      expect(line).not.toHaveProperty('user');
+      expect(line).not.toHaveProperty('sid');
+    }).pipe(Effect.provide(services(bindings))),
+  );
 });
 
 describe('Flags', () => {
-  const reads: Array<Record<string, unknown>> = [];
-  let stored: FlagsDocument | undefined;
-  beforeEach(() => {
-    reads.length = 0;
-    stored = doc({
+  const bindings: Partial<StageBindings> = {
+    app: 'todo',
+    stage: 'prod',
+    flags: { table: 'platform-telemetry' },
+    analytics: { agent: '/__platform/page.abc.js' },
+  };
+  /** The flags document the table holds, and the reads it answered. */
+  const table = (stored: FlagsDocument | undefined) => {
+    const state = { stored, reads: [] as Array<Record<string, unknown>>, failing: false };
+    const ddb = (command: { input: Record<string, unknown> }) => {
+      if (state.failing) throw new Error('throttled');
+      state.reads.push(command.input);
+      return { Item: state.stored ? { doc: JSON.stringify(state.stored) } : undefined };
+    };
+    return { state, ddb };
+  };
+  const rules = () =>
+    doc({
       beta: on(100),
       pricing: on(100, ['control', 'cheap']),
       off: newFlagState(undefined, 's'),
     });
-    useTestBindings({
-      app: 'todo',
-      stage: 'prod',
-      flags: { table: 'platform-telemetry' },
-      analytics: { agent: '/__platform/page.abc.js' },
-    });
-    mockClient('ddb', (cmd) => {
-      reads.push(cmd.input);
-      return { Item: stored ? { doc: JSON.stringify(stored) } : undefined };
-    });
+
+  const get = (name: string) => Flags.use((flags) => flags.get(name));
+  const getFor = (name: string, key: string) => Flags.use((flags) => flags.get(name, { key }));
+
+  it.effect("reads the stage's document, caches it 30 s and evaluates it per unit", () => {
+    const { state, ddb } = table(rules());
+    return Effect.gen(function* () {
+      const tel = captureTelemetry({ bindings });
+      expect(yield* inRequest(tel, get('beta'), { sid: SID })).toBe(true);
+      expect(yield* inRequest(tel, get('pricing'), { user: signedIn })).toBe('cheap');
+      expect(yield* inRequest(tel, get('off'))).toBe(false);
+      expect(state.reads).toEqual([
+        expect.objectContaining({
+          TableName: 'platform-telemetry',
+          Key: { pk: 'flags#todo#prod', sk: 'rules' },
+        }),
+      ]);
+      state.stored = doc({ beta: newFlagState(undefined, 's') });
+      expect(yield* inRequest(tel, get('beta'), { sid: SID })).toBe(true);
+      yield* TestClock.adjust(FLAGS_CACHE_MS);
+      expect(yield* inRequest(tel, get('beta'), { sid: SID })).toBe(false);
+      expect(state.reads).toHaveLength(2);
+    }).pipe(Effect.provide(services(bindings, ddb)));
   });
 
-  const get = (name: string) =>
-    Effect.flatMap(Flags, (flags) => flags.get(name)).pipe(Effect.provide(Flags.layer));
-  const getFor = (name: string, key: string) =>
-    Effect.flatMap(Flags, (flags) => flags.get(name, { key })).pipe(Effect.provide(Flags.layer));
+  it.effect('takes a key in a worker job, with no request', () =>
+    Effect.gen(function* () {
+      const tel = captureTelemetry({ bindings });
+      expect(yield* within(tel, getFor('beta', 'account-1'))).toBe(true);
+      expect(ofKind(tel, 'exposure')[0]).toMatchObject({
+        flag: 'beta',
+        variant: 'true',
+        unit: 'key',
+        src: 'server',
+      });
+    }).pipe(Effect.provide(services(bindings, table(rules()).ddb))),
+  );
 
-  it("reads the stage's document, caches it 30 s and evaluates it per unit", async () => {
-    vi.useFakeTimers({ now: 1_000_000 });
-    expect(await inRequest(get('beta'), { sid: SID })).toBe(true);
-    expect(await inRequest(get('pricing'), { user: signedIn })).toBe('cheap');
-    expect(await inRequest(get('off'))).toBe(false);
-    expect(reads).toEqual([
-      expect.objectContaining({
-        TableName: 'platform-telemetry',
-        Key: { pk: 'flags#todo#prod', sk: 'rules' },
-      }),
-    ]);
-    stored = doc({ beta: newFlagState(undefined, 's') });
-    expect(await inRequest(get('beta'), { sid: SID })).toBe(true);
-    vi.advanceTimersByTime(FLAGS_CACHE_MS);
-    expect(await inRequest(get('beta'), { sid: SID })).toBe(false);
-    expect(reads).toHaveLength(2);
-  });
+  it.effect('writes one exposure per request and flag, with the user and session', () =>
+    Effect.gen(function* () {
+      const tel = captureTelemetry({ bindings });
+      yield* inRequest(tel, Effect.all([get('beta'), get('beta'), get('pricing')]), {
+        sid: SID,
+        user: signedIn,
+      });
+      expect(ofKind(tel, 'exposure').map((e) => [e.flag, e.variant, e.unit, e.user, e.sid])).toEqual([
+        ['beta', 'true', 'user', fingerprint(['alice']), SID],
+        ['pricing', 'cheap', 'user', fingerprint(['alice']), SID],
+      ]);
+    }).pipe(Effect.provide(services(bindings, table(rules()).ddb))),
+  );
 
-  it('takes a key in a worker job, with no request', async () => {
-    const value = await runWithContext(startRoot(), () => Effect.runPromise(getFor('beta', 'account-1')));
-    expect(value).toBe(true);
-    expect(ofKind('exposure')[0]).toMatchObject({
-      flag: 'beta',
-      variant: 'true',
-      unit: 'key',
-      src: 'server',
-    });
-  });
-
-  it('writes one exposure per request and flag, with the user and session', async () => {
-    const ctx = startRoot();
-    ctx.sid = SID;
-    ctx.user = signedIn;
-    const request = HttpServerRequest.fromWeb(new Request('https://todo.example.com/'));
-    await runWithContext(ctx, () =>
-      Effect.runPromise(
-        Effect.all([get('beta'), get('beta'), get('pricing')]).pipe(
-          Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+  it.effect("applies overrides by the user's email", () =>
+    Effect.gen(function* () {
+      const tel = captureTelemetry({ bindings });
+      expect(yield* inRequest(tel, get('pricing'), { user: signedIn })).toBe('cheap');
+      expect(yield* inRequest(tel, get('pricing'), { sid: SID })).toBe('control');
+    }).pipe(
+      Effect.provide(
+        services(
+          bindings,
+          table(doc({ pricing: { ...on(0, ['control', 'cheap']), users: { 'alice@example.com': 'cheap' } } }))
+            .ddb,
         ),
       ),
-    );
-    expect(ofKind('exposure').map((e) => [e.flag, e.variant, e.unit, e.user, e.sid])).toEqual([
-      ['beta', 'true', 'user', fingerprint(['alice']), SID],
-      ['pricing', 'cheap', 'user', fingerprint(['alice']), SID],
-    ]);
-    expect(currentContext()).toBeUndefined();
+    ),
+  );
+
+  it.effect('reads a flag the document lacks as off, and every flag so when it cannot be read', () =>
+    Effect.gen(function* () {
+      const tel = captureTelemetry({ bindings });
+      const fresh = inRequest(tel, get('fresh'), { sid: SID });
+      expect(yield* Effect.provide(fresh, services(bindings, table(rules()).ddb))).toBe(false);
+      const failing = table(rules());
+      failing.state.failing = true;
+      const beta = inRequest(tel, get('beta'), { sid: SID });
+      expect(yield* Effect.provide(beta, services(bindings, failing.ddb))).toBe(false);
+      expect(ofKind(tel, 'log').some((l) => l.level === 'warn' && l.msg.includes('flags'))).toBe(true);
+    }),
+  );
+
+  it.effect('keeps the rules it last read while a read fails', () => {
+    const { state, ddb } = table(rules());
+    return Effect.gen(function* () {
+      const tel = captureTelemetry({ bindings });
+      expect(yield* inRequest(tel, get('beta'), { sid: SID })).toBe(true);
+      state.failing = true;
+      yield* TestClock.adjust(FLAGS_CACHE_MS);
+      expect(yield* inRequest(tel, get('beta'), { sid: SID })).toBe(true);
+      expect(ofKind(tel, 'log').filter((l) => l.level === 'warn')).toHaveLength(1);
+    }).pipe(Effect.provide(services(bindings, ddb)));
   });
 
-  it("applies overrides by the user's email", async () => {
-    stored = doc({ pricing: { ...on(0, ['control', 'cheap']), users: { 'alice@example.com': 'cheap' } } });
-    expect(await inRequest(get('pricing'), { user: signedIn })).toBe('cheap');
-    expect(await inRequest(get('pricing'), { sid: SID })).toBe('control');
+  it.effect('uses `plat dev --flag` values without reading the table', () => {
+    const { state, ddb } = table(rules());
+    const local = { flags: { table: 'platform-telemetry', local: { beta: false, pricing: 'cheap' } } };
+    return Effect.gen(function* () {
+      const tel = captureTelemetry();
+      expect(yield* inRequest(tel, get('beta'), { sid: SID })).toBe(false);
+      expect(yield* inRequest(tel, get('pricing'))).toBe('cheap');
+      expect(state.reads).toEqual([]);
+    }).pipe(Effect.provide(services(local, ddb)));
   });
 
-  it('reads a flag the document lacks as off, and every flag so when it cannot be read', async () => {
-    expect(await inRequest(get('fresh'), { sid: SID })).toBe(false);
-    resetFlagsCache();
-    mockClient('ddb', () => {
-      throw new Error('throttled');
-    });
-    expect(await inRequest(get('beta'), { sid: SID })).toBe(false);
-    expect(ofKind('log').some((l) => l.level === 'warn' && l.msg.includes('flags'))).toBe(true);
-  });
-
-  it('uses `plat dev --flag` values without reading the table', async () => {
-    useTestBindings({ flags: { table: 'platform-telemetry', local: { beta: false, pricing: 'cheap' } } });
-    expect(await inRequest(get('beta'), { sid: SID })).toBe(false);
-    expect(await inRequest(get('pricing'))).toBe('cheap');
-    expect(reads).toEqual([]);
-  });
-
-  it('is a defect naming the fix in an app without flags', async () => {
-    useTestBindings({});
-    const exit = await inRequest(Effect.exit(get('beta')));
-    expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).toContain('Add `flags`');
-  });
+  it.effect('is a defect naming the fix in an app without flags', () =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(inRequest(captureTelemetry(), get('beta')));
+      expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).toContain('Add `flags`');
+    }).pipe(Effect.provide(services({}))),
+  );
 });
 
 describe('Platform.layerMemory', () => {
@@ -235,48 +283,47 @@ describe('Platform.layerMemory', () => {
     }),
   );
 
-  it('records tracks and exposures, and answers the flags it was given', async () => {
-    useTestBindings({ app: 'todo' });
-    const platform = await Effect.runPromise(
-      Layer.build(Platform.layerMemory({ users: [alice], flags: { layout: 'grid' } })).pipe(Effect.scoped),
-    );
-    const app = createPlatformFetch(
-      toFetchHandler(
-        HttpApiBuilder.layer(Api).pipe(
-          Layer.provide(Handlers),
-          Layer.provide(Layer.succeedContext(platform)),
-        ),
-      ),
-    );
-    const res = await app(
-      new Request('http://localhost/board', { headers: { authorization: 'Bearer alice' } }),
-    );
-    expect(await res.json()).toBe('grid');
-    await app(new Request('http://localhost/board'));
-    const memory = Context.get(platform, Platform.Memory);
-    expect(await Effect.runPromise(memory.tracked)).toEqual([
-      { name: 'board.opened', props: { from: 'nav' }, userId: 'alice' },
-      { name: 'board.opened', props: { from: 'nav' } },
-    ]);
-    expect(await Effect.runPromise(memory.exposures)).toEqual([
-      { flag: 'layout', variant: 'grid' },
-      { flag: 'layout', variant: 'grid' },
-    ]);
-  });
+  it.effect('records tracks and exposures, and answers the flags it was given', () =>
+    Effect.gen(function* () {
+      const { client, memory } = yield* PlatformTest.client(
+        Api,
+        HttpApiBuilder.layer(Api).pipe(Layer.provide(Handlers)),
+        { users: [alice], flags: { layout: 'grid' }, bindings: { app: 'todo' } },
+      );
+      expect(yield* (yield* client(alice)).board()).toBe('grid');
+      yield* (yield* client()).board();
+      expect(yield* memory.tracked).toEqual([
+        { name: 'board.opened', props: { from: 'nav' }, userId: 'alice' },
+        { name: 'board.opened', props: { from: 'nav' } },
+      ]);
+      expect(yield* memory.exposures).toEqual([
+        { flag: 'layout', variant: 'grid' },
+        { flag: 'layout', variant: 'grid' },
+      ]);
+    }),
+  );
 
-  it('dies naming a flag the test did not set', async () => {
-    const exit = await Effect.runPromise(
-      Effect.exit(
-        Effect.flatMap(Flags, (f) => f.get('layout', { key: 'k' })).pipe(
-          Effect.provide(Platform.layerMemory()),
-        ),
-      ),
-    );
-    expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).toContain(
-      'Flag layout is not set in Platform.layerMemory({ flags })',
-    );
-  });
+  it.effect('dies naming a flag the test did not set', () =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        Flags.use((f) => f.get('layout', { key: 'k' })).pipe(Effect.provide(Platform.layerMemory())),
+      );
+      expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).toContain(
+        'Flag layout is not set in layerMemory({ flags })',
+      );
+    }),
+  );
 });
+
+/** What the server wrapper on a stage with `bindings` answers `app` for `request`. */
+const respond = (app: FetchHandlerLike, request: Request, bindings: Partial<StageBindings>) =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.flatMap(PlatformTest.fetch(app, { bindings }), ({ fetch }) =>
+        Effect.promise(() => fetch(request)),
+      ),
+    ),
+  );
 
 describe('the server wrapper', () => {
   const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -302,23 +349,23 @@ describe('the server wrapper', () => {
         { headers: { 'content-type': 'text/html; charset=utf-8', 'content-length': '999', ...headers } },
       );
   const tag = '<script async src="/__platform/page.abc.js" data-rev="d7"></script>';
+  const withAnalytics: Partial<StageBindings> = {
+    app: 'todo',
+    revision: 'd7',
+    analytics: { agent: '/__platform/page.abc.js' },
+  };
+  const serve = (
+    app: FetchHandlerLike,
+    request = new Request('http://localhost/'),
+    bindings = withAnalytics,
+  ) => respond(app, request, bindings);
   const bytesOf = async (chunks: Array<string | Uint8Array>, headers?: Record<string, string>) =>
-    new Uint8Array(
-      await (
-        await createPlatformFetch(page(chunks, headers))(new Request('http://localhost/'))
-      ).arrayBuffer(),
-    );
+    new Uint8Array(await (await serve(page(chunks, headers))).arrayBuffer());
   const run = async (chunks: Array<string | Uint8Array>, headers?: Record<string, string>) =>
     new TextDecoder().decode(await bytesOf(chunks, headers));
 
-  beforeEach(() => {
-    useTestBindings({ app: 'todo', revision: 'd7', analytics: { agent: '/__platform/page.abc.js' } });
-  });
-
   it('puts the agent tag before </head>, split across chunks anywhere, and drops content-length', async () => {
-    const res = await createPlatformFetch(
-      page(['<html><head><title>x</title></he', 'ad><body>hi</body></html>']),
-    )(new Request('http://localhost/'));
+    const res = await serve(page(['<html><head><title>x</title></he', 'ad><body>hi</body></html>']));
     expect(res.headers.get('content-length')).toBeNull();
     expect(await res.text()).toBe(`<html><head><title>x</title>${tag}</head><body>hi</body></html>`);
     expect(await run(['<head><', '/HEAD', ' ', '>', '<body>'])).toBe(`<head>${tag}</HEAD ><body>`);
@@ -355,7 +402,7 @@ describe('the server wrapper', () => {
       new Response(new ReadableStream<Uint8Array>({ start: (c) => void (feed = c) }), {
         headers: { 'content-type': 'text/html' },
       });
-    const res = await createPlatformFetch(app)(new Request('http://localhost/'));
+    const res = await serve(app);
     const reader = (res.body as ReadableStream<Uint8Array>).getReader();
     const head = utf8(`<head><style>${'x'.repeat(40_000)}`);
     feed.enqueue(head);
@@ -369,39 +416,44 @@ describe('the server wrapper', () => {
   });
 
   it('leaves alone what is not an uncompressed HTML GET, and stages without analytics', async () => {
-    const served = async (init: RequestInit, headers?: Record<string, string>) =>
+    const served = async (init: RequestInit, headers?: Record<string, string>, bindings = withAnalytics) =>
       (
-        await createPlatformFetch(page(['<head></head>'], headers))(new Request('http://localhost/', init))
+        await serve(page(['<head></head>'], headers), new Request('http://localhost/', init), bindings)
       ).text();
     expect(await served({ method: 'POST' })).toBe('<head></head>');
     expect(await served({}, { 'content-type': 'application/json' })).toBe('<head></head>');
     expect(await served({}, { 'content-encoding': 'gzip' })).toBe('<head></head>');
     expect(await served({}, { 'content-type': 'text/html; charset=iso-8859-1' })).toBe('<head></head>');
-    useTestBindings({ app: 'todo' });
-    expect(await served({})).toBe('<head></head>');
+    expect(await served({}, {}, { app: 'todo', revision: 'd7' })).toBe('<head></head>');
   });
 
-  it("keeps the page view as the request's parent span, and the session", async () => {
-    const f = createPlatformFetch(() => new Response('ok'));
-    const trace = 'ab'.repeat(16);
-    await f(
-      new Request('http://localhost/api/x', {
-        headers: { traceparent: `00-${trace}-00f067aa0ba902b7-01`, [SESSION_HEADER]: SID },
-      }),
-    );
-    await f(new Request('http://localhost/api/y', { headers: { 'x-platform-trace': trace } }));
-    await f(new Request('http://localhost/api/z', { headers: { [SESSION_HEADER]: 'not a session' } }));
-    const [withParent, platformOnly, badSid] = ofKind('req');
-    expect(withParent).toMatchObject({ trace, parent: '00f067aa0ba902b7', sid: SID });
-    expect(platformOnly).toMatchObject({ trace });
-    expect(platformOnly).not.toHaveProperty('parent');
-    expect(badSid).not.toHaveProperty('sid');
-  });
+  it.effect("keeps the page view as the request's parent span, and the session", () =>
+    Effect.gen(function* () {
+      const { fetch: f, telemetry } = yield* PlatformTest.fetch(() => new Response('ok'), {
+        bindings: withAnalytics,
+      });
+      const trace = 'ab'.repeat(16);
+      yield* Effect.promise(async () => {
+        await f(
+          new Request('http://localhost/api/x', {
+            headers: { traceparent: `00-${trace}-00f067aa0ba902b7-01`, [SESSION_HEADER]: SID },
+          }),
+        );
+        await f(new Request('http://localhost/api/y', { headers: { 'x-platform-trace': trace } }));
+        await f(new Request('http://localhost/api/z', { headers: { [SESSION_HEADER]: 'not a session' } }));
+      });
+      const [withParent, platformOnly, badSid] = ofKind(telemetry, 'req');
+      expect(withParent).toMatchObject({ trace, parent: '00f067aa0ba902b7', sid: SID });
+      expect(platformOnly).toMatchObject({ trace });
+      expect(platformOnly).not.toHaveProperty('parent');
+      expect(badSid).not.toHaveProperty('sid');
+    }),
+  );
 });
 
 describe('pretty', () => {
   const base = { _p: 1 as const, ts: Date.UTC(2026, 10, 28, 12), app: 'todo', stage: 'local', rev: 'd1' };
-  const plain = (e: TelemetryEvent) => stripVTControlCharacters(pretty(e));
+  const plain = (e: TelemetryEvent) => stripVTControlCharacters(prettyLine(e));
 
   it('prints browser lines', () => {
     expect(

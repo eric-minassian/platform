@@ -19,7 +19,7 @@ import {
   type RealtimeClientConfig,
   type RealtimeToken,
 } from '@ericminassian/platform-core/realtime';
-import type { ChannelEvent, ChannelSubscription } from './register.ts';
+import type { ChannelSubscription } from './register.ts';
 
 /**
  * - `idle`: no connection (nothing subscribed, or the tab has been hidden a while).
@@ -34,10 +34,11 @@ export type RealtimeStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting
 export interface RealtimeClient {
   /**
    * Call `onEvent` with every event published to `channel` (or, for a
-   * declared `prefix/*` pattern, to any channel below it) while subscribed.
+   * declared `prefix/*` pattern, to any channel below it) while subscribed,
+   * as it travels: the JSON its channel's schema encodes to.
    * Returns the unsubscribe function.
    */
-  subscribe<C extends ChannelSubscription>(channel: C, onEvent: (event: ChannelEvent<C>) => void): () => void;
+  subscribe(channel: ChannelSubscription, onEvent: (event: unknown) => void): () => void;
   readonly status: RealtimeStatus;
   /** Called on every status change; returns the function that stops it. */
   onStatus(listener: (status: RealtimeStatus) => void): () => void;
@@ -443,7 +444,7 @@ export function createRealtimeClient(env: RealtimeEnv): RealtimeClient {
         );
       clear(idleTimer);
       idleTimer = undefined;
-      const listener = onEvent as (event: unknown) => void;
+      const listener = onEvent;
       let sub = subscriptions.get(channel);
       if (!sub) {
         sub = { id: `s${++nextId}`, channel, listeners: new Set() };

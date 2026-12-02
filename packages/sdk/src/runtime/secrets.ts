@@ -1,57 +1,60 @@
+import { Cache, Duration, Effect, Exit, Option, Redacted } from 'effect';
 import type { SecretName } from '../register.ts';
-import { getBindings } from './bindings.ts';
-import { client } from './clients.ts';
-import { span } from './telemetry.ts';
+import { Bindings } from './bindings.ts';
+import { AwsClients, aws, catchAws, orDieAws } from './clients.ts';
+import { sdkSpan } from './tracer.ts';
 
-export interface Secrets {
-  /** Throws if missing. Stage value wins over the app-wide shared value. Cached ~5 min. */
-  get(name: SecretName): Promise<string>;
-  getOptional(name: SecretName): Promise<string | undefined>;
-}
+/** How long a value read from SSM serves before it's read again. */
+const TTL = Duration.minutes(5);
 
-const TTL_MS = 5 * 60 * 1000;
-const cache = new Map<string, { value: string | undefined; at: number }>();
+/**
+ * Secrets from SSM: the stage's value, else the app-wide shared one. Each
+ * name is read once per 5 minutes however many ask at once; a failed read
+ * isn't kept, so the next one tries again.
+ */
+export const makeSecrets = Effect.gen(function* () {
+  const { app, stage, secrets } = yield* Bindings;
+  const clients = yield* AwsClients;
 
-async function read(path: string): Promise<string | undefined> {
-  try {
-    const { GetParameterCommand } = await import('@aws-sdk/client-ssm');
-    const ssm = await client('ssm');
-    const out = await ssm.send(new GetParameterCommand({ Name: path, WithDecryption: true }));
-    return out.Parameter?.Value;
-  } catch (e) {
-    if ((e as { name?: string })?.name === 'ParameterNotFound') return undefined;
-    throw e;
-  }
-}
+  const read = Effect.fnUntraced(function* (path: string) {
+    const ssm = yield* clients.ssm;
+    const { GetParameterCommand } = yield* Effect.promise(() => import('@aws-sdk/client-ssm'));
+    return yield* aws((signal) =>
+      ssm.send(new GetParameterCommand({ Name: path, WithDecryption: true }), { abortSignal: signal }),
+    ).pipe(
+      Effect.map((out) => out.Parameter?.Value),
+      catchAws(['ParameterNotFound'], () => Effect.undefined),
+      orDieAws,
+    );
+  });
 
-async function lookup(name: string): Promise<string | undefined> {
-  const hit = cache.get(name);
-  if (hit && Date.now() - hit.at < TTL_MS) return hit.value;
-  const { secrets } = getBindings();
-  const value = await span(
-    'secrets.get',
-    name,
-    async () => (await read(`${secrets.path}${name}`)) ?? read(`${secrets.sharedPath}${name}`),
+  const values = yield* Cache.makeWith(
+    (name: string) =>
+      read(`${secrets.path}${name}`).pipe(
+        Effect.filterOrElse(
+          (value) => value !== undefined,
+          () => read(`${secrets.sharedPath}${name}`),
+        ),
+        sdkSpan('secrets.get', name),
+      ),
+    { capacity: 1_000, timeToLive: (exit) => (Exit.isSuccess(exit) ? TTL : Duration.zero) },
   );
-  cache.set(name, { value, at: Date.now() });
-  return value;
-}
 
-export const secrets: Secrets = {
-  async get(name) {
-    const v = await lookup(name);
-    if (v === undefined) {
-      const b = getBindings();
-      throw new Error(
-        `Secret ${name} is not set. Run: plat secrets set ${b.app} ${name} --stage ${b.stage}  (or without --stage for all stages)`,
-      );
-    }
-    return v;
-  },
-  getOptional: (name) => lookup(name),
-};
+  const getOptional = (name: SecretName): Effect.Effect<Option.Option<Redacted.Redacted>> =>
+    Cache.get(values, name).pipe(
+      Effect.map((value) => Option.map(Option.fromUndefinedOr(value), Redacted.make)),
+    );
 
-/** Drop cached values (tests). */
-export function clearSecretsCache(): void {
-  cache.clear();
-}
+  const get = (name: SecretName): Effect.Effect<Redacted.Redacted> =>
+    Effect.flatMap(getOptional(name), (value) =>
+      Option.isSome(value)
+        ? Effect.succeed(value.value)
+        : Effect.die(
+            new Error(
+              `Secret ${name} is not set. Run: plat secrets set ${app} ${name} --stage ${stage}  (or without --stage for all stages)`,
+            ),
+          ),
+    );
+
+  return { get, getOptional };
+});

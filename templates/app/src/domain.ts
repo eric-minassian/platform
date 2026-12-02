@@ -1,6 +1,7 @@
 /**
  * The app's data, as Effect schemas. Shared by the server, the worker, the web
- * client (through `src/api.ts`) and `plat.config.ts` (types only).
+ * client (through `src/api.ts`) and `plat.config.ts` (the queue and event
+ * payloads).
  */
 import { Schema } from 'effect';
 
@@ -35,7 +36,7 @@ export class TodoNotFound extends Schema.TaggedError<TodoNotFound, { readonly br
   { httpApiStatus: 404 },
 ) {}
 
-/** Body of the `emails` queue (`queue<EmailJob>()` in plat.config.ts). */
+/** Body of the `emails` queue (`queue(EmailJob)` in plat.config.ts). */
 export const EmailJob = Schema.Struct({
   to: Schema.String,
   subject: Schema.String,
@@ -43,7 +44,7 @@ export const EmailJob = Schema.Struct({
 });
 export type EmailJob = typeof EmailJob.Type;
 
-/** Detail of the `todo.created` event (`event<TodoCreated>()` in plat.config.ts). */
+/** Detail of the `todo.created` event (`event(TodoCreated)` in plat.config.ts). */
 export const TodoCreated = Schema.Struct({
   userId: Schema.String,
   id: TodoId,

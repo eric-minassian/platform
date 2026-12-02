@@ -1,3 +1,4 @@
+import { it } from '@effect/vitest';
 import {
   EDGE_RATE_LIMITED_BODY,
   EDGE_RETRY_AFTER_SECONDS,
@@ -14,27 +15,13 @@ import {
   HttpApiMiddleware,
 } from 'effect/http-api';
 import { TestClock } from 'effect/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect } from 'vitest';
 import { Platform, RateLimited, type RateLimitOptions, RateLimits, toFetchHandler } from '../src/index.ts';
 import { retryAfterMs } from '../src/rate-limit.ts';
-import {
-  captureTelemetry,
-  clientHeaders,
-  createPlatformFetch,
-  mockClient,
-  resetPlatform,
-  useTestBindings,
-} from '../src/testing.ts';
+import type { AwsCommand } from '../src/runtime/clients.ts';
+import { captureTelemetry, clientHeaders, PlatformTest, type TelemetryCapture } from '../src/testing.ts';
 import { rateLimitContract } from './rate-limit-contract.ts';
-
-let telemetry: ReturnType<typeof captureTelemetry>;
-beforeEach(() => {
-  telemetry = captureTelemetry();
-});
-afterEach(() => {
-  telemetry.stop();
-  resetPlatform();
-});
+import { stage } from './support.ts';
 
 const MINUTE = 60_000;
 
@@ -218,38 +205,47 @@ describe('RateLimits in memory', () => {
 });
 
 describe('RateLimits on DynamoDB', () => {
-  type Command = { constructor: { name: string }; input: Record<string, unknown> };
-  let sent: Command[];
+  let sent: AwsCommand[];
   /** What the table holds: counts by `pk` and `sk`. */
   let counts: Map<string, number>;
+  let telemetry: TelemetryCapture;
+
+  /** The table, as DynamoDB answers the counters' reads and conditional writes. */
+  const ddb = (command: AwsCommand) => {
+    sent.push(command);
+    const key = command.input.Key as { pk: string; sk: string };
+    const id = `${key.pk} ${key.sk}`;
+    if (command.constructor.name === 'GetCommand') {
+      const n = counts.get(id);
+      return { Item: n === undefined ? undefined : { n } };
+    }
+    const values = command.input.ExpressionAttributeValues as Record<string, number>;
+    const now = counts.get(id);
+    if (now !== undefined && now > values[':room']!)
+      // A failed condition's Item comes back marshalled: the document client leaves errors alone.
+      throw Object.assign(new Error('The conditional request failed'), {
+        name: 'ConditionalCheckFailedException',
+        Item: { n: { N: String(now) } },
+      });
+    counts.set(id, (now ?? 0) + values[':cost']!);
+    return { Attributes: { n: counts.get(id) } };
+  };
 
   beforeEach(() => {
-    useTestBindings({ table: 'todo--test' });
     sent = [];
     counts = new Map();
-    mockClient('ddb', (command) => {
-      sent.push(command);
-      const key = command.input.Key as { pk: string; sk: string };
-      const id = `${key.pk} ${key.sk}`;
-      if (command.constructor.name === 'GetCommand') {
-        const n = counts.get(id);
-        return { Item: n === undefined ? undefined : { n } };
-      }
-      const values = command.input.ExpressionAttributeValues as Record<string, number>;
-      const now = counts.get(id);
-      if (now !== undefined && now > values[':room']!)
-        // A failed condition's Item comes back marshalled: the document client leaves errors alone.
-        throw Object.assign(new Error('The conditional request failed'), {
-          name: 'ConditionalCheckFailedException',
-          Item: { n: { N: String(now) } },
-        });
-      counts.set(id, (now ?? 0) + values[':cost']!);
-      return { Attributes: { n: counts.get(id) } };
-    });
+    telemetry = captureTelemetry();
   });
 
   const real = <A, E>(effect: Effect.Effect<A, E, RateLimits>) =>
-    Effect.runPromise(effect.pipe(Effect.provide([RateLimits.layer, TestClock.layer()])));
+    Effect.runPromise(
+      effect.pipe(
+        Effect.provide(
+          RateLimits.layer.pipe(Layer.provide(stage({ bindings: { table: 'todo--test' }, aws: { ddb } }))),
+        ),
+        Effect.provide([telemetry.layer, TestClock.layer()]),
+      ),
+    );
 
   it('reads the previous window once, then writes one conditional ADD per check', () =>
     real(
@@ -337,10 +333,9 @@ describe('RateLimits on DynamoDB', () => {
     ));
 
   it('names the fix when the app has no database', async () => {
-    useTestBindings({});
     const exit = await Effect.runPromiseExit(
       RateLimits.use((limits) => limits.check('x', { key: 'k', max: 1, per: '1 minute' })).pipe(
-        Effect.provide(RateLimits.layer),
+        Effect.provide(RateLimits.layer.pipe(Layer.provide(stage()))),
       ),
     );
     expect(defect(exit)).toMatch(/Add `db: true` to plat.config.ts/);
@@ -390,8 +385,9 @@ describe('RateLimits.middleware', () => {
     ),
   );
 
-  const app = (policy = { max: 2, per: '1 minute' as const }) =>
-    createPlatformFetch(
+  /** The server wrapper over the app with `policy` on `WriteLimit`, on the real clock. */
+  const serving = (policy = { max: 2, per: '1 minute' as const }) =>
+    PlatformTest.fetch(
       toFetchHandler(
         HttpApiBuilder.layer(Api).pipe(
           Layer.provide(Handlers),
@@ -399,80 +395,88 @@ describe('RateLimits.middleware', () => {
           Layer.provide(Platform.layerMemory()),
         ),
       ),
+      { bindings: { app: 'draw' } },
     );
+  /** Runs `body` against the server wrapper over the app with `policy`. */
+  const withServer = (
+    body: (served: Effect.Success<ReturnType<typeof serving>>) => Promise<void>,
+    policy?: { max: number; per: '1 minute' },
+  ) => Effect.flatMap(serving(policy), (served) => Effect.promise(() => body(served)));
 
-  beforeEach(() => {
-    useTestBindings({ app: 'draw' });
-  });
+  it.live('answers 429 with Retry-After once a client is over, and counts each client apart', () =>
+    withServer(async ({ fetch, telemetry }) => {
+      const post = (path: string, ip: string) =>
+        fetch(new Request(`http://localhost${path}`, { method: 'POST', headers: clientHeaders(ip) }));
 
-  it('answers 429 with Retry-After once a client is over, and counts each client apart', async () => {
-    const fetch = app();
-    const post = (path: string, ip: string) =>
-      fetch(new Request(`http://localhost${path}`, { method: 'POST', headers: clientHeaders(ip) }));
+      expect((await post('/api/strokes', '203.0.113.7')).status).toBe(200);
+      // Endpoints behind one middleware share its count.
+      expect((await post('/api/erase', '203.0.113.7')).status).toBe(200);
+      const over = await post('/api/strokes', '203.0.113.7');
+      expect(over.status).toBe(429);
+      const body = (await over.json()) as RateLimited;
+      expect(body).toEqual({
+        _tag: 'RateLimited',
+        message: `Too many requests. Try again in ${body.retryAfter} seconds.`,
+        retryAfter: body.retryAfter,
+      });
+      expect(over.headers.get('retry-after')).toBe(String(body.retryAfter));
+      // Both uses become the previous window; one more fits halfway into the next.
+      expect(body.retryAfter).toBeGreaterThanOrEqual(30);
+      expect(body.retryAfter).toBeLessThanOrEqual(90);
+      expect((await post('/api/erase', '203.0.113.7')).status).toBe(429);
+      expect((await post('/api/strokes', '198.51.100.1')).status).toBe(200);
 
-    expect((await post('/api/strokes', '203.0.113.7')).status).toBe(200);
-    // Endpoints behind one middleware share its count.
-    expect((await post('/api/erase', '203.0.113.7')).status).toBe(200);
-    const over = await post('/api/strokes', '203.0.113.7');
-    expect(over.status).toBe(429);
-    const body = (await over.json()) as RateLimited;
-    expect(body).toEqual({
-      _tag: 'RateLimited',
-      message: `Too many requests. Try again in ${body.retryAfter} seconds.`,
-      retryAfter: body.retryAfter,
-    });
-    expect(over.headers.get('retry-after')).toBe(String(body.retryAfter));
-    // Both uses become the previous window; one more fits halfway into the next.
-    expect(body.retryAfter).toBeGreaterThanOrEqual(30);
-    expect(body.retryAfter).toBeLessThanOrEqual(90);
-    expect((await post('/api/erase', '203.0.113.7')).status).toBe(429);
-    expect((await post('/api/strokes', '198.51.100.1')).status).toBe(200);
+      // A 429 is an answer, not an error.
+      expect(telemetry.events.filter((e) => e.t === 'err')).toEqual([]);
+      expect(
+        telemetry.events.filter((e) => e.t === 'req').map((e) => (e as { status: number }).status),
+      ).toEqual([200, 200, 429, 429, 200]);
+    }),
+  );
 
-    // A 429 is an answer, not an error.
-    expect(telemetry.events.filter((e) => e.t === 'err')).toEqual([]);
-    expect(
-      telemetry.events.filter((e) => e.t === 'req').map((e) => (e as { status: number }).status),
-    ).toEqual([200, 200, 429, 429, 200]);
-  });
+  it.live('reaches the typed client as RateLimited', () =>
+    withServer(
+      async ({ fetch }) => {
+        const error = await Effect.runPromise(
+          Effect.gen(function* () {
+            const client = yield* HttpApiClient.make(Api, { baseUrl: 'http://localhost' });
+            yield* client.draw();
+            return yield* Effect.flip(client.draw());
+          }).pipe(
+            Effect.provide(FetchHttpClient.layer),
+            Effect.provideService(FetchHttpClient.Fetch, (input, init) => {
+              const request = new Request(input, init);
+              for (const [k, v] of Object.entries(clientHeaders('203.0.113.7'))) request.headers.set(k, v);
+              return fetch(request);
+            }),
+          ),
+        );
+        expect(error).toBeInstanceOf(RateLimited);
+        // The one use becomes the previous window and must shrink to nothing: 60–120 s.
+        expect((error as RateLimited).retryAfter).toBeGreaterThan(60);
+        expect((error as RateLimited).retryAfter).toBeLessThanOrEqual(120);
+      },
+      { max: 1, per: '1 minute' },
+    ),
+  );
 
-  it('reaches the typed client as RateLimited', async () => {
-    const fetch = app({ max: 1, per: '1 minute' });
-    const error = await Effect.runPromise(
-      Effect.gen(function* () {
-        const client = yield* HttpApiClient.make(Api, { baseUrl: 'http://localhost' });
-        yield* client.draw();
-        return yield* Effect.flip(client.draw());
-      }).pipe(
-        Effect.provide(FetchHttpClient.layer),
-        Effect.provideService(FetchHttpClient.Fetch, (input, init) => {
-          const request = new Request(input, init);
-          for (const [k, v] of Object.entries(clientHeaders('203.0.113.7'))) request.headers.set(k, v);
-          return fetch(request);
-        }),
-      ),
-    );
-    expect(error).toBeInstanceOf(RateLimited);
-    // The one use becomes the previous window and must shrink to nothing: 60–120 s.
-    expect((error as RateLimited).retryAfter).toBeGreaterThan(60);
-    expect((error as RateLimited).retryAfter).toBeLessThanOrEqual(120);
-  });
-
-  it('carries the header when a handler enforces a limit itself', async () => {
-    const fetch = app();
-    const upload = (bytes: number) =>
-      fetch(
-        new Request('http://localhost/api/upload', {
-          method: 'POST',
-          headers: { ...clientHeaders('203.0.113.7'), 'content-type': 'application/json' },
-          body: JSON.stringify({ bytes }),
-        }),
-      );
-    expect(await (await upload(600)).json()).toBe(400);
-    const over = await upload(600);
-    expect(over.status).toBe(429);
-    expect(Number(over.headers.get('retry-after'))).toBeGreaterThan(0);
-    expect(await (await upload(400)).json()).toBe(0);
-  });
+  it.live('carries the header when a handler enforces a limit itself', () =>
+    withServer(async ({ fetch }) => {
+      const upload = (bytes: number) =>
+        fetch(
+          new Request('http://localhost/api/upload', {
+            method: 'POST',
+            headers: { ...clientHeaders('203.0.113.7'), 'content-type': 'application/json' },
+            body: JSON.stringify({ bytes }),
+          }),
+        );
+      expect(await (await upload(600)).json()).toBe(400);
+      const over = await upload(600);
+      expect(over.status).toBe(429);
+      expect(Number(over.headers.get('retry-after'))).toBeGreaterThan(0);
+      expect(await (await upload(400)).json()).toBe(0);
+    }),
+  );
 
   it("decodes the edge floor's 429 as the same RateLimited", () => {
     const edge = Schema.decodeUnknownSync(RateLimited)(EDGE_RATE_LIMITED_BODY);
@@ -480,14 +484,22 @@ describe('RateLimits.middleware', () => {
     expect(edge).toEqual(RateLimited.after(`${EDGE_RETRY_AFTER_SECONDS} seconds`));
   });
 
-  it('refuses a bad policy when the server starts', async () => {
-    const res = await app({ max: 0, per: '1 minute' })(
-      new Request('http://localhost/api/strokes', { method: 'POST', headers: clientHeaders('203.0.113.7') }),
-    );
-    expect(res.status).toBe(500);
-    const error = telemetry.events.find((e) => e.t === 'err');
-    expect(error?.t === 'err' && error.message).toMatch(
-      /RateLimits "WriteLimit": max must be a positive integer/,
-    );
-  });
+  it.live('refuses a bad policy when the server starts', () =>
+    withServer(
+      async ({ fetch, telemetry }) => {
+        const res = await fetch(
+          new Request('http://localhost/api/strokes', {
+            method: 'POST',
+            headers: clientHeaders('203.0.113.7'),
+          }),
+        );
+        expect(res.status).toBe(500);
+        const error = telemetry.events.find((e) => e.t === 'err');
+        expect(error?.t === 'err' && error.message).toMatch(
+          /RateLimits "WriteLimit": max must be a positive integer/,
+        );
+      },
+      { max: 0, per: '1 minute' },
+    ),
+  );
 });

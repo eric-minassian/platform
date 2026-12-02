@@ -105,7 +105,10 @@ export function realtimeIssues(r: {
 }): Array<{ path: string[]; message: string }> {
   const issues: Array<{ path: string[]; message: string }> = [];
   if (r.channels.length === 0)
-    issues.push({ path: ['channels'], message: 'declare at least one channel, e.g. `board: channel<T>()`' });
+    issues.push({
+      path: ['channels'],
+      message: 'declare at least one channel, e.g. `board: channel(BoardEvent)`',
+    });
   if (r.subscribe === 'signed-in' && !r.auth)
     issues.push({ path: ['subscribe'], message: "'signed-in' needs `auth: true`" });
   if (r.subscribe === 'signed-in' && !r.server)

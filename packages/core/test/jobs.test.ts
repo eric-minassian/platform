@@ -51,7 +51,8 @@ describe('jobs', () => {
   });
 
   it('reads jobs, EventBridge events and cron firings as jobs', () => {
-    expect(toJob(job, 'x', 1)).toBe(job);
+    expect(toJob(job, 'x', 1)).toEqual(job);
+    expect(toJob({ ...job, kind: 'stream' }, 'x', 1)).toBeUndefined();
     expect(toJob({ __platform: 'cron', name: 'nightly', trace: 't' }, 'req1', 5)).toEqual({
       __platform: 'job',
       kind: 'cron',

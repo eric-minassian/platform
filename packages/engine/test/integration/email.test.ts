@@ -5,13 +5,8 @@ import {
   GetTenantCommand,
   ListTenantResourcesCommand,
 } from '@aws-sdk/client-sesv2';
-import {
-  names,
-  newDeploymentId,
-  type PlatformRuntimeConfig,
-  parseManifest,
-  TAGS,
-} from '@ericminassian/platform-core';
+import { names, newDeploymentId, type PlatformRuntimeConfig, TAGS } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { type Engine, engineContext, ensureLocalPlatform } from '../../src/index.ts';
 import { hasEmulator, type SharedEmulator, useEmulator } from './emulator.ts';
@@ -20,8 +15,8 @@ const app = 'etest';
 const stage = 'em1';
 const tenantName = names.emailTenant(app, stage);
 const web = { server: 'src/server.ts' };
-const withEmail = parseManifest({ name: app, web, email: { name: 'Email Test', dailyLimit: 500 } });
-const withoutEmail = parseManifest({ name: app, web });
+const withEmail = parseManifestSync({ name: app, web, email: { name: 'Email Test', dailyLimit: 500 } });
+const withoutEmail = parseManifestSync({ name: app, web });
 
 describe.skipIf(!hasEmulator)('email stages on the AWS Emulator', () => {
   let conn: SharedEmulator['conn'];

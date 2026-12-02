@@ -1,7 +1,9 @@
 import { randomBytes } from 'node:crypto';
+import type { CognitoIdentityProviderClient } from '@aws-sdk/client-cognito-identity-provider';
 import { type AuthBindings, MFA_CLAIM, type PlatformUser } from '@ericminassian/platform-core';
+import { Data, Effect, Option, Predicate, Schema } from 'effect';
 import { createRemoteJWKSet, type JWTPayload, errors as joseErrors, jwtVerify } from 'jose';
-import { client } from '../clients.ts';
+import { aws, type AwsError, catchAws, orDieAws } from '../clients.ts';
 
 export interface Tokens {
   idToken: string;
@@ -10,28 +12,37 @@ export interface Tokens {
   refreshToken?: string;
 }
 
-const jwksCache = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
+/** A token that doesn't verify for this app's client; `expired` when only its time ran out. */
+export class TokenRejected extends Data.TaggedError('TokenRejected')<{
+  readonly expired: boolean;
+  readonly reason: string;
+}> {}
 
-function jwks(uri: string) {
-  let set = jwksCache.get(uri);
-  if (!set) {
-    set = createRemoteJWKSet(new URL(uri), { cooldownDuration: 30_000, cacheMaxAge: 3_600_000 });
-    jwksCache.set(uri, set);
-  }
-  return set;
-}
+/** The token endpoint's answer to a grant it didn't make, with OAuth's `error` code when it gave one. */
+export class TokenEndpointError extends Data.TaggedError('TokenEndpointError')<{
+  readonly status: number;
+  readonly error: string | undefined;
+  readonly message: string;
+}> {}
+
+/** What the token endpoint (`error`) and the API (`NotAuthorizedException`) say of a refresh token that will never work. */
+const REFUSED_GRANTS = new Set(['invalid_grant', 'invalid_client', 'unauthorized_client']);
 
 /**
- * Starts reading the stage's signing keys while the server starts, so the
- * first signed-in request of a cold start doesn't wait 50–150 ms for Cognito.
- * The request's own read joins this one; a failed one is retried by it.
+ * Whether a refresh failed because its token is no good (expired, revoked,
+ * or its client gone), so the session is over. Anything else (Cognito's 5xx
+ * or throttling, a trigger it couldn't run, the network) leaves the session
+ * to try again on the next request: clearing it then would sign the user out
+ * of every app at once during an outage.
  */
-export function prefetchSigningKeys(auth: Pick<AuthBindings, 'jwksUri'> | undefined): void {
-  if (!auth) return;
-  jwks(auth.jwksUri)
-    .reload()
-    .catch(() => {});
+export function isRefreshRefused(e: TokenEndpointError | AwsError): boolean {
+  if (e._tag === 'TokenEndpointError') return e.error !== undefined && REFUSED_GRANTS.has(e.error);
+  return e.code === 'NotAuthorizedException';
 }
+
+/** Why a refresh or exchange failed, for a log line. */
+export const failureReason = (e: TokenEndpointError | AwsError): string =>
+  e._tag === 'TokenEndpointError' ? e.message : e.cause instanceof Error ? e.cause.message : String(e.cause);
 
 /**
  * The issuers a token may name. Cognito's keys live at
@@ -51,49 +62,14 @@ export function acceptedIssuers(auth: Pick<AuthBindings, 'mode' | 'issuer' | 'jw
   return [auth.issuer, ofKeys, local.href];
 }
 
-/** Verify a Cognito ID (or access) token for this app's client and map it to a user. */
-export async function verifyToken(auth: AuthBindings, token: string): Promise<PlatformUser> {
-  return (await verifyTokenClaims(auth, token)).user;
-}
-
-/** `verifyToken`, with the token's claims (`auth_time`, an access token's `scope`). */
-export async function verifyTokenClaims(
-  auth: AuthBindings,
-  token: string,
-): Promise<{ user: PlatformUser; claims: JWTPayload }> {
-  const { payload } = await jwtVerify(token, jwks(auth.jwksUri), { issuer: acceptedIssuers(auth) });
-  const use = payload.token_use;
-  if (use === 'id') {
-    const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    if (!aud.includes(auth.clientId))
-      throw new joseErrors.JWTClaimValidationFailed('unexpected "aud" claim value', payload, 'aud');
-  } else if (use === 'access') {
-    if (payload.client_id !== auth.clientId)
-      throw new joseErrors.JWTClaimValidationFailed(
-        'unexpected "client_id" claim value',
-        payload,
-        'client_id',
-      );
-  } else {
-    throw new joseErrors.JWTClaimValidationFailed('unexpected "token_use" claim value', payload, 'token_use');
-  }
-  const user = toUser(payload);
-  if (auth.mode === 'local') user.mfa = await localMfa(auth, cognitoUsername(payload));
-  return { user, claims: payload };
-}
-
 /** The Cognito user name a token names (`sub` in a pool that signs in by email). */
 export function cognitoUsername(p: JWTPayload): string {
   const name = p['cognito:username'] ?? p.username;
-  return typeof name === 'string' ? name : String(p.sub);
-}
-
-export function isExpiredError(e: unknown): boolean {
-  return e instanceof joseErrors.JWTExpired;
+  return Predicate.isString(name) ? name : String(p.sub);
 }
 
 export function toUser(p: JWTPayload): PlatformUser {
-  const str = (k: string) => (typeof p[k] === 'string' ? p[k] : undefined);
+  const str = (k: string) => (Predicate.isString(p[k]) ? p[k] : undefined);
   const name =
     str('name') ?? ([str('given_name'), str('family_name')].filter(Boolean).join(' ') || undefined);
   const groups = Array.isArray(p['cognito:groups']) ? (p['cognito:groups'] as unknown[]).map(String) : [];
@@ -107,229 +83,267 @@ export function toUser(p: JWTPayload): PlatformUser {
   return user;
 }
 
-// ---------------------------------------------------------------- mfa under `plat dev`
+/** The token endpoint's answer: tokens, or OAuth's `error`. */
+const TokenAnswer = Schema.Struct({
+  error: Schema.optionalKey(Schema.String),
+  id_token: Schema.optionalKey(Schema.String),
+  access_token: Schema.optionalKey(Schema.String),
+  refresh_token: Schema.optionalKey(Schema.String),
+});
+const decodeTokenAnswer = Schema.decodeUnknownOption(Schema.fromJsonString(TokenAnswer));
+
+type CognitoModule = typeof import('@aws-sdk/client-cognito-identity-provider');
+
+/** Cognito's client and its command module, loaded on first use. */
+export type Cognito = Effect.Effect<readonly [CognitoIdentityProviderClient, CognitoModule]>;
 
 /**
- * `plat dev` only: the emulator runs no pre-token-generation trigger, so its
- * tokens never carry `MFA_CLAIM`. The local server asks the emulator
- * instead, once per user until the account routes change it (one process
- * serves every local request, so that's exact).
+ * Token checks and grants for one stage's client: its signing keys (read
+ * once, then refreshed by `jose` as it rotates them), the token endpoint, and
+ * under `plat dev` the emulator's Cognito.
  */
-const localMfaCache = new Map<string, Promise<boolean>>();
-
-function localMfa(auth: AuthBindings, username: string): Promise<boolean> {
-  let known = localMfaCache.get(username);
-  if (!known) {
-    known = (async () => {
-      const { AdminGetUserCommand } = await import('@aws-sdk/client-cognito-identity-provider');
-      const cognito = await client('cognito');
-      const out = await cognito.send(
-        new AdminGetUserCommand({ UserPoolId: auth.userPoolId, Username: username }),
-      );
-      return (out.UserMFASettingList ?? []).includes('SOFTWARE_TOKEN_MFA');
-    })();
-    known.catch(() => localMfaCache.delete(username));
-    localMfaCache.set(username, known);
-  }
-  return known;
-}
-
-/** The account routes changed `username`'s authenticator app (`plat dev`). */
-export function forgetLocalMfa(username?: string): void {
-  if (username === undefined) localMfaCache.clear();
-  else localMfaCache.delete(username);
-}
-
-// ---------------------------------------------------------------- hosted login (cognito mode)
-
-/** The token endpoint's answer to a grant it didn't make, with OAuth's `error` code when it gave one. */
-export class TokenEndpointError extends Error {
-  readonly status: number;
-  readonly error: string | undefined;
-  constructor(status: number, error: string | undefined, body: string) {
-    super(`Cognito token endpoint returned ${status}: ${body.slice(0, 200)}`);
-    this.name = 'TokenEndpointError';
-    this.status = status;
-    this.error = error;
-  }
-}
-
-/** What the token endpoint (`error`) and the API (`NotAuthorizedException`) say of a refresh token that will never work. */
-const REFUSED_GRANTS = new Set(['invalid_grant', 'invalid_client', 'unauthorized_client']);
-
-/**
- * Whether a refresh failed because its token is no good (expired, revoked,
- * or its client gone), so the session is over. Anything else (Cognito's 5xx
- * or throttling, a trigger it couldn't run, the network) leaves the session
- * to try again on the next request: clearing it then would sign the user out
- * of every app at once during an outage.
- */
-export function isRefreshRefused(e: unknown): boolean {
-  if (e instanceof TokenEndpointError) return e.error !== undefined && REFUSED_GRANTS.has(e.error);
-  return errorName(e) === 'NotAuthorizedException';
-}
-
-async function tokenRequest(auth: AuthBindings, params: Record<string, string>): Promise<Tokens> {
-  const res = await fetch(`${auth.loginUrl.replace(/\/$/, '')}/oauth2/token`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ client_id: auth.clientId, ...params }),
+export function makeTokens(auth: AuthBindings, cognito: Cognito) {
+  const jwks = createRemoteJWKSet(new URL(auth.jwksUri), {
+    cooldownDuration: 30_000,
+    cacheMaxAge: 3_600_000,
   });
-  if (!res.ok) {
-    const body = await res.text();
-    let error: unknown;
-    try {
-      error = (JSON.parse(body) as { error?: unknown }).error;
-    } catch {
-      // Not JSON (a gateway's error page): no OAuth error code.
-    }
-    throw new TokenEndpointError(res.status, typeof error === 'string' ? error : undefined, body);
-  }
-  const json = (await res.json()) as { id_token?: string; access_token?: string; refresh_token?: string };
-  if (!json.id_token) throw new Error('Cognito token endpoint returned no id_token');
-  return {
-    idToken: json.id_token,
-    ...(json.access_token ? { accessToken: json.access_token } : {}),
-    ...(json.refresh_token ? { refreshToken: json.refresh_token } : {}),
-  };
-}
 
-export function exchangeCode(
-  auth: AuthBindings,
-  code: string,
-  verifier: string,
-  redirectUri: string,
-): Promise<Tokens> {
-  return tokenRequest(auth, {
-    grant_type: 'authorization_code',
-    code,
-    code_verifier: verifier,
-    redirect_uri: redirectUri,
-  });
-}
+  /**
+   * Starts reading the signing keys while the server starts, so the first
+   * signed-in request of a cold start doesn't wait 50–150 ms for Cognito. The
+   * request's own read joins this one; a failed one is retried by it.
+   */
+  const prefetch = Effect.promise(() => jwks.reload().catch(() => {}));
 
-export async function refreshTokens(auth: AuthBindings, refreshToken: string): Promise<Tokens> {
-  if (auth.mode === 'local') {
-    const { InitiateAuthCommand } = await import('@aws-sdk/client-cognito-identity-provider');
-    const cognito = await client('cognito');
-    const out = await cognito.send(
-      new InitiateAuthCommand({
-        ClientId: auth.clientId,
-        AuthFlow: 'REFRESH_TOKEN_AUTH',
-        AuthParameters: { REFRESH_TOKEN: refreshToken },
+  /**
+   * `plat dev` only: the emulator runs no pre-token-generation trigger, so its
+   * tokens never carry `MFA_CLAIM`. The local server asks the emulator
+   * instead, once per user until the account routes change it (one process
+   * serves every local request, so that's exact).
+   */
+  const localMfa = new Map<string, boolean>();
+  const mfaOf = Effect.fnUntraced(function* (username: string) {
+    const known = localMfa.get(username);
+    if (known !== undefined) return known;
+    const [client, api] = yield* cognito;
+    const out = yield* aws((signal) =>
+      client.send(new api.AdminGetUserCommand({ UserPoolId: auth.userPoolId, Username: username }), {
+        abortSignal: signal,
       }),
+    ).pipe(orDieAws);
+    const mfa = (out.UserMFASettingList ?? []).includes('SOFTWARE_TOKEN_MFA');
+    localMfa.set(username, mfa);
+    return mfa;
+  });
+
+  /** Verify a Cognito ID (or access) token for this app's client: the user it names, and its claims. */
+  const verifyClaims = Effect.fnUntraced(function* (token: string) {
+    const { payload } = yield* Effect.tryPromise({
+      try: () => jwtVerify(token, jwks, { issuer: acceptedIssuers(auth) }),
+      catch: (e) =>
+        new TokenRejected({
+          expired: e instanceof joseErrors.JWTExpired,
+          reason: e instanceof Error ? e.message : String(e),
+        }),
+    });
+    const use = payload.token_use;
+    if (use === 'id') {
+      const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+      if (!aud.includes(auth.clientId))
+        return yield* new TokenRejected({ expired: false, reason: 'unexpected "aud" claim value' });
+    } else if (use === 'access') {
+      if (payload.client_id !== auth.clientId)
+        return yield* new TokenRejected({ expired: false, reason: 'unexpected "client_id" claim value' });
+    } else {
+      return yield* new TokenRejected({ expired: false, reason: 'unexpected "token_use" claim value' });
+    }
+    const user = toUser(payload);
+    if (auth.mode === 'local') user.mfa = yield* mfaOf(cognitoUsername(payload));
+    return { user, claims: payload };
+  });
+
+  const verify = (token: string): Effect.Effect<PlatformUser, TokenRejected> =>
+    Effect.map(verifyClaims(token), ({ user }) => user);
+
+  const tokenRequest = Effect.fnUntraced(function* (params: Record<string, string>) {
+    const { status, ok, body } = yield* Effect.tryPromise({
+      try: async (signal) => {
+        const res = await fetch(`${auth.loginUrl.replace(/\/$/, '')}/oauth2/token`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ client_id: auth.clientId, ...params }),
+          signal,
+        });
+        return { status: res.status, ok: res.ok, body: await res.text() };
+      },
+      // The network: like a 5xx, the session stays.
+      catch: (e) =>
+        new TokenEndpointError({
+          status: 0,
+          error: undefined,
+          message: e instanceof Error ? e.message : String(e),
+        }),
+    });
+    // Not JSON (a gateway's error page): no OAuth error code.
+    const json: typeof TokenAnswer.Type = Option.getOrElse(decodeTokenAnswer(body), () => ({}));
+    if (!ok)
+      return yield* new TokenEndpointError({
+        status,
+        error: json.error,
+        message: `Cognito token endpoint returned ${status}: ${body.slice(0, 200)}`,
+      });
+    if (json.id_token === undefined)
+      return yield* Effect.die(new Error('Cognito token endpoint returned no id_token'));
+    const tokens: Tokens = {
+      idToken: json.id_token,
+      ...(json.access_token !== undefined ? { accessToken: json.access_token } : {}),
+      ...(json.refresh_token !== undefined ? { refreshToken: json.refresh_token } : {}),
+    };
+    return tokens;
+  });
+
+  const exchangeCode = (code: string, verifier: string, redirectUri: string) =>
+    tokenRequest({
+      grant_type: 'authorization_code',
+      code,
+      code_verifier: verifier,
+      redirect_uri: redirectUri,
+    });
+
+  const refresh = Effect.fnUntraced(function* (refreshToken: string) {
+    if (auth.mode !== 'local')
+      return yield* tokenRequest({ grant_type: 'refresh_token', refresh_token: refreshToken });
+    const [client, api] = yield* cognito;
+    const out = yield* aws((signal) =>
+      client.send(
+        new api.InitiateAuthCommand({
+          ClientId: auth.clientId,
+          AuthFlow: 'REFRESH_TOKEN_AUTH',
+          AuthParameters: { REFRESH_TOKEN: refreshToken },
+        }),
+        { abortSignal: signal },
+      ),
     );
     const id = out.AuthenticationResult?.IdToken;
-    if (!id) throw new Error('refresh returned no id token');
+    if (!id) return yield* Effect.die(new Error('refresh returned no id token'));
     const access = out.AuthenticationResult?.AccessToken;
-    return { idToken: id, ...(access ? { accessToken: access } : {}) };
-  }
-  return tokenRequest(auth, { grant_type: 'refresh_token', refresh_token: refreshToken });
-}
+    const tokens: Tokens = { idToken: id, ...(access ? { accessToken: access } : {}) };
+    return tokens;
+  });
 
-// ---------------------------------------------------------------- local sign-in (plat dev)
+  // ---------------------------------------------------------------- local sign-in (plat dev)
 
-export function errorName(e: unknown): string {
-  return (e as { name?: string })?.name ?? '';
-}
+  const signedIn = (result: AuthResult): Effect.Effect<Tokens> =>
+    result?.IdToken
+      ? Effect.succeed({
+          idToken: result.IdToken,
+          ...(result.AccessToken ? { accessToken: result.AccessToken } : {}),
+          ...(result.RefreshToken ? { refreshToken: result.RefreshToken } : {}),
+        })
+      : Effect.die(new Error('Local sign-in returned no tokens'));
 
-/** A local sign-in's outcome: tokens, or the code of the user's authenticator app to ask for. */
-export type LocalSignIn =
-  | { readonly tokens: Tokens }
-  | { readonly challenge: 'SOFTWARE_TOKEN_MFA'; readonly session: string };
+  /**
+   * `plat dev` sign-in against the AWS Emulator's Cognito (no hosted UI there):
+   * create the user if needed, set a throwaway password, and authenticate. A
+   * user with an authenticator app on is then asked for its code, as managed
+   * login would (`localAnswerCode`).
+   */
+  const localSignIn = Effect.fnUntraced(function* (email: string, name?: string) {
+    const [client, api] = yield* cognito;
+    yield* aws((signal) =>
+      client.send(
+        new api.AdminCreateUserCommand({
+          UserPoolId: auth.userPoolId,
+          Username: email,
+          MessageAction: 'SUPPRESS',
+          UserAttributes: [
+            { Name: 'email', Value: email },
+            { Name: 'email_verified', Value: 'true' },
+            ...(name ? [{ Name: 'name', Value: name }] : []),
+          ],
+        }),
+        { abortSignal: signal },
+      ),
+    ).pipe(
+      catchAws(['UsernameExistsException'], () => Effect.void),
+      orDieAws,
+    );
+    const password = `Pp1!${randomBytes(18).toString('base64url')}`;
+    yield* aws((signal) =>
+      client.send(
+        new api.AdminSetUserPasswordCommand({
+          UserPoolId: auth.userPoolId,
+          Username: email,
+          Password: password,
+          Permanent: true,
+        }),
+        { abortSignal: signal },
+      ),
+    ).pipe(orDieAws);
+    const params = { USERNAME: email, PASSWORD: password };
+    const out = yield* aws((signal) =>
+      client.send(
+        new api.AdminInitiateAuthCommand({
+          UserPoolId: auth.userPoolId,
+          ClientId: auth.clientId,
+          AuthFlow: 'ADMIN_USER_PASSWORD_AUTH',
+          AuthParameters: params,
+        }),
+        { abortSignal: signal },
+      ),
+    ).pipe(
+      Effect.catchTag('AwsError', () =>
+        aws((signal) =>
+          client.send(
+            new api.InitiateAuthCommand({
+              ClientId: auth.clientId,
+              AuthFlow: 'USER_PASSWORD_AUTH',
+              AuthParameters: params,
+            }),
+            { abortSignal: signal },
+          ),
+        ),
+      ),
+      orDieAws,
+    );
+    if (out.ChallengeName === 'SOFTWARE_TOKEN_MFA' && out.Session)
+      return { challenge: 'SOFTWARE_TOKEN_MFA', session: out.Session } as const;
+    return { tokens: yield* signedIn(out.AuthenticationResult) } as const;
+  });
 
-type AuthResult = { IdToken?: string; AccessToken?: string; RefreshToken?: string } | undefined;
+  /** The second step of a local sign-in: the authenticator app's `code`. Fails `CodeMismatchException` and the like. */
+  const localAnswerCode = Effect.fnUntraced(function* (email: string, session: string, code: string) {
+    const [client, api] = yield* cognito;
+    const out = yield* aws((signal) =>
+      client.send(
+        new api.AdminRespondToAuthChallengeCommand({
+          UserPoolId: auth.userPoolId,
+          ClientId: auth.clientId,
+          ChallengeName: 'SOFTWARE_TOKEN_MFA',
+          Session: session,
+          ChallengeResponses: { USERNAME: email, SOFTWARE_TOKEN_MFA_CODE: code },
+        }),
+        { abortSignal: signal },
+      ),
+    );
+    return yield* signedIn(out.AuthenticationResult);
+  });
 
-function signedIn(result: AuthResult): Tokens {
-  if (!result?.IdToken) throw new Error('Local sign-in returned no tokens');
+  /** The account routes changed `username`'s authenticator app (`plat dev`). */
+  const forgetLocalMfa = (username: string) => Effect.sync(() => void localMfa.delete(username));
+
   return {
-    idToken: result.IdToken,
-    ...(result.AccessToken ? { accessToken: result.AccessToken } : {}),
-    ...(result.RefreshToken ? { refreshToken: result.RefreshToken } : {}),
+    prefetch,
+    verify,
+    verifyClaims,
+    exchangeCode,
+    refresh,
+    localSignIn,
+    localAnswerCode,
+    forgetLocalMfa,
   };
 }
 
-/**
- * `plat dev` sign-in against the AWS Emulator's Cognito (no hosted UI there):
- * create the user if needed, set a throwaway password, and authenticate. A
- * user with an authenticator app on is then asked for its code, as managed
- * login would (`localAnswerCode`).
- */
-export async function localSignIn(auth: AuthBindings, email: string, name?: string): Promise<LocalSignIn> {
-  const cognito = await client('cognito');
-  const {
-    AdminCreateUserCommand,
-    AdminInitiateAuthCommand,
-    AdminSetUserPasswordCommand,
-    InitiateAuthCommand,
-  } = await import('@aws-sdk/client-cognito-identity-provider');
-  try {
-    await cognito.send(
-      new AdminCreateUserCommand({
-        UserPoolId: auth.userPoolId,
-        Username: email,
-        MessageAction: 'SUPPRESS',
-        UserAttributes: [
-          { Name: 'email', Value: email },
-          { Name: 'email_verified', Value: 'true' },
-          ...(name ? [{ Name: 'name', Value: name }] : []),
-        ],
-      }),
-    );
-  } catch (e) {
-    if (errorName(e) !== 'UsernameExistsException') throw e;
-  }
-  const password = `Pp1!${randomBytes(18).toString('base64url')}`;
-  await cognito.send(
-    new AdminSetUserPasswordCommand({
-      UserPoolId: auth.userPoolId,
-      Username: email,
-      Password: password,
-      Permanent: true,
-    }),
-  );
-  const params = { USERNAME: email, PASSWORD: password };
-  let out: { AuthenticationResult?: AuthResult; ChallengeName?: string; Session?: string };
-  try {
-    out = await cognito.send(
-      new AdminInitiateAuthCommand({
-        UserPoolId: auth.userPoolId,
-        ClientId: auth.clientId,
-        AuthFlow: 'ADMIN_USER_PASSWORD_AUTH',
-        AuthParameters: params,
-      }),
-    );
-  } catch {
-    out = await cognito.send(
-      new InitiateAuthCommand({
-        ClientId: auth.clientId,
-        AuthFlow: 'USER_PASSWORD_AUTH',
-        AuthParameters: params,
-      }),
-    );
-  }
-  if (out.ChallengeName === 'SOFTWARE_TOKEN_MFA' && out.Session)
-    return { challenge: 'SOFTWARE_TOKEN_MFA', session: out.Session };
-  return { tokens: signedIn(out.AuthenticationResult) };
-}
+export type StageTokens = ReturnType<typeof makeTokens>;
 
-/** The second step of a local sign-in: the authenticator app's `code`. Fails `CodeMismatchException` and the like. */
-export async function localAnswerCode(
-  auth: AuthBindings,
-  email: string,
-  session: string,
-  code: string,
-): Promise<Tokens> {
-  const cognito = await client('cognito');
-  const { AdminRespondToAuthChallengeCommand } = await import('@aws-sdk/client-cognito-identity-provider');
-  const out = await cognito.send(
-    new AdminRespondToAuthChallengeCommand({
-      UserPoolId: auth.userPoolId,
-      ClientId: auth.clientId,
-      ChallengeName: 'SOFTWARE_TOKEN_MFA',
-      Session: session,
-      ChallengeResponses: { USERNAME: email, SOFTWARE_TOKEN_MFA_CODE: code },
-    }),
-  );
-  return signedIn(out.AuthenticationResult);
-}
+type AuthResult = { IdToken?: string; AccessToken?: string; RefreshToken?: string } | undefined;

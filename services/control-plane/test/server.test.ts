@@ -8,14 +8,14 @@ import {
   jobPayloadBytes,
   type LogLine,
   MIN_SDK_VERSION,
-  parseManifest,
   type ResolvedManifest,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { Conflict } from '@ericminassian/platform-core/platform-api';
-import { captureTelemetry, resetPlatform, useTestBindings } from '@ericminassian/platform/testing';
+import { captureTelemetry } from '@ericminassian/platform/testing';
 import { Effect, Ref, Stream } from 'effect';
 import { SignJWT } from 'jose';
-import { afterEach, beforeEach } from 'vitest';
+import { beforeEach } from 'vitest';
 import { AwsError } from '../src/aws.ts';
 import { WorkerJobFailed } from '../src/jobs/call.ts';
 import type { DeploymentItem, StageItem } from '../src/store.ts';
@@ -33,14 +33,10 @@ import {
 // The API as Lambda runs it: the platform's server wrapper over `toFetchHandler`,
 // routing, schemas, `Authenticated` and the handlers, on in-memory services.
 
+/** What the API's server wrapper writes in the current test (`setup` hands it to `api`). */
 let telemetry: ReturnType<typeof captureTelemetry>;
 beforeEach(() => {
-  useTestBindings({ app: 'platform', stage: 'prod' });
-  telemetry = captureTelemetry();
-});
-afterEach(() => {
-  telemetry.stop();
-  resetPlatform();
+  telemetry = captureTelemetry({ bindings: { app: 'platform', stage: 'prod' } });
 });
 const errorEvents = () => telemetry.events.filter((e) => e.t === 'err');
 
@@ -107,7 +103,7 @@ const configuredDeployment = (
   actor: 'bob',
   events: [],
   createdAt: '2026-11-01T00:00:00.000Z',
-  manifest: parseManifest({ name: 'shop', ...config }),
+  manifest: parseManifestSync({ name: 'shop', ...config }),
 });
 
 const json = (res: Response) => Effect.promise(() => res.json());
@@ -117,7 +113,7 @@ const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
 /** The API on test services, and a platform token for `github` (from `plat login`, through the API). */
 const setup = (options: TestServices = {}) =>
   Effect.gen(function* () {
-    const request = yield* api(testServices(options));
+    const request = yield* api(testServices(options), { telemetry });
     const signIn = Effect.fnUntraced(function* (github: string) {
       const res = yield* request('/v1/auth/cli', { method: 'POST', json: { githubToken: github } });
       assert.strictEqual(res.status, 200);
@@ -1863,7 +1859,7 @@ describe('manage', () => {
               actor: 'bob',
               events: [],
               createdAt: '2026-11-01T00:00:00.000Z',
-              manifest: parseManifest({
+              manifest: parseManifestSync({
                 name: 'shop',
                 storage: { uploads: {}, snapshots: { public: true } },
               }),

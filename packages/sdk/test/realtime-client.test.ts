@@ -1,11 +1,12 @@
+import { it } from '@effect/vitest';
 import {
   APPSYNC_SUBPROTOCOL,
   REALTIME_PATH,
   REALTIME_TOKEN_PATH,
   type RealtimeClientConfig,
 } from '@ericminassian/platform-core/realtime';
-import { Effect, Fiber, Stream } from 'effect';
-import { describe, expect, it } from 'vitest';
+import { Effect, Fiber, Schema, Stream } from 'effect';
+import { describe, expect, vi } from 'vitest';
 import {
   createRealtimeClient,
   type FetchResponseLike,
@@ -445,39 +446,56 @@ describe('realtime client', () => {
 });
 
 describe('RealtimeClient (Effect)', () => {
-  it('streams events and status from the page connection', async () => {
-    const sockets: FakeSocket[] = [];
-    const g = globalThis as unknown as Record<string, unknown>;
-    const saved = { WebSocket: g.WebSocket, location: g.location, fetch: g.fetch };
-    g.WebSocket = class extends FakeSocket {
-      constructor(url: string, protocols: string[]) {
-        super(url, protocols);
-        sockets.push(this);
-      }
-    };
-    g.location = { protocol: 'http:', host: 'draw.localhost:3000' };
-    g.fetch = async () => ({ ok: true, status: 200, json: async () => PUBLIC });
-    try {
-      const { RealtimeClient } = await import('../src/client.ts');
-      const events = Effect.runFork(Stream.runCollect(Stream.take(RealtimeClient.subscribe('board'), 2)));
-      const statuses = Effect.runFork(
+  it.live('streams events decoded with the channel’s schema, and status, from the page connection', () =>
+    Effect.gen(function* () {
+      const sockets: FakeSocket[] = [];
+      const g = globalThis as unknown as Record<string, unknown>;
+      // The page's globals as a browser has them, put back when the test ends.
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const saved = { WebSocket: g.WebSocket, location: g.location, fetch: g.fetch };
+          g.WebSocket = class extends FakeSocket {
+            constructor(url: string, protocols: string[]) {
+              super(url, protocols);
+              sockets.push(this);
+            }
+          };
+          g.location = { protocol: 'http:', host: 'draw.localhost:3000' };
+          g.fetch = async () => ({ ok: true, status: 200, json: async () => PUBLIC });
+          return saved;
+        }),
+        (saved) => Effect.sync(() => void Object.assign(g, saved)),
+      );
+      const reported = yield* Effect.acquireRelease(
+        Effect.sync(() => vi.spyOn(console, 'error').mockImplementation(() => {})),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      );
+      const { RealtimeClient } = yield* Effect.promise(() => import('../src/client.ts'));
+      const Moved = Schema.Struct({ n: Schema.Finite });
+      const events = yield* Effect.forkChild(
+        Stream.runCollect(Stream.take(RealtimeClient.subscribe('board', Moved), 2)),
+      );
+      const statuses = yield* Effect.forkChild(
         Stream.runCollect(RealtimeClient.status.pipe(Stream.takeUntil((status) => status === 'connected'))),
       );
-      for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+      while (sockets.length === 0) yield* Effect.yieldNow;
       const s = sockets[0]!;
       expect(s.url).toBe('ws://draw.localhost:3000/__platform/realtime');
       s.open();
       s.ack();
       s.receive({ type: 'data', id: 's1', event: '{"n":1}' });
+      // An event the schema refuses (a publisher on an older schema) is reported and skipped.
+      s.receive({ type: 'data', id: 's1', event: '{"n":"two"}' });
       s.receive({ type: 'data', id: 's1', event: '{"n":2}' });
-      expect(await Effect.runPromise(Fiber.join(events))).toEqual([{ n: 1 }, { n: 2 }]);
-      const seen = await Effect.runPromise(Fiber.join(statuses));
+      expect(yield* Fiber.join(events)).toEqual([{ n: 1 }, { n: 2 }]);
+      expect(reported.mock.calls.map((call) => String(call[0]))).toEqual([
+        "realtime: an event on board doesn't match its schema",
+      ]);
+      const seen = yield* Fiber.join(statuses);
       expect(seen.at(-1)).toBe('connected');
       expect(seen.every((status) => ['idle', 'connecting', 'connected'].includes(status))).toBe(true);
       // The stream unsubscribed when it ended.
       expect(s.sent.at(-1)).toEqual({ type: 'unsubscribe', id: 's1' });
-    } finally {
-      Object.assign(g, saved);
-    }
-  });
+    }),
+  );
 });

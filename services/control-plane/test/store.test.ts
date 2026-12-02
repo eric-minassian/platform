@@ -1,7 +1,7 @@
 import { ConditionalCheckFailedException, TransactionCanceledException } from '@aws-sdk/client-dynamodb';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { assert, describe, it } from '@effect/vitest';
-import { parseManifest } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { Clock, Effect, Exit, Layer, Option } from 'effect';
 import { TestClock } from 'effect/testing';
 import { appItem, type DeploymentItem, deploymentKey, stageItem } from '../src/records.ts';
@@ -236,7 +236,7 @@ describe('Store', () => {
 });
 
 describe('Store deployments', () => {
-  const manifest = parseManifest({ name: 'shop', web: { static: 'dist' } });
+  const manifest = parseManifestSync({ name: 'shop', web: { static: 'dist' } });
   const deployment: DeploymentItem = {
     id: 'd2',
     app: 'shop',

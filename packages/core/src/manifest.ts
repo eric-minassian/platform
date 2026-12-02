@@ -1,4 +1,4 @@
-import { Effect, Schema } from 'effect';
+import { Effect, Predicate, Result, Schema, SchemaIssue } from 'effect';
 import { ANALYTICS_EVENT_MESSAGE, ANALYTICS_EVENT_PATTERN, type TrackProps } from './analytics.ts';
 import { MAX_NATIVE_CALLBACKS, nativeCallbackIssue } from './auth.ts';
 import { validateCron } from './cron.ts';
@@ -351,14 +351,46 @@ export type Manifest = typeof ManifestSchema.Type;
 // ---------------------------------------------------------------------------
 // Authoring types. Arrays are readonly so `defineApp` can keep literal names.
 
-/** Type-only marker for a queue's message body or an event's detail. Never set at runtime. */
-declare const payloadType: unique symbol;
+/**
+ * Where a queue, event or channel declaration keeps its payload schema. A
+ * symbol, so the config's JSON form (what the CLI validates and sends) leaves
+ * it out, and the platform never sees app code.
+ */
+export const payloadSchema: unique symbol = Symbol.for('@ericminassian/platform/payloadSchema');
 
-// A type literal, not an interface, so it fits the schema's `Record<string, never>` event options.
-type Payload<T> = { readonly [payloadType]?: T };
+/**
+ * A queue's message body, an event's detail or a channel's events, as a
+ * schema. It needs no services, so the SDK can encode on send and decode on
+ * receipt anywhere; its encoded form travels as JSON (`Schema.toCodecJson`).
+ */
+export type PayloadSchema = Schema.Codec<unknown, unknown>;
 
-/** The message or detail type declared with `queue<T>()` / `event<T>()`; `unknown` if none. */
-export type PayloadOf<D> = D extends Payload<infer T> ? (unknown extends T ? unknown : T) : unknown;
+/** Type-only marker for a tracked event's props. Never set at runtime. */
+declare const propsType: unique symbol;
+
+// Type literals, not interfaces, so they fit the schema's `Record<string, never>` event options.
+type Payload<S extends PayloadSchema> = { readonly [payloadSchema]?: S };
+type PropsType<T> = { readonly [propsType]?: T };
+
+/** The decoded payload a declaration's schema describes, or a tracked event's props; `unknown` if none. */
+export type PayloadOf<D> = D extends { readonly [payloadSchema]?: infer S }
+  ? [NonNullable<S>] extends [never]
+    ? unknown
+    : NonNullable<S> extends PayloadSchema
+      ? NonNullable<S>['Type']
+      : unknown
+  : D extends PropsType<infer T>
+    ? unknown extends T
+      ? unknown
+      : T
+    : unknown;
+
+/** The schema a queue, event or channel declaration carries (`queue(EmailJob)`), if any. */
+export function payloadSchemaOf(declaration: unknown): PayloadSchema | undefined {
+  return Predicate.hasProperty(declaration, payloadSchema)
+    ? (declaration[payloadSchema] as PayloadSchema | undefined)
+    : undefined;
+}
 
 export interface WebConfig {
   /** Entry module whose default export is `toFetchHandler(...)` from `@ericminassian/platform`. */
@@ -461,11 +493,8 @@ export interface RetryConfig {
   maxAttempts?: number;
 }
 
-/**
- * Declare one with `queue<Body>({ ... })` to type what is sent and received.
- * Each message is one run of its handler, at least once and in no set order.
- */
-export interface QueueConfig<Body = unknown> extends Payload<Body>, HandlerConfig, RetryConfig {
+/** A queue's settings, beside its body's schema. */
+export interface QueueOptions extends HandlerConfig, RetryConfig {
   /**
    * At most this many runs at once, 1-1000. Setting it runs the handler in a
    * function of its own with that much reserved Lambda concurrency; messages
@@ -474,11 +503,19 @@ export interface QueueConfig<Body = unknown> extends Payload<Body>, HandlerConfi
   concurrency?: number;
 }
 
+/**
+ * Declare one with `queue(Body, { ... })`: the SDK encodes what is sent with
+ * the schema and decodes it before the handler runs. Each message is one run
+ * of its handler, at least once and in no set order.
+ */
+export interface QueueConfig<Body extends PayloadSchema = PayloadSchema>
+  extends Payload<Body>, QueueOptions {}
+
 /** Event handler options. */
 export type EventOptions = HandlerConfig & RetryConfig;
 
-/** Declare one with `event<Detail>()` to type what is published and handled. */
-export type EventConfig<Detail = unknown> = Payload<Detail> & EventOptions;
+/** Declare one with `event(Detail)`: the SDK encodes what is published and decodes it for the handler. */
+export type EventConfig<Detail extends PayloadSchema = PayloadSchema> = Payload<Detail> & EventOptions;
 
 /**
  * 5-field cron in UTC (`0 3 * * *`) or `rate(5 minutes)`; the object form adds
@@ -492,8 +529,8 @@ export interface CronSchedule extends HandlerConfig, RetryConfig {
   timezone?: string;
 }
 
-/** Declare one with `channel<Event>()` to type what is published and received. */
-export type ChannelConfig<Event = unknown> = Payload<Event>;
+/** Declare one with `channel(Event)`: the server encodes what it publishes, and browsers decode it. */
+export type ChannelConfig<Event extends PayloadSchema = PayloadSchema> = Payload<Event>;
 
 /** A file store. `{}` is a private store whose files are kept until deleted. */
 export interface StoreConfig {
@@ -520,8 +557,8 @@ export interface RealtimeConfig {
    */
   subscribe?: 'public' | 'signed-in';
   /**
-   * Channels and their event types: `board: channel<BoardEvent>()`, or
-   * `'boards/*': channel<BoardEvent>()` for every channel below `boards/`.
+   * Channels and their events' schemas: `board: channel(BoardEvent)`, or
+   * `'boards/*': channel(BoardEvent)` for every channel below `boards/`.
    * Names are 1-4 segments of a-z, 0-9 and hyphens. `'user/*'` channels
    * (`user/<user id>/...`) are private to that user (`signed-in` only).
    */
@@ -543,7 +580,7 @@ export interface EmailConfig {
 }
 
 /** Declare one with `tracked<Props>()` to type a `track()` event's props. */
-export type TrackedConfig<Props extends TrackProps = TrackProps> = Payload<Props>;
+export type TrackedConfig<P extends TrackProps = TrackProps> = PropsType<P>;
 
 /**
  * Browser analytics: page views, visitors and sessions (no cookies or device
@@ -662,7 +699,13 @@ type Exact<T, Shape> = Shape extends readonly (infer S)[]
     : Shape
   : Shape extends object
     ? T extends object
-      ? { [K in keyof T]: K extends keyof Shape ? Exact<T[K], Shape[K]> : never }
+      ? {
+          [K in keyof T]: K extends typeof payloadSchema
+            ? T[K]
+            : K extends keyof Shape
+              ? Exact<T[K], Shape[K]>
+              : never;
+        }
       : Shape
     : Shape;
 
@@ -675,19 +718,22 @@ export function defineApp<const T extends AppConfig>(config: T & Exact<T, AppCon
   return config;
 }
 
-/** A queue whose messages are `Body`: `queues: { emails: queue<EmailJob>({ maxAttempts: 3 }) }`. */
-export function queue<Body>(options: QueueConfig = {}): QueueConfig<Body> {
-  return options as QueueConfig<Body>;
+/** A queue whose messages are `Body`'s: `queues: { emails: queue(EmailJob, { maxAttempts: 3 }) }`. */
+export function queue<Body extends PayloadSchema>(body: Body, options: QueueOptions = {}): QueueConfig<Body> {
+  return { ...options, [payloadSchema]: body };
 }
 
-/** An event subscription whose detail is `Detail`: `events: { 'todo.created': event<TodoCreated>() }`. */
-export function event<Detail>(options: EventOptions = {}): EventConfig<Detail> {
-  return options;
+/** An event subscription whose detail is `Detail`'s: `events: { 'todo.created': event(TodoCreated) }`. */
+export function event<Detail extends PayloadSchema>(
+  detail: Detail,
+  options: EventOptions = {},
+): EventConfig<Detail> {
+  return { ...options, [payloadSchema]: detail };
 }
 
-/** A realtime channel whose events are `Event`: `realtime: { channels: { board: channel<BoardEvent>() } }`. */
-export function channel<Event>(): ChannelConfig<Event> {
-  return {};
+/** A realtime channel whose events are `Event`'s: `realtime: { channels: { board: channel(BoardEvent) } }`. */
+export function channel<Event extends PayloadSchema>(events: Event): ChannelConfig<Event> {
+  return { [payloadSchema]: events };
 }
 
 /** A product event whose props are `Props`: `analytics: { events: { 'list.shared': tracked<{ size: number }>() } }`. */
@@ -790,32 +836,29 @@ export function stageFeatures(m: ResolvedManifest): StageFeature[] {
   return STAGE_FEATURES.filter((f) => has[f]);
 }
 
-export class ManifestError extends Error {
-  readonly issues: string[];
-  constructor(issues: string[]) {
-    super(`Invalid ${APP_CONFIG_FILE}:\n  - ${issues.join('\n  - ')}`);
-    this.issues = issues;
-  }
-}
+const decodeManifest = Schema.decodeUnknownResult(ManifestSchema, { errors: 'all' });
+const flattenIssues = SchemaIssue.makeFormatterStandardSchemaV1();
 
-const validateManifest = Schema.toStandardSchemaV1(ManifestSchema, { parseOptions: { errors: 'all' } })[
-  '~standard'
-].validate;
-
-export function parseManifest(input: unknown): ResolvedManifest {
-  const result = validateManifest(input);
-  // The schema has no asynchronous checks, so validation is synchronous.
-  if (result instanceof Promise) throw new Error('manifest validation must be synchronous');
-  if (result.issues) {
-    throw new ManifestError(
-      result.issues.map((i) => {
+/**
+ * The config's JSON form, validated and resolved, or every issue with it as
+ * `path: message`. `parseManifest` (`@ericminassian/platform-core/parse-manifest`)
+ * is its Effect form.
+ */
+export function checkManifest(input: unknown): Result.Result<ResolvedManifest, ReadonlyArray<string>> {
+  return decodeManifest(input).pipe(
+    Result.map(resolveManifest),
+    Result.mapError((error) =>
+      flattenIssues(error.issue).issues.map((i) => {
         const path = (i.path ?? []).map((p) => String(typeof p === 'object' ? p.key : p)).join('.');
         return `${path || '(root)'}: ${i.message}`;
       }),
-    );
-  }
-  return resolveManifest(result.value);
+    ),
+  );
 }
+
+/** How a config's issues read in one message. */
+export const manifestIssuesMessage = (issues: ReadonlyArray<string>): string =>
+  `Invalid ${APP_CONFIG_FILE}:\n  - ${issues.join('\n  - ')}`;
 
 export function resolveManifest(m: Manifest): ResolvedManifest {
   const eventOptions: ResolvedManifest['eventOptions'] = isEventList(m.events)

@@ -1,8 +1,9 @@
 import { gzipSync } from 'node:zlib';
-import { UNAUTHORIZED_BODY } from '@ericminassian/platform-core';
+import { it } from '@effect/vitest';
+import { type TelemetryEvent, UNAUTHORIZED_BODY } from '@ericminassian/platform-core';
 import { Cause, Effect, Exit, Layer, Option, Redacted, Schema } from 'effect';
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from 'effect/http-api';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect } from 'vitest';
 import {
   Authentication,
   CurrentUser,
@@ -18,80 +19,70 @@ import {
   Unauthorized,
   type User,
 } from '../src/index.ts';
-import {
-  captureTelemetry,
-  createPlatformFetch,
-  createWorkerHandler,
-  mockClient,
-  resetPlatform,
-  useTestBindings,
-} from '../src/testing.ts';
+import { uninstallConsoleCapture } from '../src/runtime/telemetry.ts';
+import { uninstallFetchInstrumentation } from '../src/runtime/tracer.ts';
+import { createWorkerHandler } from '../src/runtime/worker.ts';
+import { captureTelemetry, PlatformTest, type TelemetryCapture } from '../src/testing.ts';
 import { batchContract, countersContract, dbContract, transactContract } from './effect-db-contract.ts';
+import { recorder, stage } from './support.ts';
 
-let telemetry: ReturnType<typeof captureTelemetry>;
-beforeEach(() => {
-  telemetry = captureTelemetry();
-});
-afterEach(() => {
-  telemetry.stop();
-  resetPlatform();
-});
-const ofType = (t: string) => telemetry.events.filter((e) => e.t === t);
+const linesOf = (telemetry: TelemetryCapture, t: TelemetryEvent['t']) =>
+  telemetry.events.filter((e) => e.t === t);
 
 describe('Db in memory', () => {
-  it('behaves like DynamoDB', () =>
-    Effect.runPromise(dbContract('notes').pipe(Effect.provide(Db.layerMemory()))));
-  it('writes batches like DynamoDB', () =>
-    Effect.runPromise(batchContract('notes').pipe(Effect.provide(Db.layerMemory()))));
-  it('runs transactions like DynamoDB', () =>
-    Effect.runPromise(transactContract('notes').pipe(Effect.provide(Db.layerMemory()))));
+  it.effect('behaves like DynamoDB', () => dbContract('notes').pipe(Effect.provide(Db.layerMemory())));
+  it.effect('writes batches like DynamoDB', () =>
+    batchContract('notes').pipe(Effect.provide(Db.layerMemory())),
+  );
+  it.effect('runs transactions like DynamoDB', () =>
+    transactContract('notes').pipe(Effect.provide(Db.layerMemory())),
+  );
 
-  it('a transaction whose row fails to build writes nothing', () =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        const db = yield* Db;
-        const Doc = Schema.Struct({ id: Schema.String, group: Schema.Boolean, title: Schema.String });
-        const plain = db.collection('docs', { schema: Doc, partition: 'id' });
-        // Another handle indexes a field the stored document holds as a boolean, which no key can be.
-        const indexed = db.collection('docs', {
-          schema: Doc,
-          partition: 'id',
-          indexes: { byGroup: { slot: 1, partition: 'group' } },
-        });
-        yield* plain.put({ id: 'a', group: true, title: 'old' });
-        const exit = yield* Effect.exit(
-          db.transact([
-            plain.tx.put({ id: 'b', group: false, title: 'new' }),
-            indexed.tx.update({ id: 'a' }, { title: 'new' }),
-          ]),
-        );
-        expect(Exit.hasDies(exit)).toBe(true);
-        expect(yield* plain.get({ id: 'b' })).toEqual(Option.none());
-        expect(Option.map(yield* plain.get({ id: 'a' }), (d) => d.title)).toEqual(Option.some('old'));
-      }).pipe(Effect.provide(Db.layerMemory())),
-    ));
-
-  it('transact refuses writes made by another Db', async () => {
-    const Doc = Schema.Struct({ id: Schema.String });
-    const writeElsewhere = Effect.gen(function* () {
+  it.effect('a transaction whose row fails to build writes nothing', () =>
+    Effect.gen(function* () {
       const db = yield* Db;
-      return db.collection('docs', { schema: Doc, partition: 'id' }).tx.put({ id: 'a' });
-    });
-    const write = await Effect.runPromise(writeElsewhere.pipe(Effect.provide(Db.layerMemory())));
-    const exit = await Effect.runPromiseExit(
-      Effect.gen(function* () {
-        const db = yield* Db;
-        yield* db.transact([write]);
-      }).pipe(Effect.provide(Db.layerMemory())),
-    );
-    expect(Exit.hasDies(exit)).toBe(true);
-    expect(String(Cause.squash((exit as Exit.Failure<void, never>).cause))).toMatch(
-      /writes from this database/,
-    );
-  });
+      const Doc = Schema.Struct({ id: Schema.String, group: Schema.Boolean, title: Schema.String });
+      const plain = db.collection('docs', { schema: Doc, partition: 'id' });
+      // Another handle indexes a field the stored document holds as a boolean, which no key can be.
+      const indexed = db.collection('docs', {
+        schema: Doc,
+        partition: 'id',
+        indexes: { byGroup: { slot: 1, partition: 'group' } },
+      });
+      yield* plain.put({ id: 'a', group: true, title: 'old' });
+      const exit = yield* Effect.exit(
+        db.transact([
+          plain.tx.put({ id: 'b', group: false, title: 'new' }),
+          indexed.tx.update({ id: 'a' }, { title: 'new' }),
+        ]),
+      );
+      expect(Exit.hasDies(exit)).toBe(true);
+      expect(yield* plain.get({ id: 'b' })).toEqual(Option.none());
+      expect(Option.map(yield* plain.get({ id: 'a' }), (d) => d.title)).toEqual(Option.some('old'));
+    }).pipe(Effect.provide(Db.layerMemory())),
+  );
 
-  it('increments and updates conditionally like DynamoDB', () =>
-    Effect.runPromise(countersContract('mem').pipe(Effect.provide(Db.layerMemory()))));
+  it.effect('transact refuses writes made by another Db', () =>
+    Effect.gen(function* () {
+      const Doc = Schema.Struct({ id: Schema.String });
+      const write = yield* Effect.provide(
+        Db.useSync((db) => db.collection('docs', { schema: Doc, partition: 'id' }).tx.put({ id: 'a' })),
+        Db.layerMemory(),
+      );
+      const exit = yield* Effect.exit(
+        Effect.provide(
+          Db.use((db) => db.transact([write])),
+          Db.layerMemory(),
+        ),
+      );
+      expect(Exit.hasDies(exit)).toBe(true);
+      expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toMatch(/writes from this database/);
+    }),
+  );
+
+  it.effect('increments and updates conditionally like DynamoDB', () =>
+    countersContract('mem').pipe(Effect.provide(Db.layerMemory())),
+  );
 });
 
 describe('toFetchHandler', () => {
@@ -142,75 +133,93 @@ describe('toFetchHandler', () => {
   );
 
   const alice: User = { id: 'alice', groups: [], mfa: false };
-  const app = () =>
-    createPlatformFetch(
-      toFetchHandler(
-        HttpApiBuilder.layer(Api).pipe(
-          Layer.provide(Handlers),
-          Layer.provide(Platform.layerMemory({ users: [alice] })),
+  /** Runs `body` against the app behind the server wrapper; `get` asks it for `path`. */
+  const withServer = (
+    body: (
+      get: (path: string, init?: RequestInit) => Promise<Response>,
+      ofType: (t: TelemetryEvent['t']) => TelemetryEvent[],
+    ) => Promise<void>,
+  ) =>
+    Effect.gen(function* () {
+      const { fetch, telemetry } = yield* PlatformTest.fetch(
+        toFetchHandler(
+          HttpApiBuilder.layer(Api).pipe(
+            Layer.provide(Handlers),
+            Layer.provide(Platform.layerMemory({ users: [alice] })),
+          ),
         ),
-      ),
-    );
-  const get = (path: string, init?: RequestInit) => app()(new Request(`http://localhost${path}`, init));
-
-  beforeEach(() => {
-    useTestBindings({ app: 'todo' });
-  });
-
-  it('records route patterns and writes Effect logs as platform log lines', async () => {
-    const res = await get('/api/hello/ada');
-    expect(await res.json()).toBe('hi ada');
-    expect(ofType('req')).toMatchObject([{ route: '/api/hello/:name', status: 200 }]);
-    const [log] = ofType('log');
-    expect(log).toMatchObject({
-      level: 'info',
-      msg: 'greeting',
-      name: 'ada',
-      trace: ofType('req')[0]!.trace,
+        { bindings: { app: 'todo' } },
+      );
+      yield* Effect.promise(() =>
+        body(
+          (path, init) => fetch(new Request(`http://localhost${path}`, init)),
+          (t) => linesOf(telemetry, t),
+        ),
+      );
     });
-  });
 
-  it('reports a defect once, with its own stack, and answers 500', async () => {
-    const res = await get('/api/crash');
-    expect(res.status).toBe(500);
-    const errors = ofType('err');
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toMatchObject({
-      source: 'http',
-      name: 'Error',
-      message: 'kaboom 42',
-      route: '/api/crash',
-    });
-    expect((errors[0] as { stack?: string }).stack).toContain('effect.test.ts');
-  });
+  it.live('records route patterns and writes Effect logs as platform log lines', () =>
+    withServer(async (get, ofType) => {
+      const res = await get('/api/hello/ada');
+      expect(await res.json()).toBe('hi ada');
+      expect(ofType('req')).toMatchObject([{ route: '/api/hello/:name', status: 200 }]);
+      const [log] = ofType('log');
+      expect(log).toMatchObject({
+        level: 'info',
+        msg: 'greeting',
+        name: 'ada',
+        trace: ofType('req')[0]!.trace,
+      });
+    }),
+  );
 
-  it('answers declared errors and bad requests without recording errors', async () => {
-    expect((await get('/api/gone')).status).toBe(410);
-    const bad = await get('/api/echo', {
-      method: 'POST',
-      body: '{bad',
-      headers: { 'content-type': 'application/json' },
-    });
-    expect(bad.status).toBe(400);
-    const wrong = await get('/api/echo', {
-      method: 'POST',
-      body: '{"n":"x"}',
-      headers: { 'content-type': 'application/json' },
-    });
-    expect(wrong.status).toBe(400);
-    expect(ofType('err')).toEqual([]);
-  });
+  it.live('reports a defect once, with its own stack, and answers 500', () =>
+    withServer(async (get, ofType) => {
+      const res = await get('/api/crash');
+      expect(res.status).toBe(500);
+      const errors = ofType('err');
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({
+        source: 'http',
+        name: 'Error',
+        message: 'kaboom 42',
+        route: '/api/crash',
+      });
+      expect((errors[0] as { stack?: string }).stack).toContain('effect.test.ts');
+    }),
+  );
 
-  it('requires sign-in behind Authentication, with the platform 401 body', async () => {
-    const signedOut = await get('/api/me');
-    expect(signedOut.status).toBe(401);
-    const body = await signedOut.json();
-    expect(body).toEqual(UNAUTHORIZED_BODY);
-    expect(Schema.decodeUnknownSync(Unauthorized)(body)).toBeInstanceOf(Unauthorized);
+  it.live('answers declared errors and bad requests without recording errors', () =>
+    withServer(async (get, ofType) => {
+      expect((await get('/api/gone')).status).toBe(410);
+      const bad = await get('/api/echo', {
+        method: 'POST',
+        body: '{bad',
+        headers: { 'content-type': 'application/json' },
+      });
+      expect(bad.status).toBe(400);
+      const wrong = await get('/api/echo', {
+        method: 'POST',
+        body: '{"n":"x"}',
+        headers: { 'content-type': 'application/json' },
+      });
+      expect(wrong.status).toBe(400);
+      expect(ofType('err')).toEqual([]);
+    }),
+  );
 
-    const signedIn = await get('/api/me', { headers: { authorization: 'Bearer alice' } });
-    expect(await signedIn.json()).toBe('alice');
-  });
+  it.live('requires sign-in behind Authentication, with the platform 401 body', () =>
+    withServer(async (get) => {
+      const signedOut = await get('/api/me');
+      expect(signedOut.status).toBe(401);
+      const body = await signedOut.json();
+      expect(body).toEqual(UNAUTHORIZED_BODY);
+      expect(Schema.decodeUnknownSync(Unauthorized)(body)).toBeInstanceOf(Unauthorized);
+
+      const signedIn = await get('/api/me', { headers: { authorization: 'Bearer alice' } });
+      expect(await signedIn.json()).toBe('alice');
+    }),
+  );
 });
 
 describe('defineWorker', () => {
@@ -226,33 +235,41 @@ describe('defineWorker', () => {
     sentAt: 1_700_000_000_000,
     body,
   });
-  const scheduled: Array<Record<string, unknown>> = [];
-
-  beforeEach(() => {
-    scheduled.length = 0;
-    useTestBindings({
-      app: 'todo',
-      worker: 'todo--test--worker',
-      jobs: {
-        queues: ['emails'],
-        fns: {},
-        attempts: {},
-        dead: 'https://sqs/todo--test--jobs--dead',
-        group: 'todo--test',
-        role: 'arn:role',
-      },
-    });
-    mockClient('scheduler', (cmd) => void scheduled.push(cmd.input));
+  const bindings = {
+    app: 'todo',
+    worker: 'todo--test--worker',
+    jobs: {
+      queues: ['emails'],
+      fns: {},
+      attempts: {},
+      dead: 'https://sqs/todo--test--jobs--dead',
+      group: 'todo--test',
+      role: 'arn:role',
+    },
+  };
+  let telemetry: TelemetryCapture;
+  let scheduler: ReturnType<typeof recorder>;
+  /** The Lambda handler for `worker`, on the stage's infrastructure over fake AWS. */
+  const lambda = (worker: Parameters<typeof createWorkerHandler>[0]) => {
+    telemetry = captureTelemetry({ bindings });
+    scheduler = recorder();
+    return createWorkerHandler(
+      worker,
+      Layer.mergeAll(stage({ bindings, aws: { scheduler: scheduler.fake } }), telemetry.layer),
+    );
+  };
+  afterEach(() => {
+    uninstallConsoleCapture();
+    uninstallFetchInstrumentation();
   });
 
   it('runs handlers on one runtime and retries the jobs whose effect fails', async () => {
     let builds = 0;
     const seen: unknown[] = [];
-    const handler = createWorkerHandler(
+    const handler = lambda(
       defineWorker({
-        layer: Layer.effectDiscard(Effect.sync(() => void builds++)).pipe(
-          Layer.provideMerge(Platform.layerMemory()),
-        ),
+        // Built once, however many jobs run. (No `layerMemory`: its in-memory delivery would take the retry.)
+        layer: Layer.effectDiscard(Effect.sync(() => void builds++)),
         queues: {
           emails: (message: QueueMessage<{ to?: string; fail?: boolean }>, ctx) =>
             message.body.fail
@@ -271,8 +288,11 @@ describe('defineWorker', () => {
     expect(await handler({ __platform: 'invoke', name: 'double', payload: 21 }, {})).toBe(42);
     expect(seen).toEqual([{ body: { to: 'x' }, attempt: 3, trace: 32 }]);
     expect(builds).toBe(1);
-    expect(ofType('err')).toMatchObject([{ source: 'job', message: 'bounced', job: 'queue:emails' }]);
-    expect(JSON.parse((scheduled[0]!.Target as { Input: string }).Input)).toMatchObject({
+    expect(linesOf(telemetry, 'err')).toMatchObject([
+      { source: 'job', message: 'bounced', job: 'queue:emails' },
+    ]);
+    const [scheduled] = scheduler.inputs('CreateScheduleCommand');
+    expect(JSON.parse((scheduled!.Target as { Input: string }).Input)).toMatchObject({
       id: 'b',
       attempt: 4,
     });
@@ -280,7 +300,7 @@ describe('defineWorker', () => {
 
   it('hands CloudWatch Logs batches to the logs handler, failing the delivery when it fails', async () => {
     const messages: string[] = [];
-    const handler = createWorkerHandler(
+    const handler = lambda(
       defineWorker({
         layer: Platform.layerMemory(),
         logs: (batch) =>
@@ -311,7 +331,7 @@ describe('defineWorker', () => {
 });
 
 describe('Platform.layerMemory', () => {
-  it('records sends and serves secrets, stores and users', () =>
+  it.effect('records sends and serves secrets, stores and users', () =>
     Effect.gen(function* () {
       const memory = yield* Platform.Memory;
       yield* (yield* Queues).send('emails', { to: 'a' }, { delay: '1 minute' });
@@ -361,5 +381,33 @@ describe('Platform.layerMemory', () => {
         yield* memory.upload(yield* uploads.uploadUrl('r/3 a.txt'), 'x', { contentType: 'text/html' }),
       ).toBe(200);
       expect(yield* uploads.getText('r/3 a.txt')).toEqual(Option.some('x'));
-    }).pipe(Effect.provide(Platform.layerMemory({ secrets: { KEY: 'v' } })), Effect.runPromise));
+    }).pipe(Effect.provide(Platform.layerMemory({ secrets: { KEY: 'v' } }))),
+  );
+
+  it.effect('is every service’s own layerMemory, which record to one Memory when built together', () =>
+    Effect.gen(function* () {
+      yield* (yield* Queues).send('emails', { to: 'a' });
+      yield* (yield* Jobs).invoke('reindex', { id: 1 });
+      const memory = yield* Platform.Memory;
+      expect(yield* memory.sent).toEqual([{ queue: 'emails', body: { to: 'a' } }]);
+      expect(yield* memory.invoked).toEqual([{ name: 'reindex', payload: { id: 1 } }]);
+      // A service used alone needs nothing else.
+      const value = yield* Secrets.use((secrets) => secrets.get('KEY')).pipe(
+        Effect.provide(Secrets.layerMemory({ secrets: { KEY: 'v' } })),
+      );
+      expect(Redacted.value(value)).toBe('v');
+    }).pipe(Effect.provide(Layer.mergeAll(Queues.layerMemory, Jobs.layerMemory))),
+  );
+
+  it.effect('starts empty, even built inside another', () =>
+    Effect.gen(function* () {
+      yield* (yield* Queues).send('emails', { to: 'outer' });
+      const inner = yield* Effect.gen(function* () {
+        yield* (yield* Queues).send('emails', { to: 'inner' });
+        return yield* (yield* Platform.Memory).sent;
+      }).pipe(Effect.provide(Platform.layerMemory()));
+      expect(inner).toEqual([{ queue: 'emails', body: { to: 'inner' } }]);
+      expect(yield* (yield* Platform.Memory).sent).toEqual([{ queue: 'emails', body: { to: 'outer' } }]);
+    }).pipe(Effect.provide(Platform.layerMemory())),
+  );
 });

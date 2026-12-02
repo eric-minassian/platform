@@ -1,33 +1,23 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { newSpanId, newTraceId, type PlatformUser, type SpanEvent } from '@ericminassian/platform-core';
+import {
+  newSpanId,
+  newTraceId,
+  type PlatformUser,
+  type SpanEvent,
+  type TelemetryEvent,
+} from '@ericminassian/platform-core';
+import { Context, Effect, Fiber } from 'effect';
 
-/** Per-request / per-job context carried through async calls. */
-export interface RequestContext {
-  trace: string;
-  /** Span id of the root (request or job). */
-  span: string;
-  /** The caller's span, from a W3C `traceparent` (the analytics agent's page view). */
-  parent?: string;
-  /** The browser session that made the request (`SESSION_HEADER`, from the analytics agent). */
-  sid?: string;
-  /** Flags this request or job has read: each writes one `exposure` line. */
-  exposed?: Set<string>;
-  /** performance.now() when the root started, for span offsets. */
-  startedAt: number;
-  /** Set-Cookie values produced while handling the request (e.g. token refresh). */
-  cookies: string[];
-  /** Matched route pattern, set by the router integration. */
-  route?: string;
-  /** Resolved user (undefined = not looked up yet, null = signed out). */
-  user?: PlatformUser | null;
-  /** Job name for error attribution in workers. */
-  job?: string;
-  /** The error behind a response the app answered itself (`toFetchHandler` records it), for telemetry. */
-  error?: unknown;
-  /** Whether `error` was a defect (an unexpected failure) rather than an expected one. */
-  errorIsDefect?: boolean;
-  /** Spans held until the request or job ends (`startRoot`); without it they're written as they end. */
-  spans?: HeldSpans;
+/** Where lines go, and who they're from (`TelemetrySink` in telemetry.ts). */
+export interface Sink {
+  readonly app: string;
+  readonly stage: string;
+  readonly rev: string;
+  /** Under `plat dev` a person reads every line and nothing is billed, so spans aren't held. */
+  readonly pretty: boolean;
+  /** Which traces keep their spans: core's `traceSampled`, as deployed. */
+  readonly sampled: (trace: string) => boolean;
+  readonly write: (line: TelemetryEvent) => void;
 }
 
 /** A span line as `emit` takes it. */
@@ -48,37 +38,90 @@ export interface HeldSpans {
   ended: boolean;
 }
 
-const storage = new AsyncLocalStorage<RequestContext>();
-
-export function currentContext(): RequestContext | undefined {
-  return storage.getStore();
+/** Per-request / per-job state: the root of a trace and what its line reports. */
+export interface RootContext {
+  /** Where its lines go: the sink of the fiber that started it, so spans that end anywhere find it. */
+  readonly sink: Sink;
+  trace: string;
+  /** Span id of the root (request or job). */
+  span: string;
+  /** The caller's span, from a W3C `traceparent` (the analytics agent's page view). */
+  parent?: string;
+  /** The browser session that made the request (`SESSION_HEADER`, from the analytics agent). */
+  sid?: string;
+  /** Flags this request or job has read: each writes one `exposure` line. */
+  exposed?: Set<string>;
+  /** When the root started (the fiber clock's nanoseconds), for span offsets. */
+  startedAt: bigint;
+  /** Set-Cookie values produced while handling the request (e.g. token refresh). */
+  cookies: string[];
+  /** Matched route pattern, set by the router integration. */
+  route?: string;
+  /** Resolved user (undefined = not looked up yet, null = signed out). */
+  user?: PlatformUser | null;
+  /** Job name for error attribution in workers. */
+  job?: string;
+  /** The error behind a response the app answered itself (`toFetchHandler` records it), for telemetry. */
+  error?: unknown;
+  /** Whether `error` was a defect (an unexpected failure) rather than an expected one. */
+  errorIsDefect?: boolean;
+  /** Spans held until the request or job ends (`startRoot`); without it they're written as they end. */
+  spans?: HeldSpans;
 }
 
-export function runWithContext<T>(ctx: RequestContext, fn: () => T): T {
+/**
+ * The request or job the current fiber works for. The server wrapper and the
+ * worker provide it to every fiber of a request or job, including the app's.
+ */
+export const RequestContext = Context.Reference<RootContext | undefined>(
+  '@ericminassian/platform/RequestContext',
+  { defaultValue: () => undefined },
+);
+
+/**
+ * The same context for code outside a fiber (a library's promise callback
+ * that logs or fetches). Effect's fibers carry it across their suspensions.
+ */
+const storage = new AsyncLocalStorage<RootContext>();
+
+/** Runs `fn` with `ctx` as the context of code outside fibers. */
+export function runWithContext<T>(ctx: RootContext, fn: () => T): T {
   return storage.run(ctx, fn);
 }
 
+/** The current request or job: the running fiber's, else the one `runWithContext` set. */
+export function currentContext(): RootContext | undefined {
+  const fiber = Fiber.getCurrent();
+  return (fiber ? fiber.getRef(RequestContext) : undefined) ?? storage.getStore();
+}
+
 /** A context whose spans are written as they end: for code that no `req` or `job` line ends. */
-export function newContext(trace?: string | null): RequestContext {
-  return { trace: trace || newTraceId(), span: newSpanId(), startedAt: performance.now(), cookies: [] };
+export function newContext(sink: Sink, startedAt: bigint, trace?: string | null): RootContext {
+  return { sink, trace: trace || newTraceId(), span: newSpanId(), startedAt, cookies: [] };
 }
 
 /**
  * The context of a request or job: its spans are held until `endRoot`, called
  * for its `req` or `job` line, writes or drops them.
  */
-export function startRoot(trace?: string | null, parent?: string): RequestContext {
+export function startRoot(
+  sink: Sink,
+  startedAt: bigint,
+  trace?: string | null,
+  parent?: string,
+): RootContext {
   return {
-    ...newContext(trace),
+    ...newContext(sink, startedAt, trace),
     ...(parent ? { parent } : {}),
     spans: { lines: [], unwritten: 0, unwrittenMs: 0, keep: false, ended: false },
   };
 }
 
-/** Trace id of the current request/job, or a fresh one outside any context. */
-export function currentTrace(): string {
-  return storage.getStore()?.trace ?? newTraceId();
-}
+/** Trace id of the current request/job, or a fresh one outside any. */
+export const currentTrace: Effect.Effect<string> = Effect.map(
+  RequestContext,
+  (ctx) => ctx?.trace ?? newTraceId(),
+);
 
 /**
  * Parse a W3C `traceparent` header (`00-<32 hex trace>-<16 hex parent span>-<flags>`).
@@ -99,8 +142,11 @@ export function parseTraceparent(
  * reported with that error's stack. A defect replaces an earlier expected
  * failure (a 4xx a handler chose), never the other way round.
  */
-export function recordError(error: unknown, options: { defect: boolean }): void {
-  const ctx = storage.getStore();
+export function recordError(
+  ctx: RootContext | undefined,
+  error: unknown,
+  options: { defect: boolean },
+): void {
   if (!ctx) return;
   if (ctx.error === undefined || (options.defect && !ctx.errorIsDefect)) {
     ctx.error = error;
@@ -110,9 +156,9 @@ export function recordError(error: unknown, options: { defect: boolean }): void 
 
 /**
  * Record the route pattern (e.g. `/api/todos/:id`) for the current request's
- * telemetry. `toFetchHandler` calls it with the matched `HttpRouter` route.
+ * telemetry. `toFetchHandler` sets it from the matched `HttpRouter` route.
  */
-export function setRoute(pattern: string): void {
-  const ctx = storage.getStore();
-  if (ctx) ctx.route = pattern;
-}
+export const setRoute = (pattern: string): Effect.Effect<void> =>
+  Effect.map(RequestContext, (ctx) => {
+    if (ctx) ctx.route = pattern;
+  });

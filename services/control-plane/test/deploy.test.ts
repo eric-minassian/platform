@@ -4,10 +4,10 @@ import {
   type ArtifactFile,
   DEPLOYMENT_HEADER,
   type DeploymentRecord,
-  parseManifest,
   pinnedRoute,
   type RouteRecord,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import type { DeployStageInput, DeployStageResult, RollbackStageInput } from '@ericminassian/platform-engine';
 import { Effect, Exit, Fiber, Layer, Option } from 'effect';
 import { FetchHttpClient } from 'effect/http';
@@ -1354,8 +1354,8 @@ describe('Deployer.rollback', () => {
       );
     const web = { server: 'src/server.ts', compute: 'request' as const };
     return Effect.gen(function* () {
-      yield* run(parseManifest({ name: 'shop', web: { ...web, reservedConcurrency: 50 } }));
-      yield* run(parseManifest({ name: 'shop', web }));
+      yield* run(parseManifestSync({ name: 'shop', web: { ...web, reservedConcurrency: 50 } }));
+      yield* run(parseManifestSync({ name: 'shop', web }));
       yield* run(undefined);
       assert.deepStrictEqual(
         inputs.map((i) => ('reservedConcurrency' in i ? i.reservedConcurrency : 'absent')),

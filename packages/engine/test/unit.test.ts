@@ -4,11 +4,11 @@ import {
   hostRecords,
   names,
   type PlatformRuntimeConfig,
-  parseManifest,
   platformNames,
   REALTIME_KVS_KEY,
   type RouteRecord,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { describe, expect, it } from 'vitest';
 import { fixTimestamps } from '../src/compat.ts';
 import {
@@ -68,7 +68,7 @@ const allows = (doc: PolicyDocument, action: string, resource: string) =>
   );
 
 describe('stage role policy', () => {
-  const manifest = parseManifest({
+  const manifest = parseManifestSync({
     name: 'todo',
     db: true,
     queues: { emails: {} },
@@ -116,7 +116,7 @@ describe('stage role policy', () => {
       stage: 'pr-3',
       region: 'us-east-1',
       accountId: '111122223333',
-      manifest: parseManifest({ name: 'atlas', storage: { uploads: {}, snapshots: { public: true } } }),
+      manifest: parseManifestSync({ name: 'atlas', storage: { uploads: {}, snapshots: { public: true } } }),
       platform: platform(),
     });
     const sids = Object.fromEntries(files.Statement.map((s) => [s.Sid ?? '', s] as const));
@@ -143,7 +143,7 @@ describe('stage role policy', () => {
       stage: 'prod',
       region: 'us-east-1',
       accountId: '1',
-      manifest: parseManifest({
+      manifest: parseManifestSync({
         name: 'atlas',
         queues: { ais: { memoryMb: 256 } },
         events: { 'ship.seen': { memoryMb: 256 } },
@@ -181,7 +181,7 @@ describe('stage role policy', () => {
       stage: 'pr-1',
       region: 'us-east-1',
       accountId: '1',
-      manifest: parseManifest({ name: 'site', web: { static: 'dist' } }),
+      manifest: parseManifestSync({ name: 'site', web: { static: 'dist' } }),
       platform: platform(),
     });
     const sids = minimal.Statement.map((s) => s.Sid);
@@ -735,7 +735,7 @@ describe('realtime', () => {
   });
 
   describe('policies', () => {
-    const manifest = parseManifest({
+    const manifest = parseManifestSync({
       name: 'draw',
       web: { server: 'src/server.ts' },
       realtime: { channels: { board: {} } },
@@ -761,7 +761,7 @@ describe('realtime', () => {
       expect(
         stagePolicy(
           platform({ realtime: rt }),
-          parseManifest({ name: 'draw', web: { server: 'x' } }),
+          parseManifestSync({ name: 'draw', web: { server: 'x' } }),
         ).Statement.map((x) => x.Sid),
       ).not.toContain('Realtime');
     });
@@ -824,7 +824,7 @@ describe('realtime', () => {
     };
     const deploy = (ctx: EngineContext, storage: Record<string, { public?: boolean }>) =>
       deployStage(ctx, {
-        manifest: parseManifest({ name: 'atlas', web: { static: 'dist' }, storage }),
+        manifest: parseManifestSync({ name: 'atlas', web: { static: 'dist' }, storage }),
         stage: 'prod',
         deploymentId: 'd2',
         platform: platform({ kvsArn: 'arn:kvs/x' }),
@@ -883,7 +883,7 @@ describe('realtime', () => {
     } as unknown as EngineContext;
     await expect(
       deployStage(ctx, {
-        manifest: parseManifest({
+        manifest: parseManifestSync({
           name: 'draw',
           web: { static: 'dist' },
           realtime: { channels: { board: {} } },
@@ -1052,7 +1052,7 @@ describe('email', () => {
   }
 
   describe('policies', () => {
-    const manifest = parseManifest({
+    const manifest = parseManifestSync({
       name: 'todo',
       web: { server: 'src/server.ts' },
       email: { name: 'Todo' },
@@ -1101,7 +1101,7 @@ describe('email', () => {
     });
 
     it('grants nothing for email unless the app declares it and the platform has a mail domain', () => {
-      const without = parseManifest({ name: 'todo', web: { server: 'src/server.ts' } });
+      const without = parseManifestSync({ name: 'todo', web: { server: 'src/server.ts' } });
       for (const doc of [
         stagePolicy('prod', platform({ email: mail }), without),
         stagePolicy('prod', platform()),
@@ -1284,7 +1284,7 @@ describe('email', () => {
     ) => {
       const resources: ResourceRef[] = [];
       const stage = over.stage ?? 'prod';
-      const manifest = parseManifest({
+      const manifest = parseManifestSync({
         name: 'todo',
         web: { server: 'src/server.ts' },
         ...(over.email === undefined ? { email: { name: 'Todo', dailyLimit: 500 } } : { email: over.email }),
@@ -1375,7 +1375,7 @@ describe('email', () => {
       const f = fakeSes();
       await expect(
         deployStage(f.ctx, {
-          manifest: parseManifest({ name: 'todo', web: { static: 'dist' }, email: true }),
+          manifest: parseManifestSync({ name: 'todo', web: { static: 'dist' }, email: true }),
           stage: 'prod',
           deploymentId: 'd1',
           platform: platform(),

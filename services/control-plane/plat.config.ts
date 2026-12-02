@@ -1,5 +1,5 @@
 import { defineApp, queue } from '@ericminassian/platform/config';
-import type { StageJob } from './src/jobs/call.ts';
+import { StageJob } from './src/jobs/stage-job.ts';
 
 const app = defineApp({
   name: 'platform',
@@ -35,7 +35,7 @@ const app = defineApp({
     // Deploys and destroys, in a function of their own: Lambda's full 15 minutes, and room for
     // artifacts. One run each: the watchdog fails a deploy whose run died, and a deploy is retried
     // by deploying again, never behind the author's back.
-    stages: queue<StageJob>({ memoryMb: 1024, timeoutSeconds: 900, maxAttempts: 1 }),
+    stages: queue(StageJob, { memoryMb: 1024, timeoutSeconds: 900, maxAttempts: 1 }),
   },
   // The shared user pool's sign-in, for people who open a protected stage without being platform
   // members (src/api/gate.ts). The console's own sign-in is GitHub's.

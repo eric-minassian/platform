@@ -5,6 +5,7 @@
  * router reads in its place, so the app's deploys and rollbacks never touch
  * it; a redirect is answered at the edge.
  */
+import { Predicate, Schema } from 'effect';
 import { PROD_STAGE } from './constants.ts';
 import { APP_NAME_PATTERN, parseStageHost, stageHost } from './naming.ts';
 
@@ -18,12 +19,17 @@ export type Hosts = Readonly<Record<string, HostTarget>>;
  * visitors to, path and query kept) entry in the route store. Neither has the
  * route record's `app`, so the two can't be mistaken for each other.
  */
-export type HostRecord = { readonly v: 1; readonly a: string } | { readonly v: 1; readonly x: string };
+export const HostRecord = Schema.Union([
+  Schema.Struct({ v: Schema.Literal(1), a: Schema.String }),
+  Schema.Struct({ v: Schema.Literal(1), x: Schema.String }),
+]);
+export type HostRecord = typeof HostRecord.Type;
 
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+const hasHostRecordShape = Schema.is(HostRecord);
 
+/** Whether a route-store entry is an alias or a redirect, never a route record (which names its `app`). */
 export function isHostRecord(v: unknown): v is HostRecord {
-  return isObject(v) && v.v === 1 && (typeof v.a === 'string' || typeof v.x === 'string') && !('app' in v);
+  return hasHostRecordShape(v) && !Predicate.hasProperty(v, 'app');
 }
 
 /** The route-store entry for each host in `hosts`. */

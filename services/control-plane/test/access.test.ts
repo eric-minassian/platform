@@ -7,9 +7,7 @@ import {
   signAccessGrant,
 } from '@ericminassian/platform-core';
 import type { SetStageAccessInput } from '@ericminassian/platform-engine';
-import { resetPlatform, useTestBindings } from '@ericminassian/platform/testing';
 import { Effect } from 'effect';
-import { afterEach, beforeEach } from 'vitest';
 import { accessKeyFor, membersFingerprint } from '../src/access.ts';
 import { canOpenStage } from '../src/authz.ts';
 import type { StageItem } from '../src/store.ts';
@@ -22,9 +20,6 @@ import {
   type TestServices,
   testServices,
 } from './support.ts';
-
-beforeEach(() => useTestBindings({ app: 'platform', stage: 'prod' }));
-afterEach(() => resetPlatform());
 
 const shop: SeedApp = {
   name: 'shop',

@@ -7,9 +7,9 @@ import {
   names,
   newDeploymentId,
   type PlatformRuntimeConfig,
-  parseManifest,
   realtimeEndpoints,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { type Engine, engineContext, ensureLocalPlatform } from '../../src/index.ts';
 import { hasEmulator, type SharedEmulator, useEmulator } from './emulator.ts';
@@ -17,12 +17,12 @@ import { hasEmulator, type SharedEmulator, useEmulator } from './emulator.ts';
 const app = 'rtest';
 const stage = 'rt1';
 const web = { server: 'src/server.ts' };
-const publicManifest = parseManifest({
+const publicManifest = parseManifestSync({
   name: app,
   web,
   realtime: { channels: { board: {}, 'boards/*': {} } },
 });
-const signedInManifest = parseManifest({
+const signedInManifest = parseManifestSync({
   name: app,
   web,
   auth: true,
@@ -190,7 +190,7 @@ describe.skipIf(!hasEmulator)('realtime stages on the AWS Emulator', () => {
   });
 
   it('deletes the namespace when realtime leaves the config', async () => {
-    const result = await deploy(parseManifest({ name: app, web }));
+    const result = await deploy(parseManifestSync({ name: app, web }));
     expect(result.bindings.realtime).toBeUndefined();
     expect(await namespace().catch((e: Error) => e.name)).toBe('NotFoundException');
   });

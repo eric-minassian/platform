@@ -1,4 +1,5 @@
-import { parseManifest, validateAppName } from '@ericminassian/platform-core';
+import { validateAppName } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { describe, expect, it } from 'vitest';
 import config from '../plat.config.ts';
 
@@ -11,7 +12,7 @@ describe('control plane plat.config.ts', () => {
   });
 
   it('is a valid manifest with the expected shape', () => {
-    const m = parseManifest(JSON.parse(JSON.stringify(config)));
+    const m = parseManifestSync(JSON.parse(JSON.stringify(config)));
     expect(m.web).toMatchObject({
       server: 'src/server.ts',
       static: 'web/dist',

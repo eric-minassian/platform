@@ -1,5 +1,7 @@
+import { Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import {
+  checkManifest,
   authorizeRealtime,
   CHANNEL_DECLARATION_PATTERN,
   canSubscribe,
@@ -7,15 +9,14 @@ import {
   declaredChannel,
   isChannel,
   isSubscription,
-  type ManifestError,
   names,
-  parseManifest,
   peekRealtimeToken,
   type RealtimeClaims,
   realtimeEndpoints,
   signRealtimeToken,
   verifyRealtimeToken,
 } from '../src/index.ts';
+import { parseManifestSync } from '../src/parse-manifest.ts';
 
 const stageKey = Buffer.alloc(32, 7).toString('base64url');
 const otherKey = Buffer.alloc(32, 8).toString('base64url');
@@ -138,13 +139,17 @@ describe('authorizeRealtime', () => {
 describe('realtime in plat.config.ts', () => {
   const web = { server: 'src/server.ts' };
   it('defaults to public and resolves the declared patterns', () => {
-    const m = parseManifest({ name: 'draw', web, realtime: { channels: { board: {}, 'cursors/*': {} } } });
+    const m = parseManifestSync({
+      name: 'draw',
+      web,
+      realtime: { channels: { board: {}, 'cursors/*': {} } },
+    });
     expect(m.realtime).toEqual({ subscribe: 'public', channels: ['board', 'cursors/*'] });
-    expect(parseManifest({ name: 'draw', web }).realtime).toBeUndefined();
+    expect(parseManifestSync({ name: 'draw', web }).realtime).toBeUndefined();
   });
 
   it('accepts signed-in with auth and a server', () => {
-    const m = parseManifest({
+    const m = parseManifestSync({
       name: 'notes',
       web,
       auth: true,
@@ -155,12 +160,8 @@ describe('realtime in plat.config.ts', () => {
 
   it('explains what a declaration is missing', () => {
     const issues = (input: unknown) => {
-      try {
-        parseManifest(input);
-        return [];
-      } catch (e) {
-        return (e as ManifestError).issues;
-      }
+      const result = checkManifest(input);
+      return Result.isFailure(result) ? result.failure : [];
     };
     expect(issues({ name: 'draw', web, realtime: { channels: {} } })).toEqual([
       expect.stringMatching(/^realtime\.channels: declare at least one channel/),

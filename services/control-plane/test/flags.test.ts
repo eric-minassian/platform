@@ -9,9 +9,8 @@ import {
   type ResolvedManifest,
 } from '@ericminassian/platform-core';
 import { BadRequest } from '@ericminassian/platform-core/platform-api';
-import { captureTelemetry, resetPlatform, useTestBindings } from '@ericminassian/platform/testing';
 import { Effect, Schema } from 'effect';
-import { afterEach, beforeEach, describe, it } from 'vitest';
+import { describe, it } from 'vitest';
 import { flagSummary } from '../src/api/flags.ts';
 import { compare, DECIDE_MIN_UNITS, experimentResults, normalCdf } from '../src/experiments.ts';
 import {
@@ -294,16 +293,6 @@ describe('experiment statistics', () => {
 });
 
 // ------------------------------------------------------------------ the API
-
-beforeEach(() => {
-  useTestBindings({ app: 'platform', stage: 'prod' });
-  telemetry = captureTelemetry();
-});
-let telemetry: ReturnType<typeof captureTelemetry>;
-afterEach(() => {
-  telemetry.stop();
-  resetPlatform();
-});
 
 const shop: SeedApp = {
   name: 'shop',

@@ -1,47 +1,58 @@
-import { APP_CONFIG_FILE } from '@ericminassian/platform-core';
+import { APP_CONFIG_FILE, type EventEnvelope } from '@ericminassian/platform-core';
+import { Effect } from 'effect';
+import { encodePayload } from '../payload.ts';
 import type { EventDetail, EventType } from '../register.ts';
-import { getBindings } from './bindings.ts';
-import { client } from './clients.ts';
+import { Bindings } from './bindings.ts';
+import { AwsClients, aws, orDieAws } from './clients.ts';
 import { currentTrace } from './context.ts';
-import { span } from './telemetry.ts';
+import { Payloads } from './payloads.ts';
+import { sdkSpan } from './tracer.ts';
 
-export interface Events {
-  /** Publish to this stage's bus. Types are the ones under `events` in `plat.config.ts`. */
-  publish<K extends EventType>(type: K, detail: EventDetail<K>): Promise<void>;
-}
+/**
+ * This stage's event bus. The detail is encoded with the event's schema and
+ * sent in an envelope with the trace, so the trace survives the hop.
+ */
+export const makeEvents = Effect.gen(function* () {
+  const b = yield* Bindings;
+  const clients = yield* AwsClients;
 
-/** Envelope inside EventBridge `detail`, so the trace survives the hop. */
-export interface EventEnvelope<T = unknown> {
-  data: T;
-  trace: string;
-}
-
-export const events: Events = {
-  publish: (type, detail) =>
-    span('events.publish', type, async () => {
-      const b = getBindings();
+  const publish = <K extends EventType>(type: K, detail: EventDetail<K>): Effect.Effect<void> =>
+    Effect.gen(function* () {
       if (!b.bus)
-        throw new Error(`This app has no event bus. Add an \`events\` entry to ${APP_CONFIG_FILE}.`);
-      const envelope: EventEnvelope = { data: detail, trace: currentTrace() };
-      const { PutEventsCommand } = await import('@aws-sdk/client-eventbridge');
-      const eventbridge = await client('events');
-      const out = await eventbridge.send(
-        new PutEventsCommand({
-          Entries: [
-            {
-              EventBusName: b.bus.name,
-              Source: `platform.${b.app}`,
-              DetailType: type,
-              Detail: JSON.stringify(envelope),
-            },
-          ],
-        }),
-      );
-      if (out.FailedEntryCount) {
-        const e = out.Entries?.find((x) => x.ErrorCode);
-        throw new Error(
-          `events.publish("${type}") failed: ${e?.ErrorCode ?? 'unknown'} ${e?.ErrorMessage ?? ''}`.trim(),
+        return yield* Effect.die(
+          new Error(`This app has no event bus. Add an \`events\` entry to ${APP_CONFIG_FILE}.`),
         );
-      }
-    }),
-};
+      const payloads = yield* Payloads;
+      const envelope: EventEnvelope = {
+        data: yield* encodePayload(payloads.event(type), detail, `event "${type}": the detail`),
+        trace: yield* currentTrace,
+      };
+      const eventbridge = yield* clients.events;
+      const { PutEventsCommand } = yield* Effect.promise(() => import('@aws-sdk/client-eventbridge'));
+      const out = yield* aws((signal) =>
+        eventbridge.send(
+          new PutEventsCommand({
+            Entries: [
+              {
+                EventBusName: b.bus!.name,
+                Source: `platform.${b.app}`,
+                DetailType: type,
+                Detail: JSON.stringify(envelope),
+              },
+            ],
+          }),
+          { abortSignal: signal },
+        ),
+      ).pipe(orDieAws);
+      const failed = out.FailedEntryCount ? out.Entries?.find((x) => x.ErrorCode) : undefined;
+      return yield* out.FailedEntryCount
+        ? Effect.die(
+            new Error(
+              `events.publish("${type}") failed: ${failed?.ErrorCode ?? 'unknown'} ${failed?.ErrorMessage ?? ''}`.trim(),
+            ),
+          )
+        : Effect.void;
+    }).pipe(sdkSpan('events.publish', type));
+
+  return { publish };
+});

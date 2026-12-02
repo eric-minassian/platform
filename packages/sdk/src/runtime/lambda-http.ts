@@ -3,7 +3,6 @@ import { Readable, type Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { ORIGIN_HEADER, originSecret } from '@ericminassian/platform-core';
-import { tryBindings } from './bindings.ts';
 import { compressResponse } from './compress.ts';
 import { restoreViewerAuthorization } from './http.ts';
 
@@ -127,16 +126,14 @@ function expectedSecret(stageKey: string): Promise<Buffer> {
  * `Response`, when one of them is first read (~80 ms, the most a first request pays), and the
  * origin check needs the secret.
  */
-export function prepareRequestPath(): void {
+export function prepareRequestPath(stageKey: string | undefined): void {
   void globalThis.Headers;
-  const stageKey = tryBindings()?.stageKey;
   if (stageKey) void expectedSecret(stageKey);
 }
 
 /** Whether the request carries the stage's origin secret (compared in constant time). */
-export async function fromEdge(event: FunctionUrlEvent): Promise<boolean> {
+export async function fromEdge(event: FunctionUrlEvent, stageKey: string | undefined): Promise<boolean> {
   const given = event.headers?.[ORIGIN_HEADER];
-  const stageKey = tryBindings()?.stageKey;
   if (!given || !stageKey) return false;
   const secret = await expectedSecret(stageKey);
   const candidate = Buffer.from(given);
@@ -148,9 +145,10 @@ export async function fromEdge(event: FunctionUrlEvent): Promise<boolean> {
 export function createRequestModeHandler(
   fetch: (request: Request) => Promise<Response>,
   streaming: LambdaStreaming,
+  stageKey: string | undefined,
 ): RequestModeHandler {
   return streaming.streamifyResponse(async (event, responseStream) => {
-    if (!(await fromEdge(event))) {
+    if (!(await fromEdge(event, stageKey))) {
       await streamResponse(
         streaming,
         responseStream,

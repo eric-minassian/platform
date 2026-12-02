@@ -11,6 +11,7 @@ import { toFetchHandler } from '@ericminassian/platform';
 import { BINDINGS_ENV, type Bindings, names } from '@ericminassian/platform-core';
 import { startServer } from '@ericminassian/platform/server';
 import { Layer, Option } from 'effect';
+import controlPlane from '../plat.config.ts';
 import { DevUser } from './auth.ts';
 import { ServerLive } from './server.ts';
 
@@ -37,7 +38,9 @@ process.env[BINDINGS_ENV] ??= JSON.stringify({
 } satisfies Bindings);
 
 const devUser = Option.fromNullishOr(process.env.PLATFORM_DEV_USER);
-await startServer(toFetchHandler(ServerLive.pipe(Layer.provide(Layer.succeed(DevUser, devUser)))));
+await startServer(
+  toFetchHandler(ServerLive.pipe(Layer.provide(Layer.succeed(DevUser, devUser))), { app: controlPlane }),
+);
 console.log(
   `control plane API on http://127.0.0.1:${port}${Option.match(devUser, {
     onNone: () => '',

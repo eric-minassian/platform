@@ -1,4 +1,4 @@
-import type { AppConfig, PayloadOf, TrackProps } from '@ericminassian/platform-core';
+import type { AppConfig, PayloadOf, payloadSchema, TrackProps } from '@ericminassian/platform-core';
 
 /**
  * Each app's `plat.config.ts` registers its config here:
@@ -62,14 +62,43 @@ export type SecretName = Registered extends true
     : never
   : string;
 
-/** Body type declared with `queue<T>()` in `plat.config.ts`. */
+/** Whether a declaration carries a payload schema (`queue(EmailJob)`). */
+type HasSchema<D> = D extends { readonly [payloadSchema]?: infer S }
+  ? [NonNullable<S>] extends [never]
+    ? false
+    : true
+  : false;
+type AnySchema<O> = O extends object
+  ? true extends { [K in keyof O]: HasSchema<O[K]> }[keyof O]
+    ? true
+    : false
+  : false;
+type DeclaresPayloads = Registered extends true
+  ? AnySchema<Queues> extends true
+    ? true
+    : AnySchema<Events> extends true
+      ? true
+      : AnySchema<Channels>
+  : false;
+
+/**
+ * `{ app }`, for `toFetchHandler` and `defineWorker`: the default export of
+ * `plat.config.ts`, whose schemas encode what the app sends and decode what
+ * its handlers receive. Required once the config declares a queue, event or
+ * channel with a schema.
+ */
+export type AppOptions = DeclaresPayloads extends true
+  ? [options: { readonly app: App }]
+  : [options?: { readonly app?: AppConfig }];
+
+/** Body type declared with `queue(Body)` in `plat.config.ts`: what the schema decodes to. */
 export type QueueBody<K extends string> = Registered extends true
   ? K extends Keys<Queues>
     ? PayloadOf<Queues[K]>
     : unknown
   : AnyPayload;
 
-/** Detail type declared with `event<T>()` in `plat.config.ts`. */
+/** Detail type declared with `event(Detail)` in `plat.config.ts`: what the schema decodes to. */
 export type EventDetail<K extends string> = Registered extends true
   ? Events extends readonly string[]
     ? unknown
@@ -85,9 +114,24 @@ export type ChannelName = Registered extends true ? ChannelsOf<ChannelPattern> :
 export type ChannelSubscription = Registered extends true ? SubscriptionsOf<ChannelPattern> : string;
 type SubscriptionsOf<P extends string> = ChannelsOf<P> | Extract<P, `${string}/*`>;
 
-/** Event type declared with `channel<T>()` for a channel (a union when several declared patterns cover it). */
+/** Event type declared with `channel(Event)` for a channel (a union when several declared patterns cover it). */
 export type ChannelEvent<C extends string> = Registered extends true
   ? { [P in ChannelPattern]: C extends ChannelsOf<P> ? PayloadOf<Channels[P]> : never }[ChannelPattern]
+  : AnyPayload;
+
+/**
+ * What a subscription to `C` receives: its channel's events, or, for a
+ * `prefix/*` pattern, those of every declared pattern whose channels fall
+ * below it as well.
+ */
+export type SubscriptionEvent<C extends string> = Registered extends true
+  ? {
+      [P in ChannelPattern]: C extends ChannelsOf<P>
+        ? PayloadOf<Channels[P]>
+        : ChannelsOf<P> extends ChannelsOf<C>
+          ? PayloadOf<Channels[P]>
+          : never;
+    }[ChannelPattern]
   : AnyPayload;
 
 /** A `track()` event declared under `analytics.events`. */

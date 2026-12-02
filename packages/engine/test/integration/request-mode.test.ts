@@ -5,12 +5,8 @@ import {
   GetPolicyCommand,
   ListVersionsByFunctionCommand,
 } from '@aws-sdk/client-lambda';
-import {
-  names,
-  newDeploymentId,
-  type PlatformRuntimeConfig,
-  parseManifest,
-} from '@ericminassian/platform-core';
+import { names, newDeploymentId, type PlatformRuntimeConfig } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { strToU8, zipSync } from 'fflate';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { type Engine, engineContext, isNotFound } from '../../src/index.ts';
@@ -20,13 +16,13 @@ const app = 'reqmode';
 const stage = 'pr-7';
 const server = names.requestFunction(app, stage);
 
-const withServer = parseManifest({
+const withServer = parseManifestSync({
   name: app,
   web: { server: 'src/server.ts', memoryMb: 512 },
   queues: { jobs: {} },
 });
-const withoutWorker = parseManifest({ name: app, web: { server: 'src/server.ts', memoryMb: 512 } });
-const withoutServer = parseManifest({ name: app, web: { static: 'web/dist' } });
+const withoutWorker = parseManifestSync({ name: app, web: { server: 'src/server.ts', memoryMb: 512 } });
+const withoutServer = parseManifestSync({ name: app, web: { static: 'web/dist' } });
 
 // The emulator has no CloudFront or route store, and its function URLs don't invoke streaming
 // handlers, so this covers what the engine provisions: function, versions, aliases, URLs, grants.

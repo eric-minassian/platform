@@ -8,11 +8,11 @@ import {
   names,
   pinnable,
   type PlatformRuntimeConfig,
-  parseManifest,
   platformNames,
   REALTIME_KVS_KEY,
   type RouteRecord,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { strToU8, zipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import { agentBundle } from '../src/agent-bundle.ts';
@@ -353,7 +353,11 @@ const deploy = (
   over: Record<string, unknown> = {},
 ) =>
   deployStage(aws.ctx, {
-    manifest: parseManifest({ name: 'shop', web: { server: 'src/server.ts', static: 'dist' }, ...config }),
+    manifest: parseManifestSync({
+      name: 'shop',
+      web: { server: 'src/server.ts', static: 'dist' },
+      ...config,
+    }),
     stage: 'prod',
     deploymentId: 'd2',
     platform: platform(),
@@ -752,7 +756,7 @@ describe('deployStage ordering', () => {
       functions: { 'shop--prod--worker': {} },
     });
     const deployed = deployStage(aws.ctx, {
-      manifest: parseManifest({ name: 'shop', db: true, crons: { tick: '*/5 * * * *' } }),
+      manifest: parseManifestSync({ name: 'shop', db: true, crons: { tick: '*/5 * * * *' } }),
       stage: 'prod',
       deploymentId: 'd2',
       platform: platform(),

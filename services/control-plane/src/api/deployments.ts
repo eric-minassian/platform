@@ -6,21 +6,19 @@ import {
   type ArtifactFile,
   isPreviewStage,
   MIN_SDK_VERSION,
-  ManifestError,
   newDeploymentId,
   PROD_STAGE,
-  parseManifest,
   publicUrl,
   RollbackResponse,
   sdkSupported,
   stageHost,
 } from '@ericminassian/platform-core';
+import { parseManifest } from '@ericminassian/platform-core/parse-manifest';
 import {
   BadRequest,
   Conflict,
   CurrentPrincipal,
   Forbidden,
-  InvalidManifest,
   LimitReached,
   NotFound,
   PlatformApi,
@@ -118,10 +116,7 @@ export const DeploymentsLive = HttpApiBuilder.group(
         Effect.gen(function* () {
           const stage = payload.stage;
           const app = yield* access.stageApp(params.app, stage);
-          const manifest = yield* Effect.try({
-            try: () => parseManifest(payload.manifest),
-            catch: (e) => InvalidManifest.of(e instanceof ManifestError ? e.message : String(e)),
-          });
+          const manifest = yield* parseManifest(payload.manifest);
           if (manifest.name !== app.name)
             return yield* BadRequest.of(`plat.config.ts name "${manifest.name}" must be "${app.name}"`);
           if (manifest.auth.account) {

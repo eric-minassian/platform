@@ -1,13 +1,18 @@
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
-import { ORIGIN_HEADER, originSecret, VIEWER_AUTHORIZATION_HEADER } from '@ericminassian/platform-core';
+import {
+  BINDINGS_ENV,
+  ORIGIN_HEADER,
+  originSecret,
+  VIEWER_AUTHORIZATION_HEADER,
+} from '@ericminassian/platform-core';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createNodeServer } from '../src/runtime/http.ts';
 import type { FunctionUrlEvent, LambdaStreaming } from '../src/runtime/lambda-http.ts';
 import { createPlatformFetch, requestModeHandler } from '../src/runtime/server.ts';
-import { captureTelemetry, resetPlatform, useTestBindings } from '../src/testing.ts';
+import { testBindings } from '../src/testing.ts';
 
 // The router copies the viewer's Authorization into VIEWER_AUTHORIZATION_HEADER for every server
 // request, because OAC signs a Web Function request into Authorization. These run each compute
@@ -41,11 +46,10 @@ afterAll(() => {
   globalThis.fetch = realFetch;
 });
 
+// These run the server's entries as deployed, so the stage's bindings come from the environment.
 let secret: string;
-let telemetry: ReturnType<typeof captureTelemetry>;
 beforeEach(async () => {
-  telemetry = captureTelemetry();
-  const b = useTestBindings({
+  const b = testBindings({
     url: 'https://orbit.example.com',
     host: 'orbit.example.com',
     auth: {
@@ -64,11 +68,11 @@ beforeEach(async () => {
       channels: [],
     },
   });
+  process.env[BINDINGS_ENV] = JSON.stringify(b);
   secret = await originSecret(b.stageKey!);
 });
 afterEach(() => {
-  telemetry.stop();
-  resetPlatform();
+  delete process.env[BINDINGS_ENV];
 });
 
 /** What the app's own handler saw of the request. */
@@ -79,8 +83,8 @@ const app = (req: Request) =>
   });
 
 /** A request-mode server, called as Lambda calls it, answering JSON. */
-function requestMode() {
-  const handler = requestModeHandler(app, {
+async function requestMode() {
+  const handler = await requestModeHandler(app, {
     streamifyResponse: (h) => h,
     HttpResponseStream: {
       from: (_stream, prelude) => {
@@ -135,7 +139,7 @@ async function webFunction() {
 
 describe('the viewer’s Authorization', () => {
   it('reaches a request-mode server’s app from the router’s copy, only from the edge', async () => {
-    const call = requestMode();
+    const call = await requestMode();
     const copied = {
       [ORIGIN_HEADER]: secret,
       authorization: 'Bearer orbit_at_1',
@@ -164,7 +168,7 @@ describe('the viewer’s Authorization', () => {
   });
 
   it('signs a Cognito bearer token in, and gets it a realtime token, in both modes', async () => {
-    const call = requestMode();
+    const call = await requestMode();
     const fn = await webFunction();
     try {
       const bearer = `Bearer ${idToken}`;

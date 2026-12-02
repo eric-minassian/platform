@@ -1,47 +1,69 @@
 /**
  * Worker (Lambda Event Function) runtime. An app's `src/worker.ts` exports
- * `defineWorker({ layer, queues, events, crons })` (`../worker.ts`), which
- * compiles to `JobHandlers`; `plat build` generates
- * `export const handler = createWorkerHandler(def)`.
+ * `defineWorker({ app, layer, queues, events, crons })` (`../worker.ts`);
+ * `plat build` generates `export const handler = createWorkerHandler(def)`.
  *
  * One bundle per stage handles every queue, event subscription, cron and
- * direct invocation; the handler dispatches on the event shape. It runs in the
- * worker's function, and in each function of a handler that sets its own
- * memory, timeout or concurrency, which only that handler's jobs reach.
+ * direct invocation; the handler decodes what Lambda delivers and dispatches
+ * on it. It runs in the worker's function, and in each function of a handler
+ * that sets its own memory, timeout or concurrency, which only that
+ * handler's jobs reach.
  *
  * Queue messages, events and cron firings are all jobs (core `jobs.ts`): a run
  * that fails is delivered again after a backoff until its handler's
  * `maxAttempts`, then dead-lettered, and the invocation itself succeeds so
- * Lambda doesn't retry it too. Lambda's own retries are left for crashes and
- * timeouts, where this code never gets to decide. Each job is
- * auto-instrumented (`job`/`err` telemetry, trace propagation from the
- * producer).
+ * Lambda doesn't retry it too. A payload that doesn't decode, or a handler
+ * that fails with `PermanentFailure`, is dead-lettered at once. A run stops
+ * shortly before Lambda's own timeout, so its finalizers run and its `job`
+ * line is written, and is retried like any failure. Lambda's own retries are
+ * left for crashes. Each job is auto-instrumented (`job`/`err` telemetry,
+ * trace propagation from the producer).
  *
  * CONTRACT: used by the CLI build. Keep stable.
  */
 
 import { gunzipSync } from 'node:zlib';
 import {
-  APP_CONFIG_FILE,
-  type InvokePayload,
-  invokePayload,
-  type JobPayload,
+  type AppConfig,
+  CronFiring,
+  DEFAULT_ATTEMPTS,
+  EventBridgeEvent,
+  type HandlerKind,
+  InvokePayload,
+  JobPayload,
   newId,
   toJob,
 } from '@ericminassian/platform-core';
+import {
+  Cause,
+  Clock,
+  type Config,
+  Duration,
+  Effect,
+  Exit,
+  Layer,
+  ManagedRuntime,
+  Option,
+  Predicate,
+  Schema,
+} from 'effect';
+import { observability } from '../observability.ts';
+import { decodePayload } from '../payload.ts';
+import { infrastructure } from '../platform.ts';
 import type { AnyPayload, CronName, EventDetail, EventType, QueueBody, QueueName } from '../register.ts';
-import { getBindings, tryBindings } from './bindings.ts';
-import { client } from './clients.ts';
-import { currentTrace, newContext, runWithContext, startRoot } from './context.ts';
-import { afterFailure, deadLetter, LOCAL_WORKER_URL_ENV } from './jobs.ts';
+import { Bindings } from './bindings.ts';
+import { newContext, RequestContext, type RootContext, startRoot } from './context.ts';
+import { JobDelivery, type Next, retryAt } from './jobs.ts';
+import { Payloads, payloadsLayer, withPayloads } from './payloads.ts';
 import {
   emit,
   emitError,
   endRoot,
   installConsoleCapture,
-  installFetchInstrumentation,
-  log,
+  TelemetryLive,
+  TelemetrySink,
 } from './telemetry.ts';
+import { installFetchInstrumentation, rootSpan } from './tracer.ts';
 
 export interface JobContext {
   /** Trace id propagated from whoever enqueued/published/invoked this job. */
@@ -65,12 +87,39 @@ export interface PlatformEvent<T = unknown> {
   time: Date;
 }
 
-/** Decoded CloudWatch Logs subscription payload (system use: telemetry processor). */
-export interface LogsBatch {
-  logGroup: string;
-  logStream: string;
-  logEvents: Array<{ id: string; timestamp: number; message: string }>;
-}
+/** A CloudWatch Logs subscription's payload, decoded (system use: the telemetry processor). */
+export const LogsBatch = Schema.Struct({
+  messageType: Schema.optionalKey(Schema.String),
+  logGroup: Schema.String,
+  logStream: Schema.String,
+  logEvents: Schema.Array(
+    Schema.Struct({ id: Schema.String, timestamp: Schema.Finite, message: Schema.String }),
+  ),
+});
+export type LogsBatch = typeof LogsBatch.Type;
+
+/**
+ * Fails a job for good: it goes to the stage's dead-letter queue at once, with
+ * `message`, instead of using up its retries. For input no retry will fix.
+ */
+export class PermanentFailure extends Schema.TaggedError<
+  PermanentFailure,
+  { readonly brand: unique symbol }
+>()('PermanentFailure', { message: Schema.String }) {}
+
+/** A delivery the worker can't read: not a job, an event, an invoke or a logs batch. */
+class UnrecognizedEvent extends Schema.TaggedError<UnrecognizedEvent, { readonly brand: unique symbol }>()(
+  'UnrecognizedEvent',
+  {
+    message: Schema.String,
+  },
+) {}
+
+/** A run that would have outlived its function's timeout: stopped, so its finalizers and line still run. */
+export class JobTimedOut extends Schema.TaggedError<JobTimedOut, { readonly brand: unique symbol }>()(
+  'JobTimedOut',
+  { message: Schema.String },
+) {}
 
 /** The dispatch table `createWorkerHandler` runs: one promise-returning handler per job. */
 export interface JobHandlers {
@@ -106,194 +155,332 @@ export type AppWorkerHandlers<Out> = Section<'queues', QueueName, QueueHandlers<
   Section<'events', EventType, EventHandlers<Out>> &
   Section<'crons', CronName, CronHandlers<Out>>;
 
-/** Payload shapes the platform sends to the worker besides jobs and EventBridge events. */
-export type DirectPayload = { __platform: 'cron'; name: string; trace?: string } | InvokePayload;
+/** A worker's handlers as Effects: what `defineWorker` keeps, and what the dispatch runs. */
+export interface EffectHandlers<R> {
+  readonly queues?: Readonly<Record<string, (message: QueueMessage<AnyPayload>, ctx: JobContext) => Job<R>>>;
+  readonly events?: Readonly<Record<string, (event: PlatformEvent<AnyPayload>, ctx: JobContext) => Job<R>>>;
+  readonly crons?: Readonly<Record<string, (ctx: JobContext) => Job<R>>>;
+  readonly invoke?: Readonly<Record<string, (payload: AnyPayload, ctx: JobContext) => Job<R>>>;
+  readonly logs?: (batch: LogsBatch, ctx: JobContext) => Job<R>;
+}
+
+export type Job<R> = Effect.Effect<unknown, unknown, R>;
+
+export const WorkerId: unique symbol = Symbol.for('@ericminassian/platform/Worker');
+
+/** What `defineWorker` returns beside the `JobHandlers` shape: how the worker runs its jobs. */
+export interface WorkerSpec<R, E> {
+  readonly layer: Layer.Layer<R, E>;
+  readonly handlers: EffectHandlers<R>;
+  readonly app: AppConfig | undefined;
+  /** Shared by the worker's layer and the stage's infrastructure, so each is built once. */
+  readonly memoMap: Layer.MemoMap;
+}
+
+export const isWorker = (u: unknown): u is { readonly [WorkerId]: WorkerSpec<unknown, unknown> } =>
+  Predicate.hasProperty(u, WorkerId);
 
 interface LambdaContextLike {
   getRemainingTimeInMillis?: () => number;
   awsRequestId?: string;
 }
 
+// ---------------------------------------------------------------- what Lambda delivers
+
 /** A queue's SQS batch: only from a queue created before 0.4.0, while it drains. */
-interface SqsRecord {
-  messageId: string;
-  body: string;
-  eventSource: string;
-  eventSourceARN: string;
-  attributes?: { ApproximateReceiveCount?: string; SentTimestamp?: string };
-  messageAttributes?: Record<string, { stringValue?: string; dataType?: string }>;
+const SqsRecord = Schema.Struct({
+  messageId: Schema.String,
+  body: Schema.String,
+  eventSource: Schema.Literal('aws:sqs'),
+  eventSourceARN: Schema.String,
+  attributes: Schema.optionalKey(
+    Schema.Struct({
+      ApproximateReceiveCount: Schema.optionalKey(Schema.String),
+      SentTimestamp: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  messageAttributes: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.Struct({ stringValue: Schema.optionalKey(Schema.String) })),
+  ),
+});
+type SqsRecord = typeof SqsRecord.Type;
+const SqsBatch = Schema.Struct({ Records: Schema.NonEmptyArray(SqsRecord) });
+
+/** A CloudWatch Logs subscription delivery: the batch, gzipped and base64-encoded. */
+const LogsDelivery = Schema.Struct({ awslogs: Schema.Struct({ data: Schema.String }) });
+
+/** Everything a worker function can receive. */
+const WorkerEvent = Schema.Union([
+  InvokePayload,
+  JobPayload,
+  CronFiring,
+  EventBridgeEvent,
+  LogsDelivery,
+  SqsBatch,
+]);
+const decodeWorkerEvent = Schema.decodeUnknownEffect(WorkerEvent);
+const decodeLogsBatch = Schema.decodeUnknownEffect(Schema.fromJsonString(LogsBatch));
+
+// ---------------------------------------------------------------- running jobs
+
+/** Stops a run this long before Lambda would, so it can still schedule its retry and write its line. */
+const DEADLINE_MARGIN = Duration.millis(1_500);
+
+const remainingOf = (lambdaCtx: LambdaContextLike | undefined) => () =>
+  lambdaCtx?.getRemainingTimeInMillis?.() ?? Number.POSITIVE_INFINITY;
+
+/** `run`, stopped with `JobTimedOut` short of the function's own timeout. */
+const withDeadline = <A, E, R>(run: Effect.Effect<A, E, R>, remainingMs: () => number) => {
+  const remaining = remainingMs();
+  if (!Number.isFinite(remaining)) return run;
+  const duration = Duration.millis(Math.max(0, remaining - Duration.toMillis(DEADLINE_MARGIN)));
+  return Effect.timeoutOrElse(run, {
+    duration,
+    orElse: () =>
+      Effect.fail(
+        new JobTimedOut({
+          message: `stopped after ${Duration.format(duration)}, ${Duration.format(DEADLINE_MARGIN)} short of the function's timeout`,
+        }),
+      ),
+  });
+};
+
+/** The failure behind a failed run, for its `err` line and dead letter. */
+function failureOf(cause: Cause.Cause<unknown>): { error: unknown; permanent: boolean } {
+  const permanent = cause.reasons.some(
+    (r) => Cause.isFailReason(r) && Predicate.isTagged(r.error, 'PermanentFailure'),
+  );
+  return { error: Cause.prettyErrors(cause)[0] ?? Cause.squash(cause), permanent };
 }
 
-type Kind = 'queue' | 'event' | 'cron' | 'invoke';
+const ms = (start: bigint, end: bigint) => Math.round(Number(end - start) / 100_000) / 10;
 
-type Outcome<R> = { ok: true; value: R } | { ok: false; error: unknown };
+type Kind = HandlerKind | 'invoke';
+
+/** How a run ended, for `runJob` and the dispatch. */
+export type JobRun =
+  | { readonly status: 'ok'; readonly value: unknown }
+  | { readonly status: 'error'; readonly error: unknown; readonly next?: Next };
 
 /**
- * Runs one job with its telemetry. `onFailure` decides what happens after a
- * failed run (`next` on the `job` line); when it fails itself, the job line
- * says so and its error is thrown, so Lambda retries the invocation.
+ * Runs one job as the root of its trace, with its telemetry. `onFailure`
+ * decides what happens after a failed run (`next` on the `job` line); when it
+ * fails itself (a defect), the job line says so and the defect is the
+ * invocation's, so Lambda retries it.
  */
-async function runJob<R>(
+const runRoot = <R, R2 = never>(
   kind: Kind,
   name: string,
   trace: string | undefined,
   attempt: number,
-  lambdaCtx: LambdaContextLike | undefined,
-  fn: (ctx: JobContext) => R | Promise<R>,
-  onFailure?: (error: unknown) => Promise<'retry' | 'dead'>,
-): Promise<Outcome<R>> {
-  const ctx = startRoot(trace);
-  ctx.job = `${kind}:${name}`;
-  return runWithContext(ctx, async () => {
-    const t0 = performance.now();
-    const jobCtx: JobContext = {
-      trace: ctx.trace,
-      attempt,
-      remainingMs: () => lambdaCtx?.getRemainingTimeInMillis?.() ?? Number.POSITIVE_INFINITY,
+  remainingMs: () => number,
+  run: (ctx: JobContext) => Job<R>,
+  onFailure?: (error: unknown, permanent: boolean) => Effect.Effect<Next, never, R2>,
+): Effect.Effect<JobRun, never, R | R2> =>
+  Effect.gen(function* () {
+    const sink = yield* TelemetrySink;
+    const clock = yield* Clock.Clock;
+    const t0 = clock.currentTimeNanosUnsafe();
+    const ctx = startRoot(sink, t0, trace);
+    ctx.job = `${kind}:${name}`;
+    const jobCtx: JobContext = { trace: ctx.trace, attempt, remainingMs };
+    const exit = yield* Effect.suspend(() => withDeadline(run(jobCtx), remainingMs)).pipe(
+      Effect.provideService(RequestContext, ctx),
+      Effect.withParentSpan(rootSpan(ctx)),
+      Effect.exit,
+    );
+    const ended = () => {
+      const now = clock.currentTimeNanosUnsafe();
+      return { ts: Number(now / 1_000_000n), dur: ms(t0, now) };
     };
-    let outcome: Outcome<R>;
-    try {
-      outcome = { ok: true, value: await fn(jobCtx) };
-    } catch (error) {
-      outcome = { ok: false, error };
+    if (Exit.isSuccess(exit)) {
+      endRoot(ctx, 'job', { kind, name, status: 'ok', attempt, ...ended() });
+      return { status: 'ok', value: exit.value } as const;
     }
-    if (outcome.ok) {
-      endRoot(ctx, 'job', { kind, name, status: 'ok', dur: ms(t0), attempt });
-      return outcome;
+    const { error, permanent } = failureOf(exit.cause);
+    emitError(sink, ctx, error, 'job', { job: ctx.job, ts: clock.currentTimeMillisUnsafe() });
+    const line = { kind, name, status: 'error' as const, attempt };
+    if (!onFailure) {
+      endRoot(ctx, 'job', { ...line, ...ended() });
+      return { status: 'error', error } as const;
     }
-    emitError(outcome.error, 'job', { job: `${kind}:${name}` });
-    const next = onFailure ? await onFailure(outcome.error).catch((e: unknown) => e as Error) : undefined;
-    const line = { kind, name, status: 'error' as const, dur: ms(t0), attempt };
-    if (next instanceof Error) {
-      endRoot(ctx, 'job', line);
-      throw next;
+    const next = yield* Effect.exit(
+      onFailure(error, permanent).pipe(Effect.provideService(RequestContext, ctx)),
+    );
+    if (Exit.isFailure(next)) {
+      endRoot(ctx, 'job', { ...line, ...ended() });
+      return yield* Effect.failCause(next.cause).pipe(Effect.orDie);
     }
-    endRoot(ctx, 'job', next ? { ...line, next } : line);
-    return outcome;
+    endRoot(ctx, 'job', { ...line, ...ended(), next: next.value });
+    return { status: 'error', error, next: next.value } as const;
   });
-}
 
-function ms(t0: number): number {
-  return Math.round((performance.now() - t0) * 10) / 10;
-}
+/** The attempts a handler gets: as `app` declares them when given, else as the stage's bindings say. */
+const attemptsFor = (app: AppConfig | undefined, kind: HandlerKind, name: string) =>
+  Effect.map(JobDelivery, (delivery) => {
+    const declared =
+      kind === 'queue'
+        ? app?.queues?.[name]?.maxAttempts
+        : kind === 'event'
+          ? Array.isArray(app?.events)
+            ? undefined
+            : (app?.events as Record<string, { maxAttempts?: number }> | undefined)?.[name]?.maxAttempts
+          : (() => {
+              const cron = app?.crons?.[name];
+              return typeof cron === 'object' ? cron.maxAttempts : undefined;
+            })();
+    return declared ?? (app ? DEFAULT_ATTEMPTS[kind] : delivery.attemptsFor(kind, name));
+  });
 
-function parseBody(raw: string): unknown {
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return raw;
-  }
-}
-
-function isSqsEvent(e: unknown): e is { Records: SqsRecord[] } {
-  const records = (e as { Records?: unknown })?.Records;
-  return Array.isArray(records) && records.length > 0 && (records[0] as SqsRecord)?.eventSource === 'aws:sqs';
-}
-
-function isInvoke(e: unknown): e is Extract<DirectPayload, { __platform: 'invoke' }> {
-  return (e as { __platform?: unknown })?.__platform === 'invoke';
-}
-
-function isLogs(e: unknown): e is { awslogs: { data: string } } {
-  return typeof (e as { awslogs?: { data?: unknown } })?.awslogs?.data === 'string';
-}
-
-/** Lambda handler for a worker definition. */
-export function createWorkerHandler(
-  def: JobHandlers,
-): (event: unknown, context: unknown) => Promise<unknown> {
-  installConsoleCapture();
-  installFetchInstrumentation();
-  emit('env', { event: 'start', runtime: 'worker', initMs: Math.round(performance.now()) });
-
-  return async (event: unknown, context: unknown) => {
-    const lambdaCtx = context as LambdaContextLike | undefined;
-
-    if (isSqsEvent(event)) return handleLegacySqs(def, event.Records, lambdaCtx);
-
-    if (isLogs(event)) {
-      const decoded = JSON.parse(
-        gunzipSync(Buffer.from(event.awslogs.data, 'base64')).toString('utf8'),
-      ) as LogsBatch & {
-        messageType?: string;
-      };
-      if (decoded.messageType === 'CONTROL_MESSAGE') return undefined;
-      if (!def.logs) {
-        log.warn('worker received a CloudWatch Logs batch but defines no `logs` handler');
-        return undefined;
-      }
-      const ctx = newContext();
-      return runWithContext(ctx, () =>
-        def.logs!(
-          { logGroup: decoded.logGroup, logStream: decoded.logStream, logEvents: decoded.logEvents ?? [] },
-          {
-            trace: ctx.trace,
-            attempt: 1,
-            remainingMs: () => lambdaCtx?.getRemainingTimeInMillis?.() ?? Number.POSITIVE_INFINITY,
-          },
-        ),
+/**
+ * What a worker does with a job whose run failed: deliver the next attempt
+ * after a backoff, or, after its last (or a permanent failure), put it in the
+ * dead-letter queue.
+ */
+const afterFailure = (app: AppConfig | undefined, job: JobPayload, error: unknown, permanent: boolean) =>
+  Effect.gen(function* () {
+    const delivery = yield* JobDelivery;
+    if (!permanent && job.attempt < (yield* attemptsFor(app, job.kind, job.name))) {
+      yield* delivery.deliver(
+        { ...job, attempt: job.attempt + 1 },
+        retryAt(job, yield* Clock.currentTimeMillis),
       );
+      return 'retry' as const;
     }
+    yield* delivery.deadLetter(job, error);
+    return 'dead' as const;
+  });
 
-    if (isInvoke(event)) {
-      const handler = def.invoke?.[event.name];
-      if (!handler) throw new Error(`no invoke handler "${event.name}"`);
-      const r = await runJob('invoke', event.name, event.trace, 1, lambdaCtx, (ctx) =>
-        handler(event.payload, ctx),
-      );
-      // Rethrow: a direct invoke's caller gets the error, and an async one's goes to Lambda's
-      // retries and then the dead-letter queue (the on-failure destination).
-      if (!r.ok) throw r.error;
-      return r.value;
-    }
-
-    // A queue message, an event from EventBridge, a cron firing from Scheduler, or a retry.
-    const job = toJob(event, lambdaCtx?.awsRequestId ?? newId('j'), Date.now());
-    if (!job) throw new Error('Unrecognized worker event');
-    await runJobPayload(def, job, lambdaCtx);
-    return undefined;
-  };
-}
-
-/** Runs a queue, event or cron job; a failed run is retried later or dead-lettered, never rethrown. */
-async function runJobPayload(
-  def: JobHandlers,
+/** The handler `job` runs, with its payload decoded; `undefined` when the worker has none. */
+function handlerFor<R>(
+  handlers: EffectHandlers<R>,
   job: JobPayload,
-  lambdaCtx: LambdaContextLike | undefined,
-): Promise<void> {
-  const run = handlerFor(def, job);
-  if (!run) {
-    // A handler removed while jobs for it were waiting (a retry, a delayed send): keep the job.
-    const error = new Error(`the worker has no ${job.kind} handler "${job.name}"`);
-    error.name = 'NoHandler';
-    emitError(error, 'job', { job: `${job.kind}:${job.name}` });
-    await deadLetter(job, error);
-    return;
-  }
-  await runJob(job.kind, job.name, job.trace, job.attempt, lambdaCtx, run, (error) =>
-    afterFailure(job, error),
-  );
-}
-
-function handlerFor(def: JobHandlers, job: JobPayload): ((ctx: JobContext) => unknown) | undefined {
+): ((ctx: JobContext) => Job<R>) | undefined {
+  const payload = (
+    schemaOf: (p: { queue(n: string): unknown; event(t: string): unknown }) => unknown,
+    value: unknown,
+    what: string,
+  ) =>
+    Effect.flatMap(Payloads, (payloads) =>
+      decodePayload(schemaOf(payloads) as Parameters<typeof decodePayload>[0], value).pipe(
+        // No retry will make it decode: it goes to the dead-letter queue now, saying why.
+        Effect.mapError(
+          (e) => new PermanentFailure({ message: `${what} doesn't match its schema: ${e.message}` }),
+        ),
+      ),
+    );
   if (job.kind === 'queue') {
-    const handler = def.queues?.[job.name];
+    const handler = handlers.queues?.[job.name];
     return (
       handler &&
       ((ctx) =>
-        handler({ id: job.id, body: job.body, attempt: job.attempt, sentAt: new Date(job.sentAt) }, ctx))
+        Effect.flatMap(
+          payload((p) => p.queue(job.name), job.body, `queue "${job.name}": the body`),
+          (body) => handler({ id: job.id, body, attempt: job.attempt, sentAt: new Date(job.sentAt) }, ctx),
+        ))
     );
   }
   if (job.kind === 'event') {
-    const handler = def.events?.[job.name];
+    const handler = handlers.events?.[job.name];
     return (
       handler &&
-      ((ctx) => handler({ id: job.id, type: job.name, detail: job.detail, time: new Date(job.sentAt) }, ctx))
+      ((ctx) =>
+        Effect.flatMap(
+          payload((p) => p.event(job.name), job.detail, `event "${job.name}": the detail`),
+          (detail) => handler({ id: job.id, type: job.name, detail, time: new Date(job.sentAt) }, ctx),
+        ))
     );
   }
-  const handler = def.crons?.[job.name];
+  const handler = handlers.crons?.[job.name];
   return handler && ((ctx) => handler(ctx));
 }
+
+/** Runs a queue, event or cron job; a failed run is retried later or dead-lettered, never rethrown. */
+export const runJobPayload = <R>(
+  handlers: EffectHandlers<R>,
+  app: AppConfig | undefined,
+  job: JobPayload,
+  remainingMs: () => number = () => Number.POSITIVE_INFINITY,
+): Effect.Effect<JobRun, never, R | JobDelivery> =>
+  Effect.gen(function* () {
+    const run = handlerFor(handlers, job);
+    if (!run) {
+      // A handler removed while jobs for it were waiting (a retry, a delayed send): keep the job.
+      const error = new Error(`the worker has no ${job.kind} handler "${job.name}"`);
+      error.name = 'NoHandler';
+      const sink = yield* TelemetrySink;
+      emitError(sink, undefined, error, 'job', { job: `${job.kind}:${job.name}` });
+      yield* (yield* JobDelivery).deadLetter(job, error);
+      return { status: 'error', error, next: 'dead' } as const;
+    }
+    return yield* runRoot(job.kind, job.name, job.trace, job.attempt, remainingMs, run, (error, permanent) =>
+      afterFailure(app, job, error, permanent),
+    );
+  }).pipe(withPayloads(app));
+
+/** Runs an `invoke` handler: its result, or its failure. */
+export const runInvoke = <R>(
+  handlers: EffectHandlers<R>,
+  payload: InvokePayload,
+  remainingMs: () => number = () => Number.POSITIVE_INFINITY,
+): Effect.Effect<JobRun, never, R> => {
+  const handler = handlers.invoke?.[payload.name];
+  if (!handler) return Effect.die(new Error(`no invoke handler "${payload.name}"`));
+  return runRoot('invoke', payload.name, payload.trace, 1, remainingMs, (ctx) =>
+    handler(payload.payload, ctx),
+  );
+};
+
+/** The dispatch of one invocation: what Lambda delivered, decoded and run. */
+export const dispatch = <R>(
+  handlers: EffectHandlers<R>,
+  app: AppConfig | undefined,
+  input: unknown,
+  lambdaCtx: LambdaContextLike | undefined,
+): Effect.Effect<unknown, unknown, R | JobDelivery | Bindings> =>
+  withPayloads(app)(
+    Effect.gen(function* () {
+      const remainingMs = remainingOf(lambdaCtx);
+      const event = yield* decodeWorkerEvent(input).pipe(
+        Effect.mapError(() => new UnrecognizedEvent({ message: 'Unrecognized worker event' })),
+      );
+      if ('Records' in event) return yield* drainLegacySqs(handlers, event.Records, remainingMs);
+      if ('awslogs' in event) return yield* deliverLogs(handlers, event.awslogs.data, remainingMs);
+      if ('__platform' in event && event.__platform === 'invoke') {
+        const r = yield* runInvoke(handlers, event, remainingMs);
+        // A direct invoke's caller gets the error, and an async one's goes to Lambda's retries and
+        // then the dead-letter queue (the on-failure destination).
+        if (r.status === 'error') return yield* Effect.fail(r.error);
+        return r.value;
+      }
+      // A queue message, an event from EventBridge, a cron firing from Scheduler, or a retry.
+      const now = yield* Clock.currentTimeMillis;
+      const job = toJob(event, lambdaCtx?.awsRequestId ?? newId('j'), now);
+      if (!job) return yield* new UnrecognizedEvent({ message: 'Unrecognized worker event' });
+      yield* runJobPayload(handlers, app, job, remainingMs);
+      return undefined;
+    }),
+  );
+
+/** A CloudWatch Logs subscription delivery: no job line; its spans are written as they end. */
+const deliverLogs = <R>(handlers: EffectHandlers<R>, data: string, remainingMs: () => number) =>
+  Effect.gen(function* () {
+    const batch = yield* decodeLogsBatch(gunzipSync(Buffer.from(data, 'base64')).toString('utf8')).pipe(
+      Effect.orDie,
+    );
+    if (batch.messageType === 'CONTROL_MESSAGE') return undefined;
+    if (!handlers.logs) {
+      yield* Effect.logWarning('worker received a CloudWatch Logs batch but defines no `logs` handler');
+      return undefined;
+    }
+    const sink = yield* TelemetrySink;
+    const ctx: RootContext = newContext(sink, (yield* Clock.Clock).currentTimeNanosUnsafe());
+    const logs = handlers.logs;
+    return yield* Effect.suspend(() => logs(batch, { trace: ctx.trace, attempt: 1, remainingMs })).pipe(
+      Effect.provideService(RequestContext, ctx),
+      Effect.withParentSpan(rootSpan(ctx)),
+    );
+  });
 
 /**
  * A pre-0.4.0 queue still draining: the engine keeps its event source mapping
@@ -301,61 +488,113 @@ function handlerFor(def: JobHandlers, job: JobPayload): ((ctx: JobContext) => un
  * SQS (partial batch response), whose redrive policy moves them to the old
  * dead-letter queue; the next deploy moves those into the stage's.
  */
-async function handleLegacySqs(
-  def: JobHandlers,
-  records: SqsRecord[],
-  lambdaCtx: LambdaContextLike | undefined,
-): Promise<{ batchItemFailures: Array<{ itemIdentifier: string }> }> {
-  const b = tryBindings();
-  const prefix = b ? `${b.app}--${b.stage}--` : '';
-  const failures: Array<{ itemIdentifier: string }> = [];
-  for (const record of records) {
-    const queueName = record.eventSourceARN.slice(record.eventSourceARN.lastIndexOf(':') + 1);
-    const name = prefix && queueName.startsWith(prefix) ? queueName.slice(prefix.length) : undefined;
-    const handler = name ? def.queues?.[name] : undefined;
-    if (!name || !handler) {
-      emitError(new Error(`no queue handler for ${record.eventSourceARN}`), 'job');
-      failures.push({ itemIdentifier: record.messageId });
-      continue;
+const drainLegacySqs = <R>(
+  handlers: EffectHandlers<R>,
+  records: ReadonlyArray<SqsRecord>,
+  remainingMs: () => number,
+) =>
+  Effect.gen(function* () {
+    const b = yield* Bindings;
+    const sink = yield* TelemetrySink;
+    const prefix = `${b.app}--${b.stage}--`;
+    const failures: Array<{ itemIdentifier: string }> = [];
+    for (const record of records) {
+      const queueName = record.eventSourceARN.slice(record.eventSourceARN.lastIndexOf(':') + 1);
+      const name = queueName.startsWith(prefix) ? queueName.slice(prefix.length) : undefined;
+      const handler = name ? handlers.queues?.[name] : undefined;
+      if (!name || !handler) {
+        emitError(sink, undefined, new Error(`no queue handler for ${record.eventSourceARN}`), 'job');
+        failures.push({ itemIdentifier: record.messageId });
+        continue;
+      }
+      const attempt = Number(record.attributes?.ApproximateReceiveCount ?? '1');
+      const trace = record.messageAttributes?.trace?.stringValue;
+      const sentAt = new Date(Number(record.attributes?.SentTimestamp ?? (yield* Clock.currentTimeMillis)));
+      const body = Option.getOrElse(
+        Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(record.body),
+        () => record.body,
+      );
+      const r = yield* runRoot('queue', name, trace, attempt, remainingMs, (ctx) =>
+        Effect.flatMap(Payloads, (payloads) =>
+          decodePayload(payloads.queue(name), body).pipe(
+            Effect.mapError(
+              (e) =>
+                new PermanentFailure({
+                  message: `queue "${name}": the body doesn't match its schema: ${e.message}`,
+                }),
+            ),
+            Effect.flatMap((decoded) =>
+              handler({ id: record.messageId, body: decoded, attempt, sentAt }, ctx),
+            ),
+          ),
+        ),
+      );
+      if (r.status === 'error') failures.push({ itemIdentifier: record.messageId });
     }
-    const attempt = Number(record.attributes?.ApproximateReceiveCount ?? '1');
-    const trace = record.messageAttributes?.trace?.stringValue;
-    const sentAt = new Date(Number(record.attributes?.SentTimestamp ?? Date.now()));
-    const r = await runJob('queue', name, trace, attempt, lambdaCtx, (ctx) =>
-      handler({ id: record.messageId, body: parseBody(record.body), attempt, sentAt }, ctx),
-    );
-    if (!r.ok) failures.push({ itemIdentifier: record.messageId });
-  }
-  return { batchItemFailures: failures };
+    return { batchItemFailures: failures };
+  });
+
+// ---------------------------------------------------------------- the Lambda handler
+
+/** A plain `JobHandlers` table as Effect handlers. */
+function fromPromises(def: JobHandlers): EffectHandlers<never> {
+  const wrap =
+    <Args extends unknown[]>(f: (...args: Args) => unknown) =>
+    (...args: Args) =>
+      // A handler that rejects fails its run with what it rejected with.
+      Effect.promise(async () => f(...args));
+  const each = <F extends (...args: never[]) => unknown>(table: Record<string, F> | undefined) =>
+    table && Object.fromEntries(Object.entries(table).map(([n, f]) => [n, wrap(f)]));
+  return {
+    ...(def.queues ? { queues: each(def.queues) } : {}),
+    ...(def.events ? { events: each(def.events) } : {}),
+    ...(def.crons ? { crons: each(def.crons) } : {}),
+    ...(def.invoke ? { invoke: each(def.invoke) } : {}),
+    ...(def.logs ? { logs: wrap(def.logs) } : {}),
+  } as EffectHandlers<never>;
 }
 
-/** Invoke another named job on this stage's worker asynchronously. */
-export async function invokeJob(name: string, payload: unknown): Promise<void> {
-  const worker = getBindings().worker;
-  if (!worker)
-    throw new Error(
-      `This app has no worker. Add \`worker\` (or queues, events or crons) to ${APP_CONFIG_FILE}.`,
-    );
-  // `plat jobs invoke` sends the same (core's `invokePayload`), so a handler can't tell the two apart.
-  const body = invokePayload(name, payload, currentTrace());
-  // `plat dev` / `plat test` run the worker as a local Node process (the
-  // emulator's Lambda sandbox has no networking modules) and set this URL.
-  const local = process.env[LOCAL_WORKER_URL_ENV];
-  if (local) {
-    // Fire-and-forget like an async Lambda invoke; failures surface in the worker's logs.
-    void fetch(local, { method: 'POST', body: JSON.stringify(body) })
-      .then((r) => r.body?.cancel())
-      .catch((err: unknown) => console.warn(`invokeJob(${name}) could not reach the local worker`, err));
-    return;
-  }
-  const { InvokeCommand } = await import('@aws-sdk/client-lambda');
-  const lambda = await client('lambda');
-  const out = await lambda.send(
-    new InvokeCommand({
-      FunctionName: worker,
-      InvocationType: 'Event',
-      Payload: new TextEncoder().encode(JSON.stringify(body)),
+/** The stage's infrastructure and its telemetry on stdout, from the function's environment. */
+const WorkerLive = TelemetryLive.pipe(Layer.provideMerge(infrastructure));
+
+/**
+ * Lambda handler for a worker definition, on the stage's infrastructure
+ * (`WorkerLive`, from the environment, unless given).
+ */
+export function createWorkerHandler(
+  def: JobHandlers,
+  live: Layer.Layer<Layer.Success<typeof WorkerLive>, Config.ConfigError> = WorkerLive,
+): (event: unknown, context: unknown) => Promise<unknown> {
+  const initMs = Math.round(performance.now());
+  const spec: WorkerSpec<unknown, unknown> = isWorker(def)
+    ? def[WorkerId]
+    : {
+        layer: Layer.empty as Layer.Layer<unknown>,
+        handlers: fromPromises(def),
+        app: undefined,
+        memoMap: Layer.makeMemoMapUnsafe(),
+      };
+  const runtime = ManagedRuntime.make(
+    (spec.layer as Layer.Layer<never, unknown>).pipe(
+      Layer.provideMerge(Layer.mergeAll(observability, payloadsLayer(spec.app))),
+      Layer.provideMerge(live),
+    ),
+    { memoMap: spec.memoMap },
+  );
+  // Built while the function starts: the stage's bindings decode, the console and fetch are
+  // instrumented, and the start line is written. A first job waits for it.
+  const ready = runtime.runPromise(
+    Effect.map(TelemetrySink, (sink) => {
+      installConsoleCapture(sink);
+      installFetchInstrumentation();
+      emit(sink, undefined, 'env', { event: 'start', runtime: 'worker', initMs });
     }),
   );
-  if (out.FunctionError) throw new Error(`invokeJob(${name}) failed: ${out.FunctionError}`);
+  ready.catch(() => {});
+
+  return async (event: unknown, context: unknown) => {
+    await ready;
+    const lambdaCtx = context as LambdaContextLike | undefined;
+    return runtime.runPromise(dispatch(spec.handlers as EffectHandlers<never>, spec.app, event, lambdaCtx));
+  };
 }

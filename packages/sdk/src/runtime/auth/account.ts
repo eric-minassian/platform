@@ -17,7 +17,6 @@
  * The rules here are shared: `cognitoAccountRoutes` acts through Cognito
  * (the emulator's under `plat dev`), and `Platform.layerMemory` in memory.
  */
-import type { CognitoIdentityProviderClient } from '@aws-sdk/client-cognito-identity-provider';
 import {
   ACCOUNT_SCOPE,
   type AccountPasskey,
@@ -35,18 +34,17 @@ import {
   reauthRequiredBody,
   UNAUTHORIZED_BODY,
 } from '@ericminassian/platform-core';
+import { Clock, Data, Effect, Predicate } from 'effect';
 import type { JWTPayload } from 'jose';
-import { client } from '../clients.ts';
-import { log } from '../telemetry.ts';
+import { aws, type AwsError, catchAws } from '../clients.ts';
 import { parseCookies } from './cookies.ts';
 import {
+  type Cognito,
   cognitoUsername,
-  errorName,
-  forgetLocalMfa,
+  failureReason,
   isRefreshRefused,
-  refreshTokens,
+  type StageTokens,
   type Tokens,
-  verifyTokenClaims,
 } from './tokens.ts';
 
 /** Who is asking. */
@@ -64,51 +62,47 @@ export interface AccountSession {
   readonly refreshToken?: string;
 }
 
+/** A request the account routes answer with a body of their own. */
+export class AccountRefusal extends Data.TaggedError('AccountRefusal')<{
+  readonly status: number;
+  readonly body: unknown;
+  readonly headers: Readonly<Record<string, string>>;
+}> {}
+
 /** What reads and changes a user's sign-in security. */
 export interface AccountBackend {
-  status(session: AccountSession): Promise<Omit<AccountStatusBody, 'recentSignIn'>>;
+  status(session: AccountSession): Effect.Effect<Omit<AccountStatusBody, 'recentSignIn'>, AccountRefusal>;
   /** Deleting one that's gone already is no failure. */
-  deletePasskey(session: AccountSession, id: string): Promise<void>;
+  deletePasskey(session: AccountSession, id: string): Effect.Effect<void, AccountRefusal>;
   /** A new secret for an authenticator app, not yet on. */
-  beginAuthenticator(session: AccountSession): Promise<string>;
+  beginAuthenticator(session: AccountSession): Effect.Effect<string, AccountRefusal>;
   /** Turns the authenticator app on if `code` is its current code; false if it isn't. */
-  confirmAuthenticator(session: AccountSession, code: string): Promise<boolean>;
-  disableAuthenticator(session: AccountSession): Promise<void>;
+  confirmAuthenticator(session: AccountSession, code: string): Effect.Effect<boolean, AccountRefusal>;
+  disableAuthenticator(session: AccountSession): Effect.Effect<void, AccountRefusal>;
 }
 
 export interface AccountRoutes {
-  /** The session behind `request`; throws `AccountRefusal` when there's none fit for these routes. */
-  session(request: Request): Promise<AccountSession>;
+  /** The session behind `request`; fails with `AccountRefusal` when there's none fit for these routes. */
+  session(request: Request): Effect.Effect<AccountSession, AccountRefusal>;
   backend: AccountBackend;
   /** The authenticator app's issuer: the platform's domain, since the account is every app's. */
   issuer: string;
   /** After the authenticator app changed: issue the session's tokens again, so `mfa` follows at once. */
-  changed(session: AccountSession): Promise<void>;
-  nowSeconds(): number;
-}
-
-/** A request the account routes answer with a body of their own. */
-export class AccountRefusal extends Error {
-  readonly status: number;
-  readonly body: unknown;
-  readonly headers: Readonly<Record<string, string>>;
-  constructor(status: number, body: unknown, headers: Readonly<Record<string, string>> = {}) {
-    super(`account route refused the request (${status})`);
-    this.status = status;
-    this.body = body;
-    this.headers = headers;
-  }
+  changed(session: AccountSession): Effect.Effect<void>;
 }
 
 const RETRY_AFTER_SECONDS = 30;
 
+const refusal = (status: number, body: unknown, headers: Readonly<Record<string, string>> = {}) =>
+  new AccountRefusal({ status, body, headers });
+
 export const refuse = {
-  signedOut: () => new AccountRefusal(401, UNAUTHORIZED_BODY),
+  signedOut: () => refusal(401, UNAUTHORIZED_BODY),
   /** The sign-in is too old for a change, or the session's tokens lack `ACCOUNT_SCOPE`. */
-  reauth: (request: Request) => new AccountRefusal(403, reauthRequiredBody(pageOf(request))),
-  invalidCode: () => new AccountRefusal(400, INVALID_CODE_BODY),
+  reauth: (request: Request) => refusal(403, reauthRequiredBody(pageOf(request))),
+  invalidCode: () => refusal(400, INVALID_CODE_BODY),
   rateLimited: () =>
-    new AccountRefusal(
+    refusal(
       429,
       {
         _tag: 'RateLimited',
@@ -172,64 +166,65 @@ function sameOrigin(request: Request): boolean {
   return request.headers.get('origin') === new URL(request.url).origin;
 }
 
-async function codeOf(request: Request): Promise<string | undefined> {
-  try {
-    const body = (await request.json()) as { code?: unknown };
-    return typeof body?.code === 'string' ? body.code.trim() : undefined;
-  } catch {
-    return undefined;
-  }
-}
+const codeOf = (request: Request): Effect.Effect<string | undefined> =>
+  Effect.promise(async () => {
+    try {
+      const body: unknown = await request.json();
+      const code = Predicate.hasProperty(body, 'code') ? body.code : undefined;
+      return Predicate.isString(code) ? code.trim() : undefined;
+    } catch {
+      return undefined;
+    }
+  });
 
-export async function handleAccountRoute(
+const noContent = () => new Response(null, { status: 204, headers: noStore });
+
+export const handleAccountRoute = (
   request: Request,
   route: AccountRoute,
   routes: AccountRoutes,
-): Promise<Response> {
+): Effect.Effect<Response> => {
   const allowed = METHODS[route.kind];
   if (!allowed.includes(request.method))
-    return json(methodNotAllowedBody(allowed), 405, { allow: allowed.join(', ') });
-  try {
-    const session = await routes.session(request);
-    const recent =
-      session.authTime !== undefined && routes.nowSeconds() - session.authTime <= RECENT_SIGN_IN_SECONDS;
+    return Effect.succeed(json(methodNotAllowedBody(allowed), 405, { allow: allowed.join(', ') }));
+  return Effect.gen(function* () {
+    const session = yield* routes.session(request);
+    const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+    const recent = session.authTime !== undefined && now - session.authTime <= RECENT_SIGN_IN_SECONDS;
     const { backend } = routes;
     if (route.kind === 'status') {
-      const status = await backend.status(session);
+      const status = yield* backend.status(session);
       const body: AccountStatusBody = { ...status, recentSignIn: recent };
       return json(body);
     }
     if (session.viaCookie && !sameOrigin(request)) return json(CROSS_ORIGIN_BODY, 403);
-    if (!recent) throw refuse.reauth(request);
+    if (!recent) return yield* refuse.reauth(request);
     if (route.kind === 'passkey') {
-      await backend.deletePasskey(session, route.id);
-      return new Response(null, { status: 204, headers: noStore });
+      yield* backend.deletePasskey(session, route.id);
+      return noContent();
     }
     if (route.kind === 'confirm') {
-      const code = await codeOf(request);
-      if (!code || !/^\d{6}$/.test(code) || !(await backend.confirmAuthenticator(session, code)))
-        throw refuse.invalidCode();
-      await routes.changed(session);
-      return new Response(null, { status: 204, headers: noStore });
+      const code = yield* codeOf(request);
+      if (!code || !/^\d{6}$/.test(code) || !(yield* backend.confirmAuthenticator(session, code)))
+        return yield* refuse.invalidCode();
+      yield* routes.changed(session);
+      return noContent();
     }
     if (request.method === 'DELETE') {
-      await backend.disableAuthenticator(session);
-      await routes.changed(session);
-      return new Response(null, { status: 204, headers: noStore });
+      yield* backend.disableAuthenticator(session);
+      yield* routes.changed(session);
+      return noContent();
     }
-    const secret = await backend.beginAuthenticator(session);
+    const secret = yield* backend.beginAuthenticator(session);
     // An access token has no email claim; the account's address names it in the authenticator app.
-    const account = session.user.email ?? (await backend.status(session)).email ?? session.user.id;
+    const account = session.user.email ?? (yield* backend.status(session)).email ?? session.user.id;
     const body: AuthenticatorSetupBody = {
       secret,
       uri: otpauthUri({ secret, issuer: routes.issuer, account }),
     };
     return json(body);
-  } catch (e) {
-    if (e instanceof AccountRefusal) return json(e.body, e.status, e.headers);
-    throw e;
-  }
-}
+  }).pipe(Effect.catchTag('AccountRefusal', (e) => Effect.succeed(json(e.body, e.status, e.headers))));
+};
 
 // ---------------------------------------------------------------- Cognito (deployed, and `plat dev`'s emulator)
 
@@ -239,130 +234,148 @@ function bearer(request: Request): string | undefined {
 }
 
 const hasAccountScope = (claims: JWTPayload) =>
-  typeof claims.scope === 'string' && claims.scope.split(' ').includes(ACCOUNT_SCOPE);
+  Predicate.isString(claims.scope) && claims.scope.split(' ').includes(ACCOUNT_SCOPE);
 
 const authTimeOf = (claims: JWTPayload) =>
-  typeof claims.auth_time === 'number' ? claims.auth_time : undefined;
+  Predicate.isNumber(claims.auth_time) ? claims.auth_time : undefined;
 
-/** Cognito's answers that are the caller's, not a defect. */
-function cognitoRefusal(e: unknown): AccountRefusal | undefined {
-  const name = errorName(e);
-  // A revoked token (signed out everywhere, a deleted user).
-  if (name === 'NotAuthorizedException' || name === 'UserNotFoundException') return refuse.signedOut();
-  if (name === 'TooManyRequestsException' || name === 'LimitExceededException') return refuse.rateLimited();
-  return undefined;
-}
+/** Cognito's answers that are the caller's, not a defect: a revoked token, or throttling. */
+const cognitoRefusals = <A, R>(self: Effect.Effect<A, AwsError, R>): Effect.Effect<A, AccountRefusal, R> =>
+  Effect.catchTag(self, 'AwsError', (e) =>
+    // A revoked token (signed out everywhere, a deleted user).
+    e.code === 'NotAuthorizedException' || e.code === 'UserNotFoundException'
+      ? Effect.fail(refuse.signedOut())
+      : e.code === 'TooManyRequestsException' || e.code === 'LimitExceededException'
+        ? Effect.fail(refuse.rateLimited())
+        : Effect.die(e.cause),
+  );
 
-type CognitoModule = typeof import('@aws-sdk/client-cognito-identity-provider');
-
-/** A user API call, with Cognito's refusals as the routes'. */
-async function cognitoCall<T>(
-  call: (cognito: CognitoIdentityProviderClient, api: CognitoModule) => Promise<T>,
-): Promise<T> {
-  const [cognito, api] = await Promise.all([
-    client('cognito'),
-    import('@aws-sdk/client-cognito-identity-provider'),
-  ]);
-  try {
-    return await call(cognito, api);
-  } catch (e) {
-    throw cognitoRefusal(e) ?? e;
-  }
-}
-
-export const cognitoBackend: AccountBackend = {
-  status: (s) =>
-    cognitoCall(async (cognito, api) => {
-      const passkeys: AccountPasskey[] = [];
-      const listing = (async () => {
-        let NextToken: string | undefined;
-        do {
-          const page = await cognito.send(
-            new api.ListWebAuthnCredentialsCommand({ AccessToken: s.accessToken, MaxResults: 20, NextToken }),
-          );
-          for (const c of page.Credentials ?? [])
-            passkeys.push({
-              id: c.CredentialId ?? '',
-              name: c.FriendlyCredentialName ?? '',
-              createdAt: (c.CreatedAt ?? new Date(0)).toISOString(),
-              ...(c.AuthenticatorAttachment ? { attachment: c.AuthenticatorAttachment } : {}),
-            });
-          NextToken = page.NextToken;
-        } while (NextToken);
-      })();
-      const [user] = await Promise.all([
-        cognito.send(new api.GetUserCommand({ AccessToken: s.accessToken })),
-        listing,
-      ]);
-      const email = user.UserAttributes?.find((a) => a.Name === 'email')?.Value;
-      return {
-        ...(email ? { email } : {}),
-        mfa: (user.UserMFASettingList ?? []).includes('SOFTWARE_TOKEN_MFA'),
-        passkeys,
-      };
-    }),
-  deletePasskey: (s, id) =>
-    cognitoCall(async (cognito, api) => {
-      try {
-        await cognito.send(
-          new api.DeleteWebAuthnCredentialCommand({ AccessToken: s.accessToken, CredentialId: id }),
+export function cognitoBackend(cognito: Cognito): AccountBackend {
+  return {
+    status: (s) =>
+      Effect.gen(function* () {
+        const [client, api] = yield* cognito;
+        const listing = Effect.gen(function* () {
+          const passkeys: AccountPasskey[] = [];
+          let NextToken: string | undefined;
+          do {
+            const page = yield* aws((signal) =>
+              client.send(
+                new api.ListWebAuthnCredentialsCommand({
+                  AccessToken: s.accessToken,
+                  MaxResults: 20,
+                  NextToken,
+                }),
+                { abortSignal: signal },
+              ),
+            );
+            for (const c of page.Credentials ?? [])
+              passkeys.push({
+                id: c.CredentialId ?? '',
+                name: c.FriendlyCredentialName ?? '',
+                createdAt: (c.CreatedAt ?? new Date(0)).toISOString(),
+                ...(c.AuthenticatorAttachment ? { attachment: c.AuthenticatorAttachment } : {}),
+              });
+            NextToken = page.NextToken;
+          } while (NextToken);
+          return passkeys;
+        });
+        const [user, passkeys] = yield* Effect.all(
+          [
+            aws((signal) =>
+              client.send(new api.GetUserCommand({ AccessToken: s.accessToken }), { abortSignal: signal }),
+            ),
+            listing,
+          ],
+          { concurrency: 2 },
         );
-      } catch (e) {
-        if (errorName(e) !== 'ResourceNotFoundException') throw e;
-      }
-    }),
-  beginAuthenticator: (s) =>
-    cognitoCall(async (cognito, api) => {
-      const out = await cognito.send(new api.AssociateSoftwareTokenCommand({ AccessToken: s.accessToken }));
-      if (!out.SecretCode) throw new Error('AssociateSoftwareToken returned no secret');
-      return out.SecretCode;
-    }),
-  confirmAuthenticator: (s, code) =>
-    cognitoCall(async (cognito, api) => {
-      try {
-        const out = await cognito.send(
-          new api.VerifySoftwareTokenCommand({
-            AccessToken: s.accessToken,
-            UserCode: code,
-            FriendlyDeviceName: 'Authenticator app',
+        const email = user.UserAttributes?.find((a) => a.Name === 'email')?.Value;
+        return {
+          ...(email ? { email } : {}),
+          mfa: (user.UserMFASettingList ?? []).includes('SOFTWARE_TOKEN_MFA'),
+          passkeys,
+        };
+      }).pipe(cognitoRefusals),
+    deletePasskey: (s, id) =>
+      Effect.gen(function* () {
+        const [client, api] = yield* cognito;
+        yield* aws((signal) =>
+          client.send(
+            new api.DeleteWebAuthnCredentialCommand({ AccessToken: s.accessToken, CredentialId: id }),
+            {
+              abortSignal: signal,
+            },
+          ),
+        ).pipe(catchAws(['ResourceNotFoundException'], () => Effect.void));
+      }).pipe(cognitoRefusals),
+    beginAuthenticator: (s) =>
+      Effect.gen(function* () {
+        const [client, api] = yield* cognito;
+        const out = yield* aws((signal) =>
+          client.send(new api.AssociateSoftwareTokenCommand({ AccessToken: s.accessToken }), {
+            abortSignal: signal,
           }),
         );
-        if (out.Status !== 'SUCCESS') return false;
-      } catch (e) {
-        // A wrong or reused code, or no setup begun.
-        const name = errorName(e);
-        if (
-          name === 'EnableSoftwareTokenMFAException' ||
-          name === 'CodeMismatchException' ||
-          name === 'ExpiredCodeException' ||
-          name === 'InvalidParameterException'
-        )
-          return false;
-        throw e;
-      }
-      await cognito.send(
-        new api.SetUserMFAPreferenceCommand({
-          AccessToken: s.accessToken,
-          SoftwareTokenMfaSettings: { Enabled: true, PreferredMfa: true },
-        }),
-      );
-      return true;
-    }),
-  disableAuthenticator: (s) =>
-    cognitoCall(async (cognito, api) => {
-      await cognito.send(
-        new api.SetUserMFAPreferenceCommand({
-          AccessToken: s.accessToken,
-          SoftwareTokenMfaSettings: { Enabled: false, PreferredMfa: false },
-        }),
-      );
-    }),
-};
+        if (!out.SecretCode) return yield* Effect.die(new Error('AssociateSoftwareToken returned no secret'));
+        return out.SecretCode;
+      }).pipe(cognitoRefusals),
+    confirmAuthenticator: (s, code) =>
+      Effect.gen(function* () {
+        const [client, api] = yield* cognito;
+        const verified = yield* aws((signal) =>
+          client.send(
+            new api.VerifySoftwareTokenCommand({
+              AccessToken: s.accessToken,
+              UserCode: code,
+              FriendlyDeviceName: 'Authenticator app',
+            }),
+            { abortSignal: signal },
+          ),
+        ).pipe(
+          Effect.map((out) => out.Status === 'SUCCESS'),
+          // A wrong or reused code, or no setup begun.
+          catchAws(
+            [
+              'EnableSoftwareTokenMFAException',
+              'CodeMismatchException',
+              'ExpiredCodeException',
+              'InvalidParameterException',
+            ],
+            () => Effect.succeed(false),
+          ),
+        );
+        if (!verified) return false;
+        yield* aws((signal) =>
+          client.send(
+            new api.SetUserMFAPreferenceCommand({
+              AccessToken: s.accessToken,
+              SoftwareTokenMfaSettings: { Enabled: true, PreferredMfa: true },
+            }),
+            { abortSignal: signal },
+          ),
+        );
+        return true;
+      }).pipe(cognitoRefusals),
+    disableAuthenticator: (s) =>
+      Effect.gen(function* () {
+        const [client, api] = yield* cognito;
+        yield* aws((signal) =>
+          client.send(
+            new api.SetUserMFAPreferenceCommand({
+              AccessToken: s.accessToken,
+              SoftwareTokenMfaSettings: { Enabled: false, PreferredMfa: false },
+            }),
+            { abortSignal: signal },
+          ),
+        );
+      }).pipe(cognitoRefusals),
+  };
+}
 
 /** How the routes set and clear the session cookies (`auth/index.ts` owns them). */
 export interface SessionCookies {
-  set(tokens: Tokens): void;
-  clear(): void;
+  set(tokens: Tokens): Effect.Effect<void>;
+  clear: Effect.Effect<void>;
 }
 
 /**
@@ -370,65 +383,78 @@ export interface SessionCookies {
  * token from the refresh-token cookie each time (one token endpoint call),
  * and the fresh ID token becomes the cookie.
  */
-export function cognitoAccountRoutes(a: AuthBindings, cookies: SessionCookies): AccountRoutes {
+export function cognitoAccountRoutes(
+  a: AuthBindings,
+  tokens: StageTokens,
+  cognito: Cognito,
+  cookies: SessionCookies,
+): AccountRoutes {
   return {
-    backend: cognitoBackend,
+    backend: cognitoBackend(cognito),
     issuer: a.domain ?? new URL(a.loginUrl).hostname,
-    nowSeconds: () => Math.floor(Date.now() / 1000),
-    session: async (request) => {
-      const refresh = parseCookies(request.headers.get('cookie'))[AUTH_COOKIES.refresh];
-      if (refresh) {
-        let tokens: Tokens;
-        try {
-          tokens = await refreshTokens(a, refresh);
-        } catch (e) {
-          // A failure of Cognito's leaves the session alone (a 500, which the client can retry).
-          if (!isRefreshRefused(e)) throw e;
-          log.debug('auth: refresh refused', { reason: (e as Error).message });
-          cookies.clear();
-          throw refuse.signedOut();
+    session: (request) =>
+      Effect.gen(function* () {
+        const refresh = parseCookies(request.headers.get('cookie'))[AUTH_COOKIES.refresh];
+        if (refresh) {
+          const fresh = yield* tokens.refresh(refresh).pipe(
+            Effect.catchIf(isRefreshRefused, (e) =>
+              Effect.logDebug('auth: refresh refused').pipe(
+                Effect.annotateLogs({ reason: failureReason(e) }),
+                Effect.andThen(cookies.clear),
+                Effect.andThen(Effect.fail(refuse.signedOut())),
+              ),
+            ),
+            // A failure of Cognito's leaves the session alone (a 500, which the client can retry).
+            Effect.catchTags({
+              TokenEndpointError: (e) => Effect.die(new Error(e.message)),
+              AwsError: (e) => Effect.die(e.cause),
+            }),
+          );
+          const accessToken = fresh.accessToken;
+          if (!accessToken) return yield* refuse.signedOut();
+          const [id, access] = yield* Effect.all(
+            [tokens.verifyClaims(fresh.idToken), tokens.verifyClaims(accessToken)],
+            { concurrency: 2 },
+          ).pipe(Effect.catchTag('TokenRejected', (e) => Effect.die(new Error(e.reason))));
+          yield* cookies.set({ ...fresh, refreshToken: fresh.refreshToken ?? refresh });
+          if (!hasAccountScope(access.claims)) return yield* refuse.reauth(request);
+          return {
+            user: id.user,
+            accessToken,
+            username: cognitoUsername(id.claims),
+            authTime: authTimeOf(id.claims),
+            viaCookie: true,
+            refreshToken: fresh.refreshToken ?? refresh,
+          };
         }
-        if (!tokens.accessToken) throw refuse.signedOut();
-        const [id, access] = await Promise.all([
-          verifyTokenClaims(a, tokens.idToken),
-          verifyTokenClaims(a, tokens.accessToken),
-        ]);
-        cookies.set({ ...tokens, refreshToken: tokens.refreshToken ?? refresh });
-        if (!hasAccountScope(access.claims)) throw refuse.reauth(request);
+        const token = bearer(request);
+        if (!token) return yield* refuse.signedOut();
+        const verified = yield* tokens
+          .verifyClaims(token)
+          .pipe(Effect.catchTag('TokenRejected', () => Effect.fail(refuse.signedOut())));
+        // An ID token can't call Cognito's user APIs: sign in again for an access token with the scope.
+        if (verified.claims.token_use !== 'access' || !hasAccountScope(verified.claims))
+          return yield* refuse.reauth(request);
         return {
-          user: id.user,
-          accessToken: tokens.accessToken,
-          username: cognitoUsername(id.claims),
-          authTime: authTimeOf(id.claims),
-          viaCookie: true,
-          refreshToken: tokens.refreshToken ?? refresh,
+          user: verified.user,
+          accessToken: token,
+          username: cognitoUsername(verified.claims),
+          authTime: authTimeOf(verified.claims),
+          viaCookie: false,
         };
-      }
-      const token = bearer(request);
-      if (!token) throw refuse.signedOut();
-      let verified: Awaited<ReturnType<typeof verifyTokenClaims>>;
-      try {
-        verified = await verifyTokenClaims(a, token);
-      } catch {
-        throw refuse.signedOut();
-      }
-      // An ID token can't call Cognito's user APIs: sign in again for an access token with the scope.
-      if (verified.claims.token_use !== 'access' || !hasAccountScope(verified.claims))
-        throw refuse.reauth(request);
-      return {
-        user: verified.user,
-        accessToken: token,
-        username: cognitoUsername(verified.claims),
-        authTime: authTimeOf(verified.claims),
-        viaCookie: false,
-      };
-    },
-    changed: async (session) => {
-      if (a.mode === 'local') forgetLocalMfa(session.username);
-      // A bearer token's holder refreshes it at the token endpoint itself.
-      if (!session.refreshToken) return;
-      const tokens = await refreshTokens(a, session.refreshToken);
-      cookies.set({ ...tokens, refreshToken: tokens.refreshToken ?? session.refreshToken });
-    },
+      }),
+    changed: (session) =>
+      Effect.gen(function* () {
+        if (a.mode === 'local') yield* tokens.forgetLocalMfa(session.username);
+        // A bearer token's holder refreshes it at the token endpoint itself.
+        if (!session.refreshToken) return;
+        const fresh = yield* tokens.refresh(session.refreshToken).pipe(
+          Effect.catchTags({
+            TokenEndpointError: (e) => Effect.die(new Error(e.message)),
+            AwsError: (e) => Effect.die(e.cause),
+          }),
+        );
+        yield* cookies.set({ ...fresh, refreshToken: fresh.refreshToken ?? session.refreshToken });
+      }),
   };
 }
