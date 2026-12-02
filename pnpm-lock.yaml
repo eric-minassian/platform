@@ -567,6 +567,9 @@ importers:
       '@ericminassian/platform-engine':
         specifier: workspace:*
         version: link:../../packages/engine
+      '@smithy/core':
+        specifier: ^3.40.0
+        version: 3.40.0
       effect:
         specifier: ~4.1.7
         version: 4.1.7
@@ -598,6 +601,9 @@ importers:
       '@rrweb/replay':
         specifier: 2.2.2
         version: 2.2.2
+      '@smithy/types':
+        specifier: ^4.20.0
+        version: 4.20.0
       '@tailwindcss/vite':
         specifier: ^4.3.5
         version: 4.3.5(vite@8.3.8(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))

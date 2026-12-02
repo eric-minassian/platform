@@ -1,12 +1,12 @@
 import { assert, describe, it } from '@effect/vitest';
-import type { PublicAppsResponse } from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { PUBLIC_CACHE_CONTROL } from '@ericminassian/platform-core/platform-api';
 import { Effect } from 'effect';
+import { TestClock } from 'effect/testing';
 import { expect } from 'vitest';
 import { directoryDays } from '../src/api/public.ts';
-import type { DeploymentItem, StageItem } from '../src/store.ts';
-import { api, memoryStore, platform, type SeedApp, testServices, wallClockAt } from './support.ts';
+import type { DeploymentItem, StageItem } from '../src/records.ts';
+import { api, apiTest, memoryState, platform, type SeedApp, testServices } from './support.ts';
 
 const NOW = Date.parse('2026-11-26T18:00:00.000Z');
 
@@ -61,15 +61,15 @@ describe('directoryDays', () => {
 });
 
 describe('public directory', () => {
-  it.effect('lists every listed prod to anyone, from any site, for the router to cache', () =>
+  it.effect('lists every listed prod to anyone', () =>
     Effect.gen(function* () {
-      yield* wallClockAt(NOW);
+      yield* TestClock.setTime(NOW);
       const read: string[] = [];
       // notes' prod hasn't had an uptime result yet, and runs a compute switch the platform made.
       const { up: _noUptime, ...notesProd } = stage('notes', 'prod', { currentDeployment: 'notes-switch' });
-      const request = yield* api(
+      const { as } = yield* apiTest(
         testServices({
-          store: memoryStore({
+          store: memoryState({
             apps: [
               app('shop', { description: 'From the console', repoVisibility: 'public' }),
               app('notes', { description: 'Notes, as the console says', repoVisibility: 'private' }),
@@ -112,12 +112,7 @@ describe('public directory', () => {
         }),
       );
 
-      const res = yield* request('/v1/public/apps');
-      assert.strictEqual(res.status, 200);
-      assert.strictEqual(res.headers.get('cache-control'), PUBLIC_CACHE_CONTROL);
-      // A page fetches it from visitors' browsers: no credentials, so any origin.
-      assert.strictEqual(res.headers.get('access-control-allow-origin'), '*');
-      const body = (yield* Effect.promise(() => res.json())) as PublicAppsResponse;
+      const body = yield* as('bob').public.apps();
       assert.strictEqual(body.generatedAt, '2026-11-26T18:00:00.000Z');
       assert.deepStrictEqual(
         [body.days.length, body.days[0], body.days.at(-1)],
@@ -158,10 +153,10 @@ describe('public directory', () => {
 
   it.effect('gives an app with a host in `hosts` that host as its URL', () =>
     Effect.gen(function* () {
-      yield* wallClockAt(NOW);
-      const request = yield* api(
+      yield* TestClock.setTime(NOW);
+      const { as } = yield* apiTest(
         testServices({
-          store: memoryStore({
+          store: memoryState({
             apps: [app('shop')],
             stages: [stage('shop', 'prod')],
             deployments: [deployment('shop', 'shop-prod')],
@@ -179,8 +174,7 @@ describe('public directory', () => {
           },
         }),
       );
-      const res = yield* request('/v1/public/apps');
-      const body = (yield* Effect.promise(() => res.json())) as PublicAppsResponse;
+      const body = yield* as('bob').public.apps();
       assert.deepStrictEqual(
         body.apps.map((a) => a.url),
         ['https://home.example.com'],
@@ -190,16 +184,31 @@ describe('public directory', () => {
 
   it.effect('leaves out when counting began where there is no access log', () =>
     Effect.gen(function* () {
-      yield* wallClockAt(NOW);
+      yield* TestClock.setTime(NOW);
+      const { as } = yield* apiTest(
+        testServices({
+          store: memoryState({ apps: [], stages: [] }),
+          telemetry: { edgeCountingSince: Effect.succeedNone },
+        }),
+      );
+      const body = yield* as('bob').public.apps();
+      assert.deepStrictEqual(Object.keys(body).toSorted(), ['apps', 'days', 'generatedAt']);
+    }),
+  );
+
+  it.effect('answers any site, for the router to cache', () =>
+    Effect.gen(function* () {
       const request = yield* api(
         testServices({
-          store: memoryStore({ apps: [], stages: [] }),
+          store: memoryState({ apps: [], stages: [] }),
           telemetry: { edgeCountingSince: Effect.succeedNone },
         }),
       );
       const res = yield* request('/v1/public/apps');
-      const body = (yield* Effect.promise(() => res.json())) as object;
-      assert.deepStrictEqual(Object.keys(body).toSorted(), ['apps', 'days', 'generatedAt']);
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.headers.get('cache-control'), PUBLIC_CACHE_CONTROL);
+      // A page fetches it from visitors' browsers: no credentials, so any origin.
+      assert.strictEqual(res.headers.get('access-control-allow-origin'), '*');
     }),
   );
 });

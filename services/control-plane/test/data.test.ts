@@ -127,7 +127,6 @@ describe('data browser', () => {
         FilterExpression: 'NOT begins_with(#pk, :rl)',
         ExpressionAttributeNames: { '#c': '_c', '#pk': 'pk' },
         ExpressionAttributeValues: { ':rl': '_rl#' },
-        ExclusiveStartKey: undefined,
         Limit: 1000,
       });
     }),

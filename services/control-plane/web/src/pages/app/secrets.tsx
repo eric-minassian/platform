@@ -7,7 +7,7 @@
 import { useAtom, useAtomValue } from '@effect/atom-react';
 import { ENV_NAME_PATTERN, type SecretInfo } from '@ericminassian/platform-core';
 import { PasswordInput, PasswordInputControl, PasswordInputToggle } from '@ui-sdk/react/password-input';
-import { Option } from 'effect';
+import { Option, Redacted } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Eye, EyeOff, MoreHorizontal, PenLine, Trash2 } from 'lucide-react';
 import { type ReactElement, useCallback, useMemo, useState } from 'react';
@@ -103,7 +103,7 @@ function useSave(app: string, stage: string) {
         putSecret({
           params: { app, name },
           query: target(stage, scope),
-          payload: { value },
+          payload: { value: Redacted.make(value) },
           reactivityKeys: secretsChanged(app),
         }),
         `Saved ${name} for ${scope === 'shared' ? 'all stages' : stage}`,

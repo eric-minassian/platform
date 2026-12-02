@@ -6,7 +6,6 @@
  * bucket for replays. The shapes are built in rollups.ts, queries.ts and
  * telemetry/lists.ts (pure).
  */
-import { QueryCommand } from '@aws-sdk/lib-dynamodb';
 import {
   type AnalyticsDimension,
   type AnalyticsFilters,
@@ -36,11 +35,23 @@ import {
   type VitalsResponse,
 } from '@ericminassian/platform-core';
 import { BadRequest, NotFound } from '@ericminassian/platform-core/platform-api';
-import { Clock, Context, Effect, Layer, Option } from 'effect';
-import { Aws, sdk, tryAws } from '../aws.ts';
+import { Clock, Context, Effect, Layer, Option, Stream } from 'effect';
+import { Aws } from '../aws/clients.ts';
+import { tryAws } from '../aws/error.ts';
+import { pagedItems } from '../aws/paginate.ts';
 import { Settings } from '../config.ts';
 import type { VariantCounts } from '../experiments.ts';
 import { Logs, type StageStream, streamOfLogGroup } from '../logs.ts';
+import {
+  type AnalyticsRow,
+  BrowserDimRow,
+  BrowserEventRow,
+  BrowserExposureRow,
+  BrowserPageRow,
+  BrowserRow,
+  type RowSchema,
+  TelemetryTable,
+} from '../repos/telemetry.ts';
 import { parseLogMessage } from '../telemetry/aggregate.ts';
 import { listSessions, orInsights, tableListReader } from '../telemetry/lists.ts';
 import { type SeriesRange, seriesBuckets, seriesPlan } from '../telemetry/query.ts';
@@ -91,7 +102,17 @@ import {
   vitalSummaries,
 } from './rollups.ts';
 
-type Item = Record<string, unknown>;
+/** A rollup family the analytics read: its key and its row. */
+interface Family {
+  readonly key: (app: string, stage: string, res: '1m' | '1h' | '1d') => string;
+  readonly row: RowSchema<AnalyticsRow>;
+}
+const familyOf = (key: Family['key'], row: unknown): Family => ({ key, row: row as RowSchema<AnalyticsRow> });
+const BROWSER_ROWS = familyOf(telemetryKeys.browser, BrowserRow);
+const BROWSER_PAGE = familyOf(telemetryKeys.browserPage, BrowserPageRow);
+const BROWSER_DIM = familyOf(telemetryKeys.browserDim, BrowserDimRow);
+const BROWSER_EVENT = familyOf(telemetryKeys.browserEvent, BrowserEventRow);
+const BROWSER_EXPOSURE = familyOf(telemetryKeys.browserExposure, BrowserExposureRow);
 
 /** Rows a rollup read takes at most (a month of hourly rows of a few hundred pages). */
 const MAX_ROLLUP_ROWS = 200_000;
@@ -221,47 +242,40 @@ export class Analytics extends Context.Service<
     ): Effect.Effect<Readonly<Record<string, VariantCounts>>, BadRequest>;
   }
 >()('@ericminassian/platform-control-plane/Analytics') {
-  static readonly layer: Layer.Layer<Analytics, never, Aws | Logs | Settings> = Layer.effect(
+  static readonly layer: Layer.Layer<Analytics, never, Aws | Logs | Settings | TelemetryTable> = Layer.effect(
     Analytics,
     Effect.gen(function* () {
       const aws = yield* Aws;
       const logs = yield* Logs;
       const settings = yield* Settings;
-      const lists = yield* tableListReader(
-        aws,
-        Effect.map(settings.runtime, (r) => r.telemetryTable),
-      );
+      const telemetry = yield* TelemetryTable;
+      const lists = yield* tableListReader(telemetry);
 
-      const readRows = Effect.fnUntraced(function* (pk: string, fromSk: string, toSk: string, dim?: string) {
-        const { telemetryTable } = yield* settings.runtime;
-        const items: Item[] = [];
-        let ExclusiveStartKey: Record<string, unknown> | undefined;
-        do {
-          const res = yield* tryAws(() =>
-            aws.ddb().send(
-              new QueryCommand({
-                TableName: telemetryTable,
-                KeyConditionExpression: 'pk = :pk AND sk BETWEEN :a AND :b',
-                ...(dim
-                  ? {
-                      FilterExpression: '#dim = :dim',
-                      ExpressionAttributeNames: { '#dim': 'dim' },
-                      ExpressionAttributeValues: { ':pk': pk, ':a': fromSk, ':b': toSk, ':dim': dim },
-                    }
-                  : { ExpressionAttributeValues: { ':pk': pk, ':a': fromSk, ':b': toSk } }),
-                ExclusiveStartKey,
-              }),
-            ),
-          );
-          items.push(...(res.Items ?? []));
-          ExclusiveStartKey = res.LastEvaluatedKey;
-        } while (ExclusiveStartKey && items.length < MAX_ROLLUP_ROWS);
-        return items;
+      const readRows = Effect.fnUntraced(function* (
+        family: Family,
+        pk: string,
+        fromSk: string,
+        toSk: string,
+        dim?: string,
+      ) {
+        const rows: ReadonlyArray<AnalyticsRow> = yield* telemetry.range(family.row, pk, fromSk, toSk, {
+          limit: MAX_ROLLUP_ROWS,
+          ...(dim
+            ? {
+                filter: {
+                  FilterExpression: '#dim = :dim',
+                  ExpressionAttributeNames: { '#dim': 'dim' },
+                  ExpressionAttributeValues: { ':dim': dim },
+                },
+              }
+            : {}),
+        });
+        return rows;
       }, Effect.orDie);
 
       /** `b#`/`be#` rows for a series range, at the resolution its plan reads. */
       const seriesRows = Effect.fnUntraced(function* (
-        key: (app: string, stage: string, res: '1m' | '1h' | '1d') => string,
+        family: Family,
         app: string,
         stage: string,
         range: SeriesRange,
@@ -270,7 +284,8 @@ export class Analytics extends Context.Service<
         const step = QUERY_RESOLUTION_MS[plan.range.res];
         const first = Math.floor(plan.range.from / step) * step;
         const items = yield* readRows(
-          key(app, stage, plan.stored),
+          family,
+          family.key(app, stage, plan.stored),
           telemetryKeys.time(first),
           `${telemetryKeys.time(plan.range.to)}￿`,
         );
@@ -279,14 +294,14 @@ export class Analytics extends Context.Service<
 
       /** The rows of the same length of time just before `range`. */
       const previousRows = Effect.fnUntraced(function* (
-        key: (app: string, stage: string, res: '1m' | '1h' | '1d') => string,
+        family: Family,
         app: string,
         stage: string,
         range: SeriesRange,
         before: number,
       ) {
         const length = range.to - range.from;
-        const { items } = yield* seriesRows(key, app, stage, {
+        const { items } = yield* seriesRows(family, app, stage, {
           ...range,
           from: range.from - length,
           to: range.from,
@@ -295,7 +310,7 @@ export class Analytics extends Context.Service<
       });
 
       const coarseRows = Effect.fnUntraced(function* (
-        key: (app: string, stage: string, res: '1h' | '1d') => string,
+        family: Family,
         app: string,
         stage: string,
         from: number,
@@ -304,7 +319,7 @@ export class Analytics extends Context.Service<
       ) {
         const res = coarseResolution(from, to, yield* Clock.currentTimeMillis);
         const [a, b] = coarseBounds(from, to, res);
-        return yield* readRows(key(app, stage, res), a, b, dim);
+        return yield* readRows(family, family.key(app, stage, res), a, b, dim);
       });
 
       /**
@@ -316,6 +331,7 @@ export class Analytics extends Context.Service<
         const now = yield* Clock.currentTimeMillis;
         const minute = Math.floor(now / RESOLUTION_MS['1m']) * RESOLUTION_MS['1m'];
         const items = yield* readRows(
+          BROWSER_ROWS,
           telemetryKeys.browser(app, stage, '1m'),
           telemetryKeys.time(minute - 4 * RESOLUTION_MS['1m']),
           `${telemetryKeys.time(now)}￿`,
@@ -342,10 +358,10 @@ export class Analytics extends Context.Service<
         const window = { stage, from: iso(range.from), to: iso(range.to) };
         if (filters.length === 0) {
           const [{ plan, first, items }, liveNow] = yield* Effect.all(
-            [seriesRows(telemetryKeys.browser, app, stage, range), live(app, stage)],
+            [seriesRows(BROWSER_ROWS, app, stage, range), live(app, stage)],
             { concurrency: 'unbounded' },
           );
-          const previous = yield* previousRows(telemetryKeys.browser, app, stage, range, first);
+          const previous = yield* previousRows(BROWSER_ROWS, app, stage, range, first);
           return {
             ...window,
             res: plan.range.res,
@@ -403,8 +419,8 @@ export class Analytics extends Context.Service<
         if (filters.length === 0) {
           const pages = by === 'page' || by === 'entry';
           const items = pages
-            ? yield* coarseRows(telemetryKeys.browserPage, app, stage, range.from, range.to)
-            : yield* coarseRows(telemetryKeys.browserDim, app, stage, range.from, range.to, by);
+            ? yield* coarseRows(BROWSER_PAGE, app, stage, range.from, range.to)
+            : yield* coarseRows(BROWSER_DIM, app, stage, range.from, range.to, by);
           return { by, rows: toBreakdown(items, by, limit), source: 'rollups' } satisfies BreakdownResponse;
         }
         const rows = yield* insights({
@@ -428,9 +444,9 @@ export class Analytics extends Context.Service<
         if (filters.length === 0) {
           const [{ plan, items }, pages, devices] = yield* Effect.all(
             [
-              seriesRows(telemetryKeys.browser, app, stage, range),
-              coarseRows(telemetryKeys.browserPage, app, stage, range.from, range.to),
-              coarseRows(telemetryKeys.browserDim, app, stage, range.from, range.to, 'device'),
+              seriesRows(BROWSER_ROWS, app, stage, range),
+              coarseRows(BROWSER_PAGE, app, stage, range.from, range.to),
+              coarseRows(BROWSER_DIM, app, stage, range.from, range.to, 'device'),
             ],
             { concurrency: 'unbounded' },
           );
@@ -495,8 +511,8 @@ export class Analytics extends Context.Service<
         range: SeriesRange,
         declared: ReadonlyArray<string>,
       ) {
-        const { plan, first, items } = yield* seriesRows(telemetryKeys.browserEvent, app, stage, range);
-        const previous = yield* previousRows(telemetryKeys.browserEvent, app, stage, range, first);
+        const { plan, first, items } = yield* seriesRows(BROWSER_EVENT, app, stage, range);
+        const previous = yield* previousRows(BROWSER_EVENT, app, stage, range, first);
         return {
           stage,
           from: iso(range.from),
@@ -704,9 +720,10 @@ export class Analytics extends Context.Service<
           const bucket = (yield* settings.runtime).analytics?.replayBucket;
           if (!bucket)
             return yield* new NotFound({ code: 'not_found', message: 'this platform has no replay bucket' });
-          const [{ GetObjectCommand, ListObjectsV2Command }, { getSignedUrl }] = yield* Effect.all([
-            sdk(() => import('@aws-sdk/client-s3')),
-            sdk(() => import('@aws-sdk/s3-request-presigner')),
+          const [client, s3, { getSignedUrl }] = yield* Effect.all([
+            aws.s3.client,
+            aws.s3.package,
+            Effect.promise(() => import('@aws-sdk/s3-request-presigner')),
           ]);
           const days: string[] = [];
           for (let t = o.from; t <= o.to + 86_400_000 && days.length < REPLAY_DAYS; t += 86_400_000) {
@@ -716,26 +733,24 @@ export class Analytics extends Context.Service<
           const listed = yield* Effect.forEach(
             days,
             (day) =>
-              Effect.gen(function* () {
-                const prefix = `${names.replayPrefix(app, stage)}${day}/${o.sid}/`;
-                const objects: Array<{ key: string; size: number }> = [];
-                let token: string | undefined;
-                do {
-                  const res = yield* tryAws(() =>
-                    aws.s3().send(
-                      new ListObjectsV2Command({
+              pagedItems(
+                (token) =>
+                  aws.s3.send(
+                    (m) =>
+                      new m.ListObjectsV2Command({
                         Bucket: bucket,
-                        Prefix: prefix,
+                        Prefix: `${names.replayPrefix(app, stage)}${day}/${o.sid}/`,
                         ...(token ? { ContinuationToken: token } : {}),
                       }),
-                    ),
-                  );
-                  for (const c of res.Contents ?? [])
-                    if (c.Key) objects.push({ key: c.Key, size: c.Size ?? 0 });
-                  token = res.NextContinuationToken;
-                } while (token);
-                return objects;
-              }),
+                  ),
+                (page) => page.NextContinuationToken,
+                (page) => page.Contents,
+              ).pipe(
+                Stream.flatMap((c) =>
+                  c.Key ? Stream.make({ key: c.Key, size: c.Size ?? 0 }) : Stream.empty,
+                ),
+                Stream.runCollect,
+              ),
             { concurrency: 4 },
           );
           const chunks = listed
@@ -747,8 +762,8 @@ export class Analytics extends Context.Service<
           const urls = yield* Effect.forEach(
             chunks,
             (c) =>
-              tryAws(async () =>
-                getSignedUrl(await aws.s3Client(), new GetObjectCommand({ Bucket: bucket, Key: c.key }), {
+              tryAws(() =>
+                getSignedUrl(client, new s3.GetObjectCommand({ Bucket: bucket, Key: c.key }), {
                   expiresIn: REPLAY_URL_SECONDS,
                 }),
               ),
@@ -769,7 +784,9 @@ export class Analytics extends Context.Service<
         to: number,
       ) {
         const [a, b] = coarseBounds(from, to, '1h');
-        return exposuresByFlag(yield* readRows(telemetryKeys.browserExposure(app, stage, '1h'), a, b));
+        return exposuresByFlag(
+          yield* readRows(BROWSER_EXPOSURE, telemetryKeys.browserExposure(app, stage, '1h'), a, b),
+        );
       });
 
       const experimentCounts = Effect.fn('Analytics.experimentCounts')(function* (

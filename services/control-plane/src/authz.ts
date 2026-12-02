@@ -21,7 +21,6 @@ import {
   validateStageName,
 } from '@ericminassian/platform-core';
 import {
-  type ApiError,
   BadRequest,
   type CiPrincipal,
   Conflict,
@@ -35,16 +34,17 @@ import { Effect, Schema } from 'effect';
 export type { CiPrincipal, MemberPrincipal, Principal } from '@ericminassian/platform-core/platform-api';
 
 /** Claims we read from a GitHub Actions OIDC token. */
-export interface GithubOidcClaims {
-  repository?: string;
-  repository_owner?: string;
-  ref?: string;
-  event_name?: string;
-  sha?: string;
-  actor?: string;
-  run_id?: string;
-  repository_visibility?: string;
-}
+export const GithubOidcClaims = Schema.Struct({
+  repository: Schema.optional(Schema.String),
+  repository_owner: Schema.optional(Schema.String),
+  ref: Schema.optional(Schema.String),
+  event_name: Schema.optional(Schema.String),
+  sha: Schema.optional(Schema.String),
+  actor: Schema.optional(Schema.String),
+  run_id: Schema.optional(Schema.String),
+  repository_visibility: Schema.optional(Schema.String),
+});
+export type GithubOidcClaims = typeof GithubOidcClaims.Type;
 
 /**
  * Why an org rule refused, for the API's answer: someone without the right
@@ -76,7 +76,7 @@ const deny = (reason: string, code?: RefusalCode): Decision =>
   code ? { ok: false, reason, code } : { ok: false, reason };
 
 /** The API's answer to a refusal. */
-export function refusal(d: Extract<Decision, { ok: false }>): ApiError {
+export function refusal(d: Extract<Decision, { ok: false }>): BadRequest | NotFound | Conflict | Forbidden {
   const { code, reason: message } = d;
   if (code === 'invalid_name' || code === 'not_a_platform_member') return new BadRequest({ code, message });
   if (code === 'not_an_org_member') return new NotFound({ code, message });
@@ -85,7 +85,7 @@ export function refusal(d: Extract<Decision, { ok: false }>): ApiError {
 }
 
 /** Fails with the API's answer when `d` refuses. */
-export const check = (d: Decision): Effect.Effect<void, ApiError> =>
+export const check = (d: Decision): Effect.Effect<void, BadRequest | NotFound | Conflict | Forbidden> =>
   d.ok ? Effect.void : Effect.fail(refusal(d));
 
 export function ciPrincipalFromClaims(claims: GithubOidcClaims): CiPrincipal | null {

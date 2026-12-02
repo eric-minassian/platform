@@ -1,12 +1,16 @@
 import type { MetricDataResult } from '@aws-sdk/client-cloudwatch';
 import { assert, it as effect } from '@effect/vitest';
-import type { AlertRule, AppSummary, SeriesQuery } from '@ericminassian/platform-core';
-import { Effect } from 'effect';
+import type { AlertRule, SeriesQuery } from '@ericminassian/platform-core';
+import { Effect, Layer } from 'effect';
+import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
-import { AlertRules } from '../src/alerts/rules.ts';
+import { Aws, type FakeSend } from '../src/aws/clients.ts';
+import { memoryDynamo } from '../src/aws/memory.ts';
 import { cloudWatchSeriesRes } from '../src/cloudwatch.ts';
 import { toRealtimeSeriesResponse } from '../src/jobs/realtime.ts';
-import type { StageItem } from '../src/store.ts';
+import type { StageItem } from '../src/records.ts';
+import { AlertRules } from '../src/repos/alert-rules.ts';
+import { EdgeRow, type RowSchema, type SeriesRow, TelemetryTable } from '../src/repos/telemetry.ts';
 import {
   type SeriesFamily,
   type SeriesRange,
@@ -16,8 +20,19 @@ import {
   toEdgeDays,
   toSeriesResponse,
   windowValue,
+  FAMILY_ROW,
+  TelemetryQuery,
 } from '../src/telemetry/query.ts';
-import { api, memoryStore, type TestServices, testServices, wallClockAt, type SeedApp } from './support.ts';
+import {
+  api,
+  apiTest,
+  decodeRows,
+  memoryState,
+  type SeedApp,
+  settingsLayer,
+  type TestServices,
+  testServices,
+} from './support.ts';
 
 const T0 = Date.parse('2026-11-16T10:00:00.000Z');
 const MIN = 60_000;
@@ -32,7 +47,7 @@ const answer = (
   q: SeriesQuery,
   range: SeriesRange = minutes3,
   family: SeriesFamily = seriesFamily(q)!,
-) => toSeriesResponse(items, q, family, range);
+) => toSeriesResponse(decodeRows(FAMILY_ROW[family] as RowSchema<SeriesRow>, items), q, family, range);
 
 /** `key: values` of each line. */
 const lines = (r: { series: ReadonlyArray<{ key: string; values: ReadonlyArray<number | null> }> }) =>
@@ -278,6 +293,49 @@ describe('series from rollups', () => {
   });
 });
 
+describe('series reads', () => {
+  effect.effect('move only the attributes the query reads, and the keys', () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(T0 + 5 * MIN);
+      const projected: Array<ReadonlyArray<string>> = [];
+      const ddb: FakeSend = (command) => {
+        const input: { ProjectionExpression?: string; ExpressionAttributeNames?: Record<string, string> } =
+          command.input;
+        projected.push(
+          (input.ProjectionExpression ?? '').split(', ').map((p) => input.ExpressionAttributeNames?.[p] ?? p),
+        );
+        return { Items: [{ pk: 'm#shop#prod#1m', sk: at(1), req: 3, s2xx: 2, s5xx: 1, cold: 1, l0: 3 }] };
+      };
+      const layer = TelemetryQuery.layer.pipe(
+        Layer.provide(Layer.fresh(TelemetryTable.layer)),
+        Layer.provide([Aws.layerFake({ ddb }), settingsLayer()]),
+      );
+      const range: SeriesRange = { from: T0, to: T0 + 5 * MIN, res: '5m' };
+      const [byStatus] = yield* Effect.all([
+        TelemetryQuery.use((q) =>
+          q.series('shop', 'prod', { metric: 'requests', stat: 'count', groupBy: 'status' }, range),
+        ),
+        TelemetryQuery.use((q) => q.series('shop', 'prod', { metric: 'cold_starts', stat: 'count' }, range)),
+        TelemetryQuery.use((q) =>
+          q.seriesWindow('shop', 'prod', { metric: 'latency', stat: 'p95' }, T0, T0 + 5 * MIN),
+        ),
+      ]).pipe(Effect.provide(layer));
+      assert.deepStrictEqual(projected, [
+        ['pk', 'sk', 'req', 's2xx', 's3xx', 's4xx', 's5xx'],
+        ['pk', 'sk', 'cold', 'req'],
+        ['pk', 'sk', 'l0', 'l1', 'l2', 'l3', 'l4', 'l5', 'l6', 'l7', 'l8', 'l9', 'l10', 'l11', 'l12'],
+      ]);
+      assert.deepStrictEqual(
+        byStatus.series.map((l) => [l.key, l.values]),
+        [
+          ['2xx', [2, 0]],
+          ['5xx', [1, 0]],
+        ],
+      );
+    }),
+  );
+});
+
 describe('edge traffic', () => {
   const edgeRows = [
     { sk: at(0), req: 12, s2xx: 9, s3xx: 2, s4xx: 1, pages: 3 },
@@ -305,7 +363,10 @@ describe('edge traffic', () => {
       { sk: new Date(days[2]!).toISOString(), req: 2 },
       { sk: new Date(days[2]! + DAY).toISOString(), req: 99, pages: 99 },
     ];
-    expect(toEdgeDays(rows, days)).toEqual({ pageViews: [6, 0, 0], requests: [40, 0, 2] });
+    expect(toEdgeDays(decodeRows(EdgeRow, rows), days)).toEqual({
+      pageViews: [6, 0, 0],
+      requests: [40, 0, 2],
+    });
   });
 });
 
@@ -407,11 +468,16 @@ const stage = (name: string, over: Partial<StageItem> = {}): StageItem => ({
 
 const json = (res: Response) => Effect.promise(() => res.json());
 
-const setup = (options: TestServices = {}) =>
+const services = (options: TestServices = {}) =>
+  testServices({ store: memoryState({ apps: [shop], stages: [stage('prod')] }), ...options });
+
+/** bob's client, on the API's handlers over `options`' services. */
+const asBob = (options: TestServices = {}) => Effect.map(apiTest(services(options)), ({ as }) => as('bob'));
+
+/** The wire, signed in as bob: for the error bodies the request's own schemas answer. */
+const wire = (options: TestServices = {}) =>
   Effect.gen(function* () {
-    const request = yield* api(
-      testServices({ store: memoryStore({ apps: [shop], stages: [stage('prod')] }), ...options }),
-    );
+    const request = yield* api(services(options));
     const res = yield* request('/v1/auth/cli', { method: 'POST', json: { githubToken: 'bob' } });
     const { token } = (yield* json(res)) as { token: string };
     return { request, bob: { authorization: `Bearer ${token}` } };
@@ -423,9 +489,9 @@ const seriesPath = (q: unknown, params: Record<string, string> = {}) =>
 describe('series endpoint', () => {
   effect.effect('reads the query over the range, by default in about 150 buckets', () =>
     Effect.gen(function* () {
-      yield* wallClockAt(T0);
+      yield* TestClock.setTime(T0);
       const asked: Array<{ app: string; stage: string; query: SeriesQuery; range: SeriesRange }> = [];
-      const { request, bob } = yield* setup({
+      const bob = yield* asBob({
         telemetry: {
           series: (app, stageName, query, range) =>
             Effect.sync(() => {
@@ -434,14 +500,16 @@ describe('series endpoint', () => {
             }),
         },
       });
-      const q = { metric: 'requests', stat: 'count', groupBy: 'status' };
+      const q = { metric: 'requests', stat: 'count', groupBy: 'status' } as const;
       const from = String(T0 - 6 * 3_600_000);
-      const res = yield* request(seriesPath(q, { stage: 'dev', from, to: String(T0) }), { headers: bob });
-      assert.strictEqual(res.status, 200);
-      const fine = yield* request(seriesPath({ ...q, stage: 'dev' }, { from, to: String(T0), res: '30m' }), {
-        headers: bob,
+      yield* bob.observe.series({
+        params: { app: 'shop' },
+        query: { q, stage: 'dev', from, to: String(T0) },
       });
-      assert.strictEqual(fine.status, 200);
+      yield* bob.observe.series({
+        params: { app: 'shop' },
+        query: { q: { ...q, stage: 'dev' }, from, to: String(T0), res: '30m' },
+      });
       assert.deepStrictEqual(
         asked.map((a) => [a.app, a.stage, a.query.groupBy, a.range.res]),
         [
@@ -455,7 +523,7 @@ describe('series endpoint', () => {
 
   effect.effect('refuses another stage than the request’s, a query it can’t answer, and an unknown res', () =>
     Effect.gen(function* () {
-      const { request, bob } = yield* setup({ telemetry: {} });
+      const { request, bob } = yield* wire({ telemetry: {} });
       const refused = (q: unknown, params: Record<string, string> = {}) =>
         Effect.gen(function* () {
           const res = yield* request(seriesPath(q, params), { headers: bob });
@@ -475,7 +543,7 @@ describe('series endpoint', () => {
   effect.effect('reads realtime from CloudWatch', () =>
     Effect.gen(function* () {
       const measures: string[] = [];
-      const { request, bob } = yield* setup({
+      const bob = yield* asBob({
         realtime: {
           series: (_app, _stage, measure, range) =>
             Effect.sync(() => {
@@ -484,13 +552,10 @@ describe('series endpoint', () => {
             }),
         },
       });
-      const realtime = yield* request(
-        seriesPath({ metric: 'realtime', stat: 'sum', filter: { measure: 'errors' } }),
-        {
-          headers: bob,
-        },
-      );
-      assert.strictEqual(realtime.status, 200);
+      yield* bob.observe.series({
+        params: { app: 'shop' },
+        query: { q: { metric: 'realtime', stat: 'sum', filter: { measure: 'errors' } } },
+      });
       assert.deepStrictEqual(measures, ['errors']);
     }),
   );
@@ -517,13 +582,15 @@ describe('app summaries', () => {
   effect.effect('show prod’s hourly traffic and how many alert rules are firing', () =>
     Effect.gen(function* () {
       const traffic = Array.from({ length: 24 }, (_, i) => i);
-      const { request, bob } = yield* setup({
+      const bob = yield* asBob({
         telemetry: {
           health: () => Effect.succeed({ up: true, reqPerMin: 1, errorRate: 0, p95: 25 }),
           traffic: () => Effect.succeed(traffic),
         },
-        alerts: AlertRules.memory({
-          rules: [
+        store: memoryState({
+          apps: [shop],
+          stages: [stage('prod')],
+          alertRules: [
             rule('a1', { state: 'alarm' }),
             // Disabled, so not firing whatever it last said.
             rule('a2', { state: 'alarm', enabled: false }),
@@ -532,28 +599,33 @@ describe('app summaries', () => {
           ],
         }),
       });
-      const list = (yield* json(yield* request('/v1/apps', { headers: bob }))) as AppSummary[];
+      const list = yield* bob.apps.list();
       assert.deepStrictEqual(
         list.map((s) => [s.app.name, s.traffic?.length, s.traffic?.[23], s.alerts]),
         [['shop', 24, 23, { total: 3, alarm: 1 }]],
       );
-      const one = (yield* json(yield* request('/v1/apps/shop', { headers: bob }))) as AppSummary;
+      const one = yield* bob.apps.get({ params: { app: 'shop' } });
       assert.deepStrictEqual([one.traffic, one.alerts], [traffic, { total: 3, alarm: 1 }]);
     }),
   );
 
   effect.effect('leave traffic out without a prod stage, and delete the app’s rules with it', () =>
     Effect.gen(function* () {
-      const alerts = AlertRules.memory({ rules: [rule('a1', {}), rule('b1', { app: 'blog' })] });
-      const { request, bob } = yield* setup({
-        store: memoryStore({ apps: [shop], stages: [stage('prod', { status: 'destroyed' })] }),
-        alerts,
+      const db = memoryDynamo();
+      const bob = yield* asBob({
+        store: memoryState(
+          {
+            apps: [shop],
+            stages: [stage('prod', { status: 'destroyed' })],
+            alertRules: [rule('a1', {}), rule('b1', { app: 'blog' })],
+          },
+          db,
+        ),
       });
-      const summary = (yield* json(yield* request('/v1/apps/shop', { headers: bob }))) as AppSummary;
+      const summary = yield* bob.apps.get({ params: { app: 'shop' } });
       assert.deepStrictEqual([summary.traffic, summary.alerts], [undefined, { total: 1, alarm: 0 }]);
-      const removed = yield* request('/v1/apps/shop', { method: 'DELETE', headers: bob });
-      assert.strictEqual(removed.status, 204);
-      const left = yield* AlertRules.use((r) => r.listAll).pipe(Effect.provide(alerts));
+      yield* bob.apps.remove({ params: { app: 'shop' } });
+      const left = yield* AlertRules.use((r) => r.listAll).pipe(Effect.provide(memoryState({}, db)));
       assert.deepStrictEqual(
         left.map((r) => r.id),
         ['b1'],

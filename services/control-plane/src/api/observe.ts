@@ -6,13 +6,11 @@
 import {
   checkSeriesQuery,
   type JobStats,
-  QUERY_RESOLUTION_MS,
-  QueryResolution,
   REALTIME_MEASURES,
   type StageCompute,
 } from '@ericminassian/platform-core';
 import { BadRequest, NotFound, PlatformApi } from '@ericminassian/platform-core/platform-api';
-import { Cause, Clock, Effect, Option, Schema, Stream } from 'effect';
+import { Cause, Clock, Effect, Option, Stream } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
 import { AppEmail } from '../email.ts';
 import { checkLogFilters } from '../insights.ts';
@@ -20,9 +18,10 @@ import { AppQueues } from '../jobs/queues.ts';
 import { AppRealtime } from '../jobs/realtime.ts';
 import { Logs, logGroupOf, STREAM_MESSAGE } from '../logs.ts';
 import { type DeploymentWithManifest, type StageItem, stageCompute } from '../records.ts';
-import { Store } from '../store.ts';
+import { Deployments } from '../repos/deployments.ts';
+import { Stages } from '../repos/stages.ts';
 import { parseRange, parseSeriesRange, storedHorizonMs, TelemetryQuery } from '../telemetry/query.ts';
-import { Access, stageParam } from './access.ts';
+import { Access, stageIn, stageOf } from './access.ts';
 
 interface RangeQuery {
   readonly from?: string | undefined;
@@ -37,7 +36,6 @@ const rangeOf = (query: RangeQuery, defaultRange?: string) =>
     parseRange({ from: query.from, to: query.to, range: query.range ?? defaultRange, res: query.res }, now),
   );
 
-const isQueryResolution = Schema.is(QueryResolution);
 const isRealtimeMeasure = (m: string | undefined): m is (typeof REALTIME_MEASURES)[number] =>
   REALTIME_MEASURES.some((x) => x === m);
 
@@ -86,13 +84,14 @@ export const ObserveLive = HttpApiBuilder.group(
     const logs = yield* Logs;
     const queues = yield* AppQueues;
     const realtime = yield* AppRealtime;
-    const store = yield* Store;
+    const deploymentRepo = yield* Deployments;
+    const stageRepo = yield* Stages;
     const telemetry = yield* TelemetryQuery;
 
     /** The app and validated stage an endpoint reads. */
     const scope = Effect.fnUntraced(function* (app: string, stage: string | undefined) {
       const found = yield* access.memberApp(app);
-      return { app: found.app.name, stage: yield* stageParam(stage) };
+      return { app: found.app.name, stage: stageOf(stage) };
     });
 
     /**
@@ -101,14 +100,14 @@ export const ObserveLive = HttpApiBuilder.group(
      * way out.
      */
     const liveStages = Effect.fnUntraced(function* (app: string) {
-      const stages = (yield* store.listStages(app)).filter(
+      const stages = (yield* stageRepo.list(app)).filter(
         (s) => !s.preview && s.status !== 'destroyed' && s.status !== 'destroying' && s.currentDeployment,
       );
       return yield* Effect.forEach(
         stages,
         Effect.fnUntraced(function* (stage) {
           const live = Option.getOrUndefined(
-            yield* store.getAppDeployment(app, stage.currentDeployment ?? ''),
+            yield* deploymentRepo.getWithManifest(app, stage.currentDeployment ?? ''),
           );
           return { stage, live };
         }),
@@ -117,267 +116,250 @@ export const ObserveLive = HttpApiBuilder.group(
     });
 
     return handlers.handleAll({
-      metrics: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          return yield* telemetry.metrics(app, stage, yield* rangeOf(query));
-        }),
+      metrics: Effect.fn('observe.metrics')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        return yield* telemetry.metrics(app, stage, yield* rangeOf(query));
+      }),
 
-      series: ({ params, query }) =>
-        Effect.gen(function* () {
-          const app = (yield* access.memberApp(params.app)).app.name;
-          const q = query.q;
-          if (q.stage !== undefined && query.stage !== undefined && q.stage !== query.stage)
-            return yield* BadRequest.of(`the query reads stage ${q.stage}, not ${query.stage}`);
-          const stage = yield* stageParam(query.stage ?? q.stage);
-          const problem = checkSeriesQuery(q);
-          if (problem) return yield* BadRequest.of(problem);
-          if (query.res !== undefined && !isQueryResolution(query.res))
-            return yield* BadRequest.of(`res is one of ${Object.keys(QUERY_RESOLUTION_MS).join(', ')}`);
-          const now = yield* Clock.currentTimeMillis;
-          // CloudWatch keeps minute data for 15 days, the rollups for 3.
-          const range = parseSeriesRange(
-            query,
-            query.res,
-            now,
-            q.metric === 'realtime' ? 15 * 86_400_000 : storedHorizonMs('1m'),
-          );
-          const measure = q.filter?.measure;
-          if (q.metric === 'realtime' && isRealtimeMeasure(measure))
-            return yield* realtime.series(app, stage, measure, range);
-          return yield* telemetry.series(app, stage, q, range);
-        }),
+      series: Effect.fn('observe.series')(function* ({ params, query }) {
+        const app = (yield* access.memberApp(params.app)).app.name;
+        const q = query.q;
+        if (q.stage !== undefined && query.stage !== undefined && q.stage !== query.stage)
+          return yield* BadRequest.of(`the query reads stage ${q.stage}, not ${query.stage}`);
+        const stage = query.stage ?? (yield* stageIn(q.stage));
+        const problem = checkSeriesQuery(q);
+        if (problem) return yield* BadRequest.of(problem);
+        const now = yield* Clock.currentTimeMillis;
+        // CloudWatch keeps minute data for 15 days, the rollups for 3.
+        const range = parseSeriesRange(
+          query,
+          query.res,
+          now,
+          q.metric === 'realtime' ? 15 * 86_400_000 : storedHorizonMs('1m'),
+        );
+        const measure = q.filter?.measure;
+        if (q.metric === 'realtime' && isRealtimeMeasure(measure))
+          return yield* realtime.series(app, stage, measure, range);
+        return yield* telemetry.series(app, stage, q, range);
+      }),
 
-      routes: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          return yield* telemetry.routes(app, stage, yield* rangeOf(query));
-        }),
+      routes: Effect.fn('observe.routes')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        return yield* telemetry.routes(app, stage, yield* rangeOf(query));
+      }),
 
-      jobs: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const manifest = Option.getOrUndefined(yield* access.liveManifest(app, stage));
-          const declared: Array<{ kind: JobStats['kind']; name: string }> = manifest
-            ? [
-                ...Object.keys(manifest.queues).map((name) => ({ kind: 'queue' as const, name })),
-                ...manifest.events.map((name) => ({ kind: 'event' as const, name })),
-                ...Object.keys(manifest.crons).map((name) => ({ kind: 'cron' as const, name })),
-              ]
-            : [];
-          return {
-            jobs: yield* telemetry.jobs(app, stage, yield* rangeOf(query), declared),
-            crons: manifest
-              ? Object.entries(manifest.crons).map(([name, cron]) => ({ name, schedule: cron.schedule }))
-              : [],
-          };
-        }),
+      jobs: Effect.fn('observe.jobs')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const manifest = Option.getOrUndefined(yield* access.liveManifest(app, stage));
+        const declared: Array<{ kind: JobStats['kind']; name: string }> = manifest
+          ? [
+              ...Object.keys(manifest.queues).map((name) => ({ kind: 'queue' as const, name })),
+              ...manifest.events.map((name) => ({ kind: 'event' as const, name })),
+              ...Object.keys(manifest.crons).map((name) => ({ kind: 'cron' as const, name })),
+            ]
+          : [];
+        return {
+          jobs: yield* telemetry.jobs(app, stage, yield* rangeOf(query), declared),
+          crons: manifest
+            ? Object.entries(manifest.crons).map(([name, cron]) => ({ name, schedule: cron.schedule }))
+            : [],
+        };
+      }),
 
-      queues: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const manifest = yield* access.liveManifest(app, stage);
-          return yield* queues.stats(
-            app,
-            stage,
-            Option.match(manifest, { onNone: () => [], onSome: (m) => Object.keys(m.queues) }),
-          );
-        }),
+      queues: Effect.fn('observe.queues')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const manifest = yield* access.liveManifest(app, stage);
+        return yield* queues.stats(
+          app,
+          stage,
+          Option.match(manifest, { onNone: () => [], onSome: (m) => Object.keys(m.queues) }),
+        );
+      }),
 
-      deadLetters: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          return yield* queues.deadLetters(app, stage);
-        }),
+      deadLetters: Effect.fn('observe.deadLetters')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        return yield* queues.deadLetters(app, stage);
+      }),
 
-      realtime: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const manifest = Option.getOrUndefined(yield* access.liveManifest(app, stage));
-          return yield* realtime.stats(app, stage, manifest?.realtime, yield* rangeOf(query));
-        }),
+      realtime: Effect.fn('observe.realtime')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const manifest = Option.getOrUndefined(yield* access.liveManifest(app, stage));
+        return yield* realtime.stats(app, stage, manifest?.realtime, yield* rangeOf(query));
+      }),
 
-      email: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const manifest = Option.getOrUndefined(yield* access.liveManifest(app, stage));
-          return yield* email.stats(app, stage, manifest?.email, yield* rangeOf(query));
-        }),
+      email: Effect.fn('observe.email')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const manifest = Option.getOrUndefined(yield* access.liveManifest(app, stage));
+        return yield* email.stats(app, stage, manifest?.email, yield* rangeOf(query));
+      }),
 
-      customMetrics: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          return yield* telemetry.customMetrics(app, stage, yield* rangeOf(query));
-        }),
+      customMetrics: Effect.fn('observe.customMetrics')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        return yield* telemetry.customMetrics(app, stage, yield* rangeOf(query));
+      }),
 
-      limits: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          return yield* telemetry.limits(app, stage, yield* rangeOf(query));
-        }),
+      limits: Effect.fn('observe.limits')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        return yield* telemetry.limits(app, stage, yield* rangeOf(query));
+      }),
 
-      errors: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const groups = yield* telemetry.errors(app, stage);
-          return query.status ? groups.filter((g) => g.status === query.status) : groups;
-        }),
+      errors: Effect.fn('observe.errors')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const groups = yield* telemetry.errors(app, stage);
+        return query.status ? groups.filter((g) => g.status === query.status) : groups;
+      }),
 
-      updateError: ({ params, query, payload }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const updated = yield* telemetry.setErrorStatus(app, stage, params.fingerprint, payload.status);
-          if (!updated) return yield* NotFound.of(`error group ${params.fingerprint}`);
-          return { status: payload.status };
-        }),
+      updateError: Effect.fn('observe.updateError')(function* ({ params, query, payload }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const updated = yield* telemetry.setErrorStatus(app, stage, params.fingerprint, payload.status);
+        if (!updated) return yield* NotFound.of(`error group ${params.fingerprint}`);
+        return { status: payload.status };
+      }),
 
-      uptime: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          return yield* telemetry.uptime(app, stage, yield* rangeOf(query));
-        }),
+      uptime: Effect.fn('observe.uptime')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        return yield* telemetry.uptime(app, stage, yield* rangeOf(query));
+      }),
 
-      cost: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app } = yield* access.memberApp(params.app);
-          const [cost, live] = yield* Effect.all(
-            [telemetry.cost(app.name, Math.max(1, Math.min(query.days || 35, 400))), liveStages(app.name)],
-            { concurrency: 'unbounded' },
-          );
-          return {
-            ...cost,
-            compute: live.flatMap((l) => stageComputeCost(l.stage, l.live)),
-          };
-        }),
+      cost: Effect.fn('observe.cost')(function* ({ params, query }) {
+        const { app } = yield* access.memberApp(params.app);
+        const [cost, live] = yield* Effect.all(
+          [telemetry.cost(app.name, Math.max(1, Math.min(query.days || 35, 400))), liveStages(app.name)],
+          { concurrency: 'unbounded' },
+        );
+        return {
+          ...cost,
+          compute: live.flatMap((l) => stageComputeCost(l.stage, l.live)),
+        };
+      }),
 
-      logs: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const range = yield* rangeOf(query);
-          return yield* logs.search({
-            app,
-            stage,
-            from: range.from,
-            to: range.to,
-            q: query.q,
-            stream: query.stream,
-            filters: query.f,
-            limit: query.limit,
-            nextToken: query.next,
-          });
-        }),
+      logs: Effect.fn('observe.logs')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const range = yield* rangeOf(query);
+        return yield* logs.search({
+          app,
+          stage,
+          from: range.from,
+          to: range.to,
+          q: query.q,
+          stream: query.stream,
+          filters: query.f,
+          limit: query.limit,
+          nextToken: query.next,
+        });
+      }),
 
-      tail: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          // Refused before the event stream opens, so a bad name is a 400 rather than an `error` event.
-          for (const stream of [...(query.stream ? [query.stream] : []), ...(query.f?.streams ?? [])])
-            if (!logGroupOf(app, stage, stream)) return yield* BadRequest.of(STREAM_MESSAGE);
-          const problem = checkLogFilters(query.f);
-          if (problem) return yield* BadRequest.of(problem);
-          return logs.tail({ app, stage, q: query.q, stream: query.stream, filters: query.f }).pipe(
-            Stream.map((line) => ({ event: 'line' as const, data: line })),
-            // The tail ends with the reason it stopped; a client that left needs none.
-            Stream.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Stream.empty
-                : Stream.make({ event: 'error' as const, data: tailError(cause) }),
+      tail: Effect.fn('observe.tail')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        // Refused before the event stream opens, so a bad name is a 400 rather than an `error` event.
+        // `?stream=` is the contract's to check; the filters' streams are JSON it doesn't read.
+        for (const stream of query.f?.streams ?? [])
+          if (!logGroupOf(app, stage, stream)) return yield* BadRequest.of(STREAM_MESSAGE);
+        const problem = checkLogFilters(query.f);
+        if (problem) return yield* BadRequest.of(problem);
+        return logs.tail({ app, stage, q: query.q, stream: query.stream, filters: query.f }).pipe(
+          Stream.map((line) => ({ event: 'line' as const, data: line })),
+          // The tail ends with the reason it stopped; a client that left needs none.
+          Stream.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Stream.empty
+              : Stream.make({ event: 'error' as const, data: tailError(cause) }),
+          ),
+        );
+      }),
+
+      trace: Effect.fn('observe.trace')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const range = yield* rangeOf(query, '7d');
+        const events = yield* logs.trace({
+          app,
+          stage,
+          trace: params.trace,
+          from: range.from,
+          to: range.to,
+        });
+        return { trace: params.trace, events };
+      }),
+
+      traces: Effect.fn('observe.traces')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const range = yield* rangeOf(query);
+        return yield* logs.traces({
+          app,
+          stage,
+          from: range.from,
+          to: range.to,
+          filters: query.f,
+          limit: query.limit,
+        });
+      }),
+
+      logStats: Effect.fn('observe.logStats')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const range = yield* rangeOf(query);
+        return yield* logs.stats({
+          app,
+          stage,
+          from: range.from,
+          to: range.to,
+          q: query.q,
+          stream: query.stream,
+          filters: query.f,
+          res: query.res,
+        });
+      }),
+
+      logContext: Effect.fn('observe.logContext')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const ts = lineTime(query.ts);
+        if (ts === undefined) return yield* BadRequest.of('ts must be epoch milliseconds or an ISO time');
+        const before = contextCount(query.before);
+        const after = contextCount(query.after);
+        if (before === undefined || after === undefined)
+          return yield* BadRequest.of(`before and after count lines, up to ${MAX_CONTEXT_LINES}`);
+        return yield* logs.context({ app, stage, stream: query.stream, ts, before, after });
+      }),
+
+      insights: Effect.fn('observe.insights')(function* ({ params, payload }) {
+        const { app, stage } = yield* scope(params.app, yield* stageIn(payload.stage));
+        const range = yield* rangeOf(payload, '1h');
+        return yield* logs.insights({ app, stage, query: payload.query, from: range.from, to: range.to });
+      }),
+
+      errorOccurrences: Effect.fn('observe.errorOccurrences')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const range = yield* rangeOf(query, '7d');
+        // Its first and last occurrence bound the read; without them (unreadable), the whole range.
+        const group = yield* telemetry
+          .error(app, stage, params.fingerprint)
+          .pipe(
+            Effect.catchDefect((defect) =>
+              Effect.as(
+                Effect.logWarning(
+                  'the error group was unreadable; reading the whole range',
+                  Cause.die(defect),
+                ),
+                Option.none(),
+              ),
             ),
           );
-        }),
-
-      trace: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const range = yield* rangeOf(query, '7d');
-          const events = yield* logs.trace({
-            app,
-            stage,
-            trace: params.trace,
-            from: range.from,
-            to: range.to,
-          });
-          return { trace: params.trace, events };
-        }),
-
-      traces: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const range = yield* rangeOf(query);
-          return yield* logs.traces({
-            app,
-            stage,
-            from: range.from,
-            to: range.to,
-            filters: query.f,
-            limit: query.limit,
-          });
-        }),
-
-      logStats: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          if (query.res !== undefined && !isQueryResolution(query.res))
-            return yield* BadRequest.of(`res is one of ${Object.keys(QUERY_RESOLUTION_MS).join(', ')}`);
-          const range = yield* rangeOf(query);
-          return yield* logs.stats({
-            app,
-            stage,
-            from: range.from,
-            to: range.to,
-            q: query.q,
-            stream: query.stream,
-            filters: query.f,
-            res: query.res,
-          });
-        }),
-
-      logContext: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const ts = lineTime(query.ts);
-          if (ts === undefined) return yield* BadRequest.of('ts must be epoch milliseconds or an ISO time');
-          const before = contextCount(query.before);
-          const after = contextCount(query.after);
-          if (before === undefined || after === undefined)
-            return yield* BadRequest.of(`before and after count lines, up to ${MAX_CONTEXT_LINES}`);
-          return yield* logs.context({ app, stage, stream: query.stream, ts, before, after });
-        }),
-
-      insights: ({ params, payload }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, payload.stage);
-          const range = yield* rangeOf(payload, '1h');
-          return yield* logs.insights({ app, stage, query: payload.query, from: range.from, to: range.to });
-        }),
-
-      errorOccurrences: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          if (query.res !== undefined && !isQueryResolution(query.res))
-            return yield* BadRequest.of(`res is one of ${Object.keys(QUERY_RESOLUTION_MS).join(', ')}`);
-          const range = yield* rangeOf(query, '7d');
-          // Its first and last occurrence bound the read; without them (unreadable), the whole range.
-          const group = yield* telemetry
-            .error(app, stage, params.fingerprint)
-            .pipe(Effect.catchCause(() => Effect.succeedNone));
-          const seen = Option.flatMap(group, (g) => {
-            const first = Date.parse(g.firstSeen);
-            const last = Date.parse(g.lastSeen);
-            return Number.isFinite(first) && Number.isFinite(last)
-              ? Option.some({ first, last })
-              : Option.none();
-          });
-          return yield* logs.errorOccurrences({
-            app,
-            stage,
-            fingerprint: params.fingerprint,
-            from: range.from,
-            to: range.to,
-            res: query.res,
-            ...(Option.isSome(seen) ? { seen: seen.value } : {}),
-          });
-        }),
+        const seen = Option.flatMap(group, (g) => {
+          const first = Date.parse(g.firstSeen);
+          const last = Date.parse(g.lastSeen);
+          return Number.isFinite(first) && Number.isFinite(last)
+            ? Option.some({ first, last })
+            : Option.none();
+        });
+        return yield* logs.errorOccurrences({
+          app,
+          stage,
+          fingerprint: params.fingerprint,
+          from: range.from,
+          to: range.to,
+          res: query.res,
+          ...(Option.isSome(seen) ? { seen: seen.value } : {}),
+        });
+      }),
     });
   }),
 );

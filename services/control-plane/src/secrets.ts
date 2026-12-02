@@ -3,10 +3,11 @@
  * `names.secretsPath(app, stage)`; app-wide values under `names.sharedSecretsPath(app)`
  * (the SDK prefers the stage value). Values are write-only through the API.
  */
-import { DeleteParameterCommand, GetParametersByPathCommand, PutParameterCommand } from '@aws-sdk/client-ssm';
 import { ENV_NAME_PATTERN, names, type SecretInfo, TAGS } from '@ericminassian/platform-core';
-import { Context, Effect, Layer } from 'effect';
-import { Aws, AwsError, tryAws } from './aws.ts';
+import { Context, Effect, Layer, Redacted, Stream } from 'effect';
+import { Aws } from './aws/clients.ts';
+import { AwsError } from './aws/error.ts';
+import { pagedItems } from './aws/paginate.ts';
 
 /** SSM parameter name of a secret: the stage's value, or the app-wide one without `stage`. */
 export function secretPath(app: string, name: string, stage?: string): string {
@@ -20,7 +21,7 @@ export class AppSecrets extends Context.Service<
     /** Shared secrets plus the stage's overrides (names and dates, never values). */
     list(app: string, stage?: string): Effect.Effect<ReadonlyArray<SecretInfo>>;
     /** Sets the stage's value, or the app-wide one without `stage`. */
-    put(app: string, name: string, value: string, stage?: string): Effect.Effect<void>;
+    put(app: string, name: string, value: Redacted.Redacted, stage?: string): Effect.Effect<void>;
     /** Deleting a secret that isn't set succeeds. */
     remove(app: string, name: string, stage?: string): Effect.Effect<void>;
   }
@@ -30,24 +31,25 @@ export class AppSecrets extends Context.Service<
     Effect.gen(function* () {
       const aws = yield* Aws;
 
-      const listPath = Effect.fnUntraced(function* (path: string) {
-        const out: Array<{ name: string; updatedAt?: string }> = [];
-        let NextToken: string | undefined;
-        do {
-          const res = yield* tryAws(() =>
-            aws.ssm().send(new GetParametersByPathCommand({ Path: path, WithDecryption: false, NextToken })),
-          );
-          for (const p of res.Parameters ?? []) {
-            if (!p.Name) continue;
-            out.push({
-              name: p.Name.slice(path.length),
-              ...(p.LastModifiedDate ? { updatedAt: p.LastModifiedDate.toISOString() } : {}),
-            });
-          }
-          NextToken = res.NextToken;
-        } while (NextToken);
-        return out;
-      });
+      const listPath = (path: string) =>
+        pagedItems(
+          (NextToken) =>
+            aws.ssm.send(
+              (m) => new m.GetParametersByPathCommand({ Path: path, WithDecryption: false, NextToken }),
+            ),
+          (page) => page.NextToken,
+          (page) => page.Parameters,
+        ).pipe(
+          Stream.flatMap((p) =>
+            p.Name
+              ? Stream.make({
+                  name: p.Name.slice(path.length),
+                  ...(p.LastModifiedDate ? { updatedAt: p.LastModifiedDate.toISOString() } : {}),
+                })
+              : Stream.empty,
+          ),
+          Stream.runCollect,
+        );
 
       const list = Effect.fn('AppSecrets.list')(function* (app: string, stage?: string) {
         const shared = (yield* listPath(names.sharedSecretsPath(app))).map((s): SecretInfo => ({
@@ -67,39 +69,41 @@ export class AppSecrets extends Context.Service<
       const put = Effect.fn('AppSecrets.put')(function* (
         app: string,
         name: string,
-        value: string,
+        secret: Redacted.Redacted,
         stage?: string,
       ) {
         const Name = secretPath(app, name, stage);
+        // Unwrapped only for SSM, which stores it encrypted.
+        const value = Redacted.value(secret);
         // SSM accepts tags only on create (not together with Overwrite), so create first, then overwrite.
-        yield* tryAws(() =>
-          aws.ssm().send(
-            new PutParameterCommand({
-              Name,
-              Value: value,
-              Type: 'SecureString',
-              Tags: [
-                { Key: TAGS.managed, Value: 'true' },
-                { Key: TAGS.app, Value: app },
-                ...(stage ? [{ Key: TAGS.stage, Value: stage }] : []),
-              ],
-            }),
-          ),
-        ).pipe(
-          Effect.catchIf(AwsError.is('ParameterAlreadyExists'), () =>
-            tryAws(() =>
-              aws
-                .ssm()
-                .send(new PutParameterCommand({ Name, Value: value, Type: 'SecureString', Overwrite: true })),
+        yield* aws.ssm
+          .send(
+            (m) =>
+              new m.PutParameterCommand({
+                Name,
+                Value: value,
+                Type: 'SecureString',
+                Tags: [
+                  { Key: TAGS.managed, Value: 'true' },
+                  { Key: TAGS.app, Value: app },
+                  ...(stage ? [{ Key: TAGS.stage, Value: stage }] : []),
+                ],
+              }),
+          )
+          .pipe(
+            Effect.catchIf(AwsError.is('ParameterAlreadyExists'), () =>
+              aws.ssm.send(
+                (m) =>
+                  new m.PutParameterCommand({ Name, Value: value, Type: 'SecureString', Overwrite: true }),
+              ),
             ),
-          ),
-        );
+          );
       }, Effect.orDie);
 
       const remove = Effect.fn('AppSecrets.remove')(function* (app: string, name: string, stage?: string) {
-        yield* tryAws(() =>
-          aws.ssm().send(new DeleteParameterCommand({ Name: secretPath(app, name, stage) })),
-        ).pipe(Effect.catchIf(AwsError.is('ParameterNotFound'), () => Effect.void));
+        yield* aws.ssm
+          .send((m) => new m.DeleteParameterCommand({ Name: secretPath(app, name, stage) }))
+          .pipe(Effect.catchIf(AwsError.is('ParameterNotFound'), () => Effect.void));
       }, Effect.orDie);
 
       return AppSecrets.of({ list, put, remove });

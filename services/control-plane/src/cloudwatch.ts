@@ -12,8 +12,10 @@ import {
   RESOLUTION_MS,
   telemetryKeys,
 } from '@ericminassian/platform-core';
-import { Effect } from 'effect';
-import { type Aws, sdk, tryAws } from './aws.ts';
+import { type Effect, Stream } from 'effect';
+import type { Aws } from './aws/clients.ts';
+import type { AwsError } from './aws/error.ts';
+import { pagedItems } from './aws/paginate.ts';
 import type { TimeRange } from './telemetry/query.ts';
 
 /**
@@ -52,33 +54,28 @@ export const readMetrics = (aws: Aws['Service'], queries: ReadonlyArray<MetricDa
   );
 
 /** Every page of `GetMetricData` for `queries` from `start` to `end` (epoch ms, period-aligned). */
-export const readMetricsBetween = Effect.fnUntraced(function* (
+export const readMetricsBetween = (
   aws: Aws['Service'],
   queries: ReadonlyArray<MetricDataQuery>,
   start: number,
   end: number,
-) {
-  const { GetMetricDataCommand } = yield* sdk(() => import('@aws-sdk/client-cloudwatch'));
+): Effect.Effect<Array<MetricDataResult>, AwsError> =>
   // Usually one page: a few metrics × at most 2,000 points stays under the 100,800 per call.
-  const results: MetricDataResult[] = [];
-  let NextToken: string | undefined;
-  do {
-    const res = yield* tryAws(() =>
-      aws.cloudwatch().send(
-        new GetMetricDataCommand({
-          MetricDataQueries: [...queries],
-          StartTime: new Date(start),
-          EndTime: new Date(end),
-          ScanBy: 'TimestampAscending',
-          NextToken,
-        }),
+  pagedItems(
+    (NextToken) =>
+      aws.cloudwatch.send(
+        (m) =>
+          new m.GetMetricDataCommand({
+            MetricDataQueries: [...queries],
+            StartTime: new Date(start),
+            EndTime: new Date(end),
+            ScanBy: 'TimestampAscending',
+            NextToken,
+          }),
       ),
-    );
-    results.push(...(res.MetricDataResults ?? []));
-    NextToken = res.NextToken;
-  } while (NextToken);
-  return results;
-});
+    (page) => page.NextToken,
+    (page) => page.MetricDataResults,
+  ).pipe(Stream.runCollect);
 
 /**
  * The resolution CloudWatch can answer a series in: it keeps 1-minute data

@@ -11,8 +11,9 @@ import {
 } from '@ericminassian/platform-core';
 import { Clock, Effect, Exit, Fiber, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
-import { AwsError } from '../src/aws.ts';
-import type { StageItem } from '../src/store.ts';
+import { AwsError } from '../src/aws/error.ts';
+import type { StageItem } from '../src/records.ts';
+import { TelemetryTable } from '../src/repos/telemetry.ts';
 import {
   accumulated,
   accumulator,
@@ -38,7 +39,7 @@ import { DeclaredAnalytics } from '../src/telemetry/declared.ts';
 import { deliveredPayloads, jsonObjects, type LogsPayload } from '../src/telemetry/delivery.ts';
 import { BatchLedger, type BatchProgress, NO_PROGRESS } from '../src/telemetry/ledger.ts';
 import { TelemetryWriter } from '../src/telemetry/write.ts';
-import { awsLayer, memoryStore, platform, settingsLayer } from './support.ts';
+import { awsLayer, memoryState, platform, settingsLayer } from './support.ts';
 
 const T = Date.parse('2026-11-14T10:15:30.000Z');
 const BUCKET = platformNames.telemetryBucket('000000000000', 'us-east-1');
@@ -255,8 +256,16 @@ interface Table {
   writes: number;
 }
 
-const stage = (app: string, name: string, status: StageStatus = 'active'): StageItem =>
-  ({ app, stage: name, status, createdAt: 'x', updatedAt: 'x' }) as unknown as StageItem;
+const stage = (app: string, name: string, status: StageStatus = 'active'): StageItem => ({
+  app,
+  stage: name,
+  host: `${app}.example.com`,
+  url: `https://${app}.example.com`,
+  status,
+  preview: name !== 'prod',
+  createdAt: 'x',
+  updatedAt: 'x',
+});
 
 /**
  * The processor on an in-memory table and ledger. `fail(key)` says whether a write of that row or
@@ -273,7 +282,12 @@ const processor = (o: {
   const ledger = o.ledger ?? new Map<string, LedgerRow>();
   const fail = o.fail ?? (() => false);
   const failure = (row: string) =>
-    new AwsError({ code: 'ProvisionedThroughputExceededException', message: row, cause: undefined });
+    new AwsError({
+      code: 'ProvisionedThroughputExceededException',
+      message: row,
+      retryable: true,
+      cause: undefined,
+    });
   const write = (u: RollupUpdate) =>
     Effect.sync(() => {
       const row = `${u.pk} ${u.sk}`;
@@ -325,7 +339,7 @@ const processor = (o: {
       ),
       awsLayer({ s3: () => s3 }),
       settingsLayer(),
-      memoryStore({
+      memoryState({
         stages: [stage('todo', 'prod'), stage('todo', 'pr-3'), stage('gone', 'prod', 'destroyed')],
       }),
     ]),
@@ -709,7 +723,10 @@ describe('batch ledger', () => {
         return answer(command);
       },
     } as unknown as DynamoDBDocumentClient;
-    const layer = BatchLedger.layer.pipe(Layer.provide([awsLayer({ ddb: () => ddb }), settingsLayer()]));
+    const layer = BatchLedger.layer.pipe(
+      Layer.provide(Layer.fresh(TelemetryTable.layer)),
+      Layer.provide([awsLayer({ ddb: () => ddb }), settingsLayer()]),
+    );
     return {
       sent,
       use: <A, E>(f: (l: BatchLedger['Service']) => Effect.Effect<A, E>) =>

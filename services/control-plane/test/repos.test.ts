@@ -1,28 +1,40 @@
 import { ConditionalCheckFailedException, TransactionCanceledException } from '@aws-sdk/client-dynamodb';
-import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { assert, describe, it } from '@effect/vitest';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { Clock, Effect, Exit, Layer, Option } from 'effect';
 import { TestClock } from 'effect/testing';
-import { appItem, type DeploymentItem, deploymentKey, stageItem } from '../src/records.ts';
-import { Store } from '../src/store.ts';
-import { awsLayer, settingsLayer } from './support.ts';
+import { Aws } from '../src/aws/clients.ts';
+import { memoryDynamo } from '../src/aws/memory.ts';
+import { appItem, type DeploymentItem, deploymentItems, deploymentKey, stageItem } from '../src/records.ts';
+import { Apps } from '../src/repos/apps.ts';
+import { Deployments } from '../src/repos/deployments.ts';
+import { Orgs } from '../src/repos/orgs.ts';
+import { Stages } from '../src/repos/stages.ts';
+import { StateTable } from '../src/repos/state.ts';
+import { settingsLayer } from './support.ts';
 
 type Command = { readonly constructor: { readonly name: string }; readonly input: Record<string, unknown> };
 
-/** The store over a DynamoDB client that answers with `send`. */
+/** The repositories over a DynamoDB client that answers with `send`. */
 const store = (send: (command: Command) => unknown) => {
   const sent: Command[] = [];
-  const ddb = {
-    send: async (command: Command) => {
-      sent.push(command);
-      return send(command);
-    },
-  } as unknown as DynamoDBDocumentClient;
-  const layer = Store.layer.pipe(Layer.provide([awsLayer({ ddb: () => ddb }), settingsLayer()]));
+  const layer = Layer.mergeAll(Apps.layer, Orgs.layer, Stages.layer, Deployments.layer).pipe(
+    Layer.provide(StateTable.layer),
+    Layer.provide([
+      Aws.layerFake({
+        ddb: async (command: Command) => {
+          sent.push(command);
+          return send(command);
+        },
+      }),
+      settingsLayer(),
+    ]),
+  );
+  const repos = Effect.all({ apps: Apps, orgs: Orgs, stages: Stages, deployments: Deployments });
   return {
     sent,
-    use: <A, E>(f: (s: Store['Service']) => Effect.Effect<A, E>) => Effect.provide(Store.use(f), layer),
+    use: <A, E>(f: (s: Effect.Success<typeof repos>) => Effect.Effect<A, E>) =>
+      Effect.provide(Effect.flatMap(repos, f), layer),
   };
 };
 
@@ -38,11 +50,11 @@ const app = {
   createdAt: '2026-11-01T00:00:00Z',
 };
 
-describe('Store', () => {
+describe('Apps, orgs and stages', () => {
   it.effect('decodes items without their keys', () =>
     Effect.gen(function* () {
       const { use } = store(() => ({ Item: appItem(app) }));
-      assert.deepStrictEqual(yield* use((s) => s.getApp('shop')), Option.some(app));
+      assert.deepStrictEqual(yield* use((s) => s.apps.get('shop')), Option.some(app));
     }),
   );
 
@@ -59,7 +71,7 @@ describe('Store', () => {
         updatedAt: '2026-01-01T00:00:00Z',
       };
       const { use } = store(() => ({ Items: [stageItem(stage)] }));
-      assert.deepStrictEqual(yield* use((s) => s.listStages('shop')), [stage]);
+      assert.deepStrictEqual(yield* use((s) => s.stages.list('shop')), [stage]);
     }),
   );
 
@@ -90,14 +102,14 @@ describe('Store', () => {
         previousRoute: route,
       };
       const { use } = store(() => ({ Item: stageItem(stage) }));
-      assert.deepStrictEqual(yield* use((s) => s.getStage('shop', 'prod')), Option.some(stage));
+      assert.deepStrictEqual(yield* use((s) => s.stages.get('shop', 'prod')), Option.some(stage));
     }),
   );
 
   it.effect('treats a malformed item as a defect', () =>
     Effect.gen(function* () {
       const { use } = store(() => ({ Item: { pk: 'APP#shop', sk: 'META', name: 'shop' } }));
-      const exit = yield* Effect.exit(use((s) => s.getApp('shop')));
+      const exit = yield* Effect.exit(use((s) => s.apps.get('shop')));
       assert.isTrue(Exit.hasDies(exit));
     }),
   );
@@ -118,16 +130,16 @@ describe('Store', () => {
   it.effect('registers an app in its org, and tells a taken name from a deleted org', () =>
     Effect.gen(function* () {
       const created = store(() => ({}));
-      yield* created.use((s) => s.createApp(app));
+      yield* created.use((s) => s.apps.create(app));
       const items = created.sent[0]?.input.TransactItems as Array<Record<string, Record<string, unknown>>>;
       assert.strictEqual(items[0]?.Put?.ConditionExpression, 'attribute_not_exists(pk)');
       assert.deepStrictEqual(items[1]?.Update?.Key, { pk: 'ORG#bob', sk: 'META' });
       assert.strictEqual(items[1]?.Update?.UpdateExpression, 'ADD apps :app');
       assert.deepStrictEqual(items[1]?.Update?.ExpressionAttributeValues, { ':app': new Set(['shop']) });
 
-      const taken = yield* Effect.flip(store(cancelledAt(0)).use((s) => s.createApp(app)));
+      const taken = yield* Effect.flip(store(cancelledAt(0)).use((s) => s.apps.create(app)));
       assert.strictEqual(taken._tag, 'AlreadyExists');
-      const gone = yield* Effect.flip(store(cancelledAt(1)).use((s) => s.createApp(app)));
+      const gone = yield* Effect.flip(store(cancelledAt(1)).use((s) => s.apps.create(app)));
       assert.strictEqual(gone._tag, 'OrgGone');
     }),
   );
@@ -135,7 +147,7 @@ describe('Store', () => {
   it.effect('moves an app between orgs only while it is still in the first', () =>
     Effect.gen(function* () {
       const moved = store(() => ({}));
-      assert.isTrue(yield* moved.use((s) => s.moveApp('shop', 'bob', 'acme')));
+      assert.isTrue(yield* moved.use((s) => s.apps.move('shop', 'bob', 'acme')));
       const items = moved.sent[0]?.input.TransactItems as Array<Record<string, Record<string, unknown>>>;
       assert.strictEqual(items[0]?.Update?.ConditionExpression, 'org = :from');
       assert.deepStrictEqual(
@@ -145,7 +157,7 @@ describe('Store', () => {
           [{ pk: 'ORG#acme', sk: 'META' }, 'ADD apps :app'],
         ],
       );
-      assert.isFalse(yield* store(cancelledAt(0, 3)).use((s) => s.moveApp('shop', 'bob', 'acme')));
+      assert.isFalse(yield* store(cancelledAt(0, 3)).use((s) => s.apps.move('shop', 'bob', 'acme')));
     }),
   );
 
@@ -160,29 +172,29 @@ describe('Store', () => {
       };
       const read = store(() => ({ Item: { pk: 'ORG#acme', sk: 'META', ...org, apps: new Set(['b', 'a']) } }));
       assert.deepStrictEqual(
-        yield* read.use((s) => s.getOrg('acme')),
+        yield* read.use((s) => s.orgs.get('acme')),
         Option.some({ ...org, apps: ['a', 'b'] }),
       );
       // Without apps, DynamoDB has no set at all.
       const empty = store(() => ({ Item: { pk: 'ORG#acme', sk: 'META', ...org } }));
-      assert.deepStrictEqual(yield* empty.use((s) => s.getOrg('acme')), Option.some({ ...org, apps: [] }));
+      assert.deepStrictEqual(yield* empty.use((s) => s.orgs.get('acme')), Option.some({ ...org, apps: [] }));
 
       const updated = store(() => ({ Attributes: { ...org, version: 4, description: 'Shop' } }));
-      const next = yield* updated.use((s) => s.updateOrg('acme', 3, { description: 'Shop' }));
+      const next = yield* updated.use((s) => s.orgs.update('acme', 3, { description: 'Shop' }));
       assert.deepStrictEqual(next, Option.some({ ...org, version: 4, description: 'Shop', apps: [] }));
       assert.strictEqual(updated.sent[0]?.input.ConditionExpression, '#version = :version');
       const values = updated.sent[0]?.input.ExpressionAttributeValues as Record<string, unknown> | undefined;
       assert.strictEqual(values?.[':version'], 3);
-      assert.isTrue(Option.isNone(yield* store(conditionFailed).use((s) => s.updateOrg('acme', 3, {}))));
+      assert.isTrue(Option.isNone(yield* store(conditionFailed).use((s) => s.orgs.update('acme', 3, {}))));
 
       // Deleting needs the version read and no apps.
       const deleted = store(() => ({}));
-      assert.isTrue(yield* deleted.use((s) => s.deleteOrg('acme', 3)));
+      assert.isTrue(yield* deleted.use((s) => s.orgs.delete('acme', 3)));
       assert.strictEqual(
         deleted.sent[0]?.input.ConditionExpression,
         '#version = :version AND attribute_not_exists(apps)',
       );
-      assert.isFalse(yield* store(conditionFailed).use((s) => s.deleteOrg('acme', 3)));
+      assert.isFalse(yield* store(conditionFailed).use((s) => s.orgs.delete('acme', 3)));
     }),
   );
 
@@ -190,7 +202,7 @@ describe('Store', () => {
     Effect.gen(function* () {
       const applied = store(() => ({}));
       assert.isTrue(
-        yield* applied.use((s) => s.updateDeployment('shop', 'd1', { status: 'running' }, 'queued')),
+        yield* applied.use((s) => s.deployments.update('shop', 'd1', { status: 'running' }, 'queued')),
       );
       assert.deepStrictEqual(applied.sent[0]?.input, {
         TableName: 'platform',
@@ -202,7 +214,7 @@ describe('Store', () => {
       });
       const raced = store(conditionFailed);
       assert.isFalse(
-        yield* raced.use((s) => s.updateDeployment('shop', 'd1', { status: 'running' }, 'queued')),
+        yield* raced.use((s) => s.deployments.update('shop', 'd1', { status: 'running' }, 'queued')),
       );
     }),
   );
@@ -222,7 +234,7 @@ describe('Store', () => {
         }),
       }));
       const stage = yield* use((s) =>
-        s.updateStage('shop', 'prod', { status: 'destroyed', route: undefined }),
+        s.stages.update('shop', 'prod', { status: 'destroyed', route: undefined }),
       );
       assert.strictEqual(sent[0]?.input.UpdateExpression, 'SET #k0 = :v0, #k2 = :v2 REMOVE #k1');
       assert.deepStrictEqual(sent[0]?.input.ExpressionAttributeNames, {
@@ -235,7 +247,7 @@ describe('Store', () => {
   );
 });
 
-describe('Store deployments', () => {
+describe('Deployments', () => {
   const manifest = parseManifestSync({ name: 'shop', web: { static: 'dist' } });
   const deployment: DeploymentItem = {
     id: 'd2',
@@ -267,7 +279,7 @@ describe('Store deployments', () => {
   it.effect('writes a deployment as a small item of its own, its manifest and its log, together', () =>
     Effect.gen(function* () {
       const { sent, use } = store(() => ({}));
-      yield* use((s) => s.createDeployment(deployment));
+      yield* use((s) => s.deployments.create(deployment));
       assert.strictEqual(name(sent[0]!), 'TransactWriteCommand');
       const items = (sent[0]!.input.TransactItems as Array<{ Put: { Item: Record<string, unknown> } }>).map(
         (t) => t.Put.Item,
@@ -298,7 +310,7 @@ describe('Store deployments', () => {
           };
         return { Item: { pk: 'APP#shop', sk: 'DEP#d2', gsi1pk: 'DEPS#shop#prod', gsi1sk: 'd2', ...summary } };
       });
-      const found = yield* use((s) => s.getDeployment('d2'));
+      const found = yield* use((s) => s.deployments.get('d2'));
       assert.deepStrictEqual(
         found,
         Option.some({
@@ -319,7 +331,7 @@ describe('Store deployments', () => {
           return c.input.IndexName === 'gsi1' ? { Items: [{ pk: 'APP#shop', sk: 'DEP#d1' }] } : { Items: [] };
         return { Item: legacy() };
       });
-      const found = Option.getOrThrow(yield* use((s) => s.getDeployment('d1')));
+      const found = Option.getOrThrow(yield* use((s) => s.deployments.get('d1')));
       assert.deepStrictEqual(found.manifest, manifest);
       assert.deepStrictEqual(
         found.events.map((e) => e.msg),
@@ -330,23 +342,54 @@ describe('Store deployments', () => {
 
   it.effect('reads a known app’s deployment and its manifest at once, without the log', () =>
     Effect.gen(function* () {
-      const { sent, use } = store((c) =>
-        key(c)?.sk === 'MANIFEST'
-          ? {
-              Item: {
-                pk: 'DEP#d1',
-                sk: 'MANIFEST',
-                app: 'shop',
-                manifest: { ...manifest, description: 'newer' },
-              },
-            }
-          : { Item: legacy() },
-      );
-      const found = Option.getOrThrow(yield* use((s) => s.getAppDeployment('shop', 'd1')));
+      const { sent, use } = store(() => ({
+        Responses: {
+          platform: [
+            { pk: 'DEP#d1', sk: 'MANIFEST', app: 'shop', manifest: { ...manifest, description: 'newer' } },
+            legacy(),
+          ],
+        },
+      }));
+      const found = Option.getOrThrow(yield* use((s) => s.deployments.getWithManifest('shop', 'd1')));
       // A manifest the deployer wrote since is the one that counts.
       assert.strictEqual(found.manifest?.description, 'newer');
       assert.notProperty(found, 'events');
-      assert.deepStrictEqual(sent.map(name), ['GetCommand', 'GetCommand']);
+      assert.deepStrictEqual(sent.map(name), ['BatchGetCommand']);
+      assert.deepStrictEqual(sent[0]?.input.RequestItems, {
+        platform: {
+          Keys: [deploymentKey('shop', 'd1'), { pk: 'DEP#d1', sk: 'MANIFEST' }],
+          ConsistentRead: true,
+        },
+      });
+    }),
+  );
+
+  it.effect('reads the deployments of many apps at once in one batch', () =>
+    Effect.gen(function* () {
+      const db = memoryDynamo();
+      for (const [appName, id] of [
+        ['shop', 'd1'],
+        ['blog', 'd2'],
+      ] as const) {
+        for (const item of deploymentItems({ ...summary, app: appName, id, manifest, events: [] }))
+          db.put('platform', item);
+      }
+      const { sent, use } = store((c) => db.send(c as never));
+      const found = yield* use((s) =>
+        Effect.all(
+          [
+            s.deployments.getWithManifest('shop', 'd1'),
+            s.deployments.getWithManifest('blog', 'd2'),
+            s.deployments.getWithManifest('blog', 'd1'),
+          ],
+          { concurrency: 'unbounded' },
+        ),
+      );
+      assert.deepStrictEqual(
+        found.map((d) => Option.map(d, (x) => `${x.app}/${x.id}`)),
+        [Option.some('shop/d1'), Option.some('blog/d2'), Option.none()],
+      );
+      assert.deepStrictEqual(sent.map(name), ['BatchGetCommand']);
     }),
   );
 
@@ -357,7 +400,7 @@ describe('Store deployments', () => {
           ? { Item: { pk: 'PLATFORM', sk: 'LAYOUT', deployments: 2 } }
           : { Items: [{ pk: 'APP#shop', sk: 'DEP#d2', gsi1pk: 'DEPS#shop#prod', gsi1sk: 'd2', ...summary }] },
       );
-      assert.deepStrictEqual(yield* moved.use((s) => s.listDeployments('shop', 20, 'prod')), [summary]);
+      assert.deepStrictEqual(yield* moved.use((s) => s.deployments.list('shop', 20, 'prod')), [summary]);
       assert.deepStrictEqual(moved.sent[1]?.input, {
         IndexName: 'gsi1',
         KeyConditionExpression: 'gsi1pk = :p',
@@ -365,12 +408,11 @@ describe('Store deployments', () => {
         ScanIndexForward: false,
         Limit: 20,
         TableName: 'platform',
-        ExclusiveStartKey: undefined,
       });
 
       // Before: the app's items, filtered, and what they still carry left out.
       const before = store((c) => (name(c) === 'GetCommand' ? {} : { Items: [legacy()] }));
-      const [listed] = yield* before.use((s) => s.listDeployments('shop', 20, 'prod'));
+      const [listed] = yield* before.use((s) => s.deployments.list('shop', 20, 'prod'));
       assert.notProperty(listed, 'events');
       assert.notProperty(listed, 'manifest');
       assert.strictEqual(before.sent[1]?.input.FilterExpression, '#stage = :stage');
@@ -387,8 +429,8 @@ describe('Store deployments', () => {
       });
       yield* use((s) =>
         Effect.gen(function* () {
-          yield* s.appendDeploymentEvents('shop', 'd2', [{ ts: 5_000, level: 'info', msg: 'a' }]);
-          yield* s.appendDeploymentEvents('shop', 'd2', [{ ts: 5_000, level: 'info', msg: 'b' }]);
+          yield* s.deployments.appendEvents('shop', 'd2', [{ ts: 5_000, level: 'info', msg: 'a' }]);
+          yield* s.deployments.appendEvents('shop', 'd2', [{ ts: 5_000, level: 'info', msg: 'b' }]);
         }),
       );
       assert.deepStrictEqual(sent.map(name), ['UpdateCommand', 'PutCommand', 'UpdateCommand', 'PutCommand']);
@@ -422,8 +464,8 @@ describe('Store deployments', () => {
         Array.from({ length: n }, (_, i) => ({ ts: 9_000 + i, level: 'info' as const, msg: `m${i}` }));
       yield* use((s) =>
         Effect.gen(function* () {
-          yield* s.appendDeploymentEvents('shop', 'd2', batch(5));
-          yield* s.appendDeploymentEvents('shop', 'd2', batch(5));
+          yield* s.deployments.appendEvents('shop', 'd2', batch(5));
+          yield* s.deployments.appendEvents('shop', 'd2', batch(5));
         }),
       );
       // The first batch fills the log (3 of its 5); the second is only counted, and refused.
@@ -440,7 +482,7 @@ describe('Store deployments', () => {
     Effect.gen(function* () {
       const applied = store(() => ({}));
       assert.isTrue(
-        yield* applied.use((s) => s.updateDeployment('shop', 'd2', { status: 'succeeded', manifest })),
+        yield* applied.use((s) => s.deployments.update('shop', 'd2', { status: 'succeeded', manifest })),
       );
       const [own, put] = applied.sent[0]!.input.TransactItems as Array<
         Record<string, Record<string, unknown>>
@@ -456,7 +498,9 @@ describe('Store deployments', () => {
         });
       });
       assert.isFalse(
-        yield* raced.use((s) => s.updateDeployment('shop', 'd2', { status: 'running', manifest }, 'queued')),
+        yield* raced.use((s) =>
+          s.deployments.update('shop', 'd2', { status: 'running', manifest }, 'queued'),
+        ),
       );
     }),
   );
@@ -474,7 +518,7 @@ describe('Store deployments', () => {
         if (name(c) === 'ScanCommand') return { Items: [finished, running, abandoned] };
         return {};
       });
-      assert.deepStrictEqual(yield* use((s) => s.migrateDeployments), { moved: 2, waiting: 1 });
+      assert.deepStrictEqual(yield* use((s) => s.deployments.migrate), { moved: 2, waiting: 1 });
       const writes = sent.filter((c) => name(c) !== 'GetCommand' && name(c) !== 'ScanCommand').slice(0, 3);
       assert.deepStrictEqual(
         writes.map((c) => [name(c), c.input.Item ? (c.input.Item as { sk: string }).sk : key(c)?.sk]),
@@ -503,14 +547,14 @@ describe('Store deployments', () => {
       const { sent, use } = store((c) => (name(c) === 'ScanCommand' ? { Items: [legacy()] } : {}));
       yield* use((s) =>
         Effect.gen(function* () {
-          assert.deepStrictEqual(yield* s.migrateDeployments, { moved: 1, waiting: 0 });
+          assert.deepStrictEqual(yield* s.deployments.migrate, { moved: 1, waiting: 0 });
           const layout = sent.at(-1)!;
           assert.deepStrictEqual(
             { ...(layout.input.Item as object), at: undefined },
             { pk: 'PLATFORM', sk: 'LAYOUT', deployments: 2, at: undefined },
           );
           const count = sent.length;
-          assert.deepStrictEqual(yield* s.migrateDeployments, { moved: 0, waiting: 0 });
+          assert.deepStrictEqual(yield* s.deployments.migrate, { moved: 0, waiting: 0 });
           assert.strictEqual(sent.length, count);
         }),
       );

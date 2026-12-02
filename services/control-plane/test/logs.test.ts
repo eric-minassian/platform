@@ -12,6 +12,7 @@ import {
   type TimedEvent,
   type WindowReader,
 } from '../src/logs.ts';
+import { TelemetryTable } from '../src/repos/telemetry.ts';
 import { awsLayer, settingsLayer } from './support.ts';
 
 type Command = { readonly constructor: { readonly name: string }; readonly input: Record<string, unknown> };
@@ -31,7 +32,10 @@ const logsWith = (answer: (command: Command) => unknown, groups = ['web', 'web.l
       return answer(command);
     },
   } as unknown as CloudWatchLogsClient;
-  const layer = Logs.layer.pipe(Layer.provide([awsLayer({ logs: () => client }), settingsLayer()]));
+  const layer = Logs.layer.pipe(
+    Layer.provide(Layer.fresh(TelemetryTable.layer)),
+    Layer.provide([awsLayer({ logs: () => client, ddb: () => ({ send: () => ({}) }) }), settingsLayer()]),
+  );
   return {
     sent,
     started: () => sent.filter((c) => c.constructor.name === 'StartQueryCommand').map((c) => c.input),

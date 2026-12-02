@@ -999,9 +999,12 @@ export const SecretsResponse = Schema.Struct({
 export type SecretsResponse = typeof SecretsResponse.Type;
 
 export const PutSecretRequest = Schema.Struct({
-  value: Schema.String.check(
-    Schema.isNonEmpty({ message: 'value is required' }),
-    Schema.isMaxLength(4096, { message: 'secret values are limited to 4 KB' }),
+  /** A plain string on the wire; redacted once decoded, so it stays out of logs and spans. */
+  value: Schema.RedactedFromValue(
+    Schema.String.check(
+      Schema.isNonEmpty({ message: 'value is required' }),
+      Schema.isMaxLength(4096, { message: 'secret values are limited to 4 KB' }),
+    ),
   ),
 });
 export type PutSecretRequest = typeof PutSecretRequest.Type;

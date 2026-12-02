@@ -13,7 +13,7 @@ import {
   StageRecord,
 } from '@ericminassian/platform-core';
 import type { Command } from 'commander';
-import { Effect, Schema } from 'effect';
+import { Effect, Redacted, Schema } from 'effect';
 import pc from 'picocolors';
 import { Api } from '../api.ts';
 import { targetApp } from '../runtime/project.ts';
@@ -69,7 +69,7 @@ export function registerManage(program: Command): void {
         yield* (yield* Api).manage.putSecret({
           params: { app: yield* targetApp, name },
           query: opts.shared ? { scope: 'shared' } : { stage: opts.stage },
-          payload: { value: v },
+          payload: { value: Redacted.make(v) },
         });
         // The API answers 204; this is the secret as `plat secrets list` shows it.
         const info: SecretInfo = opts.shared

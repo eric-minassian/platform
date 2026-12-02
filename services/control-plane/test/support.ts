@@ -1,32 +1,43 @@
-import type { S3Client } from '@aws-sdk/client-s3';
-import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 /**
- * Test doubles for the control plane: settings for a test platform, an
- * in-memory `Store` that behaves like the DynamoDB one, and the API served
- * through the platform's server wrapper on whatever services a test gives it.
+ * Test doubles for the control plane: settings for a test platform, the
+ * state table in memory (the real repositories over in-memory DynamoDB), and
+ * the API served through the platform's server wrapper on whatever services a
+ * test gives it.
  */
 import { toFetchHandler } from '@ericminassian/platform';
 import {
+  type AlertEvent,
+  type AlertRule,
   definePlatformConfig,
   type PlatformConfig,
   type PlatformRuntimeConfig,
   type RouteRecord,
+  telemetryKeys,
 } from '@ericminassian/platform-core';
+import {
+  Authenticated,
+  type CiPrincipal,
+  CurrentPrincipal,
+  PlatformApi,
+  type Principal,
+  Unauthenticated,
+} from '@ericminassian/platform-core/platform-api';
 import type { SetStageAccessInput } from '@ericminassian/platform-engine';
 import { PlatformTest, type TelemetryCapture } from '@ericminassian/platform/testing';
-import { Clock, DateTime, Effect, Layer, Option, Ref } from 'effect';
+import { Clock, Context, Effect, Layer, Option, Predicate, Redacted, Ref, Schema } from 'effect';
+import { HttpServer } from 'effect/http';
+import { HttpApiTest } from 'effect/http-api';
 import { decodeJwt, SignJWT } from 'jose';
-import { vi } from 'vitest';
 import controlPlane from '../plat.config.ts';
 import { StageAccess } from '../src/access.ts';
-import { AlertRules } from '../src/alerts/rules.ts';
 import { Analytics } from '../src/analytics/service.ts';
 import { EndUsers } from '../src/api/gate.ts';
-import { HttpLive } from '../src/api/http.ts';
+import { ApiHandlers, HttpLive } from '../src/api/http.ts';
 import { Artifacts } from '../src/artifacts.ts';
 import { Tokens } from '../src/auth.ts';
 import type { GithubOidcClaims } from '../src/authz.ts';
-import { Aws } from '../src/aws.ts';
+import { Aws, type ClientName, type FakeCommand, type FakeSend } from '../src/aws/clients.ts';
+import { type MemoryDynamo, memoryDynamo } from '../src/aws/memory.ts';
 import { type GithubAppSettings, Settings } from '../src/config.ts';
 import { DataBrowser } from '../src/data.ts';
 import { Dns, type Resolver } from '../src/dns.ts';
@@ -37,23 +48,31 @@ import { GitHub } from '../src/github.ts';
 import { WorkerJobs } from '../src/jobs/call.ts';
 import { AppQueues } from '../src/jobs/queues.ts';
 import { AppRealtime } from '../src/jobs/realtime.ts';
+import { Storage } from '../src/layers.ts';
 import { Logs } from '../src/logs.ts';
-import { orgsMigration } from '../src/records.ts';
+import {
+  alertRuleItem,
+  type AppItem,
+  appItem,
+  type DeploymentItem,
+  deploymentItems,
+  deploymentLogCountKey,
+  deploymentLogKey,
+  type EdgeFloorItem,
+  edgeFloorKey,
+  type ExperimentItem,
+  experimentItem,
+  type FlagItem,
+  flagItem,
+  type OrgItem,
+  orgItem,
+  orgsMigration,
+  type StageItem,
+  stageItem,
+} from '../src/records.ts';
+import { type RowSchema, TelemetryTable } from '../src/repos/telemetry.ts';
 import { AppSecrets } from '../src/secrets.ts';
 import { StageEngine } from '../src/stage-engine.ts';
-import {
-  AlreadyExists,
-  type AppItem,
-  type DeploymentItem,
-  type EdgeFloorItem,
-  type ExperimentItem,
-  type FlagItem,
-  type OrgItem,
-  OrgGone,
-  type Patch,
-  type StageItem,
-  Store,
-} from '../src/store.ts';
 import { TelemetryQuery } from '../src/telemetry/query.ts';
 
 export const platform: PlatformConfig = definePlatformConfig({
@@ -88,7 +107,7 @@ export const runtime: PlatformRuntimeConfig = {
   telemetryTable: 'platform-telemetry',
 };
 
-export const githubApp: GithubAppSettings = { clientId: 'Iv1.test', clientSecret: 'secret' };
+export const githubApp: GithubAppSettings = { clientId: 'Iv1.test', clientSecret: Redacted.make('secret') };
 
 export const settingsLayer = (overrides: Partial<Settings['Service']> = {}): Layer.Layer<Settings> =>
   Layer.succeed(
@@ -97,258 +116,115 @@ export const settingsLayer = (overrides: Partial<Settings['Service']> = {}): Lay
       platform,
       consoleUrl: 'https://platform.example.com',
       runtime: Effect.succeed(runtime),
-      sessionKey: Effect.succeed(new TextEncoder().encode('test-session-key-of-at-least-32-chars')),
+      sessionKey: Effect.succeed(
+        Redacted.make(new TextEncoder().encode('test-session-key-of-at-least-32-chars')),
+      ),
       githubApp: Effect.succeedNone,
       ...overrides,
     }),
   );
 
-/** Applies a patch the way `UpdateExpression` does: `undefined` removes the attribute. */
-const patched = <T extends object>(item: T, patch: Patch<T>): T => {
-  const next: Record<string, unknown> = { ...(item as Record<string, unknown>) };
-  for (const [k, v] of Object.entries(patch)) {
-    if (v === undefined) delete next[k];
-    else next[k] = v;
-  }
-  return next as T;
-};
-
 /**
  * An app to seed a test with: in the org it names, or with `owners` and no
  * org, in the org the move to orgs would give it (`orgsMigration`: the one
- * owner's personal org), which the store then has.
+ * owner's personal org), which the state then has.
  */
 export type SeedApp = Omit<AppItem, 'org'> & {
   readonly org?: string | undefined;
   readonly owners?: ReadonlyArray<string> | undefined;
 };
 
-/** The state table in memory. */
-export const memoryStore = (
-  seed: {
-    readonly apps?: ReadonlyArray<SeedApp>;
-    readonly orgs?: ReadonlyArray<OrgItem>;
-    readonly stages?: ReadonlyArray<StageItem>;
-    readonly deployments?: ReadonlyArray<DeploymentItem>;
-    readonly edgeFloor?: EdgeFloorItem;
-    readonly flags?: ReadonlyArray<FlagItem>;
-    readonly experiments?: ReadonlyArray<ExperimentItem>;
-  } = {},
-): Layer.Layer<Store> =>
-  Layer.sync(Store, () => {
-    const orgs = new Map((seed.orgs ?? []).map((o) => [o.name, o]));
-    const plan = orgsMigration(seed.apps ?? []);
-    for (const o of plan.orgs) {
-      const had = orgs.get(o.name);
-      const members = [
-        ...(had?.members ?? []),
-        ...o.owners
-          .filter((github) => !had?.members.some((m) => m.github === github))
-          .map((github) => ({ github, role: 'owner' as const, addedAt: 'x', addedBy: 'platform' })),
-      ];
-      orgs.set(o.name, {
-        name: o.name,
-        apps: [],
-        createdBy: 'platform',
-        createdAt: 'x',
-        version: 1,
-        ...had,
-        members,
-      });
-    }
-    const orgOf = new Map(plan.moves.map((m) => [m.app, m.org]));
-    const apps = new Map<string, AppItem>(
-      (seed.apps ?? []).map(({ owners: _owners, ...a }) => [
-        a.name,
-        { ...a, org: a.org ?? orgOf.get(a.name)! },
-      ]),
-    );
-    const withApp = (name: string, app: string, op: 'add' | 'delete') => {
-      const org = orgs.get(name);
-      if (!org) return;
-      const rest = org.apps.filter((a) => a !== app);
-      orgs.set(name, { ...org, apps: (op === 'add' ? [...rest, app] : rest).toSorted() });
-    };
-    for (const app of apps.values()) withApp(app.org, app.name, 'add');
-    const stages = new Map((seed.stages ?? []).map((s) => [`${s.app}#${s.stage}`, s]));
-    const deployments = new Map((seed.deployments ?? []).map((d) => [d.id, d]));
-    const flagKey = (app: string, stage: string, name: string) => `${app}#${stage}#${name}`;
-    const flags = new Map((seed.flags ?? []).map((f) => [flagKey(f.app, f.stage, f.name), f]));
-    const experiments = new Map((seed.experiments ?? []).map((x) => [`${x.app}#${x.stage}#${x.id}`, x]));
-    let edgeFloor = seed.edgeFloor;
-    const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
-    const required = <A>(value: A | undefined, what: string) =>
-      value === undefined ? Effect.die(new Error(`${what} does not exist`)) : Effect.succeed(value);
+export interface SeedState {
+  readonly apps?: ReadonlyArray<SeedApp>;
+  readonly orgs?: ReadonlyArray<OrgItem>;
+  readonly stages?: ReadonlyArray<StageItem>;
+  readonly deployments?: ReadonlyArray<DeploymentItem>;
+  readonly edgeFloor?: EdgeFloorItem;
+  readonly flags?: ReadonlyArray<FlagItem>;
+  readonly experiments?: ReadonlyArray<ExperimentItem>;
+  readonly alertRules?: ReadonlyArray<AlertRule>;
+  /** Alert history, kept in the telemetry table. */
+  readonly alertEvents?: ReadonlyArray<AlertEvent & { readonly app: string }>;
+}
 
-    return Store.of({
-      getApp: (name) => Effect.sync(() => Option.fromNullishOr(apps.get(name))),
-      listApps: Effect.sync(() => [...apps.values()]),
-      createApp: (app) =>
-        apps.has(app.name)
-          ? Effect.fail(new AlreadyExists())
-          : !orgs.has(app.org)
-            ? Effect.fail(new OrgGone())
-            : Effect.sync(() => {
-                apps.set(app.name, app);
-                withApp(app.org, app.name, 'add');
-              }),
-      updateApp: (name, patch) =>
-        Effect.map(required(apps.get(name), `app ${name}`), (app) => {
-          const next: AppItem = { ...patched(app, patch), name: app.name, org: app.org };
-          apps.set(name, next);
-          return next;
-        }),
-      moveApp: (name, from, to) =>
-        Effect.sync(() => {
-          const app = apps.get(name);
-          if (app?.org !== from || !orgs.has(to)) return false;
-          apps.set(name, { ...app, org: to });
-          withApp(from, name, 'delete');
-          withApp(to, name, 'add');
-          return true;
-        }),
-      deleteApp: (app) =>
-        Effect.sync(() => {
-          apps.delete(app.name);
-          withApp(app.org, app.name, 'delete');
-        }),
-      getOrg: (name) => Effect.sync(() => Option.fromNullishOr(orgs.get(name))),
-      listOrgs: Effect.sync(() => [...orgs.values()]),
-      createOrg: (org) =>
-        orgs.has(org.name)
-          ? Effect.fail(new AlreadyExists())
-          : Effect.sync(() => {
-              orgs.set(org.name, org);
-            }),
-      updateOrg: (name, ifVersion, patch) =>
-        Effect.sync(() => {
-          const org = orgs.get(name);
-          if (org?.version !== ifVersion) return Option.none();
-          const next = patched(org, { ...patch, version: ifVersion + 1 });
-          orgs.set(name, next);
-          return Option.some(next);
-        }),
-      deleteOrg: (name, ifVersion) =>
-        Effect.sync(() => {
-          const org = orgs.get(name);
-          if (org?.version !== ifVersion || org.apps.length) return false;
-          orgs.delete(name);
-          return true;
-        }),
-      getStage: (app, stage) => Effect.sync(() => Option.fromNullishOr(stages.get(`${app}#${stage}`))),
-      listStages: (app) => Effect.sync(() => [...stages.values()].filter((s) => s.app === app)),
-      listAllStages: Effect.sync(() => [...stages.values()]),
-      putStage: (stage) =>
-        Effect.sync(() => {
-          stages.set(`${stage.app}#${stage.stage}`, stage);
-        }),
-      updateStage: (app, stage, patch) =>
-        Effect.gen(function* () {
-          const key = `${app}#${stage}`;
-          const next = patched(yield* required(stages.get(key), `stage ${key}`), {
-            ...patch,
-            updatedAt: yield* nowIso,
-          });
-          stages.set(key, next);
-          return next;
-        }),
-      claimRoute: (app, stage, token) =>
-        Effect.sync(() => {
-          const key = `${app}#${stage}`;
-          const current = stages.get(key);
-          if (!current || current.routePending || current.status !== 'active') return Option.none();
-          const next = { ...current, routePending: token };
-          stages.set(key, next);
-          return Option.some(next);
-        }),
-      releaseRoute: (app, stage, token, route) =>
-        Effect.gen(function* () {
-          const key = `${app}#${stage}`;
-          const current = stages.get(key);
-          if (current?.routePending !== token) return false;
-          const { routePending: _p, ...rest } = current;
-          stages.set(key, { ...rest, ...(route ? { route } : {}), updatedAt: yield* nowIso });
-          return true;
-        }),
-      createDeployment: (deployment) =>
-        Effect.sync(() => {
-          deployments.set(deployment.id, deployment);
-        }),
-      getDeployment: (id) => Effect.sync(() => Option.fromNullishOr(deployments.get(id))),
-      getAppDeployment: (app, id) =>
-        Effect.sync(() =>
-          Option.map(
-            Option.filter(Option.fromNullishOr(deployments.get(id)), (d) => d.app === app),
-            ({ events: _events, ...d }) => d,
-          ),
-        ),
-      // As the table's lists: without manifests or event logs.
-      listDeployments: (app, limit = 50, stage) =>
-        Effect.sync(() =>
-          [...deployments.values()]
-            .filter((d) => d.app === app && (stage === undefined || d.stage === stage))
-            .toSorted((a, b) => b.id.localeCompare(a.id))
-            .slice(0, limit)
-            .map(({ events: _events, manifest: _manifest, ...d }) => d),
-        ),
-      updateDeployment: (_app, id, patch, ifStatus) =>
-        Effect.sync(() => {
-          const current = deployments.get(id);
-          if (!current || (ifStatus && current.status !== ifStatus)) return false;
-          deployments.set(id, patched(current, patch));
-          return true;
-        }),
-      appendDeploymentEvents: (_app, id, events) =>
-        Effect.sync(() => {
-          const current = deployments.get(id);
-          if (current)
-            deployments.set(id, { ...current, events: [...current.events, ...events].slice(0, 500) });
-        }),
-      migrateDeployments: Effect.succeed({ moved: 0, waiting: 0 }),
-      getEdgeFloor: Effect.sync(() => Option.fromNullishOr(edgeFloor)),
-      setEdgeFloor: (item) =>
-        Effect.sync(() => {
-          if (edgeFloor?.on === item.on) return false;
-          edgeFloor = item;
-          return true;
-        }),
-      listFlags: (app, stage) =>
-        Effect.sync(() =>
-          [...flags.values()]
-            .filter((f) => f.app === app && f.stage === stage)
-            .toSorted((a, b) => a.name.localeCompare(b.name)),
-        ),
-      getFlag: (app, stage, name) =>
-        Effect.sync(() => Option.fromNullishOr(flags.get(flagKey(app, stage, name)))),
-      putFlag: (flag, ifUpdatedAt) =>
-        Effect.sync(() => {
-          const key = flagKey(flag.app, flag.stage, flag.name);
-          if (flags.get(key)?.updatedAt !== ifUpdatedAt) return false;
-          flags.set(key, flag);
-          return true;
-        }),
-      deleteFlag: (app, stage, name) =>
-        Effect.sync(() => {
-          flags.delete(flagKey(app, stage, name));
-        }),
-      listExperiments: (app, stage) =>
-        Effect.sync(() =>
-          [...experiments.values()]
-            .filter((x) => x.app === app && x.stage === stage)
-            .toSorted((a, b) => b.id.localeCompare(a.id)),
-        ),
-      getExperiment: (app, stage, id) =>
-        Effect.sync(() => Option.fromNullishOr(experiments.get(`${app}#${stage}#${id}`))),
-      putExperiment: (x) =>
-        Effect.sync(() => {
-          experiments.set(`${x.app}#${x.stage}#${x.id}`, x);
-        }),
-      deleteExperiment: (app, stage, id) =>
-        Effect.sync(() => {
-          experiments.delete(`${app}#${stage}#${id}`);
-        }),
+/** Writes `seed` into `db`'s state table as the repositories lay it out. */
+export const seedState = (db: MemoryDynamo, seed: SeedState): void => {
+  const orgs = new Map((seed.orgs ?? []).map((o) => [o.name, o]));
+  const plan = orgsMigration(seed.apps ?? []);
+  for (const o of plan.orgs) {
+    const had = orgs.get(o.name);
+    const members = [
+      ...(had?.members ?? []),
+      ...o.owners
+        .filter((github) => !had?.members.some((m) => m.github === github))
+        .map((github) => ({ github, role: 'owner' as const, addedAt: 'x', addedBy: 'platform' })),
+    ];
+    orgs.set(o.name, {
+      name: o.name,
+      apps: [],
+      createdBy: 'platform',
+      createdAt: 'x',
+      version: 1,
+      ...had,
+      members,
     });
-  });
+  }
+  const orgOf = new Map(plan.moves.map((m) => [m.app, m.org]));
+  const apps = (seed.apps ?? []).map(({ owners: _owners, ...a }): AppItem => ({
+    ...a,
+    org: a.org ?? orgOf.get(a.name)!,
+  }));
+  for (const app of apps) {
+    const org = orgs.get(app.org);
+    if (org && !org.apps.includes(app.name))
+      orgs.set(org.name, { ...org, apps: [...org.apps, app.name].toSorted() });
+  }
+  const table = runtime.stateTable;
+  for (const org of orgs.values()) db.put(table, orgItem(org));
+  for (const app of apps) db.put(table, appItem(app));
+  for (const stage of seed.stages ?? []) db.put(table, stageItem(stage));
+  for (const d of seed.deployments ?? []) {
+    const [own, ...rest] = deploymentItems(d);
+    for (const item of [own!, ...rest]) db.put(table, item);
+    // As the deployer appends them: one batch of the log, counted.
+    if (d.events.length) {
+      db.put(table, { ...deploymentLogKey(d.id, d.events[0]!.ts, '0'), events: d.events });
+      db.put(table, { ...deploymentLogCountKey(d.id), entries: d.events.length });
+    }
+  }
+  if (seed.edgeFloor) db.put(table, { ...edgeFloorKey, ...seed.edgeFloor });
+  for (const flag of seed.flags ?? []) db.put(table, flagItem(flag));
+  for (const x of seed.experiments ?? []) db.put(table, experimentItem(x));
+  for (const rule of seed.alertRules ?? []) db.put(table, alertRuleItem(rule));
+  for (const { app, ts, ...event } of seed.alertEvents ?? [])
+    db.put(runtime.telemetryTable, {
+      pk: telemetryKeys.alerts(app, event.stage),
+      sk: `${ts}#${event.rule}`,
+      ...event,
+    });
+};
+
+/** Rows as the telemetry table reads them: `items` decoded as `row`. */
+export const decodeRows = <A>(row: RowSchema<A>, items: ReadonlyArray<object>): Array<A> =>
+  items.map((item) => Schema.decodeSync(row)(item));
+
+/** The state table's repositories. */
+export type StateRepos = Layer.Success<typeof Storage>;
+
+/**
+ * The state table in memory: the real repositories over an in-memory
+ * DynamoDB (`db`, for a test that reads what was written), seeded.
+ */
+export const memoryState = (
+  seed: SeedState = {},
+  db: MemoryDynamo = memoryDynamo(),
+  /** Wraps its `send`, e.g. to throttle some calls. */
+  wrap: (send: FakeSend) => FakeSend = (send) => send,
+): Layer.Layer<StateRepos> => {
+  seedState(db, seed);
+  // Fresh: layers are shared by reference, and each state is its own tables.
+  return Layer.fresh(Storage).pipe(Layer.provide([Aws.layerFake({ ddb: wrap(db.send) }), settingsLayer()]));
+};
 
 /**
  * `Tokens` with real platform tokens, but GitHub Actions OIDC tokens taken at
@@ -390,7 +266,7 @@ export const api = (
       bindings: { app: 'platform', stage: 'prod' },
       ...(options.telemetry && { telemetry: options.telemetry }),
     }).pipe(
-      // The handler reads the live clock (which `wallClockAt` sets), as on Lambda, whatever the test's is.
+      // Platform tokens are signed and checked against the live clock, as on Lambda, whatever the test's is.
       Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
     );
     return (path: string, init?: RequestInit & { readonly json?: unknown }) => {
@@ -409,46 +285,112 @@ export const api = (
     };
   });
 
-/**
- * The wall clock reads `ms` until the test's scope closes. `api`'s handler runs on the live
- * clock, which `TestClock` doesn't reach.
- */
-export const wallClockAt = (ms: number) =>
-  Effect.acquireRelease(
-    Effect.sync(() => vi.useFakeTimers({ now: ms, toFake: ['Date'] })),
-    () => Effect.sync(() => vi.useRealTimers()),
-  );
+/** The contract's groups: a test's client reaches every one. */
+const GROUPS = [
+  'session',
+  'public',
+  'apps',
+  'orgs',
+  'stages',
+  'deployments',
+  'observe',
+  'alerts',
+  'manage',
+  'analytics',
+  'flags',
+  'admin',
+] as const;
+
+/** Who calls: a platform member by login (with their role in `settings`' platform), or a CI run as it is. */
+export type Caller = string | CiPrincipal;
+
+/** Who the API's handlers see calling: what `apiTest`'s clients set around each call. */
+const TestCaller = Context.Reference<Option.Option<Principal>>('test/TestCaller', {
+  defaultValue: () => Option.none(),
+});
+
+/** `Authenticated` taking whom the test calls as at their word: signing in is the wire tests'. */
+const TestAuthenticated = Layer.succeed(
+  Authenticated,
+  Authenticated.of((httpEffect) =>
+    Effect.gen(function* () {
+      const caller = yield* TestCaller;
+      if (Option.isNone(caller)) return yield* Unauthenticated.of('the test called as nobody');
+      return yield* Effect.provideService(httpEffect, CurrentPrincipal, caller.value);
+    }),
+  ),
+);
+
+/** `client` with each of its calls made as `principal`. */
+const callingAs = <C extends object>(client: C, principal: Principal): C =>
+  Object.fromEntries(
+    Object.entries(client).map(([group, endpoints]) => [
+      group,
+      Object.fromEntries(
+        Object.entries(
+          endpoints as Record<string, (...args: ReadonlyArray<unknown>) => Effect.Effect<unknown>>,
+        ).map(([name, call]) => [
+          name,
+          (...args: ReadonlyArray<unknown>) =>
+            Effect.provideService(call(...args), TestCaller, Option.some(principal)),
+        ]),
+      ),
+    ]),
+  ) as C;
 
 /**
- * AWS clients for a test: the ones given, and clients that fail loudly for the rest. A test's
- * `s3`, when it's a real client (with a fake `send`), also presigns.
+ * The API's handlers in the test's own runtime (`HttpApiTest`): the
+ * contract's schemas, middleware and handlers on the given services, with
+ * `TestClock` reaching them. `as(caller)` is a typed client whose calls are
+ * `caller`'s.
  */
-export const awsLayer = (clients: Partial<Aws['Service']>): Layer.Layer<Aws> => {
-  const missing = (name: string) => () => {
-    throw new Error(`the test gave no ${name} client`);
-  };
-  const { s3 } = clients;
-  return Layer.succeed(
-    Aws,
-    Aws.of({
-      ddb: missing('ddb'),
-      s3: missing('s3'),
-      s3Client: s3 ? async () => s3() as S3Client : missing('s3Client'),
-      ssm: missing('ssm'),
-      lambda: missing('lambda'),
-      sqs: missing('sqs'),
-      scheduler: missing('scheduler'),
-      sns: missing('sns'),
-      logs: missing('logs'),
-      cloudwatch: missing('cloudwatch'),
-      sesv2: missing('sesv2'),
-      ce: missing('ce'),
-      wafv2: missing('wafv2'),
-      cloudfront: missing('cloudfront'),
-      ...clients,
-    }),
+export const apiTest = (services: Layer.Layer<Layer.Success<ReturnType<typeof testServices>>>) =>
+  Effect.gen(function* () {
+    const context = yield* Layer.build(
+      ApiHandlers.pipe(
+        Layer.provide(TestAuthenticated),
+        Layer.provideMerge(services),
+        Layer.provideMerge(Layer.mergeAll(HttpServer.layerServices, TestAuthenticated)),
+      ),
+    );
+    const client = yield* HttpApiTest.groups(PlatformApi, GROUPS).pipe(Effect.provide(context));
+    const { members } = Context.get(context, Settings).platform;
+    const principalOf = (caller: Caller): Principal => {
+      if (typeof caller !== 'string') return caller;
+      const member = members.find((m) => m.github === caller);
+      if (!member) throw new Error(`${caller} isn't one of the test platform's members`);
+      return { kind: 'member', github: member.github, role: member.role };
+    };
+    return { as: (caller: Caller) => callingAs(client, principalOf(caller)), context };
+  });
+
+/** A call the API refused: its error's tag and code (none for a client's own failure). */
+export const refusal = <A, E, R>(call: Effect.Effect<A, E, R>) =>
+  Effect.map(Effect.flip(call), (e) => [
+    Predicate.hasProperty(e, '_tag') ? String(e._tag) : undefined,
+    Predicate.hasProperty(e, 'code') ? String(e.code) : undefined,
+  ]);
+
+/** A test's fake of one AWS client: what its `send` answers. */
+export interface FakeClient {
+  /** A fake's own `send`, or a real client's with its `send` replaced (to presign). */
+  readonly send: (...args: never[]) => unknown;
+}
+
+/**
+ * AWS clients for a test: each one given answers with its `send`; the rest die
+ * when called. The wrapper, retries and command classes are the real ones.
+ */
+export const awsLayer = (clients: { readonly [K in ClientName]?: () => FakeClient }): Layer.Layer<Aws> =>
+  Aws.layerFake(
+    Object.fromEntries(
+      Object.entries(clients).map(([name, client]) => [
+        name,
+        (command: FakeCommand, options: Parameters<FakeSend>[1]) =>
+          (client().send as FakeSend)(command, options),
+      ]),
+    ),
   );
-};
 
 /** The engine's `setStageAccess` on a route as given (`liveRoute`): its access key put on or taken off. */
 export const withAccessKey = (input: SetStageAccessInput): RouteRecord | undefined => {
@@ -463,9 +405,8 @@ export interface TestServices {
   /** Who is signed in to the shared user pool on the console's host, by verified address. */
   readonly endUser?: () => string | undefined;
   readonly settings?: Partial<Settings['Service']>;
-  readonly store?: Layer.Layer<Store>;
+  readonly store?: Layer.Layer<StateRepos>;
   /** Alert rules and their history (in memory, empty, unless a test gives its own). */
-  readonly alerts?: Layer.Layer<AlertRules>;
   readonly github?: Partial<GitHub['Service']>;
   readonly telemetry?: Partial<TelemetryQuery['Service']>;
   readonly logs?: Partial<Logs['Service']>;
@@ -503,10 +444,9 @@ export const dnsResolver = (answers: Partial<Resolver> = {}): Resolver => ({
  * when called.
  */
 export const testServices = (options: TestServices = {}) => {
-  const store = options.store ?? memoryStore();
+  const store = options.store ?? memoryState();
   return Layer.mergeAll(
     store,
-    options.alerts ?? AlertRules.memory(),
     tokensLayer,
     Layer.mock(GitHub, {
       login: (token) => Effect.succeed(token),
@@ -527,7 +467,11 @@ export const testServices = (options: TestServices = {}) => {
       exposures: () => Effect.succeed(new Map()),
       ...options.analytics,
     }),
-    Flags.layer.pipe(Layer.provide([store, telemetryTable(options.telemetryWrites)])),
+    // The flags documents go where the test reads them, the rest to the state in memory.
+    Flags.layer.pipe(
+      Layer.provide(options.telemetryWrites ? telemetryTable(options.telemetryWrites) : store),
+      Layer.provide(store),
+    ),
     StageAccess.layer.pipe(
       Layer.provide([
         store,
@@ -552,17 +496,19 @@ export const testServices = (options: TestServices = {}) => {
   ).pipe(Layer.provideMerge(settingsLayer(options.settings)));
 };
 
-/** A DynamoDB client whose writes land in `writes` (their `Item`s, or keys of deletes as `{ deleted }`). */
-export const telemetryTable = (writes: Array<Record<string, unknown>> = []) =>
-  awsLayer({
-    ddb: () =>
-      ({
-        send: async (command: {
-          input: { Item?: Record<string, unknown>; Key?: Record<string, unknown> };
-        }) => {
-          if (command.input.Item) writes.push(command.input.Item);
-          else if (command.input.Key) writes.push({ deleted: command.input.Key });
-          return {};
-        },
-      }) as unknown as DynamoDBDocumentClient,
-  });
+/** The telemetry table over a client whose writes land in `writes` (their `Item`s, or keys of deletes as `{ deleted }`). */
+export const telemetryTable = (writes: Array<Record<string, unknown>> = []): Layer.Layer<TelemetryTable> =>
+  Layer.fresh(TelemetryTable.layer).pipe(
+    Layer.provide([
+      awsLayer({
+        ddb: () => ({
+          send: (command: { input: { Item?: Record<string, unknown>; Key?: Record<string, unknown> } }) => {
+            if (command.input.Item) writes.push(command.input.Item);
+            else if (command.input.Key) writes.push({ deleted: command.input.Key });
+            return {};
+          },
+        }),
+      }),
+      settingsLayer(),
+    ]),
+  );

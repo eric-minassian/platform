@@ -377,7 +377,7 @@ describe('failures', () => {
         failing(() => refusal(403, 'forbidden', 'not your app')),
         'apps',
         'show',
-        'x',
+        'shop',
       ),
     ).toEqual({
       exitCode: 3,
@@ -385,21 +385,21 @@ describe('failures', () => {
     });
     expect(
       await report(
-        failing(() => refusal(404, 'not_found', 'app x not found')),
+        failing(() => refusal(404, 'not_found', 'app shop not found')),
         'apps',
         'show',
-        'x',
+        'shop',
       ),
     ).toEqual({
       exitCode: 4,
-      err: ['✗ app x not found', '  check the app/stage name with `plat apps list` / `plat stages`'],
+      err: ['✗ app shop not found', '  check the app/stage name with `plat apps list` / `plat stages`'],
     });
     expect(
       await report(
         failing(() => refusal(409, 'has_stages', 'destroy stages first: prod')),
         'apps',
         'delete',
-        'x',
+        'shop',
         '--yes',
       ),
     ).toEqual({ exitCode: 1, err: ['✗ destroy stages first: prod'] });
@@ -426,12 +426,12 @@ describe('failures', () => {
         failing(() => new Response('Not Found', { status: 404 })),
         'apps',
         'show',
-        'x',
+        'shop',
       ),
     ).toEqual({
       exitCode: 4,
       err: [
-        '✗ GET /v1/apps/x failed (HTTP 404)',
+        '✗ GET /v1/apps/shop failed (HTTP 404)',
         '  check the app/stage name with `plat apps list` / `plat stages`',
       ],
     });

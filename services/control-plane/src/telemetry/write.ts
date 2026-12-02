@@ -3,12 +3,13 @@
  * each (the processor decides which are due: `batch.ts`), alerts on new (or
  * regressed) error groups, and the trace list's rows.
  */
-import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { Cause, Context, Effect, Layer, Option } from 'effect';
-import { Aws, AwsError, sdk, tryAws, tryAwsWith } from '../aws.ts';
+import { AlertsTopic } from '../alerts/topic.ts';
+import type { AwsError } from '../aws/error.ts';
 import { Settings } from '../config.ts';
 import { GitHub } from '../github.ts';
-import { Store } from '../store.ts';
+import { Apps } from '../repos/apps.ts';
+import { TelemetryTable } from '../repos/telemetry.ts';
 import { type ErrorGroupUpdate, maxFollowUps, type RollupUpdate, rollupUpdateInput } from './aggregate.ts';
 import {
   markTracesListed,
@@ -46,73 +47,69 @@ export class TelemetryWriter extends Context.Service<
     list(items: ReadonlyArray<TraceListItem>): Effect.Effect<void>;
   }
 >()('@ericminassian/platform-control-plane/TelemetryWriter') {
-  static readonly layer: Layer.Layer<TelemetryWriter, never, Aws | Settings | Store | GitHub> = Layer.effect(
+  static readonly layer: Layer.Layer<
+    TelemetryWriter,
+    never,
+    AlertsTopic | Apps | GitHub | Settings | TelemetryTable
+  > = Layer.effect(
     TelemetryWriter,
     Effect.gen(function* () {
-      const aws = yield* Aws;
+      const alerts = yield* AlertsTopic;
+      const telemetry = yield* TelemetryTable;
       const settings = yield* Settings;
-      const store = yield* Store;
+      const appRepo = yield* Apps;
       const github = yield* GitHub;
 
       const group = Effect.fnUntraced(function* (g: ErrorGroupUpdate) {
-        const { telemetryTable: table } = yield* settings.runtime;
-        const res = yield* tryAws(() =>
-          aws.ddb().send(
-            new UpdateCommand({
-              TableName: table,
-              Key: { pk: g.pk, sk: g.sk },
-              UpdateExpression:
-                'ADD #count :c SET #lastSeen = :ls, #firstSeen = if_not_exists(#firstSeen, :fs), #name = :n, ' +
-                '#message = :m, #source = :src, #sample = :sample, #stage = :stage, #app = :app, ' +
-                '#status = if_not_exists(#status, :open)',
-              ExpressionAttributeNames: {
-                '#count': 'count',
-                '#lastSeen': 'lastSeen',
-                '#firstSeen': 'firstSeen',
-                '#name': 'name',
-                '#message': 'message',
-                '#source': 'source',
-                '#sample': 'sample',
-                '#stage': 'stage',
-                '#app': 'app',
-                '#status': 'status',
-              },
-              ExpressionAttributeValues: {
-                ':c': g.count,
-                ':ls': g.lastSeen,
-                ':fs': g.firstSeen,
-                ':n': g.name,
-                ':m': g.message,
-                ':src': g.source,
-                ':sample': g.sample,
-                ':stage': g.stage,
-                ':app': g.app,
-                ':open': 'open',
-              },
-              ReturnValues: 'ALL_OLD',
-            }),
-          ),
-        );
-        if (!res.Attributes) return true;
-        if (res.Attributes.status !== 'resolved') return false;
+        const old = yield* telemetry.update({
+          Key: { pk: g.pk, sk: g.sk },
+          UpdateExpression:
+            'ADD #count :c SET #lastSeen = :ls, #firstSeen = if_not_exists(#firstSeen, :fs), #name = :n, ' +
+            '#message = :m, #source = :src, #sample = :sample, #stage = :stage, #app = :app, ' +
+            '#status = if_not_exists(#status, :open)',
+          ExpressionAttributeNames: {
+            '#count': 'count',
+            '#lastSeen': 'lastSeen',
+            '#firstSeen': 'firstSeen',
+            '#name': 'name',
+            '#message': 'message',
+            '#source': 'source',
+            '#sample': 'sample',
+            '#stage': 'stage',
+            '#app': 'app',
+            '#status': 'status',
+          },
+          ExpressionAttributeValues: {
+            ':c': g.count,
+            ':ls': g.lastSeen,
+            ':fs': g.firstSeen,
+            ':n': g.name,
+            ':m': g.message,
+            ':src': g.source,
+            ':sample': g.sample,
+            ':stage': g.stage,
+            ':app': g.app,
+            ':open': 'open',
+          },
+          ReturnValues: 'ALL_OLD',
+        });
+        if (Option.isNone(old)) return true;
+        if (old.value.status !== 'resolved') return false;
         // A resolved error came back: reopen it and alert again.
-        yield* tryAws(() =>
-          aws.ddb().send(
-            new UpdateCommand({
-              TableName: table,
-              Key: { pk: g.pk, sk: g.sk },
-              UpdateExpression: 'SET #status = :open',
-              ExpressionAttributeNames: { '#status': 'status' },
-              ExpressionAttributeValues: { ':open': 'open' },
-            }),
-          ),
-        ).pipe(
-          Effect.catchTag('AwsError', (e) =>
-            Effect.logWarning('a regressed error group was not reopened').pipe(
-              Effect.annotateLogs({ group: `${g.pk} ${g.sk}`, code: e.code }),
+        yield* telemetry
+          .update({
+            Key: { pk: g.pk, sk: g.sk },
+            UpdateExpression: 'SET #status = :open',
+            ExpressionAttributeNames: { '#status': 'status' },
+            ExpressionAttributeValues: { ':open': 'open' },
+          })
+          .pipe(
+            Effect.catchTag('AwsError', (e) =>
+              Effect.logWarning('a regressed error group was not reopened', Cause.fail(e)).pipe(
+                Effect.annotateLogs({ group: `${g.pk} ${g.sk}`, code: e.code }),
+              ),
             ),
-          ),
-        );
+          );
         return true;
       });
 
@@ -128,24 +125,11 @@ export class TelemetryWriter extends Context.Service<
           url,
         ].join('\n');
 
-        const { alertsTopicArn } = yield* settings.runtime;
-        if (alertsTopicArn) {
-          yield* tryAwsWith(
-            sdk(() => import('@aws-sdk/client-sns')),
-            (m) =>
-              aws.sns().send(
-                new m.PublishCommand({
-                  TopicArn: alertsTopicArn,
-                  Subject: `[platform] ${g.app}/${g.stage}: ${g.name}`.slice(0, 99),
-                  Message: text,
-                }),
-              ),
-          );
-        }
+        yield* alerts.publish(`[platform] ${g.app}/${g.stage}: ${g.name}`.slice(0, 99), text);
 
         // Prod errors also become an issue in the app's repo, so an agent can pick them up.
         if (g.stage !== 'prod') return;
-        const [ghApp, appRecord] = yield* Effect.all([settings.githubApp, store.getApp(g.app)], {
+        const [ghApp, appRecord] = yield* Effect.all([settings.githubApp, appRepo.get(g.app)], {
           concurrency: 'unbounded',
         });
         if (Option.isNone(ghApp) || Option.isNone(appRecord)) return;
@@ -157,72 +141,64 @@ export class TelemetryWriter extends Context.Service<
       });
 
       const rollup = Effect.fnUntraced(function* (u: RollupUpdate) {
-        const { telemetryTable } = yield* settings.runtime;
-        const res = yield* tryAws(() =>
-          aws.ddb().send(new UpdateCommand(rollupUpdateInput(telemetryTable, u))),
-        );
+        const row = yield* telemetry.update(rollupUpdateInput(u));
         // A concurrent batch that raised it further already wrote the larger value.
         yield* Effect.forEach(
-          maxFollowUps(telemetryTable, u, res.Attributes),
+          maxFollowUps(u, Option.getOrUndefined(row)),
           (input) =>
-            tryAws(() => aws.ddb().send(new UpdateCommand(input))).pipe(
-              Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.void),
-              Effect.catchTag('AwsError', (e) =>
-                Effect.logWarning('a rollup maximum was not raised').pipe(
-                  Effect.annotateLogs({ row: `${u.pk} ${u.sk}`, code: e.code }),
-                ),
-              ),
+            telemetry.update(input).pipe(
+              Effect.catchTags({
+                ConditionFailed: () => Effect.void,
+                AwsError: (e) =>
+                  Effect.logWarning('a rollup maximum was not raised', Cause.fail(e)).pipe(
+                    Effect.annotateLogs({ row: `${u.pk} ${u.sk}`, code: e.code }),
+                  ),
+              }),
             ),
           { discard: true },
         );
       });
 
       const alert = (g: ErrorGroupUpdate) =>
-        notify(g).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning('error alert failed').pipe(
-              Effect.annotateLogs({ err: String(Cause.squash(cause)) }),
-            ),
-          ),
-        );
+        notify(g).pipe(Effect.catchCause((cause) => Effect.logWarning('error alert failed', cause)));
 
       // Whether this instance knows the trace list's `since` is written.
       let listed = false;
       const list = Effect.fn('TelemetryWriter.list')(
         function* (items: ReadonlyArray<TraceListItem>) {
           if (items.length === 0) return;
-          const { telemetryTable } = yield* settings.runtime;
           // Rows written before `since` is are harmless: a later batch tries again.
           if (!listed)
-            listed = yield* markTracesListed(aws, telemetryTable).pipe(
+            listed = yield* markTracesListed(telemetry).pipe(
               Effect.as(true),
               Effect.catchTag('AwsError', (e) =>
                 Effect.as(
-                  Effect.logWarning('the trace list’s start not recorded').pipe(
-                    Effect.annotateLogs({ code: e.code, err: e.message }),
+                  Effect.logWarning('the trace list’s start not recorded', Cause.fail(e)).pipe(
+                    Effect.annotateLogs({ code: e.code }),
                   ),
                   false,
                 ),
               ),
             );
-          const { unwritten, error } = yield* writeTraceList(aws, telemetryTable, items);
+          const { unwritten, error } = yield* writeTraceList(telemetry, items);
           if (unwritten.length === 0) return;
           const gaps = traceListGaps(unwritten);
           yield* Effect.logWarning('trace list rows not written; their days read Logs Insights').pipe(
             Effect.annotateLogs({ rows: unwritten.length, days: gaps.length, code: error?.code ?? '' }),
           );
-          yield* writeListGaps(aws, telemetryTable, gaps).pipe(
+          yield* writeListGaps(telemetry, gaps).pipe(
             Effect.catchTag('AwsError', (e) =>
-              Effect.logError('trace list gaps not recorded: those days of the list miss rows').pipe(
+              Effect.logError(
+                'trace list gaps not recorded: those days of the list miss rows',
+                Cause.fail(e),
+              ).pipe(
                 Effect.annotateLogs({ days: gaps.map((g) => `${g.pk} ${g.sk}`).join(', '), code: e.code }),
               ),
             ),
           );
         },
         // Nor can anything else in it.
-        Effect.catchCause((cause) =>
-          Effect.logError('trace list write failed').pipe(Effect.annotateLogs({ cause: String(cause) })),
-        ),
+        Effect.catchCause((cause) => Effect.logError('trace list write failed', cause)),
       );
 
       return TelemetryWriter.of({ rollup, group, alert, list });

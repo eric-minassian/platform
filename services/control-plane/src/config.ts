@@ -10,23 +10,37 @@
  * request only waits for the first read, and a failed read is tried again by
  * the next use.
  */
-import { GetParametersByPathCommand, GetParametersCommand } from '@aws-sdk/client-ssm';
 import {
   ANALYTICS_RETENTION_DAYS,
   type PlatformConfig,
   type PlatformRuntimeConfig,
+  PlatformRuntimeConfigJson,
   platformNames,
 } from '@ericminassian/platform-core';
-import { Clock, Config, Context, Deferred, Effect, Exit, Layer, Option, Redacted, type Scope } from 'effect';
+import {
+  Clock,
+  Config,
+  Context,
+  Deferred,
+  Effect,
+  Exit,
+  Layer,
+  Option,
+  Redacted,
+  Schema,
+  type Scope,
+  Stream,
+} from 'effect';
 import platformConfig from '../../../platform.config.ts';
-import { Aws, tryAws } from './aws.ts';
+import { Aws } from './aws/clients.ts';
+import { pagedItems } from './aws/paginate.ts';
 
 /** GitHub App used for console sign-in and (optionally) error issues. */
 export interface GithubAppSettings {
   readonly clientId: string;
-  readonly clientSecret: string;
+  readonly clientSecret: Redacted.Redacted;
   readonly appId?: string | undefined;
-  readonly privateKey?: string | undefined;
+  readonly privateKey?: Redacted.Redacted | undefined;
 }
 
 export class Settings extends Context.Service<
@@ -39,7 +53,7 @@ export class Settings extends Context.Service<
     /** Shared resources the foundation created (buckets, tables, KVS, distribution, user pool). */
     readonly runtime: Effect.Effect<PlatformRuntimeConfig>;
     /** HS256 key for platform tokens and console sessions. */
-    readonly sessionKey: Effect.Effect<Uint8Array>;
+    readonly sessionKey: Effect.Effect<Redacted.Redacted<Uint8Array>>;
     /** None until the GitHub App is configured (see docs/SETUP.md). */
     readonly githubApp: Effect.Effect<Option.Option<GithubAppSettings>>;
   }
@@ -66,19 +80,20 @@ export class Settings extends Context.Service<
         ...(Option.isNone(env.runtimeConfig) ? [runtimeName] : []),
         ...(Option.isNone(env.sessionKey) ? [sessionKeyName] : []),
       ];
+      // Written by the foundation deploy (and `plat dev`); a value that doesn't decode is a defect.
+      const decodeRuntime = Schema.decodeUnknownEffect(PlatformRuntimeConfigJson);
 
       /** Both values in one read; dies when one is missing or empty, as the foundation always writes them. */
       const loadCore = Effect.gen(function* () {
-        const values = new Map<string, string>();
+        const values = new Map<string, Redacted.Redacted>();
         if (fromSsm.length) {
-          const res = yield* tryAws((abortSignal) =>
-            aws
-              .ssm()
-              .send(new GetParametersCommand({ Names: fromSsm, WithDecryption: true }), { abortSignal }),
-          ).pipe(Effect.orDie);
-          for (const p of res.Parameters ?? []) if (p.Name && p.Value) values.set(p.Name, p.Value);
+          const res = yield* aws.ssm
+            .send((m) => new m.GetParametersCommand({ Names: fromSsm, WithDecryption: true }))
+            .pipe(Effect.orDie);
+          for (const p of res.Parameters ?? [])
+            if (p.Name && p.Value) values.set(p.Name, Redacted.make(p.Value, { label: p.Name }));
         }
-        const value = (name: string, given: Option.Option<string>) =>
+        const value = (name: string, given: Option.Option<Redacted.Redacted>) =>
           Option.match(given, {
             onSome: Effect.succeed,
             onNone: () => {
@@ -86,33 +101,43 @@ export class Settings extends Context.Service<
               return v ? Effect.succeed(v) : Effect.die(new Error(`${name} is missing or empty`));
             },
           });
-        // Written by the foundation deploy (and `plat dev`), which share the
-        // `PlatformRuntimeConfig` type with this code.
-        const runtime = JSON.parse(yield* value(runtimeName, env.runtimeConfig)) as PlatformRuntimeConfig;
-        const key = yield* value(sessionKeyName, Option.map(env.sessionKey, Redacted.value));
-        if (key.length < 32) return yield* Effect.die(new Error('the session key is shorter than 32 chars'));
-        return { runtime, sessionKey: new TextEncoder().encode(key) };
+        const runtime = yield* value(runtimeName, Option.map(env.runtimeConfig, Redacted.make)).pipe(
+          Effect.flatMap((json) => decodeRuntime(Redacted.value(json))),
+          Effect.orDie,
+        );
+        const key = yield* value(sessionKeyName, env.sessionKey);
+        if (Redacted.value(key).length < 32)
+          return yield* Effect.die(new Error('the session key is shorter than 32 chars'));
+        const sessionKey = Redacted.make(new TextEncoder().encode(Redacted.value(key)), {
+          label: sessionKeyName,
+        });
+        return { runtime, sessionKey };
       });
 
       const githubApp = Effect.gen(function* () {
         const prefix = platformNames.githubAppParameterPrefix;
-        const values: Record<string, string> = {};
-        let NextToken: string | undefined;
-        do {
-          const res = yield* tryAws(() =>
-            aws.ssm().send(new GetParametersByPathCommand({ Path: prefix, WithDecryption: true, NextToken })),
-          );
-          for (const p of res.Parameters ?? []) {
-            if (p.Name && p.Value) values[p.Name.slice(prefix.length)] = p.Value;
-          }
-          NextToken = res.NextToken;
-        } while (NextToken);
-        if (!values.client_id || !values.client_secret) return Option.none<GithubAppSettings>();
+        const parameters = yield* pagedItems(
+          (NextToken) =>
+            aws.ssm.send(
+              (m) => new m.GetParametersByPathCommand({ Path: prefix, WithDecryption: true, NextToken }),
+            ),
+          (page) => page.NextToken,
+          (page) => page.Parameters,
+        ).pipe(Stream.runCollect);
+        const values = new Map(
+          parameters.flatMap((p) =>
+            p.Name && p.Value ? [[p.Name.slice(prefix.length), p.Value] as const] : [],
+          ),
+        );
+        const clientId = values.get('client_id');
+        const clientSecret = values.get('client_secret');
+        if (!clientId || !clientSecret) return Option.none<GithubAppSettings>();
+        const privateKey = values.get('private_key');
         return Option.some<GithubAppSettings>({
-          clientId: values.client_id,
-          clientSecret: values.client_secret,
-          appId: values.app_id,
-          privateKey: values.private_key,
+          clientId,
+          clientSecret: Redacted.make(clientSecret),
+          appId: values.get('app_id'),
+          privateKey: privateKey === undefined ? undefined : Redacted.make(privateKey),
         });
       }).pipe(Effect.orDie);
 

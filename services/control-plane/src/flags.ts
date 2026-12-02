@@ -10,7 +10,6 @@
  *
  * The transitions are pure (tested); `Flags` does the I/O.
  */
-import { DeleteCommand, PutCommand } from '@aws-sdk/lib-dynamodb';
 import {
   ANALYTICS_EVENT_PATTERN,
   BOOLEAN_VARIANTS,
@@ -26,10 +25,11 @@ import {
   type UpdateFlagRequest,
 } from '@ericminassian/platform-core';
 import { Context, DateTime, Effect, Layer, Option, Schema } from 'effect';
-import { Aws, AwsError, tryAws } from './aws.ts';
-import { Settings } from './config.ts';
 import type { FlagItem } from './records.ts';
-import { Store } from './store.ts';
+import { Deployments } from './repos/deployments.ts';
+import { StageFlags } from './repos/stage-flags.ts';
+import { Stages } from './repos/stages.ts';
+import { TelemetryTable } from './repos/telemetry.ts';
 
 /** Declared flags, as a resolved manifest has them. */
 export type DeclaredFlags = ResolvedManifest['flags'];
@@ -335,36 +335,35 @@ export class Flags extends Context.Service<
     removeStage(app: string, stage: string): Effect.Effect<void>;
   }
 >()('@ericminassian/platform-control-plane/Flags') {
-  static readonly layer: Layer.Layer<Flags, never, Aws | Settings | Store> = Layer.effect(
-    Flags,
-    Effect.gen(function* () {
-      const aws = yield* Aws;
-      const settings = yield* Settings;
-      const store = yield* Store;
+  static readonly layer: Layer.Layer<Flags, never, Deployments | StageFlags | Stages | TelemetryTable> =
+    Layer.effect(
+      Flags,
+      Effect.gen(function* () {
+        const telemetry = yield* TelemetryTable;
+        const deploymentRepo = yield* Deployments;
+        const flagRepo = yield* StageFlags;
+        const stageRepo = yield* Stages;
 
-      const declared = Effect.fn('Flags.declared')(function* (app: string, stage: string) {
-        const current = Option.flatMapNullishOr(
-          yield* store.getStage(app, stage),
-          (s) => s.currentDeployment,
-        );
-        if (Option.isNone(current)) return {};
-        const deployment = yield* store.getAppDeployment(app, current.value);
-        return Option.getOrUndefined(deployment)?.manifest?.flags ?? {};
-      });
+        const declared = Effect.fn('Flags.declared')(function* (app: string, stage: string) {
+          const current = Option.flatMapNullishOr(
+            yield* stageRepo.get(app, stage),
+            (s) => s.currentDeployment,
+          );
+          if (Option.isNone(current)) return {};
+          const deployment = yield* deploymentRepo.getWithManifest(app, current.value);
+          return Option.getOrUndefined(deployment)?.manifest?.flags ?? {};
+        });
 
-      /**
-       * Writes the document from the rules as read now. The time is taken
-       * before the read and the write applies only over an older document,
-       * so of two changes racing, the one that read later wins.
-       */
-      const writeDocument = Effect.fnUntraced(function* (app: string, stage: string, flags: DeclaredFlags) {
-        const { telemetryTable } = yield* settings.runtime;
-        const at = DateTime.toEpochMillis(yield* DateTime.now);
-        const doc = flagsDocument(yield* store.listFlags(app, stage), flags, at);
-        yield* tryAws(() =>
-          aws.ddb().send(
-            new PutCommand({
-              TableName: telemetryTable,
+        /**
+         * Writes the document from the rules as read now. The time is taken
+         * before the read and the write applies only over an older document,
+         * so of two changes racing, the one that read later wins.
+         */
+        const writeDocument = Effect.fnUntraced(function* (app: string, stage: string, flags: DeclaredFlags) {
+          const at = DateTime.toEpochMillis(yield* DateTime.now);
+          const doc = flagsDocument(yield* flagRepo.list(app, stage), flags, at);
+          yield* telemetry
+            .put({
               Item: {
                 pk: telemetryKeys.flags(app, stage),
                 sk: FLAGS_SK,
@@ -374,68 +373,59 @@ export class Flags extends Context.Service<
               ConditionExpression: 'attribute_not_exists(pk) OR #u < :u',
               ExpressionAttributeNames: { '#u': 'updatedAt' },
               ExpressionAttributeValues: { ':u': at },
-            }),
-          ),
-        ).pipe(Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.void));
-      }, Effect.orDie);
+            })
+            .pipe(Effect.catchTag('ConditionFailed', () => Effect.void));
+        }, Effect.orDie);
 
-      const save = Effect.fn('Flags.save')(function* (next: FlagItem, previous: FlagItem | undefined) {
-        if (!(yield* store.putFlag(next, previous?.updatedAt))) return yield* new FlagChanged();
-        return yield* writeDocument(next.app, next.stage, yield* declared(next.app, next.stage));
-      });
-
-      const remove = Effect.fn('Flags.remove')(function* (app: string, stage: string, name: string) {
-        yield* store.deleteFlag(app, stage, name);
-        yield* writeDocument(app, stage, yield* declared(app, stage));
-      });
-
-      const sync = Effect.fn('Flags.sync')(function* (
-        app: string,
-        stage: string,
-        flags: DeclaredFlags,
-        by: string,
-      ) {
-        const rules = yield* store.listFlags(app, stage);
-        // An app without flags, then or now, has no document to write.
-        if (rules.length === 0 && Object.keys(flags).length === 0) return [];
-        const now = DateTime.formatIso(yield* DateTime.now);
-        const plan = syncFlags(rules, flags, { app, stage, now, by, salt: newSalt });
-        const before = new Map(rules.map((r) => [r.name, r.updatedAt]));
-        // A flag someone changed meanwhile keeps their change; the document is rebuilt from what's stored.
-        yield* Effect.forEach(
-          [...plan.create, ...plan.update],
-          (item) => store.putFlag(item, before.get(item.name)),
-          { concurrency: 8, discard: true },
-        );
-        yield* writeDocument(app, stage, flags);
-        return plan.create.map((f) => f.name);
-      });
-
-      const removeStage = Effect.fn('Flags.removeStage')(function* (app: string, stage: string) {
-        const [rules, experiments] = yield* Effect.all(
-          [store.listFlags(app, stage), store.listExperiments(app, stage)],
-          { concurrency: 2 },
-        );
-        yield* Effect.forEach(rules, (r) => store.deleteFlag(app, stage, r.name), {
-          concurrency: 8,
-          discard: true,
+        const save = Effect.fn('Flags.save')(function* (next: FlagItem, previous: FlagItem | undefined) {
+          if (!(yield* flagRepo.put(next, previous?.updatedAt))) return yield* new FlagChanged();
+          return yield* writeDocument(next.app, next.stage, yield* declared(next.app, next.stage));
         });
-        yield* Effect.forEach(experiments, (x) => store.deleteExperiment(app, stage, x.id), {
-          concurrency: 8,
-          discard: true,
-        });
-        const { telemetryTable } = yield* settings.runtime;
-        yield* tryAws(() =>
-          aws.ddb().send(
-            new DeleteCommand({
-              TableName: telemetryTable,
-              Key: { pk: telemetryKeys.flags(app, stage), sk: FLAGS_SK },
-            }),
-          ),
-        ).pipe(Effect.orDie);
-      });
 
-      return Flags.of({ declared, save, remove, sync, removeStage });
-    }),
-  );
+        const remove = Effect.fn('Flags.remove')(function* (app: string, stage: string, name: string) {
+          yield* flagRepo.delete(app, stage, name);
+          yield* writeDocument(app, stage, yield* declared(app, stage));
+        });
+
+        const sync = Effect.fn('Flags.sync')(function* (
+          app: string,
+          stage: string,
+          flags: DeclaredFlags,
+          by: string,
+        ) {
+          const rules = yield* flagRepo.list(app, stage);
+          // An app without flags, then or now, has no document to write.
+          if (rules.length === 0 && Object.keys(flags).length === 0) return [];
+          const now = DateTime.formatIso(yield* DateTime.now);
+          const plan = syncFlags(rules, flags, { app, stage, now, by, salt: newSalt });
+          const before = new Map(rules.map((r) => [r.name, r.updatedAt]));
+          // A flag someone changed meanwhile keeps their change; the document is rebuilt from what's stored.
+          yield* Effect.forEach(
+            [...plan.create, ...plan.update],
+            (item) => flagRepo.put(item, before.get(item.name)),
+            { concurrency: 8, discard: true },
+          );
+          yield* writeDocument(app, stage, flags);
+          return plan.create.map((f) => f.name);
+        });
+
+        const removeStage = Effect.fn('Flags.removeStage')(function* (app: string, stage: string) {
+          const [rules, experiments] = yield* Effect.all(
+            [flagRepo.list(app, stage), flagRepo.listExperiments(app, stage)],
+            { concurrency: 2 },
+          );
+          yield* Effect.forEach(rules, (r) => flagRepo.delete(app, stage, r.name), {
+            concurrency: 8,
+            discard: true,
+          });
+          yield* Effect.forEach(experiments, (x) => flagRepo.deleteExperiment(app, stage, x.id), {
+            concurrency: 8,
+            discard: true,
+          });
+          yield* telemetry.delete({ pk: telemetryKeys.flags(app, stage), sk: FLAGS_SK }).pipe(Effect.orDie);
+        });
+
+        return Flags.of({ declared, save, remove, sync, removeStage });
+      }),
+    );
 }

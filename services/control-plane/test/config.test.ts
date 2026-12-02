@@ -1,10 +1,10 @@
-import type { SSMClient } from '@aws-sdk/client-ssm';
 import { assert, describe, it } from '@effect/vitest';
 import { platformNames } from '@ericminassian/platform-core';
-import { Deferred, Effect, Exit, Fiber, Layer } from 'effect';
+import { Deferred, Effect, Exit, Fiber, Layer, Option, Redacted } from 'effect';
 import { TestClock } from 'effect/testing';
+import { Aws } from '../src/aws/clients.ts';
 import { keptFresh, Settings } from '../src/config.ts';
-import { awsLayer, runtime } from './support.ts';
+import { runtime } from './support.ts';
 
 describe('kept values', () => {
   it.effect('reads once for every use waiting on it, then serves what it kept', () =>
@@ -67,37 +67,90 @@ describe('kept values', () => {
 });
 
 describe('Settings', () => {
+  const ssmLayer = (send: Parameters<typeof Aws.layerFake>[0]['ssm']) =>
+    Settings.layer.pipe(Layer.provide(Aws.layerFake({ ssm: send })));
+
   it.effect('reads the shared resources and the session key in one request, as the server starts', () =>
     Effect.gen(function* () {
-      const sent: Array<{
-        readonly constructor: { readonly name: string };
-        readonly input: { Names?: string[] };
-      }> = [];
-      const ssm = {
-        send: async (command: (typeof sent)[number]) => {
-          sent.push(command);
-          return {
-            Parameters: [
-              { Name: platformNames.runtimeConfigParameter, Value: JSON.stringify(runtime) },
-              { Name: platformNames.sessionKeyParameter, Value: 'k'.repeat(40) },
-            ],
-          };
-        },
-      } as unknown as SSMClient;
+      const sent: Array<{ readonly input: { Names?: string[] } }> = [];
       yield* Effect.gen(function* () {
         const settings = yield* Settings;
         // Started with the layer, before anything asked.
-        yield* Effect.yieldNow;
-        assert.strictEqual(sent.length, 1);
+        while (sent.length === 0) yield* Effect.promise(() => new Promise((r) => setImmediate(r)));
         assert.deepStrictEqual(sent[0]?.input.Names, [
           platformNames.runtimeConfigParameter,
           platformNames.sessionKeyParameter,
         ]);
         const [config, key] = yield* Effect.all([settings.runtime, settings.sessionKey]);
         assert.strictEqual(config.stateTable, runtime.stateTable);
-        assert.strictEqual(key.length, 40);
+        assert.strictEqual(Redacted.value(key).length, 40);
+        // The key stays out of logs and spans.
+        assert.isTrue(Redacted.isRedacted(key));
         assert.strictEqual(sent.length, 1);
-      }).pipe(Effect.provide(Settings.layer.pipe(Layer.provide(awsLayer({ ssm: () => ssm })))));
+      }).pipe(
+        Effect.provide(
+          ssmLayer((command) => {
+            sent.push(command);
+            return {
+              Parameters: [
+                { Name: platformNames.runtimeConfigParameter, Value: JSON.stringify(runtime) },
+                { Name: platformNames.sessionKeyParameter, Value: 'k'.repeat(40) },
+              ],
+            };
+          }),
+        ),
+      );
+    }),
+  );
+
+  it.effect('treats shared resources that don’t decode as a defect', () =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        Effect.flatMap(Settings, (s) => s.runtime).pipe(
+          Effect.provide(
+            ssmLayer(() => ({
+              Parameters: [
+                {
+                  Name: platformNames.runtimeConfigParameter,
+                  Value: JSON.stringify({ ...runtime, stateTable: 7 }),
+                },
+                { Name: platformNames.sessionKeyParameter, Value: 'k'.repeat(40) },
+              ],
+            })),
+          ),
+        ),
+      );
+      assert.isTrue(Exit.hasDies(exit));
+    }),
+  );
+
+  it.effect('reads the GitHub App across pages, its secrets redacted', () =>
+    Effect.gen(function* () {
+      const prefix = platformNames.githubAppParameterPrefix;
+      const app = yield* Effect.flatMap(Settings, (s) => s.githubApp).pipe(
+        Effect.provide(
+          ssmLayer((command: { input: { Path?: string; NextToken?: string } }) =>
+            command.input.Path === undefined
+              ? {
+                  Parameters: [
+                    { Name: platformNames.runtimeConfigParameter, Value: JSON.stringify(runtime) },
+                    { Name: platformNames.sessionKeyParameter, Value: 'k'.repeat(40) },
+                  ],
+                }
+              : command.input.NextToken === undefined
+                ? {
+                    Parameters: [{ Name: `${prefix}client_id`, Value: 'Iv1.app' }],
+                    NextToken: 'more',
+                  }
+                : { Parameters: [{ Name: `${prefix}client_secret`, Value: 'shh' }] },
+          ),
+        ),
+      );
+      const settings = Option.getOrThrow(app);
+      assert.strictEqual(settings.clientId, 'Iv1.app');
+      assert.strictEqual(Redacted.value(settings.clientSecret), 'shh');
+      assert.isTrue(Redacted.isRedacted(settings.clientSecret));
+      assert.isUndefined(settings.privateKey);
     }),
   );
 });

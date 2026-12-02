@@ -4,9 +4,9 @@
  */
 import { type ArtifactFile, names, type PresignedPost } from '@ericminassian/platform-core';
 import { Context, Effect, Layer, Option } from 'effect';
-import { Aws, AwsError, sdk, tryAws } from './aws.ts';
+import { Aws } from './aws/clients.ts';
+import { AwsError, tryAws } from './aws/error.ts';
 
-const s3 = sdk(() => import('@aws-sdk/client-s3'));
 import { Settings } from './config.ts';
 
 const MAX_ARTIFACT_BYTES = 250 * 1024 * 1024;
@@ -51,11 +51,14 @@ export class Artifacts extends Context.Service<
         files: ReadonlyArray<ArtifactFile>,
       ) {
         const Bucket = yield* bucket;
-        const { createPresignedPost } = yield* sdk(() => import('@aws-sdk/s3-presigned-post'));
+        const [client, { createPresignedPost }] = yield* Effect.all([
+          aws.s3.client,
+          Effect.promise(() => import('@aws-sdk/s3-presigned-post')),
+        ]);
         const forms: Partial<Record<ArtifactFile, PresignedPost>> = {};
         for (const file of files) {
-          const post = yield* tryAws(async () =>
-            createPresignedPost(await aws.s3Client(), {
+          const post = yield* tryAws(() =>
+            createPresignedPost(client, {
               Bucket,
               Key: key(ref, file),
               Conditions: [['content-length-range', 1, MAX_ARTIFACT_BYTES]],
@@ -70,23 +73,23 @@ export class Artifacts extends Context.Service<
       const locate = Effect.fn('Artifacts.locate')(function* (ref: ArtifactRef, file: ArtifactFile) {
         const Bucket = yield* bucket;
         const Key = key(ref, file);
-        const { HeadObjectCommand } = yield* s3;
-        return yield* tryAws(() => aws.s3().send(new HeadObjectCommand({ Bucket, Key }))).pipe(
-          Effect.map((head) =>
-            Option.some<ArtifactLocation>({
-              bucket: Bucket,
-              key: Key,
-              ...(head.VersionId ? { versionId: head.VersionId } : {}),
-            }),
-          ),
-          Effect.catchIf(AwsError.is('NotFound', 'NoSuchKey'), () => Effect.succeedNone),
-        );
+        return yield* aws.s3
+          .send((m) => new m.HeadObjectCommand({ Bucket, Key }))
+          .pipe(
+            Effect.map((head) =>
+              Option.some<ArtifactLocation>({
+                bucket: Bucket,
+                key: Key,
+                ...(head.VersionId ? { versionId: head.VersionId } : {}),
+              }),
+            ),
+            Effect.catchIf(AwsError.is('NotFound', 'NoSuchKey'), () => Effect.succeedNone),
+          );
       });
 
       const readText = Effect.fn('Artifacts.readText')(function* (ref: ArtifactRef, file: ArtifactFile) {
         const Bucket = yield* bucket;
-        const { GetObjectCommand } = yield* s3;
-        const res = yield* tryAws(() => aws.s3().send(new GetObjectCommand({ Bucket, Key: key(ref, file) })));
+        const res = yield* aws.s3.send((m) => new m.GetObjectCommand({ Bucket, Key: key(ref, file) }));
         return yield* tryAws(async () => (await res.Body?.transformToString()) ?? '');
       }, Effect.orDie);
 

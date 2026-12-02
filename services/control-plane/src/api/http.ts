@@ -2,12 +2,12 @@
  * The control plane's routes: `PlatformApi` (`/v1`) with its handlers, the
  * console's sign-in (`/auth`), and the error bodies the router answers
  * itself. Still needs the services the handlers call: `src/server.ts`
- * provides the AWS-backed ones, tests in-memory ones.
+ * provides the AWS-backed ones, the demo and tests their own.
  */
 import { PlatformApi } from '@ericminassian/platform-core/platform-api';
 import { Layer } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
-import { AuthenticatedLive } from '../auth.ts';
+import { AdminOnlyLive, AuthenticatedLive, ConsoleSession, MemberOnlyLive } from '../auth.ts';
 import { Access } from './access.ts';
 import { AdminLive } from './admin.ts';
 import { AlertsLive } from './alerts.ts';
@@ -23,25 +23,42 @@ import { OrgsLive } from './orgs.ts';
 import { PublicLive } from './public.ts';
 import { ConsoleSignInLive, SessionLive } from './session.ts';
 
-export const HttpLive = Layer.mergeAll(
+/**
+ * Every group's handlers and the contract's middleware, but `Authenticated`
+ * (who is calling): the routes' (`HttpRoutes`) and the tests' (`HttpApiTest`)
+ * over the services given to them.
+ */
+export const ApiHandlers = Layer.mergeAll(
+  SessionLive,
+  PublicLive,
+  AppsLive,
+  OrgsLive,
+  StagesLive,
+  DeploymentsLive,
+  ObserveLive,
+  AlertsLive,
+  ManageLive,
+  AnalyticsLive,
+  FlagsLive,
+  AdminLive,
+).pipe(
+  Layer.provideMerge(Layer.mergeAll(MemberOnlyLive, AdminOnlyLive, RequestValidationLive)),
+  Layer.provide(Access.layer),
+);
+
+/**
+ * Every route, with who is calling left to `Authenticated`: the console's
+ * sessions and the platform's tokens on AWS (`HttpLive`), the demo's own
+ * sign-in in the demo.
+ */
+export const HttpRoutes = Layer.mergeAll(
   HttpApiBuilder.layer(PlatformApi),
   ConsoleSignInLive,
   GateLive,
   RouterErrorsLive,
-).pipe(
-  Layer.provide([
-    SessionLive,
-    PublicLive,
-    AppsLive,
-    OrgsLive,
-    StagesLive,
-    DeploymentsLive,
-    ObserveLive,
-    AlertsLive,
-    ManageLive,
-    AnalyticsLive,
-    FlagsLive,
-    AdminLive,
-  ]),
-  Layer.provide([AuthenticatedLive, RequestValidationLive, Access.layer]),
+).pipe(Layer.provide(ApiHandlers), Layer.provide(ConsoleSession.layer));
+
+export const HttpLive = HttpRoutes.pipe(
+  Layer.provide(AuthenticatedLive),
+  Layer.provide(ConsoleSession.layer),
 );

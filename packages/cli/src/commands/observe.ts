@@ -39,6 +39,7 @@ import {
   type Vital,
   VITALS,
 } from '@ericminassian/platform-core';
+import type { StageStream } from '@ericminassian/platform-core/platform-api';
 import type { Command } from 'commander';
 import { Effect, Schema, Stream } from 'effect';
 import pc from 'picocolors';
@@ -706,7 +707,7 @@ export function parsePartition(pairs: string[]): Effect.Effect<string, CliError>
   return Effect.succeed(params.toString());
 }
 
-export function logStream(name: string): Effect.Effect<string, CliError> {
+export function logStream(name: string): Effect.Effect<StageStream, CliError> {
   if (name === 'web' || name === 'worker' || name === 'browser') return Effect.succeed(name);
   return Effect.fail(usage(`--stream takes web, worker or browser, got "${name}"`));
 }

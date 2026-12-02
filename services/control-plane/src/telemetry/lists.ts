@@ -9,7 +9,6 @@
  * rows than `LIST_BUDGET`; a row it can't read or judge; a failed or slow read) says so, and the
  * caller asks Logs Insights as before, for an answer of the same shape.
  */
-import { BatchWriteCommand, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import {
   BEACON_MAX_AGE_MS,
   fingerprint,
@@ -34,9 +33,10 @@ import {
   utcDay,
 } from '@ericminassian/platform-core';
 import { Cache, Clock, Duration, Effect, Exit, Option } from 'effect';
-import { type Aws, AwsError, tryAws } from '../aws.ts';
+import { AwsError } from '../aws/error.ts';
 import { analyticsRetentionDays, logRetentionDays } from '../config.ts';
 import { rootMatches, rootSummary, type TraceRoot, traceRoot } from '../insights.ts';
+import { ListedSinceRow, type TelemetryTable } from '../repos/telemetry.ts';
 
 type Item = Readonly<Record<string, unknown>>;
 
@@ -566,7 +566,12 @@ export const orInsights = <A, R>(
       duration: LIST_READ_TIMEOUT,
       orElse: () =>
         Effect.fail(
-          new AwsError({ code: 'Timeout', message: `took over ${LIST_READ_TIMEOUT}`, cause: undefined }),
+          new AwsError({
+            code: 'Timeout',
+            message: `took over ${LIST_READ_TIMEOUT}`,
+            retryable: true,
+            cause: undefined,
+          }),
         ),
     }),
     Effect.catchTag('AwsError', (e) =>
@@ -583,22 +588,12 @@ export const orInsights = <A, R>(
 const UNLISTED_TTL = Duration.minutes(1);
 
 /** The telemetry table's side of list reads (`ListReader`), with `since` remembered. */
-export const tableListReader = Effect.fnUntraced(function* (
-  aws: Aws['Service'],
-  table: Effect.Effect<string>,
-) {
+export const tableListReader = Effect.fnUntraced(function* (telemetry: TelemetryTable['Service']) {
   const sinceCache = yield* Cache.makeWith(
     (list: ListName) =>
-      Effect.flatMap(table, (TableName) =>
-        tryAws(() =>
-          aws.ddb().send(
-            new GetCommand({
-              TableName,
-              Key: { pk: telemetryKeys.listedSince(list), sk: LISTED_SINCE_SK },
-            }),
-          ),
-        ),
-      ).pipe(Effect.map((res) => (num(res.Item?.since) ? res.Item.since : undefined))),
+      telemetry
+        .get(ListedSinceRow, telemetryKeys.listedSince(list), LISTED_SINCE_SK)
+        .pipe(Effect.map((row) => Option.getOrUndefined(row)?.since)),
     {
       capacity: 2,
       timeToLive: (exit) =>
@@ -609,44 +604,23 @@ export const tableListReader = Effect.fnUntraced(function* (
             : Duration.zero,
     },
   );
-  const query = (o: {
-    readonly pk: string;
-    readonly between: readonly [string, string];
-    readonly limit?: number;
-    readonly newestFirst: boolean;
-    readonly start?: Record<string, unknown> | undefined;
-  }) =>
-    Effect.flatMap(table, (TableName) =>
-      tryAws(() =>
-        aws.ddb().send(
-          new QueryCommand({
-            TableName,
-            KeyConditionExpression: 'pk = :pk AND sk BETWEEN :a AND :b',
-            ExpressionAttributeValues: { ':pk': o.pk, ':a': o.between[0], ':b': o.between[1] },
-            ScanIndexForward: !o.newestFirst,
-            ...(o.limit ? { Limit: o.limit } : {}),
-            ...(o.start ? { ExclusiveStartKey: o.start } : {}),
-          }),
-        ),
-      ),
-    );
   return {
     since: (list) => Cache.get(sinceCache, list),
     // A stage's gaps are a few rows at most, one page.
     gaps: (list, app, stage, oldest, newest) =>
       Effect.map(
-        query({
-          pk: telemetryKeys.listGaps(list, app, stage),
-          between: [oldest, newest],
-          newestFirst: false,
-        }),
-        (res) => new Set((res.Items ?? []).map((i) => String(i.sk))),
+        telemetry.page(telemetryKeys.listGaps(list, app, stage), oldest, newest, { newestFirst: false }),
+        (res) => new Set(res.items.map((i) => String(i.sk))),
       ),
     page: (o) =>
-      Effect.map(query({ ...o, newestFirst: true }), (res) => ({
-        items: res.Items ?? [],
-        next: res.LastEvaluatedKey,
-      })),
+      Effect.map(
+        telemetry.page(o.pk, o.between[0], o.between[1], {
+          newestFirst: true,
+          limit: o.limit,
+          start: o.start,
+        }),
+        (res) => ({ items: res.items, next: Option.getOrUndefined(res.next) }),
+      ),
   } satisfies ListReader;
 });
 
@@ -656,8 +630,6 @@ export const tableListReader = Effect.fnUntraced(function* (
 
 /** BatchWriteItem takes 25 writes a call. */
 const BATCH = 25;
-/** Tries of a batch's writes DynamoDB leaves unprocessed (a throttled burst), with backoff between. */
-const UNPROCESSED_TRIES = 8;
 /** How long a log batch's trace list writes may take: those not done by then are given up on. */
 const LIST_WRITE_TIMEOUT = '20 seconds';
 
@@ -665,61 +637,31 @@ const LIST_WRITE_TIMEOUT = '20 seconds';
  * Records that the trace list has every root line from shortly after now (`LISTED_SINCE_MARGIN_MS`),
  * unless an earlier processor did: what its first rows are written after.
  */
-export const markTracesListed = Effect.fnUntraced(function* (aws: Aws['Service'], table: string) {
-  const Key = { pk: telemetryKeys.listedSince('traces'), sk: LISTED_SINCE_SK };
+export const markTracesListed = Effect.fnUntraced(function* (telemetry: TelemetryTable['Service']) {
+  const pk = telemetryKeys.listedSince('traces');
   // Read first: each warm processor asks once, and a read costs less of the table's capacity than
   // a conditional write that fails.
-  if ((yield* tryAws(() => aws.ddb().send(new GetCommand({ TableName: table, Key })))).Item) return;
+  if (Option.isSome(yield* telemetry.get(ListedSinceRow, pk, LISTED_SINCE_SK))) return;
   const since = (yield* Clock.currentTimeMillis) + LISTED_SINCE_MARGIN_MS;
-  yield* tryAws(() =>
-    aws.ddb().send(
-      new PutCommand({
-        TableName: table,
-        Item: { ...Key, since },
-        ConditionExpression: 'attribute_not_exists(pk)',
-      }),
-    ),
-  ).pipe(Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.void));
+  yield* telemetry
+    .put({ Item: { pk, sk: LISTED_SINCE_SK, since }, ConditionExpression: 'attribute_not_exists(pk)' })
+    .pipe(Effect.catchTag('ConditionFailed', () => Effect.void));
 });
 
 /**
- * Puts trace list rows, 25 a call, again for those DynamoDB leaves unprocessed (a throttled
- * burst). Never fails: answers the rows it couldn't put, or gave up on after `LIST_WRITE_TIMEOUT`
- * (a call's 25 whole, as some may be in), and the last error.
+ * Puts trace list rows, 25 a call (the table retries what DynamoDB leaves unprocessed, a
+ * throttled burst). Never fails: answers the rows it couldn't put, or gave up on after
+ * `LIST_WRITE_TIMEOUT` (a call's 25 whole, as some may be in), and the last error.
  */
-export const writeTraceList = (aws: Aws['Service'], table: string, items: ReadonlyArray<TraceListItem>) => {
+export const writeTraceList = (telemetry: TelemetryTable['Service'], items: ReadonlyArray<TraceListItem>) => {
   const chunks: TraceListItem[][] = [];
   for (let i = 0; i < items.length; i += BATCH) chunks.push(items.slice(i, i + BATCH));
   const written = new Set<number>();
   let error: AwsError | undefined;
-  const put = (chunk: ReadonlyArray<TraceListItem>) =>
-    Effect.gen(function* () {
-      let pending: ReadonlyArray<Record<string, unknown>> = chunk.map((Item) => ({ PutRequest: { Item } }));
-      for (let attempt = 1; pending.length > 0 && attempt <= UNPROCESSED_TRIES; attempt++) {
-        if (attempt > 1) yield* Effect.sleep(backoff(attempt));
-        const res = yield* tryAws(() =>
-          aws.ddb().send(new BatchWriteCommand({ RequestItems: { [table]: pending as never } })),
-        );
-        pending = res.UnprocessedItems?.[table] ?? [];
-      }
-      return pending.length;
-    }).pipe(
-      Effect.flatMap((left) =>
-        left === 0
-          ? Effect.void
-          : Effect.fail(
-              new AwsError({
-                code: 'UnprocessedItems',
-                message: `DynamoDB left ${left} trace list rows unprocessed after ${UNPROCESSED_TRIES} tries`,
-                cause: undefined,
-              }),
-            ),
-      ),
-    );
   return Effect.forEach(
     chunks,
     (chunk, i) =>
-      put(chunk).pipe(
+      telemetry.batchWrite(chunk.map((item) => ({ put: item }))).pipe(
         Effect.tap(() => Effect.sync(() => written.add(i))),
         Effect.catchTag('AwsError', (e) => Effect.sync(() => void (error = e))),
       ),
@@ -732,6 +674,7 @@ export const writeTraceList = (aws: Aws['Service'], table: string, items: Readon
           error = new AwsError({
             code: 'Timeout',
             message: `took over ${LIST_WRITE_TIMEOUT}`,
+            retryable: true,
             cause: undefined,
           });
         }),
@@ -763,13 +706,5 @@ export function traceListGaps(items: ReadonlyArray<TraceListItem>): ListGap[] {
 }
 
 /** Puts gap rows (each is idempotent). */
-export const writeListGaps = (aws: Aws['Service'], table: string, gaps: ReadonlyArray<ListGap>) =>
-  Effect.forEach(
-    gaps,
-    (Item) => tryAws(() => aws.ddb().send(new PutCommand({ TableName: table, Item: { ...Item } }))),
-    { concurrency: 4, discard: true },
-  );
-
-/** The wait before a batch's `attempt`th try: exponential from 50 ms, at most 2 s, jittered. */
-const backoff = (attempt: number) =>
-  Duration.millis(Math.min(2_000, 50 * 2 ** (attempt - 2)) * (0.5 + Math.random() / 2));
+export const writeListGaps = (telemetry: TelemetryTable['Service'], gaps: ReadonlyArray<ListGap>) =>
+  Effect.forEach(gaps, (Item) => telemetry.put({ Item: { ...Item } }), { concurrency: 4, discard: true });

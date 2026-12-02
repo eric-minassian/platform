@@ -11,17 +11,19 @@
  * writes the same key for the same app record.
  *
  * `converge` writes the keys an app's record calls for onto its live routes,
- * claiming each stage as a deploy does (`Store.claimRoute`), so it never
+ * claiming each stage as a deploy does (`Stages.claimRoute`), so it never
  * writes over a route a deploy is changing; that deploy converges its stage
  * when it's done. The watchdog converges every app every five minutes, which
  * also catches what a race or a failed write left behind.
  */
 import { createHmac, randomUUID } from 'node:crypto';
 import { type PlatformConfig, stageProtected } from '@ericminassian/platform-core';
-import { Context, Effect, Layer, Option } from 'effect';
+import { Context, Effect, Layer, Option, Redacted } from 'effect';
 import { Settings } from './config.ts';
+import type { AppItem, StageItem } from './records.ts';
+import { Apps } from './repos/apps.ts';
+import { Stages } from './repos/stages.ts';
 import { type DeployFailed, StageEngine } from './stage-engine.ts';
-import { type AppItem, type StageItem, Store } from './store.ts';
 
 /** A fingerprint of the platform's members, in every access key: someone leaving ends their cookies. */
 export function membersFingerprint(config: Pick<PlatformConfig, 'members'>): string {
@@ -68,84 +70,88 @@ export class StageAccess extends Context.Service<
     readonly convergeAll: Effect.Effect<{ readonly changed: number; readonly failed: number }>;
   }
 >()('@ericminassian/platform-control-plane/StageAccess') {
-  static readonly layer: Layer.Layer<StageAccess, never, Settings | Store | StageEngine> = Layer.effect(
-    StageAccess,
-    Effect.gen(function* () {
-      const settings = yield* Settings;
-      const store = yield* Store;
-      const engine = yield* StageEngine;
-      const fingerprint = membersFingerprint(settings.platform);
+  static readonly layer: Layer.Layer<StageAccess, never, Settings | Apps | Stages | StageEngine> =
+    Layer.effect(
+      StageAccess,
+      Effect.gen(function* () {
+        const settings = yield* Settings;
+        const appRepo = yield* Apps;
+        const stageRepo = yield* Stages;
+        const engine = yield* StageEngine;
+        const fingerprint = membersFingerprint(settings.platform);
 
-      const keyFor = (app: AppItem, stage: string) =>
-        Effect.map(settings.sessionKey, (secret) => accessKeyFor(secret, app, stage, fingerprint));
-
-      /** `stages`: the app's, when the caller has read them already. */
-      const converge = Effect.fn('StageAccess.converge')(function* (
-        app: AppItem,
-        stages?: ReadonlyArray<StageItem>,
-      ) {
-        const platform = yield* settings.runtime;
-        const changed: string[] = [];
-        const busy: string[] = [];
-        for (const stage of stages ?? (yield* store.listStages(app.name))) {
-          if (stage.status !== 'active' || !stage.route) continue;
-          const want = yield* keyFor(app, stage.stage);
-          if ((stage.route.g ?? null) === want) continue;
-          // A deploy or rollback has the stage: it converges it when it's done.
-          const token = `access:${randomUUID()}`;
-          const claimed = yield* store.claimRoute(app.name, stage.stage, token);
-          if (Option.isNone(claimed) || !claimed.value.route) {
-            busy.push(stage.stage);
-            continue;
-          }
-          const route = yield* engine
-            .setStageAccess({
-              app: app.name,
-              stage: stage.stage,
-              platform,
-              accessKey: want,
-              liveRoute: claimed.value.route,
-            })
-            .pipe(Effect.onError(() => store.releaseRoute(app.name, stage.stage, token)));
-          yield* store.releaseRoute(app.name, stage.stage, token, route);
-          changed.push(stage.stage);
-        }
-        return { changed, busy };
-      });
-
-      const renew = Effect.fn('StageAccess.renew')(function* (name: string) {
-        const app = yield* store.getApp(name);
-        if (Option.isNone(app) || (app.value.access?.protect ?? 'none') === 'none') return;
-        const next = yield* store.updateApp(name, { accessEpoch: (app.value.accessEpoch ?? 0) + 1 });
-        yield* converge(next);
-      });
-
-      // Two reads when every route is as it should be.
-      const convergeAll = Effect.gen(function* () {
-        const [apps, stages] = yield* Effect.all([store.listApps, store.listAllStages], {
-          concurrency: 'unbounded',
-        });
-        let changed = 0;
-        let failed = 0;
-        for (const app of apps) {
-          const done = yield* Effect.result(
-            converge(
-              app,
-              stages.filter((s) => s.app === app.name),
-            ),
+        const keyFor = (app: AppItem, stage: string) =>
+          Effect.map(settings.sessionKey, (secret) =>
+            accessKeyFor(Redacted.value(secret), app, stage, fingerprint),
           );
-          if (done._tag === 'Success') changed += done.success.changed.length;
-          else {
-            failed++;
-            yield* Effect.logWarning('could not bring an app’s access to its routes').pipe(
-              Effect.annotateLogs({ app: app.name, error: done.failure.message }),
-            );
-          }
-        }
-        return { changed, failed };
-      }).pipe(Effect.withSpan('StageAccess.convergeAll'));
 
-      return StageAccess.of({ keyFor, converge, renew, convergeAll });
-    }),
-  );
+        /** `stages`: the app's, when the caller has read them already. */
+        const converge = Effect.fn('StageAccess.converge')(function* (
+          app: AppItem,
+          stages?: ReadonlyArray<StageItem>,
+        ) {
+          const platform = yield* settings.runtime;
+          const changed: string[] = [];
+          const busy: string[] = [];
+          for (const stage of stages ?? (yield* stageRepo.list(app.name))) {
+            if (stage.status !== 'active' || !stage.route) continue;
+            const want = yield* keyFor(app, stage.stage);
+            if ((stage.route.g ?? null) === want) continue;
+            // A deploy or rollback has the stage: it converges it when it's done.
+            const token = `access:${randomUUID()}`;
+            const claimed = yield* stageRepo.claimRoute(app.name, stage.stage, token);
+            if (Option.isNone(claimed) || !claimed.value.route) {
+              busy.push(stage.stage);
+              continue;
+            }
+            const route = yield* engine
+              .setStageAccess({
+                app: app.name,
+                stage: stage.stage,
+                platform,
+                accessKey: want,
+                liveRoute: claimed.value.route,
+              })
+              .pipe(Effect.onError(() => stageRepo.releaseRoute(app.name, stage.stage, token)));
+            yield* stageRepo.releaseRoute(app.name, stage.stage, token, route);
+            changed.push(stage.stage);
+          }
+          return { changed, busy };
+        });
+
+        const renew = Effect.fn('StageAccess.renew')(function* (name: string) {
+          const app = yield* appRepo.get(name);
+          if (Option.isNone(app) || (app.value.access?.protect ?? 'none') === 'none') return;
+          const next = yield* appRepo.update(name, { accessEpoch: (app.value.accessEpoch ?? 0) + 1 });
+          yield* converge(next);
+        });
+
+        // Two reads when every route is as it should be.
+        const convergeAll = Effect.gen(function* () {
+          const [apps, stages] = yield* Effect.all([appRepo.list, stageRepo.listAll], {
+            concurrency: 'unbounded',
+          });
+          let changed = 0;
+          let failed = 0;
+          for (const app of apps) {
+            const done = yield* Effect.result(
+              converge(
+                app,
+                stages.filter((s) => s.app === app.name),
+              ),
+            );
+            if (done._tag === 'Success') changed += done.success.changed.length;
+            else {
+              failed++;
+              yield* Effect.logWarning('could not bring an app’s access to its routes').pipe(
+                Effect.annotateLogs({ app: app.name, error: done.failure.message }),
+              );
+            }
+          }
+          return { changed, failed };
+        }).pipe(Effect.withSpan('StageAccess.convergeAll'));
+
+        return StageAccess.of({ keyFor, converge, renew, convergeAll });
+      }),
+    );
 }

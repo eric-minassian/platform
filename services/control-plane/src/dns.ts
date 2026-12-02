@@ -28,13 +28,26 @@ export class Dns extends Context.Service<
      * app creation.
      */
     hostConflict(host: string, edgeHost: string): Effect.Effect<Option.Option<string>>;
+    /**
+     * Why the edge isn't the one answering a stage's `url` yet, for prod of an
+     * adopted app: the root zone still answers its name elsewhere (the
+     * delegation or record it had before it moved here). CloudFront would send
+     * its requests to the old distribution anyway while that one names the
+     * host. None for every other stage, and once the name points at the edge.
+     */
+    servedElsewhere(
+      app: Pick<AppRecord, 'adopted'> | undefined,
+      stage: string,
+      url: string,
+    ): Effect.Effect<Option.Option<string>>;
   }
 >()('@ericminassian/platform-control-plane/Dns') {
-  static readonly layerWith = (resolver: Resolver): Layer.Layer<Dns> =>
-    Layer.succeed(
+  static readonly layerWith = (resolver: Resolver): Layer.Layer<Dns, never, Settings> =>
+    Layer.effect(
       Dns,
-      Dns.of({
-        hostConflict: Effect.fn('Dns.hostConflict')(
+      Effect.gen(function* () {
+        const { platform } = yield* Settings;
+        const hostConflict = Effect.fn('Dns.hostConflict')(
           function* (host: string, edgeHost: string) {
             const lookup = (resolve: (host: string) => Promise<string[]>) =>
               Effect.tryPromise({
@@ -60,26 +73,18 @@ export class Dns extends Context.Service<
             return Option.none<string>();
           },
           Effect.orElseSucceed(() => Option.none<string>()),
-        ),
+        );
+        const servedElsewhere = Effect.fn('Dns.servedElsewhere')(function* (
+          app: Pick<AppRecord, 'adopted'> | undefined,
+          stage: string,
+          url: string,
+        ) {
+          if (!app?.adopted || stage !== PROD_STAGE) return Option.none<string>();
+          return yield* hostConflict(new URL(url).hostname, platform.edgeHost);
+        });
+        return Dns.of({ hostConflict, servedElsewhere });
       }),
     );
 
-  static readonly layer: Layer.Layer<Dns> = Dns.layerWith(dnsPromises);
+  static readonly layer: Layer.Layer<Dns, never, Settings> = Dns.layerWith(dnsPromises);
 }
-
-/**
- * Why the edge isn't the one answering a stage's `url` yet, for prod of an
- * adopted app: the root zone still answers its name elsewhere (the delegation
- * or record it had before it moved here). CloudFront would send its requests
- * to the old distribution anyway while that one names the host. None for
- * every other stage, and once the name points at the edge.
- */
-export const servedElsewhere = Effect.fn('servedElsewhere')(function* (
-  app: Pick<AppRecord, 'adopted'> | undefined,
-  stage: string,
-  url: string,
-) {
-  if (!app?.adopted || stage !== PROD_STAGE) return Option.none<string>();
-  const { platform } = yield* Settings;
-  return yield* (yield* Dns).hostConflict(new URL(url).hostname, platform.edgeHost);
-});

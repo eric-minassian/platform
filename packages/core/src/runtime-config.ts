@@ -123,6 +123,10 @@ export const PlatformRuntimeConfigSchema = Schema.Struct({
   analytics: Schema.optional(Schema.Struct({ replayBucket: Schema.String })),
 }) satisfies Schema.Codec<PlatformRuntimeConfig, unknown>;
 
+/** The SSM parameter's value: `PlatformRuntimeConfig` as JSON. */
+export const PlatformRuntimeConfigJson: Schema.Codec<PlatformRuntimeConfig, string> =
+  Schema.fromJsonString(PlatformRuntimeConfigSchema);
+
 /**
  * Where to publish and connect. AWS serves TLS; the emulator serves plain
  * HTTP and WebSocket on local ports.

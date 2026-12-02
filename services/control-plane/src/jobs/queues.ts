@@ -18,13 +18,11 @@ import {
   readDeadLetter,
   type ResolvedManifest,
 } from '@ericminassian/platform-core';
-import { Context, Effect, Layer, Option } from 'effect';
-import { Aws, type AwsError, sdk, tryAwsWith } from '../aws.ts';
+import { Context, Effect, Layer, Stream } from 'effect';
+import { Aws } from '../aws/clients.ts';
+import type { AwsError } from '../aws/error.ts';
+import { pages } from '../aws/paginate.ts';
 import { Settings } from '../config.ts';
-
-const sqs = sdk(() => import('@aws-sdk/client-sqs'));
-const scheduler = sdk(() => import('@aws-sdk/client-scheduler'));
-const lambda = sdk(() => import('@aws-sdk/client-lambda'));
 
 /** How much of a dead letter's payload the list shows. */
 const PREVIEW_CHARS = 300;
@@ -84,29 +82,31 @@ export class AppQueues extends Context.Service<
 
       /** Messages in the queue; 0 when it doesn't exist (no worker, or not deployed yet). */
       const total = (url: string) =>
-        tryAwsWith(sqs, (m) =>
-          aws.sqs().send(
-            new m.GetQueueAttributesCommand({
-              QueueUrl: url,
-              AttributeNames: ['ApproximateNumberOfMessages'],
-            }),
-          ),
-        ).pipe(
-          Effect.map((r) => Number(r.Attributes?.ApproximateNumberOfMessages ?? 0)),
-          Effect.orElseSucceed(() => 0),
-        );
+        aws.sqs
+          .send(
+            (m) =>
+              new m.GetQueueAttributesCommand({
+                QueueUrl: url,
+                AttributeNames: ['ApproximateNumberOfMessages'],
+              }),
+          )
+          .pipe(
+            Effect.map((r) => Number(r.Attributes?.ApproximateNumberOfMessages ?? 0)),
+            Effect.orElseSucceed(() => 0),
+          );
 
       const receive = (url: string, visibility: number) =>
-        tryAwsWith(sqs, (m) =>
-          aws.sqs().send(
-            new m.ReceiveMessageCommand({
-              QueueUrl: url,
-              MaxNumberOfMessages: 10,
-              VisibilityTimeout: visibility,
-              MessageAttributeNames: ['All'],
-            }),
-          ),
-        ).pipe(Effect.map((r) => r.Messages ?? []));
+        aws.sqs
+          .send(
+            (m) =>
+              new m.ReceiveMessageCommand({
+                QueueUrl: url,
+                MaxNumberOfMessages: 10,
+                VisibilityTimeout: visibility,
+                MessageAttributeNames: ['All'],
+              }),
+          )
+          .pipe(Effect.map((r) => r.Messages ?? []));
 
       const letter = (message: Message): Letter => ({
         message,
@@ -151,22 +151,23 @@ export class AppQueues extends Context.Service<
             const mine = !wanted || wanted.has(m.MessageId!);
             const finished = mine ? yield* act(letter(m)) : false;
             if (finished) {
-              yield* tryAwsWith(sqs, (q) =>
-                aws.sqs().send(new q.DeleteMessageCommand({ QueueUrl: url, ReceiptHandle: m.ReceiptHandle })),
+              yield* aws.sqs.send(
+                (q) => new q.DeleteMessageCommand({ QueueUrl: url, ReceiptHandle: m.ReceiptHandle }),
               );
               done++;
               wanted?.delete(m.MessageId!);
             } else {
               // Back to the queue at once, for the next look or another redrive.
-              yield* tryAwsWith(sqs, (q) =>
-                aws.sqs().send(
-                  new q.ChangeMessageVisibilityCommand({
-                    QueueUrl: url,
-                    ReceiptHandle: m.ReceiptHandle,
-                    VisibilityTimeout: 0,
-                  }),
-                ),
-              ).pipe(Effect.ignore);
+              yield* aws.sqs
+                .send(
+                  (q) =>
+                    new q.ChangeMessageVisibilityCommand({
+                      QueueUrl: url,
+                      ReceiptHandle: m.ReceiptHandle,
+                      VisibilityTimeout: 0,
+                    }),
+                )
+                .pipe(Effect.ignore);
             }
           }
         }
@@ -174,21 +175,21 @@ export class AppQueues extends Context.Service<
       });
 
       /** Jobs waiting under a schedule-name prefix in the stage's group. */
-      const scheduled = Effect.fnUntraced(function* (group: string, prefix: string) {
-        let count = 0;
-        let NextToken: string | undefined;
-        do {
-          const page = yield* tryAwsWith(scheduler, (m) =>
-            aws
-              .scheduler()
-              .send(new m.ListSchedulesCommand({ GroupName: group, NamePrefix: prefix, NextToken })),
-          ).pipe(Effect.option);
-          if (Option.isNone(page)) return count;
-          count += page.value.Schedules?.length ?? 0;
-          NextToken = page.value.NextToken;
-        } while (NextToken);
-        return count;
-      });
+      const scheduled = (group: string, prefix: string) =>
+        pages(
+          (NextToken) =>
+            aws.scheduler.send(
+              (m) => new m.ListSchedulesCommand({ GroupName: group, NamePrefix: prefix, NextToken }),
+            ),
+          (page) => page.NextToken,
+        ).pipe(
+          // A page that fails ends the count: what was counted stands.
+          Stream.catchTag('AwsError', () => Stream.empty),
+          Stream.runFold(
+            () => 0,
+            (count, page) => count + (page.Schedules?.length ?? 0),
+          ),
+        );
 
       const stats = Effect.fn('AppQueues.stats')(function* (
         app: string,
@@ -241,14 +242,13 @@ export class AppQueues extends Context.Service<
               if (!declared[v.kind].includes(v.name)) return false;
               fn = handlerFunctionName(app, stage, manifest, v.kind, v.name);
             }
-            yield* tryAwsWith(lambda, (m) =>
-              aws.lambda().send(
+            yield* aws.lambda.send(
+              (m) =>
                 new m.InvokeCommand({
                   FunctionName: fn,
                   InvocationType: 'Event',
                   Payload: new TextEncoder().encode(JSON.stringify(v.redrive)),
                 }),
-              ),
             );
             return true;
           }),
@@ -269,14 +269,13 @@ export class AppQueues extends Context.Service<
         manifest: ResolvedManifest,
         cron: string,
       ) {
-        yield* tryAwsWith(lambda, (m) =>
-          aws.lambda().send(
+        yield* aws.lambda.send(
+          (m) =>
             new m.InvokeCommand({
               FunctionName: handlerFunctionName(app, stage, manifest, 'cron', cron),
               InvocationType: 'Event',
               Payload: new TextEncoder().encode(JSON.stringify({ __platform: 'cron', name: cron })),
             }),
-          ),
         );
       }, Effect.orDie);
 
@@ -285,15 +284,14 @@ export class AppQueues extends Context.Service<
         stage: string,
         job: InvokePayload,
       ) {
-        yield* tryAwsWith(lambda, (m) =>
-          aws.lambda().send(
+        yield* aws.lambda.send(
+          (m) =>
             new m.InvokeCommand({
               // Invoke handlers always run in the worker's own function.
               FunctionName: names.workerFunction(app, stage),
               InvocationType: 'Event',
               Payload: new TextEncoder().encode(JSON.stringify(job)),
             }),
-          ),
         );
       }, Effect.orDie);
 

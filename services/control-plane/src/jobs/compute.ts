@@ -26,9 +26,10 @@ import {
 } from '@ericminassian/platform-core';
 import { Clock, Context, DateTime, Effect, Layer, Option } from 'effect';
 import { Artifacts } from '../artifacts.ts';
-import { Aws, accountConcurrency, sdk, tryAwsWith } from '../aws.ts';
+import { Aws } from '../aws/clients.ts';
 import { type DeploymentWithManifest, type StageItem, stageCompute } from '../records.ts';
-import { Store } from '../store.ts';
+import { Deployments } from '../repos/deployments.ts';
+import { Stages } from '../repos/stages.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
 import { WorkerJobs } from './call.ts';
 
@@ -110,14 +111,15 @@ export class ComputeChooser extends Context.Service<
   static readonly layer: Layer.Layer<
     ComputeChooser,
     never,
-    Artifacts | Aws | Store | TelemetryQuery | WorkerJobs
+    Artifacts | Aws | Deployments | Stages | TelemetryQuery | WorkerJobs
   > = Layer.effect(
     ComputeChooser,
     Effect.gen(function* () {
       const artifacts = yield* Artifacts;
       const aws = yield* Aws;
       const jobs = yield* WorkerJobs;
-      const store = yield* Store;
+      const deploymentRepo = yield* Deployments;
+      const stageRepo = yield* Stages;
       const telemetry = yield* TelemetryQuery;
 
       /** Peak memory a Web Function environment of the stage used in the window (CloudWatch). */
@@ -128,29 +130,26 @@ export class ComputeChooser extends Context.Service<
         to: number,
       ) {
         const period = Math.ceil((to - from) / 60_000) * 60;
-        const res = yield* tryAwsWith(
-          sdk(() => import('@aws-sdk/client-cloudwatch')),
+        const res = yield* aws.cloudwatch.send(
           (m) =>
-            aws.cloudwatch().send(
-              new m.GetMetricDataCommand({
-                StartTime: new Date(from),
-                EndTime: new Date(to),
-                MetricDataQueries: [
-                  {
-                    Id: 'memory',
-                    MetricStat: {
-                      Metric: {
-                        Namespace: 'AWS/Lambda/Web',
-                        MetricName: 'EnvironmentMaxMemoryUsage',
-                        Dimensions: [{ Name: 'FunctionName', Value: names.webFunction(app, stage) }],
-                      },
-                      Period: period,
-                      Stat: 'Maximum',
+            new m.GetMetricDataCommand({
+              StartTime: new Date(from),
+              EndTime: new Date(to),
+              MetricDataQueries: [
+                {
+                  Id: 'memory',
+                  MetricStat: {
+                    Metric: {
+                      Namespace: 'AWS/Lambda/Web',
+                      MetricName: 'EnvironmentMaxMemoryUsage',
+                      Dimensions: [{ Name: 'FunctionName', Value: names.webFunction(app, stage) }],
                     },
+                    Period: period,
+                    Stat: 'Maximum',
                   },
-                ],
-              }),
-            ),
+                },
+              ],
+            }),
         );
         const values = res.MetricDataResults?.[0]?.Values ?? [];
         return values.length ? Math.max(...values) : undefined;
@@ -178,7 +177,7 @@ export class ComputeChooser extends Context.Service<
           return false;
         }
         const id = newDeploymentId();
-        yield* store.createDeployment({
+        yield* deploymentRepo.create({
           id,
           app: stage.app,
           stage: stage.stage,
@@ -194,7 +193,7 @@ export class ComputeChooser extends Context.Service<
           events: [],
           createdAt: DateTime.formatIso(yield* DateTime.now),
         });
-        yield* store.updateStage(stage.app, stage.stage, { status: 'deploying' });
+        yield* stageRepo.update(stage.app, stage.stage, { status: 'deploying' });
         yield* jobs.start({ kind: 'deploy', id });
         yield* Effect.logInfo('switching compute').pipe(
           Effect.annotateLogs({ app: stage.app, stage: stage.stage, from, to, deployment: id }),
@@ -204,12 +203,12 @@ export class ComputeChooser extends Context.Service<
 
       const choose = Effect.fnUntraced(function* (stage: StageItem, now: number) {
         const live = Option.getOrUndefined(
-          yield* store.getAppDeployment(stage.app, stage.currentDeployment ?? ''),
+          yield* deploymentRepo.getWithManifest(stage.app, stage.currentDeployment ?? ''),
         );
         if (!live) return false;
         if (computeSkip(stage, live)) {
           if (stage.computeEstimate || stage.computeStreak)
-            yield* store.updateStage(stage.app, stage.stage, {
+            yield* stageRepo.update(stage.app, stage.stage, {
               computeEstimate: undefined,
               computeStreak: undefined,
             });
@@ -222,7 +221,7 @@ export class ComputeChooser extends Context.Service<
             Effect.logWarning('could not read Web Function memory', e.message).pipe(Effect.as(undefined)),
           ),
         );
-        const concurrency = yield* Effect.provideService(accountConcurrency, Aws, aws);
+        const concurrency = yield* aws.accountConcurrency;
         const decision = decideCompute({
           stage,
           live,
@@ -235,7 +234,7 @@ export class ComputeChooser extends Context.Service<
         let switched = false;
         if (decision.switchTo)
           switched = yield* switchTo(stage, live, decision.current, decision.switchTo, decision.estimate);
-        yield* store.updateStage(stage.app, stage.stage, {
+        yield* stageRepo.update(stage.app, stage.stage, {
           computeEstimate: decision.estimate,
           // A switch that couldn't run (its build expired) stays due, for tomorrow's run.
           computeStreak:
@@ -252,7 +251,7 @@ export class ComputeChooser extends Context.Service<
 
       const run = Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
-        const stages = (yield* store.listAllStages).filter(
+        const stages = (yield* stageRepo.listAll).filter(
           // A stage that is deploying gets its estimate tomorrow, so a switch never races a deploy.
           (s) => s.stage === PROD_STAGE && s.status === 'active' && s.currentDeployment,
         );

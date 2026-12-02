@@ -8,9 +8,12 @@ import { stageComputeCost } from '../src/api/observe.ts';
 import { Artifacts } from '../src/artifacts.ts';
 import { WorkerJobs } from '../src/jobs/call.ts';
 import { ComputeChooser, decideCompute, switchMessage } from '../src/jobs/compute.ts';
-import { type DeploymentItem, type StageItem, Store } from '../src/store.ts';
+import type { DeploymentItem, StageItem } from '../src/records.ts';
+import { Deployments } from '../src/repos/deployments.ts';
+import { Stages } from '../src/repos/stages.ts';
+import { StageRow } from '../src/repos/telemetry.ts';
 import { TelemetryQuery, toStageTraffic } from '../src/telemetry/query.ts';
-import { awsLayer, memoryStore, type SeedApp } from './support.ts';
+import { awsLayer, decodeRows, memoryState, type SeedApp } from './support.ts';
 
 const now = Date.parse('2026-11-16T07:30:00.000Z');
 const MINUTE = 60_000;
@@ -149,12 +152,14 @@ describe('decideCompute', () => {
 
 describe('the chooser’s traffic', () => {
   it('reads busy minutes, falling back to the latency histogram for older rows', () => {
-    const traffic = toStageTraffic([
-      { sk: '2026-11-16T07:00:00.000Z', req: 3, dur: 120, webInitMs: 1100, webInits: 2 },
-      // Three requests in the 25–50 ms bucket and one in the 100–250 ms one.
-      { sk: '2026-11-16T07:01:00.000Z', req: 4, l3: 3, l5: 1 },
-      { sk: '2026-11-16T07:02:00.000Z', webStarts: 1 },
-    ]);
+    const traffic = toStageTraffic(
+      decodeRows(StageRow, [
+        { sk: '2026-11-16T07:00:00.000Z', req: 3, dur: 120, webInitMs: 1100, webInits: 2 },
+        // Three requests in the 25–50 ms bucket and one in the 100–250 ms one.
+        { sk: '2026-11-16T07:01:00.000Z', req: 4, l3: 3, l5: 1 },
+        { sk: '2026-11-16T07:02:00.000Z', webStarts: 1 },
+      ]),
+    );
     assert.deepStrictEqual(traffic, {
       minutes: [
         { ts: Date.parse('2026-11-16T07:00:00.000Z'), req: 3, durMs: 120 },
@@ -199,7 +204,7 @@ describe('ComputeChooser.run', () => {
         }),
       ]),
       Layer.provideMerge(
-        memoryStore({ apps: [shop], stages: options.stages, deployments: options.deployments }),
+        memoryState({ apps: [shop], stages: options.stages, deployments: options.deployments }),
       ),
     );
     return { layer, invoked, metricCalls };
@@ -211,7 +216,7 @@ describe('ComputeChooser.run', () => {
       yield* TestClock.setTime(now);
       const result = yield* ComputeChooser.use((c) => c.run);
       assert.deepStrictEqual(result, { estimated: 1, switched: [] });
-      const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'prod'));
+      const stage = Option.getOrThrow(yield* (yield* Stages).get('shop', 'prod'));
       assert.strictEqual(stage.computeEstimate?.at, '2026-11-16T07:30:00.000Z');
       assert.deepStrictEqual(stage.computeStreak, { to: 'instance', days: 1, day: '2026-11-16' });
       // The Web Function's measured memory prices instance mode.
@@ -240,8 +245,9 @@ describe('ComputeChooser.run', () => {
       yield* TestClock.setTime(now);
       const result = yield* ComputeChooser.use((c) => c.run);
       assert.deepStrictEqual(result.switched, ['shop/prod']);
-      const store = yield* Store;
-      const created = (yield* store.listDeployments('shop')).find((d) => d.id !== 'd1');
+      const deploymentRepo = yield* Deployments;
+      const stageRepo = yield* Stages;
+      const created = (yield* deploymentRepo.list('shop')).find((d) => d.id !== 'd1');
       assert.deepInclude(created, {
         status: 'queued',
         actor: 'platform',
@@ -252,7 +258,7 @@ describe('ComputeChooser.run', () => {
       });
       assert.match(created?.message ?? '', /^Compute switch to instance mode/);
       assert.deepStrictEqual(t.invoked, [{ name: 'deploy', payload: { id: created?.id } }]);
-      const stage = Option.getOrThrow(yield* store.getStage('shop', 'prod'));
+      const stage = Option.getOrThrow(yield* stageRepo.get('shop', 'prod'));
       assert.strictEqual(stage.status, 'deploying');
       assert.isUndefined(stage.computeStreak);
     }).pipe(Effect.provide(t.layer));
@@ -268,9 +274,10 @@ describe('ComputeChooser.run', () => {
     return Effect.gen(function* () {
       yield* TestClock.setTime(now);
       assert.deepStrictEqual((yield* ComputeChooser.use((c) => c.run)).switched, []);
-      const store = yield* Store;
-      assert.strictEqual((yield* store.listDeployments('shop')).length, 1);
-      const stage = Option.getOrThrow(yield* store.getStage('shop', 'prod'));
+      const deploymentRepo = yield* Deployments;
+      const stageRepo = yield* Stages;
+      assert.strictEqual((yield* deploymentRepo.list('shop')).length, 1);
+      const stage = Option.getOrThrow(yield* stageRepo.get('shop', 'prod'));
       assert.deepStrictEqual(stage.computeStreak, { to: 'instance', days: 3, day: '2026-11-16' });
       assert.strictEqual(stage.status, 'active');
     }).pipe(Effect.provide(t.layer));
@@ -306,7 +313,7 @@ describe('ComputeChooser.run', () => {
       // Only docs/prod is looked at, and it has no server to price.
       assert.deepStrictEqual(yield* ComputeChooser.use((c) => c.run), { estimated: 1, switched: [] });
       assert.deepStrictEqual(t.metricCalls, []);
-      const docs = Option.getOrThrow(yield* (yield* Store).getStage('docs', 'prod'));
+      const docs = Option.getOrThrow(yield* (yield* Stages).get('docs', 'prod'));
       assert.isUndefined(docs.computeEstimate);
     }).pipe(Effect.provide(t.layer));
   });

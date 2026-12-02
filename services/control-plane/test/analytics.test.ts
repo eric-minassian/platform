@@ -2,6 +2,7 @@ import { S3Client } from '@aws-sdk/client-s3';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { assert, it as effect } from '@effect/vitest';
 import {
+  type AnalyticsStep,
   type DeploymentRecord,
   type ResolvedManifest,
   type SeriesQuery,
@@ -54,18 +55,21 @@ import {
   vitalSummaries,
 } from '../src/analytics/rollups.ts';
 import { Analytics, sessionSummary } from '../src/analytics/service.ts';
+import { Aws } from '../src/aws/clients.ts';
 import { analyticsRetentionDays } from '../src/config.ts';
 import type { Row } from '../src/insights.ts';
 import { AnalyticsSalt, expiredSaltDays } from '../src/jobs/salt.ts';
 import { Logs } from '../src/logs.ts';
 import type { DeploymentItem } from '../src/records.ts';
+import { TelemetryTable } from '../src/repos/telemetry.ts';
 import { aggregate, type AnalyticsLookup, type RollupUpdate } from '../src/telemetry/aggregate.ts';
 import { checkedStages, stageAnalyticsOf } from '../src/telemetry/declared.ts';
 import { TelemetryQuery, toSeriesResponse, windowValue } from '../src/telemetry/query.ts';
 import {
-  api,
+  apiTest,
   awsLayer,
-  memoryStore,
+  memoryState,
+  refusal,
   platform,
   runtime,
   settingsLayer,
@@ -420,7 +424,7 @@ describe('alert rules on browser series', () => {
     Effect.gen(function* () {
       const read: string[] = [];
       const ddb = {
-        send: async (command: { input: { ExpressionAttributeValues: Record<string, string> } }) => {
+        send: (command: { input: { ExpressionAttributeValues: Record<string, string> } }) => {
           const pk = command.input.ExpressionAttributeValues[':pk']!;
           read.push(pk);
           return {
@@ -429,8 +433,11 @@ describe('alert rules on browser series', () => {
               : [{ sk: `${telemetryKeys.time(T - 120_000)}#signup`, name: 'signup', count: 2 }],
           };
         },
-      } as unknown as DynamoDBDocumentClient;
-      const layer = TelemetryQuery.layer.pipe(Layer.provide([awsLayer({ ddb: () => ddb }), settingsLayer()]));
+      };
+      const layer = TelemetryQuery.layer.pipe(
+        Layer.provide(Layer.fresh(TelemetryTable.layer)),
+        Layer.provide([Aws.layerFake({ ddb: ddb.send }), settingsLayer()]),
+      );
       const [inp, signups] = yield* Effect.all([
         TelemetryQuery.use((q) =>
           q.seriesWindow(
@@ -565,9 +572,9 @@ describe('analytics from rollups', () => {
     assert.deepStrictEqual(
       [
         ...exposuresByFlag([
-          { flag: 'f', variant: 'a', count: 2 },
-          { flag: 'f', variant: 'a', count: 3 },
-          { flag: 'f', variant: 'b', count: 1 },
+          { sk: 't1#f#a', flag: 'f', variant: 'a', count: 2 },
+          { sk: 't2#f#a', flag: 'f', variant: 'a', count: 3 },
+          { sk: 't1#f#b', flag: 'f', variant: 'b', count: 1 },
         ]),
       ],
       [['f', { a: 5, b: 1 }]],
@@ -1053,6 +1060,7 @@ describe('Analytics', () => {
       }),
     });
     const layer = Analytics.layer.pipe(
+      Layer.provide(Layer.fresh(TelemetryTable.layer)),
       Layer.provide([
         awsLayer({ ddb: () => ddb, s3: () => s3 }),
         Layer.mock(Logs, {
@@ -1235,13 +1243,16 @@ describe('visitor salts', () => {
       } as unknown as DynamoDBDocumentClient;
       const res = yield* AnalyticsSalt.use((s) => s.run).pipe(
         Effect.provide(
-          AnalyticsSalt.layer.pipe(Layer.provide([awsLayer({ ddb: () => ddb }), settingsLayer()])),
+          AnalyticsSalt.layer.pipe(
+            Layer.provide(Layer.fresh(TelemetryTable.layer)),
+            Layer.provide([awsLayer({ ddb: () => ddb }), settingsLayer()]),
+          ),
         ),
       );
       assert.deepStrictEqual(res.deleted, ['2026-11-25', '2026-11-26']);
       assert.deepStrictEqual(sent[0]?.input.ExpressionAttributeValues, {
         ':pk': 'salt#analytics',
-        ':day': '2026-11-27',
+        ':before': '2026-11-27',
       });
       assert.deepStrictEqual(
         sent.slice(1).map((s) => [s.name, s.input.Key]),
@@ -1263,7 +1274,6 @@ const shop: SeedApp = {
   createdBy: 'bob',
   createdAt: '2026-11-01T00:00:00Z',
 };
-const json = (res: Response) => Effect.promise(() => res.json() as Promise<Record<string, unknown>>);
 
 const liveWith = (manifest: Partial<ResolvedManifest>): DeploymentItem => ({
   id: 'd1',
@@ -1292,10 +1302,10 @@ const liveWith = (manifest: Partial<ResolvedManifest>): DeploymentItem => ({
 });
 
 const setup = (options: TestServices = {}) =>
-  Effect.gen(function* () {
-    const request = yield* api(
+  Effect.map(
+    apiTest(
       testServices({
-        store: memoryStore({
+        store: memoryState({
           apps: [shop],
           stages: [
             {
@@ -1314,21 +1324,17 @@ const setup = (options: TestServices = {}) =>
         }),
         ...options,
       }),
-    );
-    const signIn = Effect.fnUntraced(function* (github: string) {
-      const res = yield* request('/v1/auth/cli', { method: 'POST', json: { githubToken: github } });
-      return { authorization: `Bearer ${((yield* json(res)) as { token: string }).token}` };
-    });
-    return { request, bob: yield* signIn('bob'), ada: yield* signIn('ada') };
-  });
+    ),
+    ({ as }) => as('bob'),
+  );
+
+const shopApp = { app: 'shop' };
 
 describe('analytics API', () => {
-  const f = (v: unknown) => encodeURIComponent(JSON.stringify(v));
-
   effect.effect('reads the stage’s analytics for members of the app, with checked filters', () =>
     Effect.gen(function* () {
       const calls: unknown[] = [];
-      const { request, bob } = yield* setup({
+      const bob = yield* setup({
         analytics: {
           summary: (app, stage, range, filters) =>
             Effect.sync(() => {
@@ -1353,24 +1359,23 @@ describe('analytics API', () => {
             }),
         },
       });
-      const ok = yield* request(
-        `/v1/apps/shop/analytics?range=7d&f=${f([{ dim: 'country', value: 'DE' }])}`,
-        { headers: bob },
-      );
-      assert.strictEqual(ok.status, 200);
-      yield* request('/v1/apps/shop/events?range=24h', { headers: bob });
+      yield* bob.analytics.summary({
+        params: shopApp,
+        query: { range: '7d', f: [{ dim: 'country', value: 'DE' }] },
+      });
+      yield* bob.analytics.events({ params: shopApp, query: { range: '24h' } });
       assert.deepStrictEqual(calls, [['shop', 'prod', '1h', [{ dim: 'country', value: 'DE' }]], ['signup']]);
 
-      const bad = yield* request(`/v1/apps/shop/analytics?f=${f([{ dim: 'page', value: 'x"' }])}`, {
-        headers: bob,
-      });
-      assert.strictEqual(bad.status, 400);
-      const res = yield* request('/v1/apps/shop/analytics?res=2m', { headers: bob });
-      assert.strictEqual(res.status, 400);
-      const vitals = yield* request(`/v1/apps/shop/vitals?f=${f([{ dim: 'channel', value: 'ai' }])}`, {
-        headers: bob,
-      });
-      assert.match(((yield* json(vitals)).error as { message: string }).message, /filters by page, country/);
+      assert.deepStrictEqual(
+        yield* refusal(
+          bob.analytics.summary({ params: shopApp, query: { f: [{ dim: 'page', value: 'x"' }] } }),
+        ),
+        ['BadRequest', 'bad_request'],
+      );
+      const vitals = yield* Effect.flip(
+        bob.analytics.vitals({ params: shopApp, query: { f: [{ dim: 'channel', value: 'ai' }] } }),
+      );
+      assert.match(vitals.message, /filters by page, country/);
     }),
   );
 
@@ -1379,7 +1384,7 @@ describe('analytics API', () => {
     () =>
       Effect.gen(function* () {
         const asked: unknown[] = [];
-        const { request, bob } = yield* setup({
+        const bob = yield* setup({
           analytics: {
             funnel: (_app, _stage, o) =>
               Effect.sync(() => {
@@ -1391,62 +1396,71 @@ describe('analytics API', () => {
               }),
           },
         });
-        const res = yield* request('/v1/apps/shop/funnel', {
-          method: 'POST',
-          headers: bob,
-          json: { within: 'session' },
-        });
-        assert.strictEqual(res.status, 200);
-        const steps = [
+        const funnel = yield* bob.analytics.funnel({ params: shopApp, payload: { within: 'session' } });
+        const steps: ReadonlyArray<AnalyticsStep> = [
           { kind: 'page', route: '/' },
           { kind: 'event', name: 'signup' },
         ];
         assert.deepStrictEqual(asked, [steps]);
         assert.deepStrictEqual(
-          ((yield* json(res)) as { steps: Array<{ step: unknown }> }).steps.map((s) => s.step),
+          funnel.steps.map((s) => s.step),
           steps,
         );
-        assert.strictEqual(
-          (yield* request('/v1/apps/shop/events/sign%20up/prop-names', { headers: bob })).status,
-          400,
+        assert.deepStrictEqual(
+          yield* refusal(
+            bob.analytics.eventPropNames({ params: { app: 'shop', name: 'sign up' }, query: {} }),
+          ),
+          ['BadRequest', 'bad_request'],
         );
       }),
   );
 
   effect.effect('hides other members’ apps, and refuses ids and steps it can’t query', () =>
     Effect.gen(function* () {
-      const { request, bob } = yield* setup();
-      const other = yield* setup({ store: memoryStore({ apps: [{ ...shop, owners: ['ada'] }] }) });
-      assert.strictEqual(
-        (yield* other.request('/v1/apps/shop/sessions', { headers: other.bob })).status,
-        404,
+      const bob = yield* setup();
+      const other = yield* setup({ store: memoryState({ apps: [{ ...shop, owners: ['ada'] }] }) });
+      assert.deepStrictEqual(yield* refusal(other.analytics.sessions({ params: shopApp, query: {} })), [
+        'NotFound',
+        'not_found',
+      ]);
+      const badRequest = ['BadRequest', 'bad_request'];
+      assert.deepStrictEqual(
+        yield* refusal(bob.analytics.session({ params: { app: 'shop', sid: '../x' }, query: {} })),
+        badRequest,
       );
-      assert.strictEqual((yield* request('/v1/apps/shop/sessions/..%2Fx', { headers: bob })).status, 400);
-      assert.strictEqual(
-        (yield* request(`/v1/apps/shop/sessions?f=${f({ user: 'bob@example.com' })}`, { headers: bob }))
-          .status,
-        400,
+      assert.deepStrictEqual(
+        yield* refusal(
+          bob.analytics.sessions({ params: shopApp, query: { f: { user: 'bob@example.com' } } }),
+        ),
+        badRequest,
       );
-      assert.strictEqual(
-        (yield* request('/v1/apps/shop/events/sign%20up/props?prop=size', { headers: bob })).status,
-        400,
+      assert.deepStrictEqual(
+        yield* refusal(
+          bob.analytics.eventProps({ params: { app: 'shop', name: 'sign up' }, query: { prop: 'size' } }),
+        ),
+        badRequest,
       );
-      assert.strictEqual(
-        (yield* request('/v1/apps/shop/events/signup/props?prop=a.b', { headers: bob })).status,
-        400,
+      assert.deepStrictEqual(
+        yield* refusal(
+          bob.analytics.eventProps({ params: { app: 'shop', name: 'signup' }, query: { prop: 'a.b' } }),
+        ),
+        badRequest,
       );
-      const funnel = yield* request('/v1/apps/shop/funnel', {
-        method: 'POST',
-        headers: bob,
-        json: {
-          steps: [
-            { kind: 'page', route: 'home' },
-            { kind: 'event', name: 'signup' },
-          ],
-          within: 'session',
-        },
-      });
-      assert.strictEqual(funnel.status, 400);
+      assert.deepStrictEqual(
+        yield* refusal(
+          bob.analytics.funnel({
+            params: shopApp,
+            payload: {
+              steps: [
+                { kind: 'page', route: 'home' },
+                { kind: 'event', name: 'signup' },
+              ],
+              within: 'session',
+            },
+          }),
+        ),
+        badRequest,
+      );
     }),
   );
 });

@@ -5,7 +5,6 @@
  * name) and `pk = <collection>#<partition values>`; internal key attributes
  * are `pk`, `sk`, `gsi{1,2,3}pk`, `gsi{1,2,3}sk`.
  */
-import { QueryCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import {
   type DataCollections,
   type DataPage,
@@ -14,8 +13,9 @@ import {
   type StoredObjectInfo,
 } from '@ericminassian/platform-core';
 import { BadRequest, NotFound } from '@ericminassian/platform-core/platform-api';
-import { Context, Effect, Layer } from 'effect';
-import { Aws, AwsError, sdk, tryAws } from './aws.ts';
+import { Context, Effect, Layer, Option, Schema, Stream } from 'effect';
+import { Aws } from './aws/clients.ts';
+import { AwsError, tryAws } from './aws/error.ts';
 import { Settings } from './config.ts';
 
 /** A store of a stage; a public one's files are under the public prefix. */
@@ -43,8 +43,16 @@ export function cleanItem(item: Record<string, unknown>): Record<string, unknown
 
 const encodeCursor = (k: Record<string, unknown> | undefined) =>
   k ? Buffer.from(JSON.stringify(k)).toString('base64url') : undefined;
-const decodeCursor = (c: string | undefined) =>
-  c ? (JSON.parse(Buffer.from(c, 'base64url').toString()) as Record<string, unknown>) : undefined;
+
+/**
+ * A page's cursor: the key DynamoDB stopped at (an app table's `pk` and `sk`),
+ * as base64url JSON. It goes back to DynamoDB as `ExclusiveStartKey`, so
+ * anything else is refused rather than passed on.
+ */
+const Cursor = Schema.StringFromBase64Url.pipe(
+  Schema.decodeTo(Schema.fromJsonString(Schema.Struct({ pk: Schema.String, sk: Schema.String }))),
+);
+const decodeCursor = Schema.decodeUnknownEffect(Cursor);
 
 /**
  * A stage has no table when its app has `db` off or it was never deployed:
@@ -84,33 +92,33 @@ export class DataBrowser extends Context.Service<
       const aws = yield* Aws;
       const settings = yield* Settings;
 
+      const tableOf = (app: string, stage: string) => aws.ddb.table(Effect.succeed(names.table(app, stage)));
+
       const collections = Effect.fn('DataBrowser.collections')(
         function* (app: string, stage: string) {
           const counts = new Map<string, number>();
-          let ExclusiveStartKey: Record<string, unknown> | undefined;
+          // A sample: pages until 5,000 items were read (before the filter).
           let scanned = 0;
-          do {
-            const res = yield* tryAws(() =>
-              aws.ddb().send(
-                new ScanCommand({
-                  TableName: names.table(app, stage),
-                  ProjectionExpression: '#c',
-                  // Rate-limit counters aren't documents: one per client, they'd crowd the sample.
-                  FilterExpression: 'NOT begins_with(#pk, :rl)',
-                  ExpressionAttributeNames: { '#c': '_c', '#pk': 'pk' },
-                  ExpressionAttributeValues: { ':rl': RATE_LIMIT_PK_PREFIX },
-                  ExclusiveStartKey,
-                  Limit: 1000,
+          yield* tableOf(app, stage)
+            .scanPages({
+              ProjectionExpression: '#c',
+              // Rate-limit counters aren't documents: one per client, they'd crowd the sample.
+              FilterExpression: 'NOT begins_with(#pk, :rl)',
+              ExpressionAttributeNames: { '#c': '_c', '#pk': 'pk' },
+              ExpressionAttributeValues: { ':rl': RATE_LIMIT_PK_PREFIX },
+              Limit: 1000,
+            })
+            .pipe(
+              Stream.takeUntil((page) => (scanned += page.scanned) >= 5000),
+              Stream.runForEach((page) =>
+                Effect.sync(() => {
+                  for (const i of page.items) {
+                    const c = typeof i._c === 'string' ? i._c : '(untyped)';
+                    counts.set(c, (counts.get(c) ?? 0) + 1);
+                  }
                 }),
               ),
             );
-            for (const i of res.Items ?? []) {
-              const c = typeof i._c === 'string' ? i._c : '(untyped)';
-              counts.set(c, (counts.get(c) ?? 0) + 1);
-            }
-            scanned += res.ScannedCount ?? 0;
-            ExclusiveStartKey = res.LastEvaluatedKey;
-          } while (ExclusiveStartKey && scanned < 5000);
           const found = [...counts]
             .map(([name, sampled]) => ({ name, sampled }))
             .toSorted((a, b) => a.name.localeCompare(b.name));
@@ -129,46 +137,35 @@ export class DataBrowser extends Context.Service<
           readonly cursor?: string | undefined;
           readonly limit?: number | undefined;
         }) {
-          const TableName = names.table(options.app, options.stage);
           const Limit = Math.min(options.limit ?? 50, 200);
-          const ExclusiveStartKey = yield* Effect.try({
-            try: () => decodeCursor(options.cursor),
-            catch: () => BadRequest.of('invalid cursor'),
-          });
-          const res = yield* tryAws(() =>
-            options.partition
-              ? aws.ddb().send(
-                  new QueryCommand({
-                    TableName,
-                    KeyConditionExpression: 'pk = :pk',
-                    ExpressionAttributeValues: { ':pk': `${options.collection}#${options.partition}` },
-                    Limit,
-                    ExclusiveStartKey,
-                  }),
-                )
-              : aws.ddb().send(
-                  new ScanCommand({
-                    TableName,
-                    FilterExpression: '#c = :c',
-                    ExpressionAttributeNames: { '#c': '_c' },
-                    ExpressionAttributeValues: { ':c': options.collection },
-                    Limit,
-                    ExclusiveStartKey,
+          const start =
+            options.cursor === undefined
+              ? undefined
+              : yield* decodeCursor(options.cursor).pipe(
+                  Effect.mapError(() => BadRequest.of('invalid cursor')),
+                );
+          const res = yield* tableOf(options.app, options.stage)
+            .queryPage(
+              {
+                KeyConditionExpression: 'pk = :pk',
+                ExpressionAttributeValues: { ':pk': `${options.collection}#${options.partition}` },
+                Limit,
+              },
+              start,
+            )
+            .pipe(
+              Effect.catchIf(noTable, () =>
+                Effect.fail(
+                  new NotFound({
+                    code: 'not_found',
+                    message: `${options.app}/${options.stage} has no database; set db: true in plat.config.ts and deploy`,
                   }),
                 ),
-          ).pipe(
-            Effect.catchIf(noTable, () =>
-              Effect.fail(
-                new NotFound({
-                  code: 'not_found',
-                  message: `${options.app}/${options.stage} has no database; set db: true in plat.config.ts and deploy`,
-                }),
               ),
-            ),
-          );
-          const cursor = encodeCursor(res.LastEvaluatedKey);
+            );
+          const cursor = encodeCursor(Option.getOrUndefined(res.next));
           return {
-            items: (res.Items ?? []).map(cleanItem),
+            items: res.items.map(cleanItem),
             ...(cursor ? { cursor } : {}),
           } satisfies DataPage;
         },
@@ -183,16 +180,14 @@ export class DataBrowser extends Context.Service<
       ) {
         const { storageBucket } = yield* settings.runtime;
         const base = storePrefix(options);
-        const { ListObjectsV2Command } = yield* sdk(() => import('@aws-sdk/client-s3'));
-        const res = yield* tryAws(() =>
-          aws.s3().send(
-            new ListObjectsV2Command({
+        const res = yield* aws.s3.send(
+          (m) =>
+            new m.ListObjectsV2Command({
               Bucket: storageBucket,
               Prefix: base + (options.prefix ?? ''),
               MaxKeys: 200,
               ...(options.cursor ? { ContinuationToken: options.cursor } : {}),
             }),
-          ),
         );
         return {
           objects: (res.Contents ?? []).map((o) => ({
@@ -209,17 +204,15 @@ export class DataBrowser extends Context.Service<
       ) {
         const { storageBucket } = yield* settings.runtime;
         if (options.key.includes('..')) return yield* Effect.die(new Error('invalid key'));
-        const [{ GetObjectCommand }, { getSignedUrl }] = yield* Effect.all([
-          sdk(() => import('@aws-sdk/client-s3')),
-          sdk(() => import('@aws-sdk/s3-request-presigner')),
+        const [client, s3, { getSignedUrl }] = yield* Effect.all([
+          aws.s3.client,
+          aws.s3.package,
+          Effect.promise(() => import('@aws-sdk/s3-request-presigner')),
         ]);
-        return yield* tryAws(async () =>
+        return yield* tryAws(() =>
           getSignedUrl(
-            await aws.s3Client(),
-            new GetObjectCommand({
-              Bucket: storageBucket,
-              Key: storePrefix(options) + options.key,
-            }),
+            client,
+            new s3.GetObjectCommand({ Bucket: storageBucket, Key: storePrefix(options) + options.key }),
             { expiresIn: 300 },
           ),
         );

@@ -2,7 +2,6 @@
  * Reads rollups back out of the telemetry table and shapes them into the API
  * DTOs. The mapping functions are pure (unit tested); `TelemetryQuery` does the I/O.
  */
-import { GetCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import {
   type AppSummary,
   autoQueryResolution,
@@ -51,28 +50,45 @@ import {
   widerSampledNote,
 } from '@ericminassian/platform-core';
 import { absurd, Clock, Context, Duration, Effect, Exit, Layer, Option, Schema } from 'effect';
-import { Aws, AwsError, sdk, tryAws, tryAwsWith } from '../aws.ts';
-import { Settings } from '../config.ts';
+import { Aws } from '../aws/clients.ts';
+import {
+  BrowserEventRow,
+  type BrowserRow,
+  BrowserRow as BrowserRowSchema,
+  CostRow,
+  EdgeRow,
+  ErrorGroupRow,
+  HIST_LEN,
+  type Histogram,
+  JobRow,
+  LimitRow,
+  MetricRow,
+  pick as pickRow,
+  RouteRow,
+  type RowSchema,
+  type SeriesRow,
+  StageRow,
+  TelemetryTable,
+  UptimeRow,
+  VITAL_HIST_LEN,
+} from '../repos/telemetry.ts';
 
-type Item = Record<string, unknown>;
-const num = (v: unknown): number => (typeof v === 'number' ? v : 0);
-const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
-const HIST_LEN = LATENCY_BUCKETS_MS.length + 1;
-
-export function histogramOf(item: Item): number[] {
-  return Array.from({ length: HIST_LEN }, (_, i) => num(item[`l${i}`]));
+export function histogramOf(row: Histogram): number[] {
+  return Array.from({ length: HIST_LEN }, (_, i) => row[`l${i}`] ?? 0);
 }
 
 function addHist(into: number[], from: readonly number[]): void {
   for (let i = 0; i < HIST_LEN; i++) into[i] = (into[i] ?? 0) + (from[i] ?? 0);
 }
 
-/** Buckets of a vital's histogram (every vital has the same number). */
-export const VITAL_HIST_LEN = VITAL_SPECS.lcp.bounds.length + 1;
+export { VITAL_HIST_LEN };
 
 /** A browser rollup row's histogram of one vital (`vitalAttr` counters). */
-export function vitalHistogramOf(item: Item, vital: Vital): number[] {
-  return Array.from({ length: VITAL_HIST_LEN }, (_, i) => num(item[vitalAttr(vital, i)]));
+export function vitalHistogramOf(row: Partial<BrowserRow>, vital: Vital): number[] {
+  return Array.from(
+    { length: VITAL_HIST_LEN },
+    (_, i) => (row as Readonly<Record<string, number | undefined>>)[vitalAttr(vital, i)] ?? 0,
+  );
 }
 
 export function addVitalHist(into: number[], from: readonly number[]): void {
@@ -117,26 +133,26 @@ export function parseRange(
 }
 
 /** Dense series: one point per bucket in range, zero-filled. */
-export function toMetricsPoints(items: readonly Item[], range: TimeRange): MetricsPoint[] {
-  const byTs = new Map(items.map((i) => [String(i.sk), i]));
+export function toMetricsPoints(items: readonly StageRow[], range: TimeRange): MetricsPoint[] {
+  const byTs = new Map(items.map((i) => [i.sk, i]));
   const step = RESOLUTION_MS[range.res];
   const points: MetricsPoint[] = [];
   const end = bucketStart(range.to, range.res);
   for (let t = bucketStart(range.from, range.res); t <= end && points.length < 2000; t += step) {
     const ts = telemetryKeys.time(t);
-    const i = byTs.get(ts) ?? {};
-    const hist = histogramOf(i);
+    const i = byTs.get(ts);
+    const hist = i ? histogramOf(i) : Array.from({ length: HIST_LEN }, () => 0);
     points.push({
       ts,
-      req: num(i.req),
-      s2xx: num(i.s2xx),
-      s3xx: num(i.s3xx),
-      s4xx: num(i.s4xx),
-      s5xx: num(i.s5xx),
+      req: i?.req ?? 0,
+      s2xx: i?.s2xx ?? 0,
+      s3xx: i?.s3xx ?? 0,
+      s4xx: i?.s4xx ?? 0,
+      s5xx: i?.s5xx ?? 0,
       p50: percentile(hist, 50),
       p95: percentile(hist, 95),
       p99: percentile(hist, 99),
-      cold: num(i.cold),
+      cold: i?.cold ?? 0,
     });
   }
   return points;
@@ -148,20 +164,20 @@ export function toMetricsPoints(items: readonly Item[], range: TimeRange): Metri
  * before minute rollups summed handling time (`dur`) get it from their
  * latency histogram: each bucket's requests at its midpoint.
  */
-export function toStageTraffic(items: readonly Item[]): { minutes: MinuteTraffic[]; initMs?: number } {
+export function toStageTraffic(items: readonly StageRow[]): { minutes: MinuteTraffic[]; initMs?: number } {
   let inits = 0;
   let initMs = 0;
   const minutes: MinuteTraffic[] = [];
   for (const i of items) {
-    inits += num(i.webInits);
-    initMs += num(i.webInitMs);
-    const req = num(i.req);
+    inits += i.webInits;
+    initMs += i.webInitMs;
+    const req = i.req;
     if (req <= 0) continue;
     const durMs =
       typeof i.dur === 'number'
         ? i.dur
         : histogramOf(i).reduce((sum, n, b) => sum + n * HIST_MIDPOINTS_MS[b]!, 0);
-    minutes.push({ ts: Date.parse(String(i.sk)), req, durMs });
+    minutes.push({ ts: Date.parse(i.sk), req, durMs });
   }
   return { minutes, ...(inits > 0 ? { initMs: Math.round(initMs / inits) } : {}) };
 }
@@ -173,18 +189,18 @@ const HIST_MIDPOINTS_MS = [...LATENCY_BUCKETS_MS, LATENCY_BUCKETS_MS.at(-1)! * 2
 });
 
 /** Sums per-route items across buckets (sk = `<iso>#<METHOD> <route>`). */
-export function toRouteStats(items: readonly Item[]): RouteStats[] {
+export function toRouteStats(items: readonly RouteRow[]): RouteStats[] {
   const acc = new Map<
     string,
     { method: string; route: string; req: number; s4xx: number; s5xx: number; hist: number[] }
   >();
   for (const i of items) {
-    const key = String(i.sk).slice(String(i.sk).indexOf('#') + 1);
+    const key = i.sk.slice(i.sk.indexOf('#') + 1);
     let a = acc.get(key);
     if (!a) {
       a = {
-        method: str(i.method),
-        route: str(i.route, key),
+        method: i.method,
+        route: i.route ?? key,
         req: 0,
         s4xx: 0,
         s5xx: 0,
@@ -192,9 +208,9 @@ export function toRouteStats(items: readonly Item[]): RouteStats[] {
       };
       acc.set(key, a);
     }
-    a.req += num(i.req);
-    a.s4xx += num(i.s4xx);
-    a.s5xx += num(i.s5xx);
+    a.req += i.req;
+    a.s4xx += i.s4xx;
+    a.s5xx += i.s5xx;
     addHist(a.hist, histogramOf(i));
   }
   return [...acc.values()]
@@ -221,7 +237,7 @@ const isJobKind = Schema.is(JobKind);
  * jobs from the manifest.
  */
 export function toJobStats(
-  items: readonly Item[],
+  items: readonly JobRow[],
   declared: readonly { kind: JobStats['kind']; name: string }[] = [],
 ): JobStats[] {
   const acc = new Map<
@@ -260,16 +276,16 @@ export function toJobStats(
   const listed = new Set(acc.keys());
   for (const i of items) {
     if (!isJobKind(i.kind)) continue;
-    const a = get(i.kind, String(i.name));
-    a.ok += num(i.ok);
-    a.error += num(i.error);
+    const a = get(i.kind, i.name);
+    a.ok += i.ok;
+    a.error += i.error;
     const hist = histogramOf(i);
     addHist(a.hist, hist);
     if (typeof i.dur === 'number') {
       a.timed += hist.reduce((n, c) => n + c, 0);
       a.dur += i.dur;
     }
-    a.last = Math.max(a.last, num(i.lastRun));
+    a.last = Math.max(a.last, i.lastRun);
   }
   return [...acc.entries()]
     .filter(([key, a]) => a.ok + a.error > 0 || listed.has(key))
@@ -285,13 +301,15 @@ export function toJobStats(
 }
 
 /** Items of a `<iso>#<name>` series family, by name and then bucket time. */
-function byName(items: readonly Item[]): Map<string, Map<string, Item>> {
-  const out = new Map<string, Map<string, Item>>();
+function byName<R extends { readonly sk: string; readonly name?: string | undefined }>(
+  items: readonly R[],
+): Map<string, Map<string, R>> {
+  const out = new Map<string, Map<string, R>>();
   for (const i of items) {
-    const sk = String(i.sk);
+    const sk = i.sk;
     const at = sk.indexOf('#');
-    const name = str(i.name, sk.slice(at + 1));
-    const buckets = out.get(name) ?? new Map<string, Item>();
+    const name = i.name ?? sk.slice(at + 1);
+    const buckets = out.get(name) ?? new Map<string, R>();
     buckets.set(sk.slice(0, at), i);
     out.set(name, buckets);
   }
@@ -312,15 +330,15 @@ function bucketTimes(range: TimeRange): string[] {
  * Per-metric totals and zero-filled series from custom metric items
  * (sk = `<iso>#<metric>`), by name. The unit is the latest one recorded.
  */
-export function toCustomMetricStats(items: readonly Item[], range: TimeRange): CustomMetricStats[] {
+export function toCustomMetricStats(items: readonly MetricRow[], range: TimeRange): CustomMetricStats[] {
   const times = bucketTimes(range);
   return [...byName(items)]
     .map(([name, buckets]) => {
       const points: CustomMetricPoint[] = times.map((ts) => {
         const i = buckets.get(ts);
-        return { ts, count: num(i?.count), sum: num(i?.sum) };
+        return { ts, count: i?.count ?? 0, sum: i?.sum ?? 0 };
       });
-      const unit = [...buckets.values()].map((i) => i.unit).findLast((u) => typeof u === 'string');
+      const unit = [...buckets.values()].map((i) => i.unit).findLast((u) => u !== undefined);
       return {
         name,
         ...(typeof unit === 'string' ? { unit } : {}),
@@ -336,13 +354,13 @@ export function toCustomMetricStats(items: readonly Item[], range: TimeRange): C
  * Per-limit totals and zero-filled series from rate limit items
  * (sk = `<iso>#<limit>`), most denied first.
  */
-export function toLimitStats(items: readonly Item[], range: TimeRange): LimitStats[] {
+export function toLimitStats(items: readonly LimitRow[], range: TimeRange): LimitStats[] {
   const times = bucketTimes(range);
   return [...byName(items)]
     .map(([name, buckets]) => {
       const points: LimitPoint[] = times.map((ts) => {
         const i = buckets.get(ts);
-        return { ts, allowed: num(i?.allowed), denied: num(i?.denied) };
+        return { ts, allowed: i?.allowed ?? 0, denied: i?.denied ?? 0 };
       });
       return {
         name,
@@ -356,40 +374,40 @@ export function toLimitStats(items: readonly Item[], range: TimeRange): LimitSta
 
 /** Daily edge rollups as page views and requests on each of `days` (UTC day starts), oldest first. */
 export function toEdgeDays(
-  items: readonly Item[],
+  items: readonly EdgeRow[],
   days: readonly number[],
 ): { readonly pageViews: number[]; readonly requests: number[] } {
   const slot = new Map(days.map((d, i) => [telemetryKeys.time(d), i]));
   const pageViews = days.map(() => 0);
   const requests = days.map(() => 0);
   for (const i of items) {
-    const at = slot.get(String(i.sk));
+    const at = slot.get(i.sk);
     if (at === undefined) continue;
-    pageViews[at] = num(i.pages);
-    requests[at] = num(i.req);
+    pageViews[at] = i.pages;
+    requests[at] = i.req;
   }
   return { pageViews, requests };
 }
 
-export function toErrorGroup(i: Item): ErrorGroup {
+export function toErrorGroup(i: ErrorGroupRow): ErrorGroup {
   return {
-    fingerprint: String(i.sk),
-    stage: str(i.stage),
-    name: str(i.name, 'Error'),
-    message: str(i.message),
-    source: str(i.source),
-    count: num(i.count),
-    firstSeen: str(i.firstSeen),
-    lastSeen: str(i.lastSeen),
+    fingerprint: i.sk,
+    stage: i.stage,
+    name: i.name,
+    message: i.message,
+    source: i.source,
+    count: i.count,
+    firstSeen: i.firstSeen,
+    lastSeen: i.lastSeen,
     status: i.status === 'resolved' || i.status === 'ignored' ? i.status : 'open',
-    sample: (i.sample as ErrorGroup['sample']) ?? {},
+    sample: i.sample,
   };
 }
 
 /** Last-hour health summary for an app's prod stage (from 1m buckets). */
 export function summarizeHealth(
   points: readonly MetricsPoint[],
-  items: readonly Item[],
+  items: readonly StageRow[],
   up: boolean | null,
 ): NonNullable<AppSummary['health']> {
   const req = points.reduce((a, p) => a + p.req, 0);
@@ -408,12 +426,12 @@ export function summarizeHealth(
  * An uptime row as the API shows it (pure). The pinger writes `source`; rows
  * from before it counted traffic have none and were all health checks.
  */
-export function toUptimePoint(i: Item): UptimePoint {
-  const ts = String(i.sk);
-  const ok = Boolean(i.ok);
+export function toUptimePoint(i: UptimeRow): UptimePoint {
+  const ts = i.sk;
+  const ok = i.ok;
   return i.source === 'traffic'
-    ? { ts, ok, source: 'traffic', req: num(i.req), s5xx: num(i.s5xx) }
-    : { ts, ok, source: 'check', status: num(i.status), ms: num(i.ms) };
+    ? { ts, ok, source: 'traffic', req: i.req, s5xx: i.s5xx }
+    : { ts, ok, source: 'check', status: i.status, ms: i.ms };
 }
 
 // ------------------------------------------------------------------ explorer series
@@ -522,6 +540,82 @@ export function seriesFamily(q: SeriesQuery): SeriesFamily | undefined {
   }
 }
 
+/** Each family's row. */
+export const FAMILY_ROW = {
+  stage: StageRow,
+  route: RouteRow,
+  job: JobRow,
+  metric: MetricRow,
+  limit: LimitRow,
+  edge: EdgeRow,
+  browser: BrowserRowSchema,
+  event: BrowserEventRow,
+} as const;
+
+const HIST_ATTRS = Array.from({ length: HIST_LEN }, (_, i) => `l${i}`);
+const STATUS_ATTRS = ['req', 's2xx', 's3xx', 's4xx', 's5xx'];
+
+/**
+ * The attributes `rowContributions` reads for `q`: a series reads only these
+ * (and the keys), so a range of thousands of rows moves and decodes a few
+ * attributes of each rather than every one.
+ */
+export function seriesAttributes(q: SeriesQuery): ReadonlyArray<string> {
+  switch (q.metric) {
+    case 'requests':
+    case 'edge_requests':
+      return STATUS_ATTRS;
+    case 'page_views':
+      return ['pages'];
+    case 'latency':
+      return HIST_ATTRS;
+    case 'cold_starts':
+      return ['cold', 'req'];
+    case 'jobs':
+      return ['kind', 'ok', 'error'];
+    case 'job_duration':
+      return ['kind', 'dur', ...HIST_ATTRS];
+    case 'custom':
+      return ['name', 'count', 'sum', 'max'];
+    case 'rate_limit':
+      return ['name', 'allowed', 'denied'];
+    case 'realtime':
+      return [];
+    case 'visitors':
+    case 'sessions':
+    case 'browser_views':
+    case 'browser_errors':
+    case 'failed_calls':
+      return [BROWSER_COUNTER[q.metric]];
+    case 'vitals':
+      return q.filter?.vital
+        ? Array.from({ length: VITAL_HIST_LEN }, (_, i) => vitalAttr(q.filter!.vital!, i))
+        : [];
+    case 'events':
+      return ['name', 'count'];
+    default:
+      return absurd(q.metric);
+  }
+}
+
+const seriesRows = new Map<string, RowSchema<SeriesRow>>();
+
+/** The row a series of `q` decodes: its family's, cut to the attributes it reads. */
+function seriesRow(q: SeriesQuery, family: SeriesFamily): RowSchema<SeriesRow> {
+  const attributes = seriesAttributes(q);
+  const id = `${family}:${attributes.join(',')}`;
+  let row = seriesRows.get(id);
+  if (!row) {
+    const schema = FAMILY_ROW[family] as unknown as Schema.Struct<Schema.Struct.Fields>;
+    row = pickRow(
+      schema,
+      attributes.filter((a) => a in schema.fields),
+    ) as unknown as RowSchema<SeriesRow>;
+    seriesRows.set(id, row);
+  }
+  return row;
+}
+
 const FAMILY_KEY: Record<SeriesFamily, (app: string, stage: string, res: Resolution) => string> = {
   stage: telemetryKeys.stage,
   route: telemetryKeys.route,
@@ -578,14 +672,16 @@ function addAcc(into: Acc, c: Contribution): void {
  * A request row's count per status class. Route rows from before November
  * 2026 counted only 4xx and 5xx: the rest of their requests were 2xx.
  */
-export function statusCounts(i: Item): Record<StatusClass, number> {
-  const req = num(i.req);
-  const s4xx = num(i.s4xx);
-  const s5xx = num(i.s5xx);
+export function statusCounts(
+  i: Pick<SeriesRow, 'req' | 's2xx' | 's3xx' | 's4xx' | 's5xx'>,
+): Record<StatusClass, number> {
+  const req = i.req ?? 0;
+  const s4xx = i.s4xx ?? 0;
+  const s5xx = i.s5xx ?? 0;
   const legacy = i.s2xx === undefined && i.s3xx === undefined;
   return {
-    '2xx': legacy ? Math.max(0, req - s4xx - s5xx) : num(i.s2xx),
-    '3xx': num(i.s3xx),
+    '2xx': legacy ? Math.max(0, req - s4xx - s5xx) : (i.s2xx ?? 0),
+    '3xx': i.s3xx ?? 0,
     '4xx': s4xx,
     '5xx': s5xx,
   };
@@ -598,10 +694,10 @@ export const ALL_SERIES = 'all';
 function rowContributions(
   q: SeriesQuery,
   family: SeriesFamily,
-  i: Item,
+  i: SeriesRow,
 ): Array<readonly [string, Contribution]> {
   const f = q.filter ?? {};
-  const sk = String(i.sk);
+  const sk = i.sk;
   // `<iso>` for whole-stage rows, `<iso>#<route | kind:name | name>` for the rest.
   const key = family === 'stage' ? '' : sk.slice(sk.indexOf('#') + 1);
   const keep = (list: ReadonlyArray<string> | undefined, value: string) =>
@@ -610,19 +706,19 @@ function rowContributions(
     case 'requests': {
       if (!keep(f.routes, key)) return [];
       const counts = statusCounts(i);
-      const req = num(i.req);
+      const req = i.req ?? 0;
       if (q.groupBy === 'status')
         return (f.status?.length ? f.status : STATUS_CLASSES).map((c) => [c, { num: counts[c], den: req }]);
       const matching = f.status?.length ? f.status.reduce((a, c) => a + counts[c], 0) : req;
       return [[q.groupBy === 'route' ? key : ALL_SERIES, { num: matching, den: req }]];
     }
     case 'page_views': {
-      const pages = num(i.pages);
+      const pages = i.pages ?? 0;
       return [[ALL_SERIES, { num: pages, den: pages }]];
     }
     case 'edge_requests': {
       const counts = statusCounts(i);
-      const req = num(i.req);
+      const req = i.req ?? 0;
       if (q.groupBy === 'status')
         return (f.status?.length ? f.status : STATUS_CLASSES).map((c) => [c, { num: counts[c], den: req }]);
       const matching = f.status?.length ? f.status.reduce((a, c) => a + counts[c], 0) : req;
@@ -636,11 +732,11 @@ function rowContributions(
     }
     case 'cold_starts':
       if (!keep(f.routes, key)) return [];
-      return [[ALL_SERIES, { num: num(i.cold), den: num(i.req) }]];
+      return [[ALL_SERIES, { num: i.cold ?? 0, den: i.req ?? 0 }]];
     case 'jobs': {
       if (!isJobKind(i.kind) || !keep(f.jobs, key)) return [];
-      const ok = num(i.ok);
-      const error = num(i.error);
+      const ok = i.ok ?? 0;
+      const error = i.error ?? 0;
       const runs = ok + error;
       if (q.groupBy === 'outcome')
         return (f.outcome ? [f.outcome] : ['ok', 'error']).map((o) => [
@@ -659,9 +755,9 @@ function rowContributions(
       return [[q.groupBy === 'job' ? key : ALL_SERIES, { num: n, den: n, hist, ...timed }]];
     }
     case 'custom': {
-      const name = str(i.name, key);
+      const name = i.name ?? key;
       if (!keep(f.names, name)) return [];
-      const count = num(i.count);
+      const count = i.count ?? 0;
       return [
         [
           q.groupBy === 'name' ? name : ALL_SERIES,
@@ -669,17 +765,17 @@ function rowContributions(
             num: count,
             den: count,
             cnt: count,
-            sum: num(i.sum),
+            sum: i.sum ?? 0,
             max: typeof i.max === 'number' ? i.max : null,
           },
         ],
       ];
     }
     case 'rate_limit': {
-      const name = str(i.name, key);
+      const name = i.name ?? key;
       if (!keep(f.names, name)) return [];
-      const allowed = num(i.allowed);
-      const denied = num(i.denied);
+      const allowed = i.allowed ?? 0;
+      const denied = i.denied ?? 0;
       const checks = allowed + denied;
       if (q.groupBy === 'outcome')
         return (f.outcome ? [f.outcome] : ['allowed', 'denied']).map((o) => [
@@ -698,7 +794,7 @@ function rowContributions(
     case 'browser_views':
     case 'browser_errors':
     case 'failed_calls': {
-      const n = num(i[BROWSER_COUNTER[q.metric]]);
+      const n = i[BROWSER_COUNTER[q.metric]] ?? 0;
       return [[ALL_SERIES, { num: n, den: n }]];
     }
     case 'vitals': {
@@ -708,9 +804,9 @@ function rowContributions(
       return [[ALL_SERIES, { num: n, den: n, vhist }]];
     }
     case 'events': {
-      const name = str(i.name, key);
+      const name = i.name ?? key;
       if (!keep(f.names, name)) return [];
-      const count = num(i.count);
+      const count = i.count ?? 0;
       return [[q.groupBy === 'name' ? name : ALL_SERIES, { num: count, den: count }]];
     }
     default:
@@ -810,7 +906,7 @@ const NATURAL_ORDER: readonly string[] = [...STATUS_CLASSES, 'ok', 'error', 'all
  * says each bucket's requests (`samples`).
  */
 export function toSeriesResponse(
-  items: readonly Item[],
+  items: readonly SeriesRow[],
   q: SeriesQuery,
   family: SeriesFamily,
   asked: SeriesRange,
@@ -839,7 +935,7 @@ export function toSeriesResponse(
     return g;
   };
   for (const i of items) {
-    const sk = String(i.sk);
+    const sk = i.sk;
     const at = sk.indexOf('#');
     const ts = Date.parse(at === -1 ? sk : sk.slice(0, at));
     const index = slot.get(Math.floor(ts / step) * step);
@@ -922,12 +1018,17 @@ export function toSeriesResponse(
 }
 
 /** Each bucket's requests behind a sampled query, its groups together: what its estimates stand on. */
-function requestCounts(items: readonly Item[], q: SeriesQuery, family: SeriesFamily, range: SeriesRange) {
+function requestCounts(
+  items: readonly SeriesRow[],
+  q: SeriesQuery,
+  family: SeriesFamily,
+  range: SeriesRange,
+) {
   const { step, times, slot } = seriesBuckets(range);
   const counts = times.map(() => 0);
   const { groupBy: _, ...ungrouped } = q;
   for (const i of items) {
-    const sk = String(i.sk);
+    const sk = i.sk;
     const at = sk.indexOf('#');
     const index = slot.get(Math.floor(Date.parse(at === -1 ? sk : sk.slice(0, at)) / step) * step);
     if (index === undefined) continue;
@@ -943,7 +1044,7 @@ function requestCounts(items: readonly Item[], q: SeriesQuery, family: SeriesFam
  * maximum or percentile.
  */
 export function windowValue(
-  items: readonly Item[],
+  items: readonly SeriesRow[],
   q: SeriesQuery,
   family: SeriesFamily,
   from: number,
@@ -952,7 +1053,7 @@ export function windowValue(
   const acc = emptyAcc();
   const { groupBy: _, ...ungrouped } = q;
   for (const i of items) {
-    const sk = String(i.sk);
+    const sk = i.sk;
     const at = sk.indexOf('#');
     const ts = Date.parse(at === -1 ? sk : sk.slice(0, at));
     if (ts < from || ts >= to) continue;
@@ -1052,37 +1153,27 @@ export class TelemetryQuery extends Context.Service<
     ): Effect.Effect<{ readonly minutes: ReadonlyArray<MinuteTraffic>; readonly initMs?: number }>;
   }
 >()('@ericminassian/platform-control-plane/TelemetryQuery') {
-  static readonly layer: Layer.Layer<TelemetryQuery, never, Aws | Settings> = Layer.effect(
+  static readonly layer: Layer.Layer<TelemetryQuery, never, Aws | TelemetryTable> = Layer.effect(
     TelemetryQuery,
     Effect.gen(function* () {
       const aws = yield* Aws;
-      const settings = yield* Settings;
+      const telemetry = yield* TelemetryTable;
 
-      const queryRange = Effect.fnUntraced(function* (
+      /**
+       * Rows of a rollup partition between two sort keys (at most 20,000 unless `limit` says),
+       * with only `attributes` (and the keys) when given.
+       */
+      const queryRange = <A>(
+        row: RowSchema<A>,
         pk: string,
         fromSk: string,
         toSk: string,
-        limit: number = 20_000,
-      ) {
-        const { telemetryTable } = yield* settings.runtime;
-        const items: Item[] = [];
-        let ExclusiveStartKey: Record<string, unknown> | undefined;
-        do {
-          const res = yield* tryAws(() =>
-            aws.ddb().send(
-              new QueryCommand({
-                TableName: telemetryTable,
-                KeyConditionExpression: 'pk = :pk AND sk BETWEEN :a AND :b',
-                ExpressionAttributeValues: { ':pk': pk, ':a': fromSk, ':b': toSk },
-                ExclusiveStartKey,
-              }),
-            ),
-          );
-          items.push(...(res.Items ?? []));
-          ExclusiveStartKey = res.LastEvaluatedKey;
-        } while (ExclusiveStartKey && items.length < limit);
-        return items;
-      });
+        options: { readonly limit?: number; readonly attributes?: ReadonlyArray<string> } = {},
+      ) =>
+        telemetry.range(row, pk, fromSk, toSk, {
+          limit: options.limit ?? 20_000,
+          ...(options.attributes ? { attributes: options.attributes } : {}),
+        });
 
       const metrics = Effect.fn('TelemetryQuery.metrics')(function* (
         app: string,
@@ -1090,7 +1181,7 @@ export class TelemetryQuery extends Context.Service<
         range: TimeRange,
       ) {
         const [a, b] = isoRange(range);
-        const items = yield* queryRange(telemetryKeys.stage(app, stage, range.res), a, b);
+        const items = yield* queryRange(StageRow, telemetryKeys.stage(app, stage, range.res), a, b);
         return {
           app,
           stage,
@@ -1117,10 +1208,11 @@ export class TelemetryQuery extends Context.Service<
         const plan = seriesPlan(requested, yield* Clock.currentTimeMillis);
         const step = QUERY_RESOLUTION_MS[plan.range.res];
         const items = yield* queryRange(
+          seriesRow(query, family),
           FAMILY_KEY[family](app, stage, plan.stored),
           telemetryKeys.time(Math.floor(plan.range.from / step) * step),
           `${telemetryKeys.time(plan.range.to)}\uffff`,
-          SERIES_MAX_ROWS,
+          { limit: SERIES_MAX_ROWS, attributes: seriesAttributes(query) },
         );
         const cut =
           items.length >= SERIES_MAX_ROWS
@@ -1139,9 +1231,11 @@ export class TelemetryQuery extends Context.Service<
       ) {
         const family = yield* familyOf(query);
         const items = yield* queryRange(
+          seriesRow(query, family),
           FAMILY_KEY[family](app, stage, '1m'),
           telemetryKeys.time(from),
           `${telemetryKeys.time(to - 1)}\uffff`,
+          { attributes: seriesAttributes(query) },
         );
         return windowValue(items, query, family, from, to);
       }, Effect.orDie);
@@ -1150,7 +1244,7 @@ export class TelemetryQuery extends Context.Service<
         const now = yield* Clock.currentTimeMillis;
         const range: TimeRange = { from: bucketStart(now, '1h') - 23 * 3_600_000, to: now, res: '1h' };
         const [a, b] = isoRange(range);
-        const items = yield* queryRange(telemetryKeys.stage(app, PROD_STAGE, '1h'), a, b);
+        const items = yield* queryRange(StageRow, telemetryKeys.stage(app, PROD_STAGE, '1h'), a, b);
         return toMetricsPoints(items, range).map((p) => p.req);
       }, Effect.orDie);
 
@@ -1161,7 +1255,7 @@ export class TelemetryQuery extends Context.Service<
       ) {
         const r = seriesRange(range);
         const [a, b] = isoRange(r);
-        return toRouteStats(yield* queryRange(telemetryKeys.route(app, stage, r.res), a, b));
+        return toRouteStats(yield* queryRange(RouteRow, telemetryKeys.route(app, stage, r.res), a, b));
       }, Effect.orDie);
 
       const jobs = Effect.fn('TelemetryQuery.jobs')(function* (
@@ -1172,7 +1266,7 @@ export class TelemetryQuery extends Context.Service<
       ) {
         const r = seriesRange(range);
         const [a, b] = isoRange(r);
-        return toJobStats(yield* queryRange(telemetryKeys.job(app, stage, r.res), a, b), declared);
+        return toJobStats(yield* queryRange(JobRow, telemetryKeys.job(app, stage, r.res), a, b), declared);
       }, Effect.orDie);
 
       const customMetrics = Effect.fn('TelemetryQuery.customMetrics')(function* (
@@ -1182,7 +1276,7 @@ export class TelemetryQuery extends Context.Service<
       ) {
         const r = seriesRange(range);
         const [a, b] = isoRange(r);
-        const items = yield* queryRange(telemetryKeys.metric(app, stage, r.res), a, b);
+        const items = yield* queryRange(MetricRow, telemetryKeys.metric(app, stage, r.res), a, b);
         return {
           app,
           stage,
@@ -1198,22 +1292,13 @@ export class TelemetryQuery extends Context.Service<
       ) {
         const r = seriesRange(range);
         const [a, b] = isoRange(r);
-        const items = yield* queryRange(telemetryKeys.limit(app, stage, r.res), a, b);
+        const items = yield* queryRange(LimitRow, telemetryKeys.limit(app, stage, r.res), a, b);
         return { app, stage, res: r.res, limits: toLimitStats(items, r) } satisfies LimitsResponse;
       }, Effect.orDie);
 
       const errors = Effect.fn('TelemetryQuery.errors')(function* (app: string, stage: string) {
-        const { telemetryTable } = yield* settings.runtime;
-        const res = yield* tryAws(() =>
-          aws.ddb().send(
-            new QueryCommand({
-              TableName: telemetryTable,
-              KeyConditionExpression: 'pk = :pk',
-              ExpressionAttributeValues: { ':pk': telemetryKeys.errors(app, stage) },
-            }),
-          ),
-        );
-        return (res.Items ?? []).map(toErrorGroup).toSorted((x, y) => y.lastSeen.localeCompare(x.lastSeen));
+        const rows = yield* telemetry.partition(ErrorGroupRow, telemetryKeys.errors(app, stage));
+        return rows.map(toErrorGroup).toSorted((x, y) => y.lastSeen.localeCompare(x.lastSeen));
       }, Effect.orDie);
 
       const error = Effect.fn('TelemetryQuery.error')(function* (
@@ -1221,16 +1306,8 @@ export class TelemetryQuery extends Context.Service<
         stage: string,
         fingerprint: string,
       ) {
-        const { telemetryTable } = yield* settings.runtime;
-        const res = yield* tryAws(() =>
-          aws.ddb().send(
-            new GetCommand({
-              TableName: telemetryTable,
-              Key: { pk: telemetryKeys.errors(app, stage), sk: fingerprint },
-            }),
-          ),
-        );
-        return Option.map(Option.fromNullishOr(res.Item), toErrorGroup);
+        const row = yield* telemetry.get(ErrorGroupRow, telemetryKeys.errors(app, stage), fingerprint);
+        return Option.map(row, toErrorGroup);
       }, Effect.orDie);
 
       const setErrorStatus = Effect.fn('TelemetryQuery.setErrorStatus')(function* (
@@ -1239,22 +1316,18 @@ export class TelemetryQuery extends Context.Service<
         fingerprint: string,
         status: ErrorStatus,
       ) {
-        const { telemetryTable } = yield* settings.runtime;
-        return yield* tryAws(() =>
-          aws.ddb().send(
-            new UpdateCommand({
-              TableName: telemetryTable,
-              Key: { pk: telemetryKeys.errors(app, stage), sk: fingerprint },
-              UpdateExpression: 'SET #s = :s',
-              ConditionExpression: 'attribute_exists(pk)',
-              ExpressionAttributeNames: { '#s': 'status' },
-              ExpressionAttributeValues: { ':s': status },
-            }),
-          ),
-        ).pipe(
-          Effect.as(true),
-          Effect.catchIf(AwsError.is('ConditionalCheckFailedException'), () => Effect.succeed(false)),
-        );
+        return yield* telemetry
+          .update({
+            Key: { pk: telemetryKeys.errors(app, stage), sk: fingerprint },
+            UpdateExpression: 'SET #s = :s',
+            ConditionExpression: 'attribute_exists(pk)',
+            ExpressionAttributeNames: { '#s': 'status' },
+            ExpressionAttributeValues: { ':s': status },
+          })
+          .pipe(
+            Effect.as(true),
+            Effect.catchTag('ConditionFailed', () => Effect.succeed(false)),
+          );
       }, Effect.orDie);
 
       const uptime = Effect.fn('TelemetryQuery.uptime')(function* (
@@ -1263,6 +1336,7 @@ export class TelemetryQuery extends Context.Service<
         range: TimeRange,
       ) {
         const items = yield* queryRange(
+          UptimeRow,
           telemetryKeys.uptime(app, stage),
           telemetryKeys.time(range.from),
           `${telemetryKeys.time(range.to)}\uffff`,
@@ -1271,26 +1345,18 @@ export class TelemetryQuery extends Context.Service<
       }, Effect.orDie);
 
       const lastUptime = Effect.fn('TelemetryQuery.lastUptime')(function* (app: string, stage: string) {
-        const { telemetryTable } = yield* settings.runtime;
-        const res = yield* tryAws(() =>
-          aws.ddb().send(
-            new QueryCommand({
-              TableName: telemetryTable,
-              KeyConditionExpression: 'pk = :pk',
-              ExpressionAttributeValues: { ':pk': telemetryKeys.uptime(app, stage) },
-              ScanIndexForward: false,
-              Limit: 1,
-            }),
-          ),
-        );
-        return Option.map(Option.fromNullishOr(res.Items?.[0]), toUptimePoint);
+        const [last] = yield* telemetry.partition(UptimeRow, telemetryKeys.uptime(app, stage), {
+          newestFirst: true,
+          limit: 1,
+        });
+        return Option.map(Option.fromNullishOr(last), toUptimePoint);
       }, Effect.orDie);
 
       const cost = Effect.fn('TelemetryQuery.cost')(function* (app: string, days = 35) {
         const now = yield* Clock.currentTimeMillis;
         const today = day(now);
-        const items = yield* queryRange(costKey(app), day(now - days * 86_400_000), today);
-        const series = items.map((i) => ({ date: String(i.sk), usd: num(i.usd) }));
+        const items = yield* queryRange(CostRow, costKey(app), day(now - days * 86_400_000), today);
+        const series = items.map((i) => ({ date: i.sk, usd: i.usd }));
         const month = today.slice(0, 7);
         const monthToDateUsd = series.filter((d) => d.date.startsWith(month)).reduce((a, d) => a + d.usd, 0);
         return {
@@ -1305,7 +1371,7 @@ export class TelemetryQuery extends Context.Service<
         const now = yield* Clock.currentTimeMillis;
         const range: TimeRange = { from: now - 3_600_000, to: now, res: '1m' };
         const [a, b] = isoRange(range);
-        const items = yield* queryRange(telemetryKeys.stage(app, 'prod', '1m'), a, b);
+        const items = yield* queryRange(StageRow, telemetryKeys.stage(app, 'prod', '1m'), a, b);
         return summarizeHealth(toMetricsPoints(items, range), items, up);
       }, Effect.orDie);
 
@@ -1316,7 +1382,7 @@ export class TelemetryQuery extends Context.Service<
         to: number,
       ) {
         const [a, b] = isoRange({ from, to, res: '1m' });
-        return toStageTraffic(yield* queryRange(telemetryKeys.stage(app, stage, '1m'), a, b));
+        return toStageTraffic(yield* queryRange(StageRow, telemetryKeys.stage(app, stage, '1m'), a, b));
       }, Effect.orDie);
 
       const edgeDays = Effect.fn('TelemetryQuery.edgeDays')(function* (
@@ -1326,6 +1392,7 @@ export class TelemetryQuery extends Context.Service<
       ) {
         if (days.length === 0) return toEdgeDays([], days);
         const items = yield* queryRange(
+          EdgeRow,
           telemetryKeys.edge(app, stage, '1d'),
           telemetryKeys.time(days[0]!),
           telemetryKeys.time(days.at(-1)!),
@@ -1335,23 +1402,19 @@ export class TelemetryQuery extends Context.Service<
 
       // A log group's creation never changes, so once found it's kept for the process's life.
       const edgeCountingSince = yield* Effect.cachedWithTTL(
-        tryAwsWith(
-          sdk(() => import('@aws-sdk/client-cloudwatch-logs')),
-          (m) =>
-            aws
-              .logs()
-              .send(new m.DescribeLogGroupsCommand({ logGroupNamePrefix: platformNames.edgeLogGroup })),
-        ).pipe(
-          Effect.map((res) => {
-            const created = res.logGroups?.find(
-              (g) => g.logGroupName === platformNames.edgeLogGroup,
-            )?.creationTime;
-            return created
-              ? Option.some(new Date(created).toISOString().slice(0, 10))
-              : Option.none<string>();
-          }),
-          Effect.orElseSucceed(() => Option.none<string>()),
-        ),
+        aws.logs
+          .send((m) => new m.DescribeLogGroupsCommand({ logGroupNamePrefix: platformNames.edgeLogGroup }))
+          .pipe(
+            Effect.map((res) => {
+              const created = res.logGroups?.find(
+                (g) => g.logGroupName === platformNames.edgeLogGroup,
+              )?.creationTime;
+              return created
+                ? Option.some(new Date(created).toISOString().slice(0, 10))
+                : Option.none<string>();
+            }),
+            Effect.orElseSucceed(() => Option.none<string>()),
+          ),
         (exit) => (Exit.isSuccess(exit) && Option.isSome(exit.value) ? Duration.infinity : Duration.zero),
       );
 

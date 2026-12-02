@@ -603,28 +603,31 @@ function jobMinutes(job: DemoJob, from: number, to: number): number[] {
 
 /**
  * A job's runs on `stage` in `from`..`from + step` (up to now): how many
- * succeeded and failed, their durations' histogram, and those summed (`dur`),
- * as the platform's job rollups keep them.
+ * succeeded and failed, their durations' histogram, those summed (`dur`) and
+ * when the last one finished (`last`, 0 for none), as the platform's job
+ * rollups keep them.
  */
 export function jobBucket(
   job: DemoJob,
   from: number,
   step: number,
   stage: string,
-): JobRuns & { hist: number[]; dur: number } {
+): JobRuns & { hist: number[]; dur: number; last: number } {
   let ok = 0;
   let error = 0;
   let dur = 0;
+  let last = 0;
   const hist = Array.from({ length: EDGES.length - 1 }, () => 0);
   for (const t of jobMinutes(job, from, from + step)) {
     for (const run of jobRunsAt(job, t, stage)) {
       if (run.failed) error++;
       else ok++;
       dur += run.dur;
+      last = Math.max(last, run.at);
       hist[latencyBucket(run.dur)]!++;
     }
   }
-  return { ok, error, hist, dur };
+  return { ok, error, hist, dur, last };
 }
 
 /** When a job last ran on `stage`, up to now. */
@@ -646,3 +649,39 @@ export function jobFailures(job: DemoJob, from: number, to: number, stage: strin
       .map((r) => r.at),
   );
 }
+
+// ---------------------------------------------------------------------------
+// Cost
+// ---------------------------------------------------------------------------
+
+/**
+ * Each app's server compute a month in either mode (the Cost page's
+ * estimates, before the free tier) and the rest of its cost a day (table,
+ * storage, mail). An app's days are the mode it runs in plus the rest, so its
+ * month to date is in line with the estimate it's shown beside.
+ */
+export const APP_COSTS: Readonly<Record<string, { request: number; instance: number; rest: number }>> = {
+  atlas: { request: 3.9, instance: 2.6, rest: 0.02 },
+  notes: { request: 2.9, instance: 2.5, rest: 0.012 },
+  inbox: { request: 0.55, instance: 2.45, rest: 0.02 },
+  shortlinks: { request: 0.04, instance: 2.1, rest: 0.001 },
+};
+
+/** The mode an app's prod runs in: shortlinks is quiet enough for request mode, the rest keep an instance. */
+export const prodCompute = (app: string): 'request' | 'instance' =>
+  app === 'shortlinks' ? 'request' : 'instance';
+
+/** What an app cost on the UTC day starting at `day`, in USD. */
+export function appCostUsd(app: string, day: number): number {
+  const c = APP_COSTS[app];
+  const base = c ? c[prodCompute(app)] / 30 + c.rest : 0.01;
+  return Math.round(base * (0.8 + 0.4 * noise(day, 3)) * 1000) / 1000;
+}
+
+/** The shared platform's cost on a day: its table, bucket, functions and edge. */
+export const sharedCostUsd = (day: number): number => Math.round(appCostUsd('platform', day) * 25_000) / 1000;
+
+/** The account's cost on a day: the platform's and every app's, so the parts add up. */
+export const accountCostUsd = (day: number): number =>
+  Math.round((sharedCostUsd(day) + APPS.reduce((n, a) => n + appCostUsd(a.record.name, day), 0)) * 1000) /
+  1000;

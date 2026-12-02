@@ -35,17 +35,16 @@ import {
   type EdgeFloorState,
   platformNames,
 } from '@ericminassian/platform-core';
-import { Clock, Context, Effect, Layer, Option } from 'effect';
-import { Aws, AwsError, sdk, tryAws } from './aws.ts';
+import { Clock, Context, Effect, Layer, Option, Predicate, Schema, Stream } from 'effect';
+import { Aws } from './aws/clients.ts';
+import { AwsError } from './aws/error.ts';
+import { pagedItems } from './aws/paginate.ts';
 import { cloudWatchRange, denseSeries, readMetrics, sumQueries } from './cloudwatch.ts';
 import { Settings } from './config.ts';
-import { Store } from './store.ts';
+import { EdgeFloorSwitch } from './repos/edge-floor.ts';
 import type { TimeRange } from './telemetry/query.ts';
 
 // Only the worker's reconcile and the admin page call these.
-const waf = sdk(() => import('@aws-sdk/client-wafv2'));
-const cloudfront = sdk(() => import('@aws-sdk/client-cloudfront'));
-const cloudwatch = sdk(() => import('@aws-sdk/client-cloudwatch'));
 
 /** How long the floor stays on after the alarm is back to OK, so a flood that pauses doesn't flap it. */
 export const EDGE_FLOOR_HOLD_MS = 60 * 60_000;
@@ -140,16 +139,18 @@ export function toEdgeAlarm(a: MetricAlarm): EdgeAlarm | undefined {
   return { value, since: since.getTime(), peak: peakOf(a.StateReasonData) };
 }
 
+/** What an alarm's `StateReasonData` JSON says of its last datapoints. */
+const ReasonData = Schema.fromJsonString(
+  Schema.Struct({ recentDatapoints: Schema.optional(Schema.Array(Schema.Unknown)) }),
+);
+const decodeReasonData = Schema.decodeUnknownOption(ReasonData);
+
 /** The highest datapoint in an alarm's `StateReasonData` JSON, if it has any. */
 function peakOf(reasonData: string | undefined): number | undefined {
   if (!reasonData) return undefined;
-  try {
-    const points = (JSON.parse(reasonData) as { recentDatapoints?: unknown }).recentDatapoints;
-    const values = Array.isArray(points) ? points.filter((p): p is number => typeof p === 'number') : [];
-    return values.length ? Math.max(...values) : undefined;
-  } catch {
-    return undefined;
-  }
+  const points = Option.getOrUndefined(decodeReasonData(reasonData))?.recentDatapoints ?? [];
+  const values = points.filter(Predicate.isNumber);
+  return values.length ? Math.max(...values) : undefined;
 }
 
 /**
@@ -226,55 +227,50 @@ export class EdgeFloor extends Context.Service<
     reconcile(options?: { readonly alarming?: boolean }): Effect.Effect<EdgeFloorState>;
   }
 >()('@ericminassian/platform-control-plane/EdgeFloor') {
-  static readonly layer: Layer.Layer<EdgeFloor, never, Aws | Settings | Store> = Layer.effect(
+  static readonly layer: Layer.Layer<EdgeFloor, never, Aws | Settings | EdgeFloorSwitch> = Layer.effect(
     EdgeFloor,
     Effect.gen(function* () {
       const aws = yield* Aws;
       const settings = yield* Settings;
-      const store = yield* Store;
+      const floorRepo = yield* EdgeFloorSwitch;
 
       /** The floor's web ACL, if it exists. */
-      const findWebAcl = Effect.gen(function* () {
-        const { ListWebACLsCommand } = yield* waf;
-        let NextMarker: string | undefined;
-        do {
-          const res = yield* tryAws((signal) =>
-            aws.wafv2().send(new ListWebACLsCommand({ Scope: SCOPE, NextMarker }), { abortSignal: signal }),
-          );
-          const found = res.WebACLs?.find((w) => w.Name === platformNames.edgeWebAcl);
-          if (found) return Option.some(found);
-          NextMarker = res.WebACLs?.length ? res.NextMarker : undefined;
-        } while (NextMarker);
-        return Option.none<WebACLSummary>();
-      });
+      const findWebAcl = pagedItems(
+        (NextMarker) => aws.wafv2.send((m) => new m.ListWebACLsCommand({ Scope: SCOPE, NextMarker })),
+        // WAF answers a marker on its last page too; an empty page ends the listing.
+        (page) => (page.WebACLs?.length ? page.NextMarker : undefined),
+        (page) => page.WebACLs,
+      ).pipe(
+        Stream.filter((w): w is WebACLSummary => w.Name === platformNames.edgeWebAcl),
+        Stream.runHead,
+      );
 
       /** Creates the web ACL, or brings an existing one to `limit`; answers its ARN. */
       const ensureWebAcl = Effect.fnUntraced(function* (limit: number) {
         const definition = edgeFloorWebAcl(limit);
-        const { CreateWebACLCommand, GetWebACLCommand, UpdateWebACLCommand } = yield* waf;
         const existing = yield* findWebAcl;
         if (Option.isNone(existing)) {
-          const { platformTags } = yield* sdk(() => import('@ericminassian/platform-engine'));
-          const created = yield* tryAws((signal) =>
-            aws.wafv2().send(
-              new CreateWebACLCommand({
-                Name: platformNames.edgeWebAcl,
-                Scope: SCOPE,
-                ...definition,
-                Tags: Object.entries(platformTags('edge')).map(([Key, Value]) => ({ Key, Value })),
-              }),
-              { abortSignal: signal },
-            ),
-          ).pipe(
-            Effect.map((res) => Option.fromNullishOr(res.Summary?.ARN)),
-            // The alarm's job and the watchdog ran at once, and the other one created it.
-            Effect.catchIf(AwsError.is('WAFDuplicateItemException'), () =>
-              Effect.map(
-                findWebAcl,
-                Option.flatMap((w) => Option.fromNullishOr(w.ARN)),
+          const { platformTags } = yield* Effect.promise(() => import('@ericminassian/platform-engine'));
+          const created = yield* aws.wafv2
+            .send(
+              (m) =>
+                new m.CreateWebACLCommand({
+                  Name: platformNames.edgeWebAcl,
+                  Scope: SCOPE,
+                  ...definition,
+                  Tags: Object.entries(platformTags('edge')).map(([Key, Value]) => ({ Key, Value })),
+                }),
+            )
+            .pipe(
+              Effect.map((res) => Option.fromNullishOr(res.Summary?.ARN)),
+              // The alarm's job and the watchdog ran at once, and the other one created it.
+              Effect.catchIf(AwsError.is('WAFDuplicateItemException'), () =>
+                Effect.map(
+                  findWebAcl,
+                  Option.flatMap((w) => Option.fromNullishOr(w.ARN)),
+                ),
               ),
-            ),
-          );
+            );
           return yield* Option.match(created, {
             onSome: Effect.succeed,
             onNone: () => Effect.die(new Error(`${platformNames.edgeWebAcl} was created but has no ARN`)),
@@ -282,23 +278,19 @@ export class EdgeFloor extends Context.Service<
         }
         const { Id, ARN } = existing.value;
         if (!Id || !ARN) return yield* Effect.die(new Error(`${platformNames.edgeWebAcl} has no id`));
-        const current = yield* tryAws((signal) =>
-          aws.wafv2().send(new GetWebACLCommand({ Name: platformNames.edgeWebAcl, Scope: SCOPE, Id }), {
-            abortSignal: signal,
-          }),
+        const current = yield* aws.wafv2.send(
+          (m) => new m.GetWebACLCommand({ Name: platformNames.edgeWebAcl, Scope: SCOPE, Id }),
         );
         if (current.WebACL?.Description !== definition.Description) {
-          yield* tryAws((signal) =>
-            aws.wafv2().send(
-              new UpdateWebACLCommand({
+          yield* aws.wafv2.send(
+            (m) =>
+              new m.UpdateWebACLCommand({
                 Name: platformNames.edgeWebAcl,
                 Scope: SCOPE,
                 Id,
                 LockToken: current.LockToken,
                 ...definition,
               }),
-              { abortSignal: signal },
-            ),
           );
           yield* Effect.logInfo('updated the edge floor’s web ACL').pipe(Effect.annotateLogs({ limit }));
         }
@@ -309,27 +301,21 @@ export class EdgeFloor extends Context.Service<
       const deleteWebAcl = Effect.gen(function* () {
         const existing = yield* findWebAcl;
         if (Option.isNone(existing)) return true;
-        const { DeleteWebACLCommand } = yield* waf;
         const { Id, LockToken } = existing.value;
-        return yield* tryAws((signal) =>
-          aws
-            .wafv2()
-            .send(new DeleteWebACLCommand({ Name: platformNames.edgeWebAcl, Scope: SCOPE, Id, LockToken }), {
-              abortSignal: signal,
-            }),
-        ).pipe(
-          Effect.as(true),
-          Effect.catchIf(AwsError.is('WAFNonexistentItemException'), () => Effect.succeed(true)),
-          // Cleared too recently for WAF to see it, or something else attached it: the next run retries.
-          Effect.catchIf(AwsError.is('WAFAssociatedItemException'), () => Effect.succeed(false)),
-        );
+        return yield* aws.wafv2
+          .send(
+            (m) => new m.DeleteWebACLCommand({ Name: platformNames.edgeWebAcl, Scope: SCOPE, Id, LockToken }),
+          )
+          .pipe(
+            Effect.as(true),
+            Effect.catchIf(AwsError.is('WAFNonexistentItemException'), () => Effect.succeed(true)),
+            // Cleared too recently for WAF to see it, or something else attached it: the next run retries.
+            Effect.catchIf(AwsError.is('WAFAssociatedItemException'), () => Effect.succeed(false)),
+          );
       });
 
       const readDistribution = Effect.fnUntraced(function* (Id: string) {
-        const { GetDistributionConfigCommand } = yield* cloudfront;
-        const res = yield* tryAws((signal) =>
-          aws.cloudfront().send(new GetDistributionConfigCommand({ Id }), { abortSignal: signal }),
-        );
+        const res = yield* aws.cloudfront.send((m) => new m.GetDistributionConfigCommand({ Id }));
         const config = res.DistributionConfig;
         if (!config) return yield* Effect.die(new Error(`distribution ${Id} has no config`));
         return { Id, config, etag: res.ETag, webAcl: config.WebACLId ?? '' };
@@ -341,31 +327,22 @@ export class EdgeFloor extends Context.Service<
         webAcl: string,
       ) =>
         // A change since the read fails on the ETag (PreconditionFailed); the next run retries.
-        Effect.flatMap(cloudfront, ({ UpdateDistributionCommand }) =>
-          tryAws((signal) =>
-            aws.cloudfront().send(
-              new UpdateDistributionCommand({
-                Id: d.Id,
-                IfMatch: d.etag,
-                DistributionConfig: { ...d.config, WebACLId: webAcl },
-              }),
-              { abortSignal: signal },
-            ),
-          ),
+        aws.cloudfront.send(
+          (m) =>
+            new m.UpdateDistributionCommand({
+              Id: d.Id,
+              IfMatch: d.etag,
+              DistributionConfig: { ...d.config, WebACLId: webAcl },
+            }),
         );
 
       const readAlarm = Effect.gen(function* () {
-        const { DescribeAlarmsCommand } = yield* cloudwatch;
-        const res = yield* tryAws((signal) =>
-          aws.cloudwatch().send(
-            new DescribeAlarmsCommand({
+        const res = yield* aws.cloudwatch.send(
+          (m) =>
+            new m.DescribeAlarmsCommand({
               AlarmNames: [platformNames.edgeFloorAlarm],
               AlarmTypes: ['MetricAlarm'],
             }),
-            {
-              abortSignal: signal,
-            },
-          ),
         );
         const alarm = res.MetricAlarms?.[0];
         return alarm ? toEdgeAlarm(alarm) : undefined;
@@ -376,7 +353,7 @@ export class EdgeFloor extends Context.Service<
       ) {
         const runtime = yield* settings.runtime;
         const { edgeRequestsPerMinute: limit, edgeFloorAt: threshold } = settings.platform.limits;
-        const stored = Option.getOrUndefined(yield* store.getEdgeFloor);
+        const stored = Option.getOrUndefined(yield* floorRepo.get);
         const state = (): EdgeFloorState => (stored ? { ...stored } : { on: false });
         // `plat dev` has no distribution, so no floor.
         const distributionId = runtime.distributionArn?.split('/').at(-1);
@@ -406,13 +383,13 @@ export class EdgeFloor extends Context.Service<
               since: new Date(now).toISOString(),
               why: onReason(alarm, threshold),
             };
-            if (yield* store.setEdgeFloor(turnedOn)) {
+            if (yield* floorRepo.set(turnedOn)) {
               yield* Effect.logWarning('the edge floor is on').pipe(
                 Effect.annotateLogs({ why: turnedOn.why }),
               );
               return turnedOn;
             }
-            return Option.getOrElse(yield* store.getEdgeFloor, () => turnedOn);
+            return Option.getOrElse(yield* floorRepo.get, () => turnedOn);
           }
           // A foundation deploy rewrote the distribution's config, which drops the web ACL.
           if (attached) yield* Effect.logWarning('put the edge floor back on the router distribution');
@@ -430,7 +407,7 @@ export class EdgeFloor extends Context.Service<
             since: new Date(now).toISOString(),
             why: offReason(configured ? threshold : undefined),
           };
-          if (yield* store.setEdgeFloor(turnedOff))
+          if (yield* floorRepo.set(turnedOff))
             yield* Effect.logInfo('the edge floor is off').pipe(Effect.annotateLogs({ why: turnedOff.why }));
           return turnedOff;
         }
@@ -440,25 +417,24 @@ export class EdgeFloor extends Context.Service<
       const samples = Effect.fnUntraced(function* (now: number) {
         const acl = yield* findWebAcl;
         if (Option.isNone(acl) || !acl.value.ARN) return [];
-        const { GetSampledRequestsCommand } = yield* waf;
-        const res = yield* tryAws((signal) =>
-          aws.wafv2().send(
-            new GetSampledRequestsCommand({
-              WebAclArn: acl.value.ARN,
-              RuleMetricName: platformNames.edgeFloorRule,
-              Scope: SCOPE,
-              // A minute's margin: a window reaching past three hours is refused.
-              TimeWindow: { StartTime: new Date(now - SAMPLE_WINDOW_MS + 60_000), EndTime: new Date(now) },
-              MaxItems: MAX_SAMPLES,
-            }),
-            { abortSignal: signal },
-          ),
-        ).pipe(
-          // Deleted between the lookup and the read: the floor just turned off.
-          Effect.catchIf(AwsError.is('WAFNonexistentItemException'), () =>
-            Effect.succeed({ SampledRequests: [] }),
-          ),
-        );
+        const res = yield* aws.wafv2
+          .send(
+            (m) =>
+              new m.GetSampledRequestsCommand({
+                WebAclArn: acl.value.ARN,
+                RuleMetricName: platformNames.edgeFloorRule,
+                Scope: SCOPE,
+                // A minute's margin: a window reaching past three hours is refused.
+                TimeWindow: { StartTime: new Date(now - SAMPLE_WINDOW_MS + 60_000), EndTime: new Date(now) },
+                MaxItems: MAX_SAMPLES,
+              }),
+          )
+          .pipe(
+            // Deleted between the lookup and the read: the floor just turned off.
+            Effect.catchIf(AwsError.is('WAFNonexistentItemException'), () =>
+              Effect.succeed({ SampledRequests: [] }),
+            ),
+          );
         return (res.SampledRequests ?? [])
           .map(toEdgeFloorSample)
           .toSorted((a, b) => b.at.localeCompare(a.at));
@@ -467,7 +443,7 @@ export class EdgeFloor extends Context.Service<
       const stats = Effect.fn('EdgeFloor.stats')(function* (range: TimeRange) {
         const runtime = yield* settings.runtime;
         const { edgeRequestsPerMinute: limit, edgeFloorAt: threshold } = settings.platform.limits;
-        const stored = Option.getOrUndefined(yield* store.getEdgeFloor);
+        const stored = Option.getOrUndefined(yield* floorRepo.get);
         const state: EdgeFloorState = stored
           ? { on: stored.on, since: stored.since, why: stored.why }
           : { on: false };

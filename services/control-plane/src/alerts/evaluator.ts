@@ -19,11 +19,12 @@ import {
   seriesUnit,
 } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Exit, Layer } from 'effect';
-import { Aws, sdk, tryAwsWith } from '../aws.ts';
 import { Settings } from '../config.ts';
-import { type Patch, Store } from '../store.ts';
+import { AlertRules } from '../repos/alert-rules.ts';
+import { Stages } from '../repos/stages.ts';
+import type { Patch } from '../repos/state.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
-import { AlertRules } from './rules.ts';
+import { AlertsTopic } from './topic.ts';
 
 /** How often a rule whose state and value didn't change is recorded anyway, so `evaluatedAt` shows it runs. */
 export const RECORD_EVERY_MS = 10 * 60_000;
@@ -165,29 +166,17 @@ export class AlertEvaluator extends Context.Service<
   static readonly layer: Layer.Layer<
     AlertEvaluator,
     never,
-    AlertRules | Aws | Settings | Store | TelemetryQuery
+    AlertRules | AlertsTopic | Settings | Stages | TelemetryQuery
   > = Layer.effect(
     AlertEvaluator,
     Effect.gen(function* () {
-      const aws = yield* Aws;
+      const alerts = yield* AlertsTopic;
       const rules = yield* AlertRules;
       const settings = yield* Settings;
-      const store = yield* Store;
+      const stageRepo = yield* Stages;
       const telemetry = yield* TelemetryQuery;
 
-      const publish = Effect.fnUntraced(function* (n: AlertNotification) {
-        const { alertsTopicArn } = yield* settings.runtime;
-        if (!alertsTopicArn) return;
-        yield* tryAwsWith(
-          sdk(() => import('@aws-sdk/client-sns')),
-          (m) =>
-            aws
-              .sns()
-              .send(
-                new m.PublishCommand({ TopicArn: alertsTopicArn, Subject: n.subject, Message: n.message }),
-              ),
-        ).pipe(Effect.orDie);
-      });
+      const publish = (n: AlertNotification) => Effect.orDie(alerts.publish(n.subject, n.message));
 
       /** Evaluates one rule; answers whether its state changed. */
       const evaluate = Effect.fnUntraced(function* (rule: AlertRule, now: number) {
@@ -215,7 +204,7 @@ export class AlertEvaluator extends Context.Service<
         const enabled = (yield* rules.listAll).filter((r) => r.enabled);
         if (enabled.length === 0) return { rules: 0, changed: 0 };
         const live = new Set(
-          (yield* store.listAllStages)
+          (yield* stageRepo.listAll)
             .filter((s) => s.status !== 'destroyed')
             .map((s) => `${s.app}#${s.stage}`),
         );

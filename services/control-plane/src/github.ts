@@ -3,7 +3,7 @@
  * trip (GitHub App user authorization), and opening issues as the GitHub App.
  */
 import { createPrivateKey } from 'node:crypto';
-import { Clock, Context, Effect, flow, Layer, Option, Schema } from 'effect';
+import { Clock, Context, Effect, flow, Layer, Option, Redacted, Schema } from 'effect';
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { SignJWT } from 'jose';
 import type { GithubAppSettings } from './config.ts';
@@ -97,7 +97,7 @@ export class GitHub extends Context.Service<
             HttpClientRequest.acceptJson,
             HttpClientRequest.bodyJsonUnsafe({
               client_id: app.clientId,
-              client_secret: app.clientSecret,
+              client_secret: Redacted.value(app.clientSecret),
               code,
               redirect_uri: redirectUri,
             }),
@@ -118,7 +118,7 @@ export class GitHub extends Context.Service<
       );
 
       /** A short-lived JWT that authenticates as the App itself (not an installation). */
-      const appJwt = Effect.fnUntraced(function* (appId: string, privateKey: string) {
+      const appJwt = Effect.fnUntraced(function* (appId: string, privateKey: Redacted.Redacted) {
         const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
         return yield* Effect.tryPromise({
           // GitHub App keys are PKCS#1 PEM; node:crypto parses both PKCS#1 and PKCS#8.
@@ -128,7 +128,7 @@ export class GitHub extends Context.Service<
               .setIssuer(appId)
               .setIssuedAt(now - 60)
               .setExpirationTime(now + 540)
-              .sign(createPrivateKey(privateKey)),
+              .sign(createPrivateKey(Redacted.value(privateKey))),
           catch: (e) => new GitHubError({ message: `signing as the GitHub App failed: ${String(e)}` }),
         });
       });

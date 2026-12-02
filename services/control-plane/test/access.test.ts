@@ -1,21 +1,18 @@
 import { createHmac } from 'node:crypto';
 import { assert, describe, it } from '@effect/vitest';
-import {
-  type AppAccess,
-  type AppRecord,
-  type RouteRecord,
-  signAccessGrant,
-} from '@ericminassian/platform-core';
+import { type AppAccess, type RouteRecord, signAccessGrant } from '@ericminassian/platform-core';
 import type { SetStageAccessInput } from '@ericminassian/platform-engine';
 import { Effect } from 'effect';
 import { accessKeyFor, membersFingerprint } from '../src/access.ts';
 import { canOpenStage } from '../src/authz.ts';
-import type { StageItem } from '../src/store.ts';
+import type { StageItem } from '../src/records.ts';
 import {
   api,
+  apiTest,
   githubApp,
-  memoryStore,
+  memoryState,
   platform,
+  refusal,
   type SeedApp,
   type TestServices,
   testServices,
@@ -87,49 +84,66 @@ const setup = (options: TestServices = {}) =>
 const put = (headers: Record<string, string>, access: AppAccess) =>
   ({ method: 'PUT', headers, json: access }) as const;
 
+/** The API's handlers on test services, each member's client by login. */
+const handlers = (options: TestServices = {}) => Effect.map(apiTest(testServices(options)), ({ as }) => as);
+
+const shopAccess = (payload: AppAccess) => ({ params: { app: 'shop' }, payload });
+
 describe('access', () => {
-  it.effect('protects the stages a policy names, at once, and keeps the console open', () =>
+  it.effect(
+    'reads a policy as written: logins as the platform spells them, addresses lowercased, each once',
+    () =>
+      Effect.gen(function* () {
+        const store = memoryState({ apps: [shop], stages: [stageOf('prod'), stageOf('pr-1')] });
+        const { request, signIn } = yield* setup({ store });
+        const bob = yield* signIn('bob');
+        const set = yield* request(
+          '/v1/apps/shop/access',
+          put(bob, {
+            protect: 'previews',
+            members: ['ADA', 'ada'],
+            emails: [' Friend@Example.com ', '@team.example', 'friend@example.com'],
+          }),
+        );
+        assert.strictEqual(set.status, 200);
+        assert.deepStrictEqual(yield* json(set), {
+          protect: 'previews',
+          members: ['ada'],
+          emails: ['friend@example.com', '@team.example'],
+        });
+        const bad = yield* request(
+          '/v1/apps/shop/access',
+          put(bob, { protect: 'all', members: [], emails: ['nope'] }),
+        );
+        assert.strictEqual(bad.status, 400);
+      }),
+  );
+
+  it.effect('protects the stages a policy names, at once, and only to platform members', () =>
     Effect.gen(function* () {
       const writes: SetStageAccessInput[] = [];
-      const store = memoryStore({ apps: [shop], stages: [stageOf('prod'), stageOf('pr-1')] });
-      const { request, signIn } = yield* setup({ store, routeWrites: writes });
-      const bob = yield* signIn('bob');
-
-      const set = yield* request(
-        '/v1/apps/shop/access',
-        put(bob, {
-          protect: 'previews',
-          members: ['ADA', 'ada'],
-          emails: [' Friend@Example.com ', '@team.example'],
-        }),
-      );
-      assert.strictEqual(set.status, 200);
-      assert.deepStrictEqual(yield* json(set), {
+      const store = memoryState({ apps: [shop], stages: [stageOf('prod'), stageOf('pr-1')] });
+      const bob = (yield* handlers({ store, routeWrites: writes }))('bob');
+      const policy: AppAccess = {
         protect: 'previews',
-        // As platform.config.ts spells them, once each; addresses lowercased.
         members: ['ada'],
         emails: ['friend@example.com', '@team.example'],
-      });
+      };
+      assert.deepStrictEqual(yield* bob.apps.setAccess(shopAccess(policy)), policy);
       // Only the preview's route gets a key; prod stays open.
       assert.deepStrictEqual(
         writes.map((w) => [w.stage, typeof w.accessKey]),
         [['pr-1', 'string']],
       );
-      const summary = (yield* json(yield* request('/v1/apps/shop', { headers: bob }))) as {
-        app: AppRecord;
-        stages: Array<{ stage: string }>;
-      };
+      const summary = yield* bob.apps.get({ params: { app: 'shop' } });
       assert.deepStrictEqual(summary.app.access?.protect, 'previews');
       assert.notProperty(summary.app, 'accessEpoch');
 
       // The same policy again changes nothing; another one gives every protected stage a new key.
-      yield* request(
-        '/v1/apps/shop/access',
-        put(bob, { protect: 'previews', members: ['ada'], emails: ['friend@example.com', '@team.example'] }),
-      );
+      yield* bob.apps.setAccess(shopAccess(policy));
       assert.strictEqual(writes.length, 1);
       const first = writes[0]?.accessKey;
-      yield* request('/v1/apps/shop/access', put(bob, { protect: 'all', members: [], emails: [] }));
+      yield* bob.apps.setAccess(shopAccess({ protect: 'all', members: [], emails: [] }));
       assert.deepStrictEqual(
         writes
           .slice(1)
@@ -139,58 +153,47 @@ describe('access', () => {
       );
       assert.notStrictEqual(writes.find((w, i) => i > 0 && w.stage === 'pr-1')?.accessKey, first);
 
-      // Only platform members, and nobody can close the console's own app.
-      const stranger = yield* request(
-        '/v1/apps/shop/access',
-        put(bob, { protect: 'all', members: ['mallory'], emails: [] }),
+      assert.deepStrictEqual(
+        yield* refusal(bob.apps.setAccess(shopAccess({ protect: 'all', members: ['mallory'], emails: [] }))),
+        ['BadRequest', 'not_a_platform_member'],
       );
-      assert.strictEqual(stranger.status, 400);
-      assert.strictEqual(
-        ((yield* json(stranger)) as { error: { code: string } }).error.code,
-        'not_a_platform_member',
-      );
-      const bad = yield* request(
-        '/v1/apps/shop/access',
-        put(bob, { protect: 'all', members: [], emails: ['nope'] }),
-      );
-      assert.strictEqual(bad.status, 400);
     }),
   );
 
   it.effect('refuses to close the console’s app', () =>
     Effect.gen(function* () {
-      const { request, signIn } = yield* setup({
-        store: memoryStore({ apps: [{ ...shop, name: 'platform', owners: ['ada'] }] }),
-      });
-      const ada = yield* signIn('ada');
-      const res = yield* request(
-        '/v1/apps/platform/access',
-        put(ada, { protect: 'all', members: [], emails: [] }),
+      const ada = (yield* handlers({
+        store: memoryState({ apps: [{ ...shop, name: 'platform', owners: ['ada'] }] }),
+      }))('ada');
+      assert.deepStrictEqual(
+        yield* refusal(
+          ada.apps.setAccess({
+            params: { app: 'platform' },
+            payload: { protect: 'all', members: [], emails: [] },
+          }),
+        ),
+        ['Forbidden', 'console'],
       );
-      assert.strictEqual(res.status, 403);
-      assert.strictEqual(((yield* json(res)) as { error: { code: string } }).error.code, 'console');
     }),
   );
 
   it.effect('skips a stage a deploy has, and new keys follow someone leaving the org or a move', () =>
     Effect.gen(function* () {
       const writes: SetStageAccessInput[] = [];
-      const store = memoryStore({
+      const store = memoryState({
         apps: [shop],
         stages: [stageOf('prod'), stageOf('pr-1', { routePending: 'd-next' })],
       });
       const cy = {
         settings: {
-          githubApp: Effect.succeedSome(githubApp),
           platform: {
             ...platform,
             members: [...platform.members, { github: 'cy', role: 'member' as const }],
           },
         },
       };
-      const { request, signIn } = yield* setup({ store, routeWrites: writes, ...cy });
-      const bob = yield* signIn('bob');
-      yield* request('/v1/apps/shop/access', put(bob, { protect: 'all', members: [], emails: [] }));
+      const bob = (yield* handlers({ store, routeWrites: writes, ...cy }))('bob');
+      yield* bob.apps.setAccess(shopAccess({ protect: 'all', members: [], emails: [] }));
       // pr-1's deploy converges it once it's done.
       assert.deepStrictEqual(
         writes.map((w) => w.stage),
@@ -198,12 +201,9 @@ describe('access', () => {
       );
 
       // Someone leaving the org ends cookies for its protected stages.
-      yield* request('/v1/orgs/bob/members/cy', { method: 'PUT', headers: bob, json: { role: 'member' } });
+      yield* bob.orgs.setMember({ params: { org: 'bob', github: 'cy' }, payload: { role: 'member' } });
       const before = writes.length;
-      assert.strictEqual(
-        (yield* request('/v1/orgs/bob/members/cy', { method: 'DELETE', headers: bob })).status,
-        204,
-      );
+      yield* bob.orgs.removeMember({ params: { org: 'bob', github: 'cy' } });
       assert.deepStrictEqual(
         writes.slice(before).map((w) => w.stage),
         ['prod'],
@@ -211,9 +211,9 @@ describe('access', () => {
       assert.notStrictEqual(writes.at(-1)?.accessKey, writes[0]?.accessKey);
 
       // So does moving the app to another org.
-      yield* request('/v1/orgs', { method: 'POST', headers: bob, json: { name: 'team' } });
+      yield* bob.orgs.create({ payload: { name: 'team' } });
       const moved = writes.length;
-      yield* request('/v1/apps/shop', { method: 'PATCH', headers: bob, json: { org: 'team' } });
+      yield* bob.apps.update({ params: { app: 'shop' }, payload: { org: 'team' } });
       assert.deepStrictEqual(
         writes.slice(moved).map((w) => w.stage),
         ['prod'],
@@ -233,7 +233,7 @@ describe('access', () => {
 
     it.effect('offers GitHub and email to someone signed in to neither', () =>
       Effect.gen(function* () {
-        const { request } = yield* setup({ store: memoryStore({ apps: [protectedShop], stages }) });
+        const { request } = yield* setup({ store: memoryState({ apps: [protectedShop], stages }) });
         const page = yield* request(gate);
         assert.strictEqual(page.status, 200);
         assert.strictEqual(page.headers.get('cache-control'), 'no-store');
@@ -251,7 +251,7 @@ describe('access', () => {
       Effect.gen(function* () {
         let user: string | undefined;
         const { request, consoleSession } = yield* setup({
-          store: memoryStore({ apps: [protectedShop], stages }),
+          store: memoryState({ apps: [protectedShop], stages }),
           endUser: () => user,
         });
         const granted = (res: Response) => {
@@ -283,7 +283,7 @@ describe('access', () => {
 
     it.effect('sends people straight on to open stages, and refuses addresses it doesn’t serve', () =>
       Effect.gen(function* () {
-        const { request } = yield* setup({ store: memoryStore({ apps: [protectedShop], stages }) });
+        const { request } = yield* setup({ store: memoryState({ apps: [protectedShop], stages }) });
         const open = yield* request(`/access?to=${encodeURIComponent('https://shop.example.com/')}`);
         assert.deepStrictEqual(
           [open.status, open.headers.get('location')],
@@ -300,7 +300,7 @@ describe('access', () => {
 
     it.effect('signs out of the console’s sessions', () =>
       Effect.gen(function* () {
-        const { request } = yield* setup({ store: memoryStore({ apps: [protectedShop], stages }) });
+        const { request } = yield* setup({ store: memoryState({ apps: [protectedShop], stages }) });
         const out = yield* request(`/access/signout?to=${encodeURIComponent(to)}`);
         assert.strictEqual(out.status, 200);
         const cleared = out.headers.getSetCookie().map((c) => c.split('=')[0]);

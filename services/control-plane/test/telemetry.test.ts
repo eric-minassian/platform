@@ -4,8 +4,18 @@ import { assert, it as effect } from '@effect/vitest';
 import type { TelemetryEvent } from '@ericminassian/platform-core';
 import { Effect, Layer, Option } from 'effect';
 import { describe, expect, it } from 'vitest';
+import { AlertsTopic } from '../src/alerts/topic.ts';
 import { GitHub } from '../src/github.ts';
 import { toLogLine } from '../src/logs.ts';
+import {
+  JobRow,
+  LimitRow,
+  MetricRow,
+  RouteRow,
+  StageRow,
+  TelemetryTable,
+  UptimeRow,
+} from '../src/repos/telemetry.ts';
 import {
   aggregate,
   aggregateEdge,
@@ -25,7 +35,7 @@ import {
   toUptimePoint,
 } from '../src/telemetry/query.ts';
 import { TelemetryWriter } from '../src/telemetry/write.ts';
-import { awsLayer, githubApp, memoryStore, runtime, settingsLayer } from './support.ts';
+import { awsLayer, decodeRows, githubApp, memoryState, runtime, settingsLayer } from './support.ts';
 
 const T = Date.parse('2026-11-14T10:15:30.000Z');
 /** Stages that declare no events or flags. */
@@ -237,7 +247,7 @@ describe('aggregate', () => {
   });
 
   it('builds ADD/SET update expressions', () => {
-    const input = rollupUpdateInput('tel', {
+    const input = rollupUpdateInput({
       pk: 'p',
       sk: 's',
       add: { req: 2 },
@@ -252,18 +262,17 @@ describe('aggregate', () => {
 
   it('keeps a maximum: set when the row has none, raised after when the batch beat it', () => {
     const u = { pk: 'p', sk: 's', add: { count: 1, sum: 7 }, set: {}, max: { max: 7 }, ttl: 9 };
-    const input = rollupUpdateInput('tel', u);
+    const input = rollupUpdateInput(u);
     expect(input.UpdateExpression).toBe(
       'SET #ttl = :ttl, #x0 = if_not_exists(#x0, :x0) ADD #a0 :a0, #a1 :a1',
     );
     expect(input.ExpressionAttributeNames).toMatchObject({ '#x0': 'max' });
     expect(input.ReturnValues).toBe('ALL_NEW');
     // The row came back with its own (the batch's, or a larger one): nothing more to write.
-    expect(maxFollowUps('tel', u, { max: 7 })).toEqual([]);
-    expect(maxFollowUps('tel', u, { max: 12 })).toEqual([]);
-    expect(maxFollowUps('tel', u, { max: 3 })).toEqual([
+    expect(maxFollowUps(u, { max: 7 })).toEqual([]);
+    expect(maxFollowUps(u, { max: 12 })).toEqual([]);
+    expect(maxFollowUps(u, { max: 3 })).toEqual([
       {
-        TableName: 'tel',
         Key: { pk: 'p', sk: 's' },
         UpdateExpression: 'SET #m = :m',
         ConditionExpression: '#m < :m',
@@ -385,7 +394,7 @@ describe('query mapping', () => {
       res: '1m' as const,
     };
     const points = toMetricsPoints(
-      [{ sk: '2026-11-14T10:01:00.000Z', req: 4, s2xx: 3, s5xx: 1, l3: 3, l7: 1 }],
+      decodeRows(StageRow, [{ sk: '2026-11-14T10:01:00.000Z', req: 4, s2xx: 3, s5xx: 1, l3: 3, l7: 1 }]),
       range,
     );
     expect(points).toHaveLength(4);
@@ -395,15 +404,17 @@ describe('query mapping', () => {
   });
 
   it('sums route and job stats across buckets', () => {
-    const routes = toRouteStats([
-      { sk: 'a#GET /x', method: 'GET', route: '/x', req: 2, l2: 2 },
-      { sk: 'b#GET /x', method: 'GET', route: '/x', req: 3, s5xx: 1, l2: 3 },
-      { sk: 'b#POST /y', method: 'POST', route: '/y', req: 1, l5: 1 },
-    ]);
+    const routes = toRouteStats(
+      decodeRows(RouteRow, [
+        { sk: 'a#GET /x', method: 'GET', route: '/x', req: 2, l2: 2 },
+        { sk: 'b#GET /x', method: 'GET', route: '/x', req: 3, s5xx: 1, l2: 3 },
+        { sk: 'b#POST /y', method: 'POST', route: '/y', req: 1, l5: 1 },
+      ]),
+    );
     expect(routes[0]).toMatchObject({ route: '/x', req: 5, s5xx: 1, p95: 24 });
     expect(routes).toHaveLength(2);
     const jobs = toJobStats(
-      [{ sk: 'a#cron:nightly', kind: 'cron', name: 'nightly', ok: 1, lastRun: T }],
+      decodeRows(JobRow, [{ sk: 'a#cron:nightly', kind: 'cron', name: 'nightly', ok: 1, lastRun: T }]),
       [
         { kind: 'cron', name: 'nightly' },
         { kind: 'queue', name: 'emails' },
@@ -414,9 +425,13 @@ describe('query mapping', () => {
       { kind: 'queue', name: 'emails', ok: 0, error: 0, p95: null },
     ]);
     // One run's p95 is how long it took, as its chart's bucket says; rows without `dur` interpolate.
-    const timed = toJobStats([{ sk: 'a#cron:digest', kind: 'cron', name: 'digest', ok: 1, l7: 1, dur: 520 }]);
+    const timed = toJobStats(
+      decodeRows(JobRow, [{ sk: 'a#cron:digest', kind: 'cron', name: 'digest', ok: 1, l7: 1, dur: 520 }]),
+    );
     expect(timed[0]?.p95).toBe(520);
-    const untimed = toJobStats([{ sk: 'a#cron:digest', kind: 'cron', name: 'digest', ok: 1, l7: 1 }]);
+    const untimed = toJobStats(
+      decodeRows(JobRow, [{ sk: 'a#cron:digest', kind: 'cron', name: 'digest', ok: 1, l7: 1 }]),
+    );
     expect(untimed[0]?.p95).toBe(975);
   });
 
@@ -427,11 +442,11 @@ describe('query mapping', () => {
       res: '1h' as const,
     };
     const metrics = toCustomMetricStats(
-      [
+      decodeRows(MetricRow, [
         { sk: '2026-11-14T08:00:00.000Z#signups', name: 'signups', unit: 'count', count: 3, sum: 3 },
         { sk: '2026-11-14T09:00:00.000Z#cart.total', name: 'cart.total', unit: 'usd', count: 2, sum: 85 },
         { sk: '2026-11-14T08:00:00.000Z#cart.total', name: 'cart.total', count: 1, sum: 10 },
-      ],
+      ]),
       range,
     );
     expect(metrics).toEqual([
@@ -465,11 +480,11 @@ describe('query mapping', () => {
       res: '1h' as const,
     };
     const limits = toLimitStats(
-      [
+      decodeRows(LimitRow, [
         { sk: '2026-11-14T08:00:00.000Z#writes', name: 'writes', allowed: 40 },
         { sk: '2026-11-14T10:00:00.000Z#writes', name: 'writes', allowed: 2, denied: 1 },
         { sk: '2026-11-14T09:00:00.000Z#signups', name: 'signups', allowed: 3, denied: 9 },
-      ],
+      ]),
       range,
     );
     expect(limits.map((l) => [l.name, l.allowed, l.denied])).toEqual([
@@ -489,7 +504,7 @@ describe('query mapping', () => {
       { sk: 'b#service:ais', kind: 'service', name: 'ais', starts: 1, ok: 1, error: 2, l9: 3 },
       { sk: 'b#queue:emails', kind: 'queue', name: 'emails', ok: 1 },
     ];
-    expect(toJobStats(items).map((j) => [`${j.kind}:${j.name}`, j.ok, j.error])).toEqual([
+    expect(toJobStats(decodeRows(JobRow, items)).map((j) => [`${j.kind}:${j.name}`, j.ok, j.error])).toEqual([
       ['queue:emails', 1, 0],
     ]);
   });
@@ -497,28 +512,38 @@ describe('query mapping', () => {
   it('summarizes last-hour health', () => {
     const range = { from: T - 120_000, to: T, res: '1m' as const };
     const items = [{ sk: new Date(T - 60_000 - (T % 60_000)).toISOString(), req: 10, s5xx: 1, l4: 10 }];
-    const h = summarizeHealth(toMetricsPoints(items, range), items, true);
+    const h = summarizeHealth(
+      toMetricsPoints(decodeRows(StageRow, items), range),
+      decodeRows(StageRow, items),
+      true,
+    );
     expect(h).toMatchObject({ up: true, errorRate: 0.1, p95: 98 });
     expect(h.reqPerMin).toBeGreaterThan(0);
   });
 
   it('reads uptime rows from traffic and checks, and older rows as checks', () => {
     const ts = '2026-11-16T12:00:20.000Z';
-    expect(toUptimePoint({ sk: ts, source: 'traffic', ok: false, req: 40, s5xx: 31, ttl: 1 })).toEqual({
+    expect(
+      toUptimePoint(
+        decodeRows(UptimeRow, [{ sk: ts, source: 'traffic', ok: false, req: 40, s5xx: 31, ttl: 1 }])[0]!,
+      ),
+    ).toEqual({
       ts,
       ok: false,
       source: 'traffic',
       req: 40,
       s5xx: 31,
     });
-    expect(toUptimePoint({ sk: ts, source: 'check', ok: true, status: 200, ms: 41 })).toEqual({
+    expect(
+      toUptimePoint(decodeRows(UptimeRow, [{ sk: ts, source: 'check', ok: true, status: 200, ms: 41 }])[0]!),
+    ).toEqual({
       ts,
       ok: true,
       source: 'check',
       status: 200,
       ms: 41,
     });
-    expect(toUptimePoint({ sk: ts, ok: false, status: 0, ms: 10_000 })).toEqual({
+    expect(toUptimePoint(decodeRows(UptimeRow, [{ sk: ts, ok: false, status: 0, ms: 10_000 }])[0]!)).toEqual({
       ts,
       ok: false,
       source: 'check',
@@ -546,7 +571,8 @@ describe('telemetry processor', () => {
       },
     } as unknown as DynamoDBDocumentClient;
     const layer = TelemetryWriter.layer.pipe(
-      Layer.provide([awsLayer({ ddb: () => ddb }), settingsLayer(), memoryStore(), Layer.mock(GitHub, {})]),
+      Layer.provide([Layer.fresh(TelemetryTable.layer), Layer.fresh(AlertsTopic.layer)]),
+      Layer.provide([awsLayer({ ddb: () => ddb }), settingsLayer(), memoryState(), Layer.mock(GitHub, {})]),
     );
     return Effect.gen(function* () {
       const { rollups } = aggregate([{ ...base, t: 'metric', ts: T, name: 'cart', value: 90 }], undeclared);
@@ -590,13 +616,14 @@ describe('telemetry processor', () => {
       send: async (command: { input: { Subject: string } }) => void published.push(command.input.Subject),
     } as unknown as SNSClient;
     const layer = TelemetryWriter.layer.pipe(
+      Layer.provide([Layer.fresh(TelemetryTable.layer), Layer.fresh(AlertsTopic.layer)]),
       Layer.provide([
         awsLayer({ ddb: () => ddb, sns: () => sns }),
         settingsLayer({
           runtime: Effect.succeed({ ...runtime, alertsTopicArn: 'arn:aws:sns:us-east-1:0:alerts' }),
           githubApp: Effect.succeedSome(githubApp),
         }),
-        memoryStore({
+        memoryState({
           apps: [{ name: 'todo', repo: 'eric/todo', owners: ['eric'], createdBy: 'eric', createdAt: 'x' }],
         }),
         Layer.mock(GitHub, {
