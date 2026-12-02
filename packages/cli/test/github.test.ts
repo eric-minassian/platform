@@ -1,7 +1,10 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from '@effect/vitest';
+import { Effect, Layer } from 'effect';
 import { appendStepSummary, deriveStage, gitInfo, maskValue, setOutput } from '../src/github.ts';
+import { Env } from '../src/runtime/env.ts';
+import { Stdio, type TestIo } from '../src/runtime/stdio.ts';
 import { tempDir } from './helpers.ts';
 
 function eventFile(event: unknown): string {
@@ -64,19 +67,29 @@ describe('CI metadata', () => {
     expect(gitInfo('.', env)).toEqual({ commit: 'head-sha', ref: 'refs/heads/feat', message: 'Add todos' });
   });
 
-  it('writes step outputs and summaries', () => {
-    const dir = tempDir();
-    const env = { GITHUB_OUTPUT: join(dir, 'out'), GITHUB_STEP_SUMMARY: join(dir, 'summary') };
-    setOutput('url', 'https://x.example.com', env);
-    appendStepSummary('### done', env);
-    expect(readFileSync(env.GITHUB_OUTPUT, 'utf8')).toBe('url=https://x.example.com\n');
-    expect(readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8')).toBe('### done\n');
-  });
+  it.effect('writes step outputs and summaries', () =>
+    Effect.gen(function* () {
+      const dir = tempDir();
+      const env = { GITHUB_OUTPUT: join(dir, 'out'), GITHUB_STEP_SUMMARY: join(dir, 'summary') };
+      yield* setOutput('url', 'https://x.example.com').pipe(Effect.provideService(Env, env));
+      yield* appendStepSummary('### done').pipe(Effect.provideService(Env, env));
+      // Outside Actions, nowhere to write.
+      yield* setOutput('url', 'https://x.example.com').pipe(Effect.provideService(Env, {}));
+      assert.strictEqual(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'url=https://x.example.com\n');
+      assert.strictEqual(readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), '### done\n');
+    }),
+  );
 
-  it('masks a value in Actions, and does nothing elsewhere', () => {
-    const lines: string[] = [];
-    maskValue('pin-value', actions({}), (line) => lines.push(line));
-    maskValue('pin-value', {}, (line) => lines.push(line));
-    expect(lines).toEqual(['::add-mask::pin-value\n']);
-  });
+  it.effect('masks a value in Actions, and does nothing elsewhere', () =>
+    Effect.gen(function* () {
+      const io: TestIo = { out: '', err: '' };
+      const run = (env: Record<string, string>) =>
+        maskValue('pin-value').pipe(
+          Effect.provide(Layer.merge(Stdio.layerTest(io), Layer.succeed(Env, env))),
+        );
+      yield* run(actions({}));
+      yield* run({});
+      assert.strictEqual(io.out, '::add-mask::pin-value\n');
+    }),
+  );
 });

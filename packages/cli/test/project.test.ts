@@ -1,8 +1,10 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { loadProject, resolveAppName } from '../src/project.ts';
-import { CliError } from '../src/util/output.ts';
+import { assert, describe, expect, it } from '@effect/vitest';
+import { Effect } from 'effect';
+import { loadProject } from '../src/project.ts';
+import { Project, targetApp } from '../src/runtime/project.ts';
+import { CliError, EXIT } from '../src/util/output.ts';
 import { tempDir } from './helpers.ts';
 
 function app(files: Record<string, string>): string {
@@ -33,7 +35,9 @@ describe('loadProject', () => {
       crons: { nightly: '0 3 * * *' },
       queues: { mail: { maxAttempts: 5 } },
     });
-    expect(await resolveAppName(undefined, join(root, 'src'))).toBe('shop');
+    expect(
+      await Effect.runPromise(targetApp.pipe(Effect.provide(Project.layer({ cwd: join(root, 'src') })))),
+    ).toBe('shop');
   });
 
   it('re-reads the file on each load', async () => {
@@ -67,4 +71,21 @@ describe('loadProject', () => {
     await expect(invalid).rejects.toBeInstanceOf(CliError);
     await expect(invalid).rejects.toThrow(/Invalid plat\.config\.ts:[\s\S]*name[\s\S]*crons\.a/);
   });
+});
+
+describe('Project', () => {
+  it.effect('targets --app without reading plat.config.ts, and asks for one outside an app', () =>
+    Effect.gen(function* () {
+      const elsewhere = tempDir();
+      assert.strictEqual(
+        yield* targetApp.pipe(Effect.provide(Project.layer({ cwd: elsewhere, app: 'shop' }))),
+        'shop',
+      );
+      const error = yield* targetApp.pipe(Effect.provide(Project.layer({ cwd: elsewhere })), Effect.flip);
+      assert.instanceOf(error, CliError);
+      assert.strictEqual(error.message, 'no app given');
+      assert.strictEqual(error.hint, 'pass --app <name> or run inside an app directory');
+      assert.strictEqual(error.exitCode, EXIT.usage);
+    }),
+  );
 });

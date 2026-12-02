@@ -1,14 +1,17 @@
 import {
-  type EmailSending,
-  type EmailStatsResponse,
+  EmailSending,
+  EmailStatsResponse,
   PROD_STAGE,
-  type SuppressedResponse,
+  SuppressedResponse,
 } from '@ericminassian/platform-core';
 import type { Command } from 'commander';
+import { Effect } from 'effect';
 import pc from 'picocolors';
-import { result, sparkline, table } from '../util/output.ts';
+import { Api } from '../api.ts';
+import { targetApp } from '../runtime/project.ts';
+import { Output, sparkline, table } from '../util/output.ts';
 import { shortTime, sinceRange } from '../util/time.ts';
-import { action, apiFor, appFor, type CommonOpts, withTarget } from './common.ts';
+import { action, type CommonOpts, withTarget } from './common.ts';
 
 type TargetOpts = CommonOpts & { stage: string };
 
@@ -25,13 +28,16 @@ export function registerEmail(program: Command): void {
       .description("sender, sending status, today's recipients and delivery counts")
       .option('--since <duration>', 'time range', '7d'),
   ).action(
-    action(async (opts: TargetOpts & { since: string }) => {
-      const stats = await apiFor(opts).email(await appFor(opts), {
-        stage: opts.stage,
-        ...sinceRange(opts.since),
-      });
-      result(stats, (s) => formatEmailStats(s, opts.since));
-    }),
+    action(
+      Effect.fn('email.status')(function* (opts: TargetOpts & { since: string }) {
+        const { from, to, res } = yield* sinceRange(opts.since);
+        const stats = yield* (yield* Api).observe.email({
+          params: { app: yield* targetApp },
+          query: { stage: opts.stage, from: String(from), to: String(to), res },
+        });
+        yield* (yield* Output).encoded(EmailStatsResponse, stats, (s) => formatEmailStats(s, opts.since));
+      }),
+    ),
   );
 
   withTarget(
@@ -40,34 +46,46 @@ export function registerEmail(program: Command): void {
       .description("addresses SES won't send to from this stage (they bounced or complained)")
       .option('--next <token>', 'continue from a previous page'),
   ).action(
-    action(async (opts: TargetOpts & { next?: string }) => {
-      const page = await apiFor(opts).suppressed(await appFor(opts), {
-        stage: opts.stage,
-        ...(opts.next ? { next: opts.next } : {}),
-      });
-      result(page, (p) => formatSuppressed(p, opts.stage));
-    }),
+    action(
+      Effect.fn('email.suppressed')(function* (opts: TargetOpts & { next?: string }) {
+        const page = yield* (yield* Api).manage.suppressed({
+          params: { app: yield* targetApp },
+          query: { stage: opts.stage, ...(opts.next ? { next: opts.next } : {}) },
+        });
+        yield* (yield* Output).encoded(SuppressedResponse, page, (p) => formatSuppressed(p, opts.stage));
+      }),
+    ),
   );
 
   withTarget(email.command('unsuppress <address>').description('let SES send to an address again')).action(
-    action(async (address: string, opts: TargetOpts) => {
-      await apiFor(opts).unsuppress(await appFor(opts), address, { stage: opts.stage });
-      result(
-        { address, stage: opts.stage, unsuppressed: true },
-        () => `${pc.green('✓')} removed ${address} from ${opts.stage}'s suppression list`,
-      );
-    }),
+    action(
+      Effect.fn('email.unsuppress')(function* (address: string, opts: TargetOpts) {
+        yield* (yield* Api).manage.unsuppress({
+          params: { app: yield* targetApp, address },
+          query: { stage: opts.stage },
+        });
+        yield* (yield* Output).result(
+          { address, stage: opts.stage, unsuppressed: true },
+          () => `${pc.green('✓')} removed ${address} from ${opts.stage}'s suppression list`,
+        );
+      }),
+    ),
   );
 
   withTarget(email.command('resume').description('resume sending after SES paused it')).action(
-    action(async (opts: TargetOpts) => {
-      const sending = await apiFor(opts).resumeEmail(await appFor(opts), { stage: opts.stage });
-      result(sending, (s) =>
-        s.status === 'enabled'
-          ? `${pc.green('✓')} ${opts.stage} can send email`
-          : formatSending(s, opts.stage).join('\n'),
-      );
-    }),
+    action(
+      Effect.fn('email.resume')(function* (opts: TargetOpts) {
+        const sending = yield* (yield* Api).manage.resumeEmail({
+          params: { app: yield* targetApp },
+          query: { stage: opts.stage },
+        });
+        yield* (yield* Output).encoded(EmailSending, sending, (s) =>
+          s.status === 'enabled'
+            ? `${pc.green('✓')} ${opts.stage} can send email`
+            : formatSending(s, opts.stage).join('\n'),
+        );
+      }),
+    ),
   );
 }
 

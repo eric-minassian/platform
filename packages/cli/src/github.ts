@@ -1,10 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { PROD_STAGE, previewStage, validateStageName } from '@ericminassian/platform-core';
+import { Effect, Schema } from 'effect';
+import { HttpClient } from 'effect/http';
+import { Env as CliEnv, type EnvRecord } from './runtime/env.ts';
+import { Stdio } from './runtime/stdio.ts';
 import { CliError, EXIT } from './util/output.ts';
 
 /** GitHub Actions environment, read from `process.env` (injectable for tests). */
-export type Env = Record<string, string | undefined>;
+export type Env = EnvRecord;
 
 export function isGitHubActions(env: Env = process.env): boolean {
   return env.GITHUB_ACTIONS === 'true';
@@ -89,23 +93,30 @@ export function gitInfo(
 }
 
 /** GitHub Actions OIDC token for `audience` (requires `permissions: id-token: write`). */
-export async function fetchOidcToken(audience: string, env: Env = process.env): Promise<string> {
+export const fetchOidcToken = Effect.fn('fetchOidcToken')(function* (audience: string, env: Env) {
   const url = env.ACTIONS_ID_TOKEN_REQUEST_URL;
   const token = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
   if (!url || !token) {
-    throw new CliError('GitHub Actions OIDC is not available', {
+    return yield* new CliError('GitHub Actions OIDC is not available', {
       hint: 'add `permissions: { id-token: write }` to the workflow',
       exitCode: EXIT.auth,
     });
   }
-  const res = await fetch(`${url}${url.includes('?') ? '&' : '?'}audience=${encodeURIComponent(audience)}`, {
-    headers: { authorization: `bearer ${token}`, accept: 'application/json' },
-  });
-  if (!res.ok) throw new CliError(`OIDC token request failed: HTTP ${res.status}`, { exitCode: EXIT.auth });
-  const body = (await res.json()) as { value?: string };
-  if (!body.value) throw new CliError('OIDC token response had no value', { exitCode: EXIT.auth });
+  const failed = (message: string) => new CliError(message, { exitCode: EXIT.auth });
+  const res = yield* HttpClient.get(
+    `${url}${url.includes('?') ? '&' : '?'}audience=${encodeURIComponent(audience)}`,
+    { headers: { authorization: `bearer ${token}`, accept: 'application/json' } },
+  ).pipe(Effect.mapError((e) => failed(`OIDC token request failed: ${e.message}`)));
+  if (res.status < 200 || res.status >= 300)
+    return yield* failed(`OIDC token request failed: HTTP ${res.status}`);
+  const body = yield* res.json.pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(OidcTokenResponse)),
+    Effect.mapError(() => failed('OIDC token response had no value')),
+  );
   return body.value;
-}
+});
+
+const OidcTokenResponse = Schema.Struct({ value: Schema.String.check(Schema.isNonEmpty()) });
 
 export function canUseOidc(env: Env = process.env): boolean {
   return isGitHubActions(env) && !!env.ACTIONS_ID_TOKEN_REQUEST_URL && !!env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
@@ -115,24 +126,24 @@ export function canUseOidc(env: Env = process.env): boolean {
  * Has Actions redact `value` from every later line of the job's log (and
  * from the job's outputs, which drop it). Outside Actions, nothing.
  */
-export function maskValue(
-  value: string,
-  env: Env = process.env,
-  write: (line: string) => unknown = (line) => process.stdout.write(line),
-): void {
-  if (isGitHubActions(env)) write(`::add-mask::${value}\n`);
-}
+export const maskValue = Effect.fnUntraced(function* (value: string) {
+  if (isGitHubActions(yield* CliEnv)) yield* (yield* Stdio).stdout(`::add-mask::${value}\n`);
+});
 
-/** `key=value` into `$GITHUB_OUTPUT` (no-op outside Actions). */
-export function setOutput(key: string, value: string, env: Env = process.env): void {
-  if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `${key}=${value}\n`);
-}
+/** Appends `line` to the file `$<variable>` names, if any (Actions' outputs, env and summary). */
+const appendTo = (variable: string, line: string) =>
+  Effect.gen(function* () {
+    const path = (yield* CliEnv)[variable];
+    if (path) yield* Effect.sync(() => appendFileSync(path, line));
+  });
 
-/** `key=value` into `$GITHUB_ENV`, for the job's later steps (no-op outside Actions). */
-export function exportEnv(key: string, value: string, env: Env = process.env): void {
-  if (env.GITHUB_ENV) appendFileSync(env.GITHUB_ENV, `${key}=${value}\n`);
-}
+/** `key=value` into `$GITHUB_OUTPUT` (nothing outside Actions). */
+export const setOutput = (key: string, value: string): Effect.Effect<void> =>
+  appendTo('GITHUB_OUTPUT', `${key}=${value}\n`);
 
-export function appendStepSummary(markdown: string, env: Env = process.env): void {
-  if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${markdown}\n`);
-}
+/** `key=value` into `$GITHUB_ENV`, for the job's later steps (nothing outside Actions). */
+export const exportEnv = (key: string, value: string): Effect.Effect<void> =>
+  appendTo('GITHUB_ENV', `${key}=${value}\n`);
+
+export const appendStepSummary = (markdown: string): Effect.Effect<void> =>
+  appendTo('GITHUB_STEP_SUMMARY', `${markdown}\n`);

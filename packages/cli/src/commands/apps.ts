@@ -1,11 +1,20 @@
-import { PROD_STAGE, type StageRecord, validateAppName, validateOrgName } from '@ericminassian/platform-core';
+import {
+  AppRecord,
+  AppSummary,
+  PROD_STAGE,
+  type StageRecord,
+  validateAppName,
+  validateOrgName,
+} from '@ericminassian/platform-core';
 import type { Command } from 'commander';
+import { Effect, Schema } from 'effect';
 import pc from 'picocolors';
-import { CliError, EXIT, result, table } from '../util/output.ts';
+import { Api } from '../api.ts';
+import { CliError, EXIT, Output, table } from '../util/output.ts';
 import { confirmByTyping } from '../util/prompt.ts';
 import { shortTime } from '../util/time.ts';
 import { accessLine } from './access.ts';
-import { action, apiFor, type CommonOpts, withCommon, withHints } from './common.ts';
+import { action, type CommonOpts, usage, withCommon, withHints } from './common.ts';
 
 const ORGS_HINT = 'plat orgs list shows the orgs you belong to';
 
@@ -38,28 +47,30 @@ export function registerApps(program: Command): void {
       ),
   ).action(
     action(
-      async (
+      Effect.fn('apps.create')(function* (
         name: string,
         opts: CommonOpts & { repo: string; description?: string; org?: string; adopt?: boolean },
-      ) => {
+      ) {
         const err = validateAppName(name) ?? (opts.org === undefined ? null : validateOrgName(opts.org));
-        if (err) throw new CliError(err, { exitCode: EXIT.usage });
+        if (err) return yield* usage(err);
         if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo)) {
-          throw new CliError(`--repo must look like owner/name, got "${opts.repo}"`, {
+          return yield* new CliError(`--repo must look like owner/name, got "${opts.repo}"`, {
             exitCode: EXIT.usage,
           });
         }
-        const app = await withHints(
-          apiFor(opts).createApp({
-            name,
-            repo: opts.repo,
-            ...(opts.description ? { description: opts.description } : {}),
-            ...(opts.org ? { org: opts.org } : {}),
-            ...(opts.adopt ? { adopt: true } : {}),
-          }),
-          { not_in_org: ORGS_HINT },
-        );
-        result(app, (a) =>
+        const api = yield* Api;
+        const app = yield* api.apps
+          .create({
+            payload: {
+              name,
+              repo: opts.repo,
+              ...(opts.description ? { description: opts.description } : {}),
+              ...(opts.org ? { org: opts.org } : {}),
+              ...(opts.adopt ? { adopt: true } : {}),
+            },
+          })
+          .pipe(withHints({ codes: { not_in_org: ORGS_HINT } }));
+        return yield* (yield* Output).encoded(AppRecord, app, (a) =>
           [
             `${pc.green('✓')} ${a.adopted ? 'adopted' : 'registered'} ${pc.bold(a.name)} (deploys from ${a.repo}) in ${opts.org ? 'the org' : 'your personal org'} ${pc.bold(a.org)}`,
             '',
@@ -75,71 +86,77 @@ export function registerApps(program: Command): void {
               : []),
           ].join('\n'),
         );
-      },
+      }),
     ),
   );
 
   withCommon(apps.command('list').description('list apps you can see')).action(
-    action(async (opts: CommonOpts) => {
-      const list = await apiFor(opts).listApps();
-      result(list, (l) =>
-        table(
-          l.map((s) => ({
-            app: s.app.name,
-            org: s.app.org,
-            repo: s.app.repo,
-            stages: s.stages.map((st) => st.stage).join(','),
-            up:
-              s.health?.up === null || s.health === null
-                ? '-'
-                : s.health.up
-                  ? pc.green('up')
-                  : pc.red('down'),
-            'req/min': s.health?.reqPerMin ?? '-',
-            p95: s.health?.p95 != null ? `${s.health.p95}ms` : '-',
-            'cost MTD': s.costMonthToDateUsd != null ? `$${s.costMonthToDateUsd.toFixed(2)}` : '-',
-            compute: s.stages.find((st) => st.stage === PROD_STAGE)?.compute ?? '-',
-          })),
-        ),
-      );
-    }),
+    action(
+      Effect.fn('apps.list')(function* () {
+        const list = yield* (yield* Api).apps.list();
+        yield* (yield* Output).encoded(Schema.Array(AppSummary), list, (l) =>
+          table(
+            l.map((s) => ({
+              app: s.app.name,
+              org: s.app.org,
+              repo: s.app.repo,
+              stages: s.stages.map((st) => st.stage).join(','),
+              up:
+                s.health?.up === null || s.health === null
+                  ? '-'
+                  : s.health.up
+                    ? pc.green('up')
+                    : pc.red('down'),
+              'req/min': s.health?.reqPerMin ?? '-',
+              p95: s.health?.p95 != null ? `${s.health.p95}ms` : '-',
+              'cost MTD': s.costMonthToDateUsd != null ? `$${s.costMonthToDateUsd.toFixed(2)}` : '-',
+              compute: s.stages.find((st) => st.stage === PROD_STAGE)?.compute ?? '-',
+            })),
+          ),
+        );
+      }),
+    ),
   );
 
   withCommon(apps.command('show <name>').description('app details, stages and health')).action(
-    action(async (name: string, opts: CommonOpts) => {
-      const s = await apiFor(opts).getApp(name);
-      result(s, (v) =>
-        [
-          `${pc.bold(v.app.name)}  ${pc.dim(v.app.description ?? '')}`,
-          `repo: ${v.app.repo}   org: ${v.app.org} (${v.app.owners.join(', ')})   created: ${shortTime(v.app.createdAt)}${v.app.adopted ? '   (adopted name)' : ''}`,
-          ...(v.listed === undefined
-            ? []
-            : [`public directory: ${v.listed ? 'listed' : 'not listed (listed: false in plat.config.ts)'}`]),
-          ...(v.hosts?.length ? [`prod also at: ${v.hosts.join(', ')} (hosts in platform.config.ts)`] : []),
-          ...accessLine(v.app.name, v.app.access),
-          ...v.stages.flatMap((st) =>
-            st.servedElsewhere
-              ? [
-                  pc.yellow(
-                    `${st.stage}: ${st.host} is still answered elsewhere (${st.servedElsewhere}); nothing checks its edge until it points here`,
-                  ),
-                ]
-              : [],
-          ),
-          '',
-          table(
-            v.stages.map((st) => ({
-              stage: st.stage,
-              status: st.status,
-              url: st.url,
-              deployment: st.currentDeployment ?? '',
-              compute: describeCompute(st),
-              updated: shortTime(st.updatedAt),
-            })),
-          ),
-        ].join('\n'),
-      );
-    }),
+    action(
+      Effect.fn('apps.show')(function* (name: string) {
+        const s = yield* (yield* Api).apps.get({ params: { app: name } });
+        yield* (yield* Output).encoded(AppSummary, s, (v) =>
+          [
+            `${pc.bold(v.app.name)}  ${pc.dim(v.app.description ?? '')}`,
+            `repo: ${v.app.repo}   org: ${v.app.org} (${v.app.owners.join(', ')})   created: ${shortTime(v.app.createdAt)}${v.app.adopted ? '   (adopted name)' : ''}`,
+            ...(v.listed === undefined
+              ? []
+              : [
+                  `public directory: ${v.listed ? 'listed' : 'not listed (listed: false in plat.config.ts)'}`,
+                ]),
+            ...(v.hosts?.length ? [`prod also at: ${v.hosts.join(', ')} (hosts in platform.config.ts)`] : []),
+            ...accessLine(v.app.name, v.app.access),
+            ...v.stages.flatMap((st) =>
+              st.servedElsewhere
+                ? [
+                    pc.yellow(
+                      `${st.stage}: ${st.host} is still answered elsewhere (${st.servedElsewhere}); nothing checks its edge until it points here`,
+                    ),
+                  ]
+                : [],
+            ),
+            '',
+            table(
+              v.stages.map((st) => ({
+                stage: st.stage,
+                status: st.status,
+                url: st.url,
+                deployment: st.currentDeployment ?? '',
+                compute: describeCompute(st),
+                updated: shortTime(st.updatedAt),
+              })),
+            ),
+          ].join('\n'),
+        );
+      }),
+    ),
   );
 
   withCommon(
@@ -149,21 +166,33 @@ export function registerApps(program: Command): void {
       .requiredOption('--org <org>', 'the org to move it to (one you belong to)')
       .option('--yes', 'skip the confirmation prompt'),
   ).action(
-    action(async (name: string, opts: CommonOpts & { org: string; yes?: boolean }) => {
-      const err = validateOrgName(opts.org);
-      if (err) throw new CliError(err, { exitCode: EXIT.usage });
-      await confirmByTyping(
-        `move ${name} to ${opts.org}? only ${opts.org}'s members (and admins) will manage it.`,
-        name,
-        opts.yes,
-      );
-      const app = await withHints(apiFor(opts).updateApp(name, { org: opts.org }), {
-        not_in_org: ORGS_HINT,
-        owners_only: `plat apps show ${name} names its org, and plat orgs show <org> its owners`,
-        '404': 'plat apps list and plat orgs list show the apps and orgs you can see',
-      });
-      result(app, (a) => `${pc.green('✓')} moved ${a.name} to ${pc.bold(a.org)}; its members manage it now`);
-    }),
+    action(
+      Effect.fn('apps.move')(function* (name: string, opts: CommonOpts & { org: string; yes?: boolean }) {
+        const err = validateOrgName(opts.org);
+        if (err) return yield* usage(err);
+        yield* confirmByTyping(
+          `move ${name} to ${opts.org}? only ${opts.org}'s members (and admins) will manage it.`,
+          name,
+          opts.yes,
+        );
+        const app = yield* (yield* Api).apps
+          .update({ params: { app: name }, payload: { org: opts.org } })
+          .pipe(
+            withHints({
+              codes: {
+                not_in_org: ORGS_HINT,
+                owners_only: `plat apps show ${name} names its org, and plat orgs show <org> its owners`,
+              },
+              NotFound: 'plat apps list and plat orgs list show the apps and orgs you can see',
+            }),
+          );
+        return yield* (yield* Output).encoded(
+          AppRecord,
+          app,
+          (a) => `${pc.green('✓')} moved ${a.name} to ${pc.bold(a.org)}; its members manage it now`,
+        );
+      }),
+    ),
   );
 
   withCommon(
@@ -172,10 +201,15 @@ export function registerApps(program: Command): void {
       .description('unregister an app (destroy its stages first)')
       .option('--yes', 'skip the confirmation prompt'),
   ).action(
-    action(async (name: string, opts: CommonOpts & { yes?: boolean }) => {
-      await confirmByTyping(`unregister ${name}?`, name, opts.yes);
-      await apiFor(opts).deleteApp(name);
-      result({ app: name, deleted: true }, () => `${pc.green('✓')} unregistered ${name}`);
-    }),
+    action(
+      Effect.fn('apps.delete')(function* (name: string, opts: CommonOpts & { yes?: boolean }) {
+        yield* confirmByTyping(`unregister ${name}?`, name, opts.yes);
+        yield* (yield* Api).apps.remove({ params: { app: name } });
+        yield* (yield* Output).result(
+          { app: name, deleted: true },
+          () => `${pc.green('✓')} unregistered ${name}`,
+        );
+      }),
+    ),
   );
 }

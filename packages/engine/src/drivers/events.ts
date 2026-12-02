@@ -9,21 +9,24 @@ import {
   PutTargetsCommand,
   RemoveTargetsCommand,
 } from '@aws-sdk/client-eventbridge';
-import { type EngineContext, ignoreNotFound, tagList } from '../util.ts';
+import { Effect } from 'effect';
+import { type Aws, send } from '../aws.ts';
+import { type AwsError, ignoreNotFound } from '../errors.ts';
+import { tagList } from '../util.ts';
 
-export async function ensureEventBus(
-  ctx: EngineContext,
-  spec: { name: string; tags?: Record<string, string> },
-): Promise<string> {
-  const ev = ctx.clients.events;
-  const existing = await ignoreNotFound(ev.send(new DescribeEventBusCommand({ Name: spec.name })));
-  if (existing?.Arn) return existing.Arn;
-  const res = await ev.send(
-    new CreateEventBusCommand({ Name: spec.name, Tags: spec.tags ? tagList(spec.tags) : undefined }),
-  );
-  ctx.log('info', 'created event bus', `bus ${spec.name}`);
-  return res.EventBusArn!;
-}
+export const ensureEventBus = Effect.fn('ensureEventBus')(
+  function* (spec: { name: string; tags?: Record<string, string> }) {
+    const existing = yield* ignoreNotFound(send('events', new DescribeEventBusCommand({ Name: spec.name })));
+    if (existing?.Arn) return existing.Arn;
+    const res = yield* send(
+      'events',
+      new CreateEventBusCommand({ Name: spec.name, Tags: spec.tags ? tagList(spec.tags) : undefined }),
+    );
+    yield* Effect.logInfo('created event bus');
+    return res.EventBusArn!;
+  },
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `bus ${spec.name}` }),
+);
 
 export interface RuleSpec {
   bus: string;
@@ -45,12 +48,12 @@ export interface RuleSpec {
    * Runs once the rule exists, before it targets anything new: where the
    * targets grant the rule access, so no event is refused in between.
    */
-  beforeTargets?: (ruleArn: string) => Promise<void>;
+  beforeTargets?: (ruleArn: string) => Effect.Effect<void, AwsError, Aws>;
 }
 
-export async function ensureRule(ctx: EngineContext, spec: RuleSpec): Promise<string> {
-  const ev = ctx.clients.events;
-  const rule = await ev.send(
+export const ensureRule = Effect.fn('ensureRule')(function* (spec: RuleSpec) {
+  const rule = yield* send(
+    'events',
     new PutRuleCommand({
       Name: spec.name,
       EventBusName: spec.bus,
@@ -59,8 +62,9 @@ export async function ensureRule(ctx: EngineContext, spec: RuleSpec): Promise<st
       Tags: spec.tags ? tagList(spec.tags) : undefined,
     }),
   );
-  await spec.beforeTargets?.(rule.RuleArn!);
-  await ev.send(
+  if (spec.beforeTargets) yield* spec.beforeTargets(rule.RuleArn!);
+  yield* send(
+    'events',
     new PutTargetsCommand({
       Rule: spec.name,
       EventBusName: spec.bus,
@@ -78,42 +82,55 @@ export async function ensureRule(ctx: EngineContext, spec: RuleSpec): Promise<st
       })),
     }),
   );
-  const existing = await ev.send(new ListTargetsByRuleCommand({ Rule: spec.name, EventBusName: spec.bus }));
+  const existing = yield* send(
+    'events',
+    new ListTargetsByRuleCommand({ Rule: spec.name, EventBusName: spec.bus }),
+  );
   const wanted = new Set(spec.targets.map((t) => t.id));
   const stale = (existing.Targets ?? []).map((t) => t.Id!).filter((id) => !wanted.has(id));
   if (stale.length)
-    await ev.send(new RemoveTargetsCommand({ Rule: spec.name, EventBusName: spec.bus, Ids: stale }));
+    yield* send('events', new RemoveTargetsCommand({ Rule: spec.name, EventBusName: spec.bus, Ids: stale }));
   return rule.RuleArn!;
-}
+});
 
-export async function listRules(ctx: EngineContext, bus: string, prefix?: string): Promise<string[]> {
+export const listRules = Effect.fn('listRules')(function* (bus: string, prefix?: string) {
   const out: string[] = [];
   let NextToken: string | undefined;
   do {
-    const res = await ignoreNotFound(
-      ctx.clients.events.send(new ListRulesCommand({ EventBusName: bus, NamePrefix: prefix, NextToken })),
+    const res = yield* ignoreNotFound(
+      send('events', new ListRulesCommand({ EventBusName: bus, NamePrefix: prefix, NextToken })),
     );
     if (!res) return out;
     for (const r of res.Rules ?? []) if (r.Name) out.push(r.Name);
     NextToken = res.NextToken;
   } while (NextToken);
   return out;
-}
+});
 
-export async function deleteRule(ctx: EngineContext, bus: string, name: string): Promise<void> {
-  const ev = ctx.clients.events;
-  const targets = await ignoreNotFound(
-    ev.send(new ListTargetsByRuleCommand({ Rule: name, EventBusName: bus })),
-  );
-  const ids = (targets?.Targets ?? []).map((t) => t.Id!);
-  if (ids.length)
-    await ev.send(new RemoveTargetsCommand({ Rule: name, EventBusName: bus, Ids: ids, Force: true }));
-  await ignoreNotFound(ev.send(new DeleteRuleCommand({ Name: name, EventBusName: bus, Force: true })));
-  ctx.log('info', 'deleted rule', `rule ${name}`);
-}
+export const deleteRule = Effect.fn('deleteRule')(
+  function* (bus: string, name: string) {
+    const targets = yield* ignoreNotFound(
+      send('events', new ListTargetsByRuleCommand({ Rule: name, EventBusName: bus })),
+    );
+    const ids = (targets?.Targets ?? []).map((t) => t.Id!);
+    if (ids.length)
+      yield* send(
+        'events',
+        new RemoveTargetsCommand({ Rule: name, EventBusName: bus, Ids: ids, Force: true }),
+      );
+    yield* ignoreNotFound(
+      send('events', new DeleteRuleCommand({ Name: name, EventBusName: bus, Force: true })),
+    );
+    yield* Effect.logInfo('deleted rule');
+  },
+  (effect, _bus, name) => Effect.annotateLogs(effect, { resource: `rule ${name}` }),
+);
 
-export async function deleteEventBus(ctx: EngineContext, name: string): Promise<void> {
-  for (const rule of await listRules(ctx, name)) await deleteRule(ctx, name, rule);
-  await ignoreNotFound(ctx.clients.events.send(new DeleteEventBusCommand({ Name: name })));
-  ctx.log('info', 'deleted event bus', `bus ${name}`);
-}
+export const deleteEventBus = Effect.fn('deleteEventBus')(
+  function* (name: string) {
+    for (const rule of yield* listRules(name)) yield* deleteRule(name, rule);
+    yield* ignoreNotFound(send('events', new DeleteEventBusCommand({ Name: name })));
+    yield* Effect.logInfo('deleted event bus');
+  },
+  (effect, name) => Effect.annotateLogs(effect, { resource: `bus ${name}` }),
+);

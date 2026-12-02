@@ -1,5 +1,5 @@
+import { describe, expect, it } from '@effect/vitest';
 import type { TelemetryEvent } from '@ericminassian/platform-core';
-import { describe, expect, it } from 'vitest';
 import { formatTrace } from '../src/commands/observe.ts';
 
 // oxlint-disable-next-line eslint/no-control-regex -- stripping ANSI colors

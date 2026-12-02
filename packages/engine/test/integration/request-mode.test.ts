@@ -9,8 +9,8 @@ import { names, newDeploymentId, type PlatformRuntimeConfig } from '@ericminassi
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { strToU8, zipSync } from 'fflate';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { type Engine, engineContext, isNotFound } from '../../src/index.ts';
-import { hasEmulator, useEmulator } from './emulator.ts';
+import { type Engine, functionExists } from '../../src/index.ts';
+import { hasEmulator, useEmulator, awsOf } from './emulator.ts';
 
 const app = 'reqmode';
 const stage = 'pr-7';
@@ -63,7 +63,7 @@ describe.skipIf(!hasEmulator)('request-mode servers on the emulator', () => {
       webCompute: 'request',
     });
   };
-  const lambda = () => engineContext(engine).clients.lambda;
+  const lambda = () => awsOf(engine).clients.lambda;
   const functionNames = async () =>
     (await engine.listStageResources(app, stage)).filter((r) => r.type === 'function').map((r) => r.name);
 
@@ -124,12 +124,6 @@ describe.skipIf(!hasEmulator)('request-mode servers on the emulator', () => {
     await deploy(withoutWorker);
     expect(await functionNames()).toEqual([server]);
     await engine.destroyStage({ app, stage, platform });
-    const gone = await lambda()
-      .send(new GetFunctionConfigurationCommand({ FunctionName: server }))
-      .then(
-        () => false,
-        (e: unknown) => isNotFound(e),
-      );
-    expect(gone).toBe(true);
+    expect(await awsOf(engine).run(functionExists(server))).toBe(false);
   });
 });

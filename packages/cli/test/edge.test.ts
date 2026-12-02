@@ -1,5 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
+import { assert, describe, expect, it } from '@effect/vitest';
 import {
   type AppConfig,
   agentPath,
@@ -8,7 +10,8 @@ import {
   injectAgentTag,
 } from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
-import { describe, expect, it } from 'vitest';
+import { Clock, Effect, Layer } from 'effect';
+import { FetchHttpClient } from 'effect/http';
 import {
   browserTestsIgnorePin,
   confirmServedHere,
@@ -18,7 +21,8 @@ import {
   startEdgeCheck,
   waitForEdge,
 } from '../src/edge.ts';
-import { CliError, EXIT } from '../src/util/output.ts';
+import type { TestIo } from '../src/runtime/stdio.ts';
+import { CliError, EXIT, Output } from '../src/util/output.ts';
 import { tempDir } from './helpers.ts';
 
 const INDEX = '<!doctype html><script type="module" src="/assets/index-new.js"></script>';
@@ -85,7 +89,14 @@ function edge(answers: Record<string, Answer[]>, calls: string[] = []) {
   }) as typeof fetch;
 }
 
+/** The edge as `fetch` answers, and a terminal (its progress lines land in `io`). */
+const onEdge = (fetch: typeof globalThis.fetch, io: TestIo = { out: '', err: '' }) =>
+  Layer.mergeAll(FetchHttpClient.layer, Output.layerTest({ json: false }, io)).pipe(
+    Layer.provideMerge(Layer.succeed(FetchHttpClient.Fetch, fetch)),
+  );
+
 const health = (revision: string) => () => Response.json({ ok: true, app: 'shop', stage: 'prod', revision });
+
 function page(body: string, status = 200): Answer {
   return () => new Response(body, { status, headers: { 'content-type': 'text/html' } });
 }
@@ -93,50 +104,85 @@ function page(body: string, status = 200): Answer {
 describe('waitForEdge', () => {
   const checks = { health: true, indexHtml: Buffer.from(INDEX) };
 
-  it('waits until both the revision and index.html are the new deployment', async () => {
-    const calls: string[] = [];
-    const fetch = edge(
-      {
+  it.live('waits until both the revision and index.html are the new deployment', () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      const fetch = edge(
+        {
+          '/__platform/health': [
+            () =>
+              new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND shop.example.com') }),
+            health('d-old'),
+            health('d-new'),
+          ],
+          '/index.html': [page('old'), page('old'), page('old'), page(INDEX)],
+        },
+        calls,
+      );
+      const r = yield* waitForEdge('https://shop.example.com', 'd-new', checks, { intervalMs: 1 }).pipe(
+        Effect.provide(onEdge(fetch)),
+      );
+      assert.isTrue(r.ok);
+      assert.deepStrictEqual(r.pending, []);
+      // A check that passed is not repeated.
+      assert.lengthOf(
+        calls.filter((c) => c === '/__platform/health'),
+        3,
+      );
+      assert.lengthOf(
+        calls.filter((c) => c === '/index.html'),
+        4,
+      );
+    }),
+  );
+
+  it.live('reports what each unconfirmed check saw last when it times out', () =>
+    Effect.gen(function* () {
+      const fetch = edge({
+        '/__platform/health': [health('d-old')],
+        '/index.html': [page('', 503)],
+      });
+      const r = yield* waitForEdge('https://shop.example.com/', 'd-new', checks, {
+        timeoutMs: 20,
+        intervalMs: 5,
+      }).pipe(Effect.provide(onEdge(fetch)));
+      assert.strictEqual(r.ok, false);
+      assert.deepStrictEqual(r.pending, ['/__platform/health → revision d-old', '/index.html → HTTP 503']);
+    }),
+  );
+
+  it.live('says what a network failure was, while a new hostname propagates', () =>
+    Effect.gen(function* () {
+      const fetch = edge({
         '/__platform/health': [
           () => new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND shop.example.com') }),
-          health('d-old'),
-          health('d-new'),
         ],
-        '/index.html': [page('old'), page('old'), page('old'), page(INDEX)],
-      },
-      calls,
-    );
-    const r = await waitForEdge('https://shop.example.com', 'd-new', checks, { fetch, intervalMs: 1 });
-    expect(r).toMatchObject({ ok: true, pending: [] });
-    // A check that passed is not repeated.
-    expect(calls.filter((c) => c === '/__platform/health')).toHaveLength(3);
-    expect(calls.filter((c) => c === '/index.html')).toHaveLength(4);
-  });
+      });
+      const r = yield* waitForEdge(
+        'https://shop.example.com',
+        'd-new',
+        { health: true },
+        {
+          timeoutMs: 10,
+          intervalMs: 5,
+        },
+      ).pipe(Effect.provide(onEdge(fetch)));
+      assert.deepStrictEqual(r.pending, ['/__platform/health → getaddrinfo ENOTFOUND shop.example.com']);
+    }),
+  );
 
-  it('reports what each unconfirmed check saw last when it times out', async () => {
-    const fetch = edge({
-      '/__platform/health': [health('d-old')],
-      '/index.html': [page('', 503)],
-    });
-    const r = await waitForEdge('https://shop.example.com/', 'd-new', checks, {
-      fetch,
-      timeoutMs: 20,
-      intervalMs: 5,
-    });
-    expect(r.ok).toBe(false);
-    expect(r.pending).toEqual(['/__platform/health → revision d-old', '/index.html → HTTP 503']);
-  });
-
-  it('treats a changed index.html as not yet served', async () => {
-    const fetch = edge({ '/index.html': [page(`${INDEX}\n`)] });
-    const r = await waitForEdge(
-      'https://shop.example.com',
-      'd-new',
-      { health: false, indexHtml: Buffer.from(INDEX) },
-      { fetch, timeoutMs: 10, intervalMs: 5 },
-    );
-    expect(r.pending).toEqual(['/index.html → not this build']);
-  });
+  it.live('treats a changed index.html as not yet served', () =>
+    Effect.gen(function* () {
+      const fetch = edge({ '/index.html': [page(`${INDEX}\n`)] });
+      const r = yield* waitForEdge(
+        'https://shop.example.com',
+        'd-new',
+        { health: false, indexHtml: Buffer.from(INDEX) },
+        { timeoutMs: 10, intervalMs: 5 },
+      ).pipe(Effect.provide(onEdge(fetch)));
+      assert.deepStrictEqual(r.pending, ['/index.html → not this build']);
+    }),
+  );
 });
 
 describe('servesBuild', () => {
@@ -169,95 +215,134 @@ describe('servesBuild', () => {
 });
 
 describe('confirmServedHere', () => {
-  it('fails with what it saw when this machine never gets the deployment', async () => {
-    const fetch = edge({ '/__platform/health': [health('d-old')] });
-    const err = await confirmServedHere(
-      'https://shop.example.com',
-      'd-new',
-      { health: true },
-      {
-        fetch,
-        timeoutMs: 10,
-      },
-    ).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(CliError);
-    expect((err as CliError).exitCode).toBe(EXIT.deployFailed);
-    expect((err as CliError).message).toMatch(
-      /^the platform reports d-new live, but https:\/\/shop\.example\.com did not/,
-    );
-    expect((err as CliError).hint).toBe('last seen: /__platform/health → revision d-old');
-  });
+  it.live('fails with what it saw when this machine never gets the deployment', () =>
+    Effect.gen(function* () {
+      const fetch = edge({ '/__platform/health': [health('d-old')] });
+      const err = yield* confirmServedHere(
+        'https://shop.example.com',
+        'd-new',
+        { health: true },
+        {
+          timeoutMs: 10,
+        },
+      ).pipe(Effect.provide(onEdge(fetch)), Effect.flip);
+      assert.instanceOf(err, CliError);
+      assert.strictEqual(err.exitCode, EXIT.deployFailed);
+      assert.match(err.message, /^the platform reports d-new live, but https:\/\/shop\.example\.com did not/);
+      assert.strictEqual(err.hint, 'last seen: /__platform/health → revision d-old');
+    }),
+  );
 });
 
 describe('startEdgeCheck', () => {
-  it('checks from when it starts, so confirming later returns as soon as the edge served it', async () => {
-    const calls: string[] = [];
-    const fetch = edge({ '/__platform/health': [health('d-old'), health('d-new')] }, calls);
-    const check = startEdgeCheck(
-      'https://shop.example.com',
-      'd-new',
-      { health: true },
-      { fetch, intervalMs: 1 },
-    );
-    // The platform reports the deployment live later; this machine was served it meanwhile.
-    await new Promise((r) => setTimeout(r, 20));
-    expect(calls).toEqual(['/__platform/health', '/__platform/health']);
-    await check.confirm(5);
-    expect(calls).toHaveLength(2);
-  });
+  it.live('checks from when it starts, so confirming later returns as soon as the edge served it', () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      const io: TestIo = { out: '', err: '' };
+      const fetch = edge({ '/__platform/health': [health('d-old'), health('d-new')] }, calls);
+      yield* Effect.gen(function* () {
+        const check = yield* startEdgeCheck(
+          'https://shop.example.com',
+          'd-new',
+          { health: true },
+          { intervalMs: 1 },
+        );
+        // The platform reports the deployment live later; this machine was served it meanwhile.
+        yield* Effect.sleep(20);
+        assert.deepStrictEqual(calls, ['/__platform/health', '/__platform/health']);
+        yield* check.confirm(5);
+        assert.lengthOf(calls, 2);
+      }).pipe(Effect.scoped, Effect.provide(onEdge(fetch, io)));
+      assert.strictEqual(
+        stripVTControlCharacters(io.err).split('\n')[0],
+        '› waiting for https://shop.example.com to serve d-new to this machine',
+      );
+      assert.match(stripVTControlCharacters(io.err), /served to this machine after \d+\.\ds/);
+    }),
+  );
 
-  it('gives the edge `timeoutMs` from the confirm, then fails with what it saw', async () => {
-    const fetch = edge({ '/__platform/health': [health('d-old')] });
-    const check = startEdgeCheck(
-      'https://shop.example.com',
-      'd-new',
-      { health: true },
-      { fetch, intervalMs: 1 },
-    );
-    const started = performance.now();
-    const err = await check.confirm(30).catch((e: unknown) => e);
-    expect(performance.now() - started).toBeGreaterThanOrEqual(25);
-    expect(err).toBeInstanceOf(CliError);
-    expect((err as CliError).hint).toBe('last seen: /__platform/health → revision d-old');
-  });
+  it.live('gives the edge `timeoutMs` from the confirm, then fails with what it saw', () =>
+    Effect.gen(function* () {
+      const fetch = edge({ '/__platform/health': [health('d-old')] });
+      const err = yield* Effect.gen(function* () {
+        const check = yield* startEdgeCheck(
+          'https://shop.example.com',
+          'd-new',
+          { health: true },
+          { intervalMs: 1 },
+        );
+        const started = yield* Clock.currentTimeMillis;
+        const failed = yield* Effect.flip(check.confirm(30));
+        assert.isAtLeast((yield* Clock.currentTimeMillis) - started, 25);
+        return failed;
+      }).pipe(Effect.scoped, Effect.provide(onEdge(fetch)));
+      assert.instanceOf(err, CliError);
+      assert.strictEqual(err.hint, 'last seen: /__platform/health → revision d-old');
+    }),
+  );
 
-  it('stops asking once stopped', async () => {
-    const calls: string[] = [];
-    const fetch = edge({ '/__platform/health': [health('d-old')] }, calls);
-    const check = startEdgeCheck(
-      'https://shop.example.com',
-      'd-new',
-      { health: true },
-      { fetch, intervalMs: 5 },
-    );
-    await new Promise((r) => setTimeout(r, 12));
-    check.stop();
-    const asked = calls.length;
-    await new Promise((r) => setTimeout(r, 30));
-    expect(calls.length).toBeLessThanOrEqual(asked + 1);
-  });
+  it.live('stops asking once stopped, or once its scope closes', () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      const fetch = edge({ '/__platform/health': [health('d-old')] }, calls);
+      yield* Effect.gen(function* () {
+        const check = yield* startEdgeCheck(
+          'https://shop.example.com',
+          'd-new',
+          { health: true },
+          { intervalMs: 5 },
+        );
+        yield* Effect.sleep(12);
+        yield* check.stop;
+        const asked = calls.length;
+        yield* Effect.sleep(30);
+        assert.strictEqual(calls.length, asked);
+      }).pipe(Effect.scoped, Effect.provide(onEdge(fetch)));
 
-  it('checks what requests with the deployment’s pin get, sending it with each', async () => {
-    const sent: Array<string | null> = [];
-    const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-      const pin = new Headers(init?.headers).get(DEPLOYMENT_HEADER);
-      sent.push(pin);
-      return Response.json({ revision: pin === 'the-pin' ? 'd-new' : 'd-old' });
-    }) as typeof globalThis.fetch;
-    const check = startEdgeCheck(
-      'https://shop.example.com',
-      'd-new',
-      { health: true },
-      { fetch, intervalMs: 1, pin: 'the-pin' },
-    );
-    await check.confirm(1_000);
-    expect(sent).toEqual(['the-pin']);
-  });
+      calls.length = 0;
+      yield* startEdgeCheck('https://shop.example.com', 'd-new', { health: true }, { intervalMs: 5 }).pipe(
+        Effect.andThen(Effect.sleep(12)),
+        Effect.scoped,
+        Effect.provide(onEdge(fetch)),
+      );
+      const asked = calls.length;
+      assert.isAbove(asked, 0);
+      yield* Effect.sleep(30);
+      assert.strictEqual(calls.length, asked);
+    }),
+  );
 
-  it('has nothing to wait for without a check', async () => {
-    const check = startEdgeCheck('https://shop.example.com', 'd-new', { health: false });
-    await expect(check.confirm(1)).resolves.toBeUndefined();
-  });
+  it.live('checks what requests with the deployment’s pin get, sending it with each', () =>
+    Effect.gen(function* () {
+      const sent: Array<string | null> = [];
+      const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        const pin = new Headers(init?.headers).get(DEPLOYMENT_HEADER);
+        sent.push(pin);
+        return Response.json({ revision: pin === 'the-pin' ? 'd-new' : 'd-old' });
+      }) as typeof globalThis.fetch;
+      yield* Effect.gen(function* () {
+        const check = yield* startEdgeCheck(
+          'https://shop.example.com',
+          'd-new',
+          { health: true },
+          { intervalMs: 1, pin: 'the-pin' },
+        );
+        yield* check.confirm(1_000);
+      }).pipe(Effect.scoped, Effect.provide(onEdge(fetch)));
+      assert.deepStrictEqual(sent, ['the-pin']);
+    }),
+  );
+
+  it.live('has nothing to wait for without a check', () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      yield* Effect.gen(function* () {
+        const check = yield* startEdgeCheck('https://shop.example.com', 'd-new', { health: false });
+        yield* check.confirm(1);
+      }).pipe(Effect.scoped, Effect.provide(onEdge(edge({}, calls))));
+      assert.deepStrictEqual(calls, []);
+    }),
+  );
 });
 
 describe('browserTestsIgnorePin', () => {

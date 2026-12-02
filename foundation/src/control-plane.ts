@@ -34,7 +34,8 @@ import {
   type ResolvedManifest,
   webComputeFor,
 } from '@ericminassian/platform-core';
-import type { Engine, EngineContext } from '@ericminassian/platform-engine';
+import { Aws, type DeployStageResult, StageEngine } from '@ericminassian/platform-engine';
+import { Effect, Schema } from 'effect';
 
 export const CONTROL_PLANE_DIR = 'services/control-plane';
 
@@ -68,46 +69,65 @@ function actionsRepoVisibility(): RepoVisibility | undefined {
   }
 }
 
-type DeployResult = Awaited<ReturnType<Engine['deployStage']>>;
+type DeployResult = DeployStageResult;
+
+/** A step of the control plane's deploy outside the engine (its build, its records) failed. */
+export class ControlPlaneDeployFailed extends Schema.TaggedError<
+  ControlPlaneDeployFailed,
+  { readonly brand: unique symbol }
+>()('ControlPlaneDeployFailed', { message: Schema.String, cause: Schema.optional(Schema.Defect()) }) {}
+
+const step = <A>(what: string, f: () => Promise<A>) =>
+  Effect.tryPromise({
+    try: f,
+    catch: (cause) =>
+      new ControlPlaneDeployFailed({
+        message: `${what}: ${cause instanceof Error ? cause.message : String(cause)}`,
+        cause,
+      }),
+  });
 
 /**
  * Build services/control-plane and deploy it as the `platform` app (stage
  * prod) with the engine, like any other app. The API can't deploy itself,
  * so this runs from the platform's own deploy.
  */
-export async function deployControlPlane(opts: {
-  engine: Engine;
-  ctx: EngineContext;
+export const deployControlPlane = Effect.fn('deployControlPlane')(function* (opts: {
   config: PlatformConfig;
   runtime: PlatformRuntimeConfig;
   roleArn: string;
   repoRoot: string;
-}): Promise<DeployResult & { deploymentId: string }> {
-  const { engine, runtime } = opts;
+}) {
+  const { runtime } = opts;
+  const engine = yield* StageEngine;
+  const ddb = documentClient((yield* Aws).clients.dynamodb);
   const spec = '@ericminassian/plat';
-  const cli = (await import(spec)) as {
-    buildApp(opts: {
-      cwd: string;
-    }): Promise<{ manifest: ResolvedManifest; files: Partial<Record<ArtifactFile, string>> }>;
-  };
-  const build = await cli.buildApp({ cwd: join(opts.repoRoot, CONTROL_PLANE_DIR) });
+  const build = yield* step('could not build the control plane', async () => {
+    const cli = (await import(spec)) as {
+      buildApp(opts: {
+        cwd: string;
+      }): Promise<{ manifest: ResolvedManifest; files: Partial<Record<ArtifactFile, string>> }>;
+    };
+    return cli.buildApp({ cwd: join(opts.repoRoot, CONTROL_PLANE_DIR) });
+  });
   const deploymentId = newDeploymentId();
-  const upload = async (file: ArtifactFile) => {
+  const upload = (file: ArtifactFile) => {
     const path = build.files[file];
-    if (!path) return undefined;
+    if (!path) return Effect.succeed(undefined);
     return engine.putArtifact(
       runtime,
       names.artifactKey(build.manifest.name, PROD_STAGE, deploymentId, file),
       readFileSync(path),
     );
   };
-  const [server, worker, stat] = await Promise.all([
-    upload('server.zip'),
-    upload('worker.zip'),
-    upload('static.zip'),
-  ]);
-  await upload('manifest.json');
-  const prev = await getStage(opts.ctx, runtime, build.manifest.name);
+  const [server, worker, stat] = yield* Effect.all(
+    [upload('server.zip'), upload('worker.zip'), upload('static.zip')],
+    { concurrency: 'unbounded' },
+  );
+  yield* upload('manifest.json');
+  const prev = yield* step('could not read the control plane’s stage', () =>
+    getStage(ddb, runtime, build.manifest.name),
+  );
   // The control plane builds with the workspace's SDK.
   const sdk = (
     JSON.parse(readFileSync(join(opts.repoRoot, 'packages/sdk/package.json'), 'utf8')) as { version: string }
@@ -118,22 +138,24 @@ export async function deployControlPlane(opts: {
     current: prev ? stageCompute(prev) : undefined,
     sdk,
   });
-  if ('error' in choice) throw new Error(choice.error);
+  if ('error' in choice) return yield* new ControlPlaneDeployFailed({ message: choice.error });
   // As the control plane's deployer does: the stage is marked before the route can change, and the
   // record written after the deploy clears it. A deploy that died in between leaves the mark, and the
   // next one reads the route store instead of the record.
   // Before the control plane that needs every app in an org goes live.
-  await moveAppsIntoOrgs(documentClient(opts.ctx), runtime.stateTable);
+  yield* step('could not move apps into orgs', () => moveAppsIntoOrgs(ddb, runtime.stateTable));
   if (prev)
-    await documentClient(opts.ctx).send(
-      new UpdateCommand({
-        TableName: runtime.stateTable,
-        Key: stageKey(build.manifest.name, PROD_STAGE),
-        UpdateExpression: 'SET routePending = :d',
-        ExpressionAttributeValues: { ':d': deploymentId },
-      }),
+    yield* step('could not mark the control plane’s stage', () =>
+      ddb.send(
+        new UpdateCommand({
+          TableName: runtime.stateTable,
+          Key: stageKey(build.manifest.name, PROD_STAGE),
+          UpdateExpression: 'SET routePending = :d',
+          ExpressionAttributeValues: { ':d': deploymentId },
+        }),
+      ),
     );
-  const result = await engine.deployStage({
+  const result = yield* engine.deployStage({
     manifest: build.manifest,
     stage: PROD_STAGE,
     deploymentId,
@@ -152,15 +174,17 @@ export async function deployControlPlane(opts: {
     // engine reads it.
     ...(prev && !prev.routePending ? { liveRoute: prev.route ?? null } : {}),
   });
-  await registerControlPlane(opts.ctx, opts.config, runtime, build.manifest, deploymentId, result, {
-    sdk,
-    ...(prev ? { prev } : {}),
-  });
+  yield* step('could not record the control plane’s deployment', () =>
+    registerControlPlane(ddb, opts.config, runtime, build.manifest, deploymentId, result, {
+      sdk,
+      ...(prev ? { prev } : {}),
+    }),
+  );
   return { ...result, deploymentId };
-}
+});
 
-const documentClient = (ctx: EngineContext) =>
-  DynamoDBDocumentClient.from(ctx.clients.dynamodb, { marshallOptions: { removeUndefinedValues: true } });
+const documentClient = (client: Parameters<typeof DynamoDBDocumentClient.from>[0]) =>
+  DynamoDBDocumentClient.from(client, { marshallOptions: { removeUndefinedValues: true } });
 
 /** What a DynamoDB call rejected with, by name. */
 const failedWith = (err: unknown, name: string) => (err as { name?: string }).name === name;
@@ -278,8 +302,8 @@ export async function moveAppsIntoOrgs(
   return plan;
 }
 
-async function getStage(ctx: EngineContext, runtime: PlatformRuntimeConfig, app: string) {
-  const res = await documentClient(ctx).send(
+async function getStage(ddb: DynamoDBDocumentClient, runtime: PlatformRuntimeConfig, app: string) {
+  const res = await ddb.send(
     new GetCommand({ TableName: runtime.stateTable, Key: stageKey(app, PROD_STAGE) }),
   );
   return res.Item as StageItem | undefined;
@@ -291,7 +315,7 @@ async function getStage(ctx: EngineContext, runtime: PlatformRuntimeConfig, app:
  * deployment to return to.
  */
 async function registerControlPlane(
-  ctx: EngineContext,
+  ddb: DynamoDBDocumentClient,
   config: PlatformConfig,
   runtime: PlatformRuntimeConfig,
   manifest: ResolvedManifest,
@@ -299,7 +323,6 @@ async function registerControlPlane(
   result: DeployResult,
   build: { sdk: string; prev?: StageItem },
 ): Promise<void> {
-  const ddb = documentClient(ctx);
   const TableName = runtime.stateTable;
   const now = new Date().toISOString();
   const admins = config.members.filter((m) => m.role === 'admin').map((m) => m.github);

@@ -11,7 +11,10 @@ import {
   UpdateTableCommand,
   UpdateTimeToLiveCommand,
 } from '@aws-sdk/client-dynamodb';
-import { type EngineContext, errorName, ignoreNotFound, retry, tagList, waitFor } from '../util.ts';
+import { Effect } from 'effect';
+import { send } from '../aws.ts';
+import { type AwsError, ignoreNotFound } from '../errors.ts';
+import { backoff, tagList, waitFor } from '../util.ts';
 
 export interface TableSpec {
   name: string;
@@ -53,130 +56,138 @@ export function stageTableSpec(
   };
 }
 
-export async function ensureTable(ctx: EngineContext, spec: TableSpec): Promise<TableState> {
-  const ddb = ctx.clients.dynamodb;
-  const existing = await ignoreNotFound(ddb.send(new DescribeTableCommand({ TableName: spec.name })));
-  let created = false;
-  let arn = existing?.Table?.TableArn;
-
-  if (!existing?.Table) {
-    const attrs = new Map<string, AttributeDefinition>();
-    const addAttr = (n: string) => attrs.set(n, { AttributeName: n, AttributeType: 'S' });
-    addAttr(spec.pk);
-    if (spec.sk) addAttr(spec.sk);
-    const gsis: GlobalSecondaryIndex[] = (spec.gsis ?? []).map(([IndexName, pk, sk]) => {
-      addAttr(pk);
-      if (sk) addAttr(sk);
-      return {
-        IndexName,
-        KeySchema: [
-          { AttributeName: pk, KeyType: 'HASH' },
-          ...(sk ? [{ AttributeName: sk, KeyType: 'RANGE' as const }] : []),
-        ],
-        Projection: { ProjectionType: 'ALL' },
-      };
-    });
-    const res = await ddb.send(
-      new CreateTableCommand({
-        TableName: spec.name,
-        BillingMode: 'PAY_PER_REQUEST',
-        AttributeDefinitions: [...attrs.values()],
-        KeySchema: [
-          { AttributeName: spec.pk, KeyType: 'HASH' },
-          ...(spec.sk ? [{ AttributeName: spec.sk, KeyType: 'RANGE' as const }] : []),
-        ],
-        GlobalSecondaryIndexes: gsis.length ? gsis : undefined,
-        DeletionProtectionEnabled: spec.deletionProtection ?? false,
-        Tags: spec.tags ? tagList(spec.tags) : undefined,
-      }),
+export const ensureTable = Effect.fn('ensureTable')(
+  function* (spec: TableSpec) {
+    const existing = yield* ignoreNotFound(
+      send('dynamodb', new DescribeTableCommand({ TableName: spec.name })),
     );
-    arn = res.TableDescription?.TableArn;
-    created = true;
-    ctx.log('info', 'created table', `table ${spec.name}`);
-  }
+    let created = false;
+    let arn = existing?.Table?.TableArn;
 
-  await waitActive(ctx, spec.name);
-
-  if (!created && existing?.Table) {
-    // Add any missing GSIs (DynamoDB allows one index creation per UpdateTable call).
-    const have = new Set((existing.Table.GlobalSecondaryIndexes ?? []).map((g) => g.IndexName));
-    for (const [IndexName, pk, sk] of spec.gsis ?? []) {
-      if (have.has(IndexName)) continue;
-      await ddb.send(
-        new UpdateTableCommand({
-          TableName: spec.name,
-          AttributeDefinitions: [
-            { AttributeName: pk, AttributeType: 'S' },
-            ...(sk ? [{ AttributeName: sk, AttributeType: 'S' as const }] : []),
+    if (!existing?.Table) {
+      const attrs = new Map<string, AttributeDefinition>();
+      const addAttr = (n: string) => attrs.set(n, { AttributeName: n, AttributeType: 'S' });
+      addAttr(spec.pk);
+      if (spec.sk) addAttr(spec.sk);
+      const gsis: GlobalSecondaryIndex[] = (spec.gsis ?? []).map(([IndexName, pk, sk]) => {
+        addAttr(pk);
+        if (sk) addAttr(sk);
+        return {
+          IndexName,
+          KeySchema: [
+            { AttributeName: pk, KeyType: 'HASH' },
+            ...(sk ? [{ AttributeName: sk, KeyType: 'RANGE' as const }] : []),
           ],
-          GlobalSecondaryIndexUpdates: [
-            {
-              Create: {
-                IndexName,
-                KeySchema: [
-                  { AttributeName: pk, KeyType: 'HASH' },
-                  ...(sk ? [{ AttributeName: sk, KeyType: 'RANGE' as const }] : []),
-                ],
-                Projection: { ProjectionType: 'ALL' },
+          Projection: { ProjectionType: 'ALL' },
+        };
+      });
+      const res = yield* send(
+        'dynamodb',
+        new CreateTableCommand({
+          TableName: spec.name,
+          BillingMode: 'PAY_PER_REQUEST',
+          AttributeDefinitions: [...attrs.values()],
+          KeySchema: [
+            { AttributeName: spec.pk, KeyType: 'HASH' },
+            ...(spec.sk ? [{ AttributeName: spec.sk, KeyType: 'RANGE' as const }] : []),
+          ],
+          GlobalSecondaryIndexes: gsis.length ? gsis : undefined,
+          DeletionProtectionEnabled: spec.deletionProtection ?? false,
+          Tags: spec.tags ? tagList(spec.tags) : undefined,
+        }),
+      );
+      arn = res.TableDescription?.TableArn;
+      created = true;
+      yield* Effect.logInfo('created table');
+    }
+
+    yield* waitActive(spec.name);
+
+    if (!created && existing?.Table) {
+      // Add any missing GSIs (DynamoDB allows one index creation per UpdateTable call).
+      const have = new Set((existing.Table.GlobalSecondaryIndexes ?? []).map((g) => g.IndexName));
+      for (const [IndexName, pk, sk] of spec.gsis ?? []) {
+        if (have.has(IndexName)) continue;
+        yield* send(
+          'dynamodb',
+          new UpdateTableCommand({
+            TableName: spec.name,
+            AttributeDefinitions: [
+              { AttributeName: pk, AttributeType: 'S' },
+              ...(sk ? [{ AttributeName: sk, AttributeType: 'S' as const }] : []),
+            ],
+            GlobalSecondaryIndexUpdates: [
+              {
+                Create: {
+                  IndexName,
+                  KeySchema: [
+                    { AttributeName: pk, KeyType: 'HASH' },
+                    ...(sk ? [{ AttributeName: sk, KeyType: 'RANGE' as const }] : []),
+                  ],
+                  Projection: { ProjectionType: 'ALL' },
+                },
               },
-            },
-          ],
-        }),
-      );
-      ctx.log('info', `adding index ${IndexName}`, `table ${spec.name}`);
-      await waitActive(ctx, spec.name);
+            ],
+          }),
+        );
+        yield* Effect.logInfo(`adding index ${IndexName}`);
+        yield* waitActive(spec.name);
+      }
+      if (
+        spec.deletionProtection !== undefined &&
+        existing.Table.DeletionProtectionEnabled !== spec.deletionProtection
+      ) {
+        yield* send(
+          'dynamodb',
+          new UpdateTableCommand({
+            TableName: spec.name,
+            DeletionProtectionEnabled: spec.deletionProtection,
+          }),
+        );
+        yield* waitActive(spec.name);
+      }
+      if (spec.tags && arn)
+        yield* send('dynamodb', new TagResourceCommand({ ResourceArn: arn, Tags: tagList(spec.tags) }));
     }
-    if (
-      spec.deletionProtection !== undefined &&
-      existing.Table.DeletionProtectionEnabled !== spec.deletionProtection
-    ) {
-      await ddb.send(
-        new UpdateTableCommand({ TableName: spec.name, DeletionProtectionEnabled: spec.deletionProtection }),
-      );
-      await waitActive(ctx, spec.name);
-    }
-    if (spec.tags && arn)
-      await ddb.send(new TagResourceCommand({ ResourceArn: arn, Tags: tagList(spec.tags) }));
-  }
 
-  if (spec.ttlAttribute) {
-    const ttl = await ddb.send(new DescribeTimeToLiveCommand({ TableName: spec.name }));
-    const status = ttl.TimeToLiveDescription?.TimeToLiveStatus;
-    if (status !== 'ENABLED' && status !== 'ENABLING') {
-      await ddb.send(
-        new UpdateTimeToLiveCommand({
-          TableName: spec.name,
-          TimeToLiveSpecification: { Enabled: true, AttributeName: spec.ttlAttribute },
-        }),
-      );
+    if (spec.ttlAttribute) {
+      const ttl = yield* send('dynamodb', new DescribeTimeToLiveCommand({ TableName: spec.name }));
+      const status = ttl.TimeToLiveDescription?.TimeToLiveStatus;
+      if (status !== 'ENABLED' && status !== 'ENABLING') {
+        yield* send(
+          'dynamodb',
+          new UpdateTimeToLiveCommand({
+            TableName: spec.name,
+            TimeToLiveSpecification: { Enabled: true, AttributeName: spec.ttlAttribute },
+          }),
+        );
+      }
     }
-  }
 
-  if (spec.pointInTimeRecovery !== undefined) {
-    const backups = await ddb.send(new DescribeContinuousBackupsCommand({ TableName: spec.name }));
-    const enabled =
-      backups.ContinuousBackupsDescription?.PointInTimeRecoveryDescription?.PointInTimeRecoveryStatus ===
-      'ENABLED';
-    if (enabled !== spec.pointInTimeRecovery) {
-      await retry(
-        () =>
-          ddb.send(
-            new UpdateContinuousBackupsCommand({
-              TableName: spec.name,
-              PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: spec.pointInTimeRecovery },
-            }),
-          ),
-        BACKUPS_SETTLING,
-      );
+    if (spec.pointInTimeRecovery !== undefined) {
+      const backups = yield* send('dynamodb', new DescribeContinuousBackupsCommand({ TableName: spec.name }));
+      const enabled =
+        backups.ContinuousBackupsDescription?.PointInTimeRecoveryDescription?.PointInTimeRecoveryStatus ===
+        'ENABLED';
+      if (enabled !== spec.pointInTimeRecovery) {
+        yield* send(
+          'dynamodb',
+          new UpdateContinuousBackupsCommand({
+            TableName: spec.name,
+            PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: spec.pointInTimeRecovery },
+          }),
+        ).pipe(Effect.retry(BACKUPS_SETTLING));
+      }
     }
-  }
 
-  if (!arn) {
-    const d = await ddb.send(new DescribeTableCommand({ TableName: spec.name }));
-    arn = d.Table!.TableArn!;
-  }
-  return { name: spec.name, arn, created };
-}
+    if (!arn) {
+      const d = yield* send('dynamodb', new DescribeTableCommand({ TableName: spec.name }));
+      arn = d.Table!.TableArn!;
+    }
+    return { name: spec.name, arn, created } satisfies TableState;
+  },
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `table ${spec.name}` }),
+);
 
 /**
  * Changing point-in-time recovery on a table created moments ago: DynamoDB
@@ -185,39 +196,43 @@ export async function ensureTable(ctx: EngineContext, spec: TableSpec): Promise<
  * failed orbit's first prod deploy. Retried for up to ~2 minutes.
  */
 export const BACKUPS_SETTLING = {
-  when: (e: unknown) => errorName(e) === 'ContinuousBackupsUnavailableException',
-  attempts: 30,
-  delayMs: 1_000,
-  maxDelayMs: 5_000,
-} as const;
+  while: (e: AwsError) => e.code === 'ContinuousBackupsUnavailableException',
+  schedule: backoff({ attempts: 30, delay: '1 second', maxDelay: '5 seconds' }),
+};
 
-async function waitActive(ctx: EngineContext, name: string): Promise<void> {
-  await waitFor(`table ${name} ACTIVE`, async () => {
-    const d = await ctx.clients.dynamodb.send(new DescribeTableCommand({ TableName: name }));
-    const t = d.Table;
-    return (
-      t?.TableStatus === 'ACTIVE' && (t.GlobalSecondaryIndexes ?? []).every((g) => g.IndexStatus === 'ACTIVE')
+const waitActive = (name: string) =>
+  waitFor(
+    `table ${name} ACTIVE`,
+    Effect.map(
+      send('dynamodb', new DescribeTableCommand({ TableName: name })),
+      ({ Table: t }) =>
+        t?.TableStatus === 'ACTIVE' &&
+        (t.GlobalSecondaryIndexes ?? []).every((g) => g.IndexStatus === 'ACTIVE'),
+    ),
+  );
+
+export const describeTable = Effect.fn('describeTable')(function* (name: string) {
+  return (yield* ignoreNotFound(send('dynamodb', new DescribeTableCommand({ TableName: name }))))?.Table;
+});
+
+export const deleteTable = Effect.fn('deleteTable')(
+  function* (name: string) {
+    const t = yield* describeTable(name);
+    if (!t) return false;
+    if (t.DeletionProtectionEnabled) {
+      yield* send('dynamodb', new UpdateTableCommand({ TableName: name, DeletionProtectionEnabled: false }));
+      yield* waitActive(name);
+    }
+    yield* ignoreNotFound(send('dynamodb', new DeleteTableCommand({ TableName: name })));
+    yield* waitFor(
+      `table ${name} deleted`,
+      Effect.map(describeTable(name), (table) => !table),
+      {
+        timeout: '2 minutes',
+      },
     );
-  });
-}
-
-export async function describeTable(ctx: EngineContext, name: string) {
-  return (await ignoreNotFound(ctx.clients.dynamodb.send(new DescribeTableCommand({ TableName: name }))))
-    ?.Table;
-}
-
-export async function deleteTable(ctx: EngineContext, name: string): Promise<boolean> {
-  const ddb = ctx.clients.dynamodb;
-  const t = await describeTable(ctx, name);
-  if (!t) return false;
-  if (t.DeletionProtectionEnabled) {
-    await ddb.send(new UpdateTableCommand({ TableName: name, DeletionProtectionEnabled: false }));
-    await waitActive(ctx, name);
-  }
-  await ignoreNotFound(ddb.send(new DeleteTableCommand({ TableName: name })));
-  await waitFor(`table ${name} deleted`, async () => !(await describeTable(ctx, name)), {
-    timeoutMs: 120_000,
-  });
-  ctx.log('info', 'deleted table', `table ${name}`);
-  return true;
-}
+    yield* Effect.logInfo('deleted table');
+    return true;
+  },
+  (effect, name) => Effect.annotateLogs(effect, { resource: `table ${name}` }),
+);

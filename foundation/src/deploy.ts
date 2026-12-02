@@ -25,11 +25,13 @@ import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
+import { NodeRuntime } from '@effect/platform-node';
 import {
   ANALYTICS_KVS_KEY,
   type AnalyticsKvsEntry,
   names,
   type PlatformRuntimeConfig,
+  PlatformRuntimeConfigSchema,
   PROD_STAGE,
   platformNames,
   TELEMETRY_FILTER_PATTERN,
@@ -37,10 +39,8 @@ import {
 } from '@ericminassian/platform-core';
 import {
   accountSubscriptionDestination,
-  createEngine,
-  type EngineContext,
   type EngineLogEntry,
-  engineContext,
+  engineLogger,
   ensureAccountSubscriptionFilter,
   ensureParameterOnce,
   ensurePermission,
@@ -49,9 +49,11 @@ import {
   getParameter,
   putKey,
   removePermission,
+  StageEngine,
   subscriptionDestination,
   syncPlatformEntry,
 } from '@ericminassian/platform-engine';
+import { Cause, Effect, Layer, Logger, References, Schema } from 'effect';
 import config from '../../platform.config.ts';
 import { deployControlPlane } from './control-plane.ts';
 import { ANALYTICS_URL_OUTPUT, CONTROL_PLANE_APP, FOUNDATION_STACK, TELEMETRY_OUTPUTS } from './stack.ts';
@@ -84,6 +86,24 @@ function printEngineLog(e: EngineLogEntry) {
   console.log(`    ${mark} ${e.msg}${e.resource ? `  (${e.resource})` : ''}`);
 }
 
+/** A line of the deploy's own (`say`): printed as written, where the engine's print as progress. */
+const OWN = 'foundation';
+const say = (line: string) => Effect.logInfo(line).pipe(Effect.annotateLogs({ [OWN]: true }));
+
+/** The deploy's lines on stdout: its own as written, the engine's as `printEngineLog` puts them. */
+const engineLines = engineLogger(printEngineLog);
+const deployLogger = Logger.make((options) => {
+  if (!options.fiber.getRef(References.CurrentLogAnnotations)[OWN]) return engineLines.log(options);
+  const { message } = options;
+  console.log((Array.isArray(message) ? message : [message]).join(' '));
+});
+
+/** The foundation stack isn't there (yet), or lacks what this phase needs. */
+class FoundationMissing extends Schema.TaggedError<FoundationMissing, { readonly brand: unique symbol }>()(
+  'FoundationMissing',
+  { message: Schema.String },
+) {}
+
 async function describeStack() {
   const cfn = new CloudFormationClient({ region: config.region });
   try {
@@ -110,28 +130,34 @@ async function deployStack(): Promise<void> {
   if (code !== 0) throw new Error(`cdk deploy exited with ${code}`);
 }
 
-async function stackOutputs<K extends string>(keys: readonly K[]): Promise<Record<K, string>> {
-  const outputs = (await describeStack())?.Outputs ?? [];
-  const values = {} as Record<K, string>;
-  for (const key of keys) {
-    const value = outputs.find((o) => o.OutputKey === key)?.OutputValue;
-    if (!value)
-      throw new Error(`stack ${FOUNDATION_STACK} has no output ${key}; deploy the foundation first`);
-    values[key] = value;
-  }
-  return values;
-}
+const stackOutputs = <K extends string>(keys: readonly K[]) =>
+  Effect.gen(function* () {
+    const outputs = (yield* Effect.promise(() => describeStack()))?.Outputs ?? [];
+    const values = {} as Record<K, string>;
+    for (const key of keys) {
+      const value = outputs.find((o) => o.OutputKey === key)?.OutputValue;
+      if (!value)
+        return yield* new FoundationMissing({
+          message: `stack ${FOUNDATION_STACK} has no output ${key}; deploy the foundation first`,
+        });
+      values[key] = value;
+    }
+    return values;
+  });
 
-async function stackOutput(key: string): Promise<string> {
-  return (await stackOutputs([key] as const))[key] as string;
-}
+const stackOutput = (key: string) => Effect.map(stackOutputs([key] as const), (o) => o[key] as string);
 
-async function runtimeConfig(ctx: EngineContext): Promise<PlatformRuntimeConfig> {
-  const raw = await getParameter(ctx, platformNames.runtimeConfigParameter);
+const runtimeConfig = Effect.gen(function* () {
+  const raw = yield* getParameter(platformNames.runtimeConfigParameter);
   if (!raw)
-    throw new Error(`${platformNames.runtimeConfigParameter} is missing; deploy the foundation first`);
-  return JSON.parse(raw) as PlatformRuntimeConfig;
-}
+    return yield* new FoundationMissing({
+      message: `${platformNames.runtimeConfigParameter} is missing; deploy the foundation first`,
+    });
+  const decoded: PlatformRuntimeConfig = yield* Schema.decodeUnknownEffect(
+    Schema.fromJsonString(PlatformRuntimeConfigSchema),
+  )(raw);
+  return decoded;
+});
 
 /**
  * The router's entry for the analytics ingest (`ANALYTICS_KVS_KEY`): its
@@ -139,8 +165,8 @@ async function runtimeConfig(ctx: EngineContext): Promise<PlatformRuntimeConfig>
  * reach the ingest only once both exist. The store is read only when the
  * entry changed since the last deploy wrote it, or a week on.
  */
-async function ensureAnalyticsEntry(ctx: EngineContext, runtime: PlatformRuntimeConfig): Promise<void> {
-  const secret = await ensureParameterOnce(ctx, {
+const ensureAnalyticsEntry = Effect.fnUntraced(function* (runtime: PlatformRuntimeConfig) {
+  const secret = yield* ensureParameterOnce({
     name: platformNames.analyticsSecretParameter,
     secure: true,
     description: 'The secret the router sends the browser analytics ingest',
@@ -148,102 +174,106 @@ async function ensureAnalyticsEntry(ctx: EngineContext, runtime: PlatformRuntime
   });
   const kvsArn = runtime.kvsArn;
   if (!kvsArn) return;
-  const entry: AnalyticsKvsEntry = { o: new URL(await stackOutput(ANALYTICS_URL_OUTPUT)).host, k: secret };
+  const entry: AnalyticsKvsEntry = { o: new URL(yield* stackOutput(ANALYTICS_URL_OUTPUT)).host, k: secret };
   const value = JSON.stringify(entry);
   // Reading the store is billed: skipped while the entry is what the last deploy wrote.
-  await syncPlatformEntry(ctx, { kvsArn, entry: 'analytics', content: value }, async () => {
-    if ((await getKey(ctx, kvsArn, ANALYTICS_KVS_KEY)) === value) return;
-    await putKey(ctx, kvsArn, ANALYTICS_KVS_KEY, value);
-    console.log(`    analytics: the router sends beacons to ${entry.o}`);
-  });
-}
+  yield* syncPlatformEntry(
+    { kvsArn, entry: 'analytics', content: value },
+    Effect.gen(function* () {
+      if ((yield* getKey(kvsArn, ANALYTICS_KVS_KEY)) === value) return;
+      yield* putKey(kvsArn, ANALYTICS_KVS_KEY, value);
+      yield* say(`    analytics: the router sends beacons to ${entry.o}`);
+    }),
+  );
+});
 
-async function main(): Promise<void> {
+const main = Effect.gen(function* () {
   const phases = parsePhases(process.argv.slice(2));
-  const engine = createEngine({ region: config.region, log: printEngineLog });
-  const ctx = engineContext(engine);
+  const engine = yield* StageEngine;
 
   if (phases.includes('foundation')) {
-    console.log(`▸ foundation: stack ${FOUNDATION_STACK}`);
-    await deployStack();
-    await ensureParameterOnce(ctx, {
+    yield* say(`▸ foundation: stack ${FOUNDATION_STACK}`);
+    yield* Effect.promise(() => deployStack());
+    yield* ensureParameterOnce({
       name: platformNames.sessionKeyParameter,
       secure: true,
       description: 'HMAC key for platform sessions and CLI tokens',
       generate: () => randomBytes(32).toString('base64url'),
     });
-    await ensureAnalyticsEntry(ctx, await runtimeConfig(ctx));
+    yield* ensureAnalyticsEntry(yield* runtimeConfig);
   }
 
   if (phases.includes('control-plane')) {
-    console.log(`▸ control-plane: app "${CONTROL_PLANE_APP}" (stage ${PROD_STAGE})`);
-    const runtime = await runtimeConfig(ctx);
-    const result = await deployControlPlane({
-      engine,
-      ctx,
+    yield* say(`▸ control-plane: app "${CONTROL_PLANE_APP}" (stage ${PROD_STAGE})`);
+    const runtime = yield* runtimeConfig;
+    const result = yield* deployControlPlane({
       config,
       runtime,
-      roleArn: await stackOutput('ControlPlaneRoleArn'),
+      roleArn: yield* stackOutput('ControlPlaneRoleArn'),
       repoRoot,
     });
-    console.log(`    control plane ${result.deploymentId} → ${result.url}`);
+    yield* say(`    control plane ${result.deploymentId} → ${result.url}`);
     // The edge floor's trigger (stack.ts) invokes the worker, which only exists from here on.
     // The sid doesn't start with `events-`: the engine prunes those it didn't make for the stage.
     if (runtime.edgeFloor) {
-      await ensurePermission(ctx, {
+      yield* ensurePermission({
         functionName: names.workerFunction(CONTROL_PLANE_APP, PROD_STAGE),
         statementId: EDGE_FLOOR_PERMISSION,
         principal: 'events.amazonaws.com',
         action: 'lambda:InvokeFunction',
         sourceArn: runtime.edgeFloor.ruleArn,
       });
-      console.log('    edge floor: its alarm can reach the worker');
+      yield* say('    edge floor: its alarm can reach the worker');
     } else {
-      await removePermission(ctx, names.workerFunction(CONTROL_PLANE_APP, PROD_STAGE), EDGE_FLOOR_PERMISSION);
+      yield* removePermission(names.workerFunction(CONTROL_PLANE_APP, PROD_STAGE), EDGE_FLOOR_PERMISSION);
     }
     // The public subscribe key and the router's realtime entry live outside the stack (the
     // control plane extends the key nightly); make sure both exist as soon as the API does.
-    if (await engine.ensureRealtimePlatform(runtime))
-      console.log('    realtime: key and route entry current');
+    if (yield* engine.ensureRealtimePlatform(runtime))
+      yield* say('    realtime: key and route entry current');
     // platform.config.ts `hosts`: each is an entry in the route store, which no app deploy writes.
-    const hosts = await engine.ensureHosts(runtime);
-    console.log(`    hosts: ${hosts.length ? `updated ${hosts.join(', ')}` : 'current'}`);
+    const hosts = yield* engine.ensureHosts(runtime);
+    yield* say(`    hosts: ${hosts.length ? `updated ${hosts.join(', ')}` : 'current'}`);
   }
 
   if (phases.includes('telemetry')) {
-    console.log('▸ telemetry: log subscriptions → telemetry stream → control plane worker');
-    const runtime = await runtimeConfig(ctx);
+    yield* say('▸ telemetry: log subscriptions → telemetry stream → control plane worker');
+    const runtime = yield* runtimeConfig;
     const workerArn = runtime.telemetryFunctionArn;
-    if (!workerArn) throw new Error('runtime config has no telemetryFunctionArn');
-    const telemetry = await stackOutputs(Object.values(TELEMETRY_OUTPUTS));
+    if (!workerArn)
+      return yield* new FoundationMissing({ message: 'runtime config has no telemetryFunctionArn' });
+    const telemetry = yield* stackOutputs(Object.values(TELEMETRY_OUTPUTS));
     const streamArn = telemetry[TELEMETRY_OUTPUTS.stream];
     const roleArn = telemetry[TELEMETRY_OUTPUTS.logsRole];
     // Before the subscriptions move, so the first buffer finds the worker open to its rule.
-    await ensurePermission(ctx, {
+    yield* ensurePermission({
       functionName: workerArn,
       statementId: TELEMETRY_PERMISSION,
       principal: 'events.amazonaws.com',
       action: 'lambda:InvokeFunction',
       sourceArn: telemetry[TELEMETRY_OUTPUTS.trigger],
     });
-    const before = await Promise.all([
-      accountSubscriptionDestination(ctx, ACCOUNT_SUBSCRIPTION),
-      subscriptionDestination(ctx, platformNames.edgeLogGroup, platformNames.edgeLogDelivery),
-    ]);
+    const before = yield* Effect.all(
+      [
+        accountSubscriptionDestination(ACCOUNT_SUBSCRIPTION),
+        subscriptionDestination(platformNames.edgeLogGroup, platformNames.edgeLogDelivery),
+      ],
+      { concurrency: 'unbounded' },
+    );
     // A subscription has one destination, so moving it from the worker to the stream neither
     // copies nor drops a line: each goes to one or the other, and the worker processes both.
     // The processor's own log group is excluded so it can't feed itself, and the router's access
     // log has a filter of its own: none of its lines are telemetry lines, and all of them count.
     // Stages' browser log groups (the analytics ingest's lines) are under it like their others.
     // The trace list knows a stage with a group left out isn't listed (`UNSUBSCRIBED_LOG_GROUPS`).
-    await ensureAccountSubscriptionFilter(ctx, {
+    yield* ensureAccountSubscriptionFilter({
       name: ACCOUNT_SUBSCRIPTION,
       destinationArn: streamArn,
       roleArn,
       filterPattern: TELEMETRY_FILTER_PATTERN,
       excludeLogGroups: [...UNSUBSCRIBED_LOG_GROUPS],
     });
-    await ensureSubscriptionFilter(ctx, {
+    yield* ensureSubscriptionFilter({
       name: platformNames.edgeLogDelivery,
       logGroup: platformNames.edgeLogGroup,
       destinationArn: streamArn,
@@ -253,20 +283,29 @@ async function main(): Promise<void> {
     // CloudWatch Logs retries a delivery Lambda throttled for up to a day, so the worker's grant to
     // it goes a deploy after the switch rather than with it.
     if (before.every((d) => d === streamArn)) {
-      await removePermission(ctx, workerArn, LOGS_PERMISSION);
+      yield* removePermission(workerArn, LOGS_PERMISSION);
     } else {
-      console.log(
+      yield* say(
         '    subscriptions now go to the telemetry stream; the next deploy drops the worker’s logs grant',
       );
     }
   }
 
-  console.log('\nPlatform is up to date.');
-}
+  yield* say('\nPlatform is up to date.');
+  return undefined;
+});
 
-try {
-  await main();
-} catch (e) {
-  console.error(`\n✗ ${e instanceof Error ? (e.stack ?? String(e)) : String(e)}`);
-  process.exitCode = 1;
-}
+main.pipe(
+  Effect.tapCause((cause) =>
+    Effect.sync(() => {
+      const e = Cause.squash(cause);
+      console.error(
+        `\n✗ ${Cause.hasDies(cause) ? Cause.pretty(cause) : e instanceof Error ? e.message : String(e)}`,
+      );
+    }),
+  ),
+  Effect.provide(
+    Layer.mergeAll(StageEngine.layerAws({ region: config.region }), Logger.layer([deployLogger])),
+  ),
+  NodeRuntime.runMain({ disableErrorReporting: true }),
+);

@@ -14,7 +14,7 @@ import {
   type ResolvedManifest,
   type TelemetryEvent,
 } from '@ericminassian/platform-core';
-import { agentBundle, engineContext } from '@ericminassian/platform-engine';
+import { agentBundle, Aws } from '@ericminassian/platform-engine';
 import {
   cloudWatchLogSink,
   createIngest,
@@ -25,6 +25,7 @@ import {
   s3ReplaySink,
   type TokenVerifier,
 } from '@ericminassian/platform-engine/analytics';
+import { Context } from 'effect';
 import { CliError } from '../util/output.ts';
 import type { LocalStage } from './local-stage.ts';
 import type { LocalAnalytics } from './router.ts';
@@ -171,22 +172,22 @@ export function startLocalAnalytics(
     onError: (e: unknown) => void;
   },
 ): LocalAnalytics {
-  const ctx = engineContext(stage.engine);
+  const { clients } = Context.get(stage.services, Aws);
   const replayBucket = stage.platform.analytics?.replayBucket;
   if (!replayBucket) throw new Error('the local platform has no replay bucket');
   const auth = stage.bindings.auth;
   const tokens: TokenVerifier = auth
     ? jwksTokenVerifier({ jwksUri: auth.jwksUri, issuer: localIssuers(auth), fetch: emulatorFetch(opts.ca) })
     : { verify: async () => undefined };
-  const store = dynamoIngestStore(ctx.clients.dynamodb, stage.platform.telemetryTable);
+  const store = dynamoIngestStore(clients.dynamodb, stage.platform.telemetryTable);
   const doc = opts.flags ? localFlagsDocument(manifest, opts.flags) : undefined;
   const secret = randomBytes(32).toString('base64url');
   const ingest = createIngest({
     // No control plane writes the flags row locally: the run's values stand in for it.
     store: { ...store, flags: async () => doc },
-    logs: teeLogs(cloudWatchLogSink(ctx.clients.logs), opts.print),
+    logs: teeLogs(cloudWatchLogSink(clients.logs), opts.print),
     maps: staticMaps(manifest.name, stage.stage, stage.deploymentId, opts.staticDir),
-    replays: s3ReplaySink(ctx.clients.s3, replayBucket),
+    replays: s3ReplaySink(clients.s3, replayBucket),
     tokens,
     secret: async () => secret,
     replaySessionsPerDay: REPLAY_SESSIONS_PER_DAY,

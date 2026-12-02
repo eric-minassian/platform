@@ -1,6 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import type { Server } from 'node:http';
 import { resolve } from 'node:path';
 import {
   DEV_UPLOAD_PATH,
@@ -13,15 +12,16 @@ import {
   publicStores,
 } from '@ericminassian/platform-core';
 import { EMULATOR_INSTALL_HINT } from '@ericminassian/platform-engine';
+import { Effect } from 'effect';
 import pc from 'picocolors';
 import { SDK_SERVER } from '../build.ts';
 import { loadProject, resolveFromApp } from '../project.ts';
 import { freePort, portFree, waitForPort } from '../util/net.ts';
 import { CliError, info, step, success, warn } from '../util/output.ts';
 import { localFlagValues, startLocalAnalytics } from './analytics.ts';
-import { type LocalCron, scheduleCrons } from './crons.ts';
+import { type CronScheduler, forkCrons, type LocalCron } from './crons.ts';
 import { tsxArgs } from './entries.ts';
-import { type LocalStage, localEnv, startLocalStage } from './local-stage.ts';
+import { acquireLocalStage, type LocalStage, localEnv } from './local-stage.ts';
 import { createInbox, localMailUrl } from './mail.ts';
 import { formatEvent, formatMail, prefixer } from './pretty.ts';
 import { killTree } from './proc.ts';
@@ -32,9 +32,10 @@ import {
   localRouteRecord,
   startLocalRouter,
 } from './router.ts';
+import { signalled } from './signals.ts';
 import { relayUpload } from './upload-relay.ts';
 import { startWebDev } from './web-dev.ts';
-import { type Dispatcher, startLocalWorker, startWorkerDispatch } from './worker.ts';
+import { acquireLocalWorker, acquireWorkerDispatch, type Dispatcher } from './worker.ts';
 
 export interface DevOptions {
   cwd: string;
@@ -59,54 +60,54 @@ const DEV_UPLOADS = { [DEV_UPLOAD_RELAY_ENV]: '1' };
  *  local sign-in page ──────────────────┤
  *  mail inbox (`Email.send` posts here) ┘
  *  worker (real Node, tsx watch) ← dispatcher (emulator SQS + EventBridge tap + local crons)
+ *
+ * Everything it starts lives in one scope, each piece released by its own
+ * finalizer: Ctrl+C (SIGINT, SIGTERM) or a piece that fails to start ends the
+ * scope, which stops what started before it in reverse order, the emulator
+ * last.
  */
-export async function runDev(opts: DevOptions): Promise<void> {
-  const { root, manifest } = await loadProject(opts.cwd);
+export const runDev = Effect.fn('runDev')(function* (opts: DevOptions) {
+  // A signal is how `plat dev` ends: it interrupts the run, and the scope's finalizers stop the rest.
+  yield* Effect.raceFirst(
+    Effect.scoped(dev(opts)),
+    Effect.tap(signalled, () => Effect.sync(() => info(pc.dim('\nstopping…')))),
+  );
+});
+
+const dev = Effect.fnUntraced(function* (opts: DevOptions) {
+  const { root, manifest } = yield* Effect.promise(() => loadProject(opts.cwd));
   const flags = localFlagValues(manifest, opts.flags ?? []);
   // The router binds last, after the slow emulator start; find out now.
-  if (!(await portFree(opts.port))) {
-    throw new CliError(`port ${opts.port} is in use`, {
+  if (!(yield* Effect.promise(() => portFree(opts.port)))) {
+    return yield* new CliError(`port ${opts.port} is in use`, {
       hint: 'another `plat dev` may be running; pick a free port with --port <port> or PLAT_DEV_PORT',
     });
   }
-  const children: ChildProcess[] = [];
-  const cleanups: Array<() => void | Promise<void>> = [];
-  let stage: LocalStage | undefined;
-  let router: Server | undefined;
-  let shuttingDown = false;
+  let stopping = false;
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      stopping = true;
+    }),
+  );
 
-  const shutdown = async (code = 0) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    info(pc.dim('\nstopping…'));
-    for (const fn of cleanups) await fn();
-    for (const c of children) killTree(c);
-    router?.close();
-    await stage?.stop();
-    process.exit(code);
-  };
-  process.once('SIGINT', () => void shutdown(0));
-  process.once('SIGTERM', () => void shutdown(0));
-
-  try {
-    step('starting the AWS Emulator');
-    stage = await startLocalStage({
-      root,
-      manifest,
-      stage: LOCAL_STAGE,
-      port: opts.port,
-      ...(flags ? { flags } : {}),
-      log: (e) => {
-        if (e.level !== 'info' || process.env.PLAT_DEV_VERBOSE) info(pc.dim(`  engine ${e.level}: ${e.msg}`));
-      },
-    });
-  } catch (err) {
-    await stage?.stop();
-    if ((err as Error).message === EMULATOR_INSTALL_HINT) {
-      throw new CliError('the AWS Emulator is not installed', { hint: EMULATOR_INSTALL_HINT });
-    }
-    throw err;
-  }
+  step('starting the AWS Emulator');
+  const stage = yield* acquireLocalStage({
+    root,
+    manifest,
+    stage: LOCAL_STAGE,
+    port: opts.port,
+    ...(flags ? { flags } : {}),
+    log: (e) => {
+      if (e.level !== 'info' || process.env.PLAT_DEV_VERBOSE) info(pc.dim(`  engine ${e.level}: ${e.msg}`));
+    },
+  }).pipe(
+    Effect.catchTag('EmulatorError', (e) =>
+      e.message === EMULATOR_INSTALL_HINT
+        ? Effect.fail(new CliError('the AWS Emulator is not installed', { hint: EMULATOR_INSTALL_HINT }))
+        : Effect.fail(new CliError(e.message)),
+    ),
+    Effect.mapError((e) => (e instanceof CliError ? e : new CliError(e.message))),
+  );
   success(`provisioned ${manifest.name} (${stage.result.resources.length} resources) in the emulator`);
 
   const state: LocalRouterState = {
@@ -164,28 +165,31 @@ export async function runDev(opts: DevOptions): Promise<void> {
   // Nothing is sent locally: the server and worker post each message to the
   // inbox the router serves, and every message gets a line here.
   const inboxUrl = `http://${manifest.name}.localhost:${opts.port}${EMAIL_INBOX_PATH}`;
-  const inbox = createInbox({
-    app: manifest.name,
-    onMessage: (mail) => info(`${pc.cyan('mail  │')} ${formatMail(mail, `${inboxUrl}/${mail.id}`)}`),
-  });
-  cleanups.push(() => inbox.close());
+  const inbox = yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      createInbox({
+        app: manifest.name,
+        onMessage: (mail) => info(`${pc.cyan('mail  │')} ${formatMail(mail, `${inboxUrl}/${mail.id}`)}`),
+      }),
+    ),
+    (opened) => Effect.sync(() => opened.close()),
+  );
   const mailUrl = localMailUrl(`http://127.0.0.1:${opts.port}`);
 
   // ------------------------------------------------------------ worker
   let dispatcher: Dispatcher | undefined;
   if (manifest.worker) {
     // The dispatcher's port first: the worker posts its own retries and sends there.
-    const jobsPort = await freePort();
-    const worker = await startLocalWorker(stage, manifest, root, {
+    const jobsPort = yield* Effect.promise(() => freePort());
+    const worker = yield* acquireLocalWorker(stage, manifest, root, {
       mailUrl,
       jobsUrl: `http://127.0.0.1:${jobsPort}/`,
       env: DEV_UPLOADS,
     });
-    children.push(worker.child);
     const out = prefixer(pc.yellow('worker│'), (s) => process.stdout.write(s), { spans: opts.spans });
     worker.child.stdout!.on('data', out);
     worker.child.stderr!.on('data', out);
-    dispatcher = await startWorkerDispatch(
+    dispatcher = yield* acquireWorkerDispatch(
       stage,
       manifest,
       worker,
@@ -194,7 +198,6 @@ export async function runDev(opts: DevOptions): Promise<void> {
       },
       { port: jobsPort },
     );
-    cleanups.push(() => dispatcher?.stop());
   }
   const workerUrl = dispatcher?.url;
 
@@ -210,41 +213,43 @@ export async function runDev(opts: DevOptions): Promise<void> {
     if (!r.ok) throw new CliError(`cron ${name} failed: ${r.error?.message}`);
   };
   const crons = dispatcher
-    ? scheduleCrons(
+    ? yield* forkCrons(
         Object.entries(manifest.crons).map(([name, c]): LocalCron => ({ name, ...c })),
-        (name) => runCron(name).catch((err) => warn((err as Error).message)),
+        (name) => Effect.promise(() => runCron(name).catch((err: unknown) => warn((err as Error).message))),
       )
     : undefined;
-  if (crons) cleanups.push(() => crons.stop());
 
   // ------------------------------------------------------------ web server
   if (manifest.web?.server) {
-    const { child, port: serverPort } = await spawnWebServer(stage, manifest, root, {
+    const { child, port: serverPort } = yield* acquireWebServer(stage, manifest, root, {
       ...(workerUrl ? { workerUrl } : {}),
       mailUrl,
     });
-    children.push(child);
     const out = prefixer(pc.green('web   │'), (s) => process.stdout.write(s), { spans: opts.spans });
     child.stdout!.on('data', out);
     child.stderr!.on('data', out);
     child.once('exit', (code) => {
-      if (!shuttingDown) warn(`web server exited (code ${code})`);
+      if (!stopping) warn(`web server exited (code ${code})`);
     });
-    void (async () => {
-      try {
-        await waitForPort(serverPort, '127.0.0.1', 60_000);
-        state.server = { host: '127.0.0.1', port: serverPort };
-      } catch (err) {
-        warn(`web server did not start: ${(err as Error).message}`);
-      }
-    })();
+    yield* Effect.tryPromise(() => waitForPort(serverPort, '127.0.0.1', 60_000)).pipe(
+      Effect.match({
+        onSuccess: () => {
+          state.server = { host: '127.0.0.1', port: serverPort };
+        },
+        onFailure: (e) => warn(`web server did not start: ${messageOf(e.cause)}`),
+      }),
+      Effect.forkScoped,
+    );
   }
 
   // ------------------------------------------------------------ frontend dev server
   if (manifest.web?.dev) {
     const preferred = manifest.web.dev.port;
-    const { child, port, ready } = await startWebDev(root, manifest.web.dev, opts.port);
-    children.push(child);
+    const devConfig = manifest.web.dev;
+    const { child, port, ready } = yield* Effect.acquireRelease(
+      Effect.promise(() => startWebDev(root, devConfig, opts.port)),
+      (started) => Effect.sync(() => killTree(started.child)),
+    );
     if (preferred && port !== preferred) {
       info(pc.dim(`  web.dev.port ${preferred} is in use; the frontend dev server gets port ${port}`));
     }
@@ -252,19 +257,25 @@ export async function runDev(opts: DevOptions): Promise<void> {
     child.stdout!.on('data', out);
     child.stderr!.on('data', out);
     child.once('exit', (code) => {
-      if (!shuttingDown && state.webDev) warn(`frontend dev server exited (code ${code})`);
+      if (!stopping && state.webDev) warn(`frontend dev server exited (code ${code})`);
     });
     state.webDevStarting = true;
-    void (async () => {
-      try {
-        await ready;
-        state.webDev = { host: 'localhost', port };
-      } catch (err) {
-        if (!shuttingDown) warn(`frontend dev server did not start: ${(err as Error).message}`);
-      } finally {
-        state.webDevStarting = false;
-      }
-    })();
+    yield* Effect.tryPromise(() => ready).pipe(
+      Effect.match({
+        onSuccess: () => {
+          state.webDev = { host: 'localhost', port };
+        },
+        onFailure: (e) => {
+          if (!stopping) warn(`frontend dev server did not start: ${messageOf(e.cause)}`);
+        },
+      }),
+      Effect.ensuring(
+        Effect.sync(() => {
+          state.webDevStarting = false;
+        }),
+      ),
+      Effect.forkScoped,
+    );
   }
 
   // ------------------------------------------------------------ router
@@ -306,17 +317,25 @@ export async function runDev(opts: DevOptions): Promise<void> {
     },
   ];
   // Local sign-in (`/__platform/auth/*`) is served by the SDK's server wrapper in local mode.
-  router = await startLocalRouter({
-    port: opts.port,
-    host: '127.0.0.1',
-    state: () => state,
-    inbox,
-    intercept,
-  });
+  yield* Effect.acquireRelease(
+    Effect.promise(() =>
+      startLocalRouter({ port: opts.port, host: '127.0.0.1', state: () => state, inbox, intercept }),
+    ),
+    (router) => Effect.sync(() => router.close()),
+  );
 
   printBanner(manifest, stage, opts.port, crons, inboxUrl, flags);
-  await new Promise(() => {}); // run until signalled
-}
+  return yield* Effect.never;
+});
+
+const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** `spawnWebServer` for as long as the current scope: closing it kills the server's process group. */
+export const acquireWebServer = (...args: Parameters<typeof spawnWebServer>) =>
+  Effect.acquireRelease(
+    Effect.promise(() => spawnWebServer(...args)),
+    ({ child }) => Effect.sync(() => killTree(child)),
+  );
 
 /**
  * The app's server exactly as the Web Function runs it (SDK wrapper, bindings,
@@ -359,7 +378,7 @@ function printBanner(
   manifest: ResolvedManifest,
   stage: LocalStage,
   port: number,
-  crons: ReturnType<typeof scheduleCrons> | undefined,
+  crons: CronScheduler | undefined,
   inboxUrl: string,
   flags: Readonly<Record<string, boolean | string>> | undefined,
 ): void {

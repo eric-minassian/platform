@@ -7,28 +7,34 @@ import {
   platformNames,
   type RealtimeRuntimeConfig,
 } from '@ericminassian/platform-core';
+import { Effect } from 'effect';
 import { strToU8, zipSync } from 'fflate';
+import { Aws, send } from './aws.ts';
 import { findEventApi } from './drivers/appsync.ts';
 import { ensureUserPool } from './drivers/cognito.ts';
 import { ensureTable } from './drivers/dynamodb.ts';
 import { ensureRole } from './drivers/iam.ts';
 import { ensureBucket } from './drivers/s3.ts';
 import { ensureEmailIdentity } from './drivers/ses.ts';
+import { type AwsError, ignoreNotFound, ResourceFailed } from './errors.ts';
 import { serviceTrustPolicy } from './policy.ts';
-import { type EngineContext, ignoreNotFound, platformTags, waitFor } from './util.ts';
+import { platformTags, waitFor } from './util.ts';
 
 /**
  * Inside a fresh AWS Emulator, create the shared resources a stage deploy
  * expects (the ones the foundation stack holds in AWS, minus CloudFront, DNS,
  * certificates and IAM) and describe them as a runtime config.
  */
-export async function ensureLocal(
-  ctx: EngineContext,
-  opts: { domain?: string; port: number; jwksBaseUrl: string },
-): Promise<PlatformRuntimeConfig> {
-  if (ctx.target !== 'emulator') throw new Error('ensureLocalPlatform only runs against the AWS Emulator');
-  const accountId = await ctx.accountId();
-  const region = ctx.region;
+export const ensureLocal = Effect.fn('ensureLocal')(function* (opts: {
+  domain?: string;
+  port: number;
+  jwksBaseUrl: string;
+}): Effect.fn.Return<PlatformRuntimeConfig, AwsError | ResourceFailed, Aws> {
+  const aws = yield* Aws;
+  if (aws.target !== 'emulator')
+    return yield* Effect.die('ensureLocalPlatform only runs against the AWS Emulator');
+  const accountId = yield* aws.accountId;
+  const region = aws.region;
   const tags = platformTags('local');
   const artifactsBucket = platformNames.artifactsBucket(accountId, region);
   const sitesBucket = platformNames.sitesBucket(accountId, region);
@@ -38,45 +44,48 @@ export async function ensureLocal(
 
   // Nothing here depends on anything else, and the tables spend seconds becoming ACTIVE, so
   // everything is created at once: this is most of `plat dev`'s and every emulator test's startup.
-  const [userPoolId, realtime, mail] = await Promise.all([
-    ensureUserPool(ctx, { name: platformNames.userPool, tags }),
-    ensureLocalRealtime(ctx, tags),
-    // Stages get real tenants and configuration sets in the emulator, so the domain they're
-    // associated with must exist. It never verifies and nothing is sent: local stages hand
-    // their mail to the CLI (`email.mode: 'local'`).
-    ensureEmailIdentity(ctx, { domain: emailDomain(domain), tags }),
-    ensureBucket(ctx, { name: artifactsBucket, versioned: true, tags }),
-    ensureBucket(ctx, { name: sitesBucket, tags }),
-    ensureBucket(ctx, {
-      name: storageBucket,
-      tags,
-      cors: [
-        {
-          AllowedOrigins: [`http://*.${domain}:${opts.port}`, `http://localhost:${opts.port}`],
-          AllowedMethods: ['GET', 'PUT', 'POST', 'HEAD'],
-          AllowedHeaders: ['*'],
-          ExposeHeaders: ['ETag'],
-          MaxAgeSeconds: 3600,
-        },
-      ],
-    }),
-    // Session replay chunks (`plat dev`'s ingest writes them, as the platform's does).
-    ensureBucket(ctx, { name: replayBucket, tags }),
-    ensureTable(ctx, {
-      name: platformNames.stateTable,
-      pk: 'pk',
-      sk: 'sk',
-      gsis: [['gsi1', 'gsi1pk', 'gsi1sk']],
-      tags,
-    }),
-    ensureTable(ctx, {
-      name: platformNames.telemetryTable,
-      pk: 'pk',
-      sk: 'sk',
-      ttlAttribute: 'ttl',
-      tags,
-    }),
-  ]);
+  const [userPoolId, realtime, mail] = yield* Effect.all(
+    [
+      ensureUserPool({ name: platformNames.userPool, tags }),
+      ensureLocalRealtime(tags),
+      // Stages get real tenants and configuration sets in the emulator, so the domain they're
+      // associated with must exist. It never verifies and nothing is sent: local stages hand
+      // their mail to the CLI (`email.mode: 'local'`).
+      ensureEmailIdentity({ domain: emailDomain(domain), tags }),
+      ensureBucket({ name: artifactsBucket, versioned: true, tags }),
+      ensureBucket({ name: sitesBucket, tags }),
+      ensureBucket({
+        name: storageBucket,
+        tags,
+        cors: [
+          {
+            AllowedOrigins: [`http://*.${domain}:${opts.port}`, `http://localhost:${opts.port}`],
+            AllowedMethods: ['GET', 'PUT', 'POST', 'HEAD'],
+            AllowedHeaders: ['*'],
+            ExposeHeaders: ['ETag'],
+            MaxAgeSeconds: 3600,
+          },
+        ],
+      }),
+      // Session replay chunks (`plat dev`'s ingest writes them, as the platform's does).
+      ensureBucket({ name: replayBucket, tags }),
+      ensureTable({
+        name: platformNames.stateTable,
+        pk: 'pk',
+        sk: 'sk',
+        gsis: [['gsi1', 'gsi1pk', 'gsi1sk']],
+        tags,
+      }),
+      ensureTable({
+        name: platformNames.telemetryTable,
+        pk: 'pk',
+        sk: 'sk',
+        ttlAttribute: 'ttl',
+        tags,
+      }),
+    ],
+    { concurrency: 'unbounded' },
+  );
 
   return {
     v: 1,
@@ -98,7 +107,7 @@ export async function ensureLocal(
     email: { domain: mail.domain, identityArn: mail.arn },
     analytics: { replayBucket },
   };
-}
+});
 
 /**
  * The emulator never invokes an Event API's Lambda authorizer (it accepts any
@@ -115,14 +124,12 @@ export const handler = async () => ({ isAuthorized: true });
  * foundation's (same auth providers and defaults). The emulator serves its
  * HTTP and realtime endpoints on local ports (`dns` is `127.0.0.1:<port>`).
  */
-async function ensureLocalRealtime(
-  ctx: EngineContext,
-  tags: Record<string, string>,
-): Promise<RealtimeRuntimeConfig> {
-  let api = await findEventApi(ctx, platformNames.realtimeApi);
+const ensureLocalRealtime = Effect.fnUntraced(function* (tags: Record<string, string>) {
+  let api = yield* findEventApi(platformNames.realtimeApi);
   if (!api) {
-    const authorizerArn = await ensureStubAuthorizer(ctx, tags);
-    const res = await ctx.clients.appsync.send(
+    const authorizerArn = yield* ensureStubAuthorizer(tags);
+    const res = yield* send(
+      'appsync',
       new CreateApiCommand({
         name: platformNames.realtimeApi,
         tags,
@@ -143,23 +150,24 @@ async function ensureLocalRealtime(
   const httpDomain = api?.dns?.HTTP;
   const realtimeDomain = api?.dns?.REALTIME;
   if (!api?.apiId || !httpDomain || !realtimeDomain)
-    throw new Error('the AWS Emulator returned an Event API without endpoints');
-  return { apiId: api.apiId, httpDomain, realtimeDomain };
-}
+    return yield* new ResourceFailed({ message: 'the AWS Emulator returned an Event API without endpoints' });
+  return { apiId: api.apiId, httpDomain, realtimeDomain } satisfies RealtimeRuntimeConfig;
+});
 
-async function ensureStubAuthorizer(ctx: EngineContext, tags: Record<string, string>): Promise<string> {
+const ensureStubAuthorizer = Effect.fnUntraced(function* (tags: Record<string, string>) {
   const name = platformNames.realtimeAuthorizer;
-  const existing = await ignoreNotFound(
-    ctx.clients.lambda.send(new GetFunctionConfigurationCommand({ FunctionName: name })),
+  const existing = yield* ignoreNotFound(
+    send('lambda', new GetFunctionConfigurationCommand({ FunctionName: name })),
   );
   if (existing?.FunctionArn) return existing.FunctionArn;
-  const role = await ensureRole(ctx, {
+  const role = yield* ensureRole({
     name,
     trust: serviceTrustPolicy('lambda.amazonaws.com'),
     description: 'plat dev stub realtime authorizer',
     tags,
   });
-  const res = await ctx.clients.lambda.send(
+  const res = yield* send(
+    'lambda',
     new CreateFunctionCommand({
       FunctionName: name,
       Role: role.arn,
@@ -169,9 +177,12 @@ async function ensureStubAuthorizer(ctx: EngineContext, tags: Record<string, str
       Tags: tags,
     }),
   );
-  await waitFor(`${name} to become active`, async () => {
-    const c = await ctx.clients.lambda.send(new GetFunctionConfigurationCommand({ FunctionName: name }));
-    return c.State === 'Active';
-  });
+  yield* waitFor(
+    `${name} to become active`,
+    Effect.map(
+      send('lambda', new GetFunctionConfigurationCommand({ FunctionName: name })),
+      (c) => c.State === 'Active',
+    ),
+  );
   return res.FunctionArn!;
-}
+});

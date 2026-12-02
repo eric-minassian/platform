@@ -84,13 +84,13 @@
             ]
           }
         ],
-        // @effect/vitest's `it.effect` and `it.live` are test blocks.
-        "vitest/no-standalone-expect": [
-          "error",
-          { "additionalTestBlockFunctions": ["it.effect", "it.live"] }
-        ],
         // Vitest's `expect(value, message)` labels the assertion.
         "vitest/valid-expect": ["error", { "maxArgs": 2 }],
+        // `@effect/vitest`'s tests are blocks too.
+        "vitest/no-standalone-expect": [
+          "error",
+          { "additionalTestBlockFunctions": ["it.effect", "it.live", "it.scoped", "it.scopedLive"] }
+        ],
         "vitest/valid-title": ["error", { "ignoreTypeOfDescribeName": true }]
       }
     },

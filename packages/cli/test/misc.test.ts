@@ -1,7 +1,8 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from '@effect/vitest';
+import { Effect } from 'effect';
 import { describeCompute } from '../src/commands/apps.ts';
 import {
   formatCollections,
@@ -53,12 +54,12 @@ describe('crons', () => {
 
 describe('time and output helpers', () => {
   it('parses durations and picks resolutions', () => {
-    expect(parseDuration('90s')).toBe(90_000);
-    expect(parseDuration('6h')).toBe(21_600_000);
-    expect(() => parseDuration('soon')).toThrow(/invalid duration/);
-    expect(resolutionFor(parseDuration('1h'))).toBe('1m');
-    expect(resolutionFor(parseDuration('7d'))).toBe('1h');
-    expect(resolutionFor(parseDuration('30d'))).toBe('1d');
+    expect(Effect.runSync(parseDuration('90s'))).toBe(90_000);
+    expect(Effect.runSync(parseDuration('6h'))).toBe(21_600_000);
+    expect(() => Effect.runSync(parseDuration('soon'))).toThrow(/invalid duration/);
+    expect(resolutionFor(Effect.runSync(parseDuration('1h')))).toBe('1m');
+    expect(resolutionFor(Effect.runSync(parseDuration('7d')))).toBe('1h');
+    expect(resolutionFor(Effect.runSync(parseDuration('30d')))).toBe('1d');
   });
 
   it('draws sparklines and tables', () => {
@@ -69,8 +70,8 @@ describe('time and output helpers', () => {
   });
 
   it('encodes partition filters', () => {
-    expect(parsePartition(['userId=u 1', 'kind=a=b'])).toBe('userId=u+1&kind=a%3Db');
-    expect(() => parsePartition(['oops'])).toThrow(/key=value/);
+    expect(Effect.runSync(parsePartition(['userId=u 1', 'kind=a=b']))).toBe('userId=u+1&kind=a%3Db');
+    expect(() => Effect.runSync(parsePartition(['oops']))).toThrow(/key=value/);
   });
 
   it('tells a stage without a database from an empty one', () => {

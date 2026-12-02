@@ -6,68 +6,75 @@
 import {
   AnalyticsDimension,
   type AnalyticsFilter,
-  type AnalyticsResponse,
+  AnalyticsResponse,
   type AnalyticsStep,
   type AnalyticsTotals,
-  type BreakdownResponse,
-  type EventPropsResponse,
-  type EventsResponse,
-  type FunnelResponse,
+  BreakdownResponse,
+  EventPropsResponse,
+  EventsResponse,
+  FunnelResponse,
   FunnelWithin,
-  type ReplayResponse,
+  ReplayResponse,
   RetentionPeriod,
-  type RetentionResponse,
+  RetentionResponse,
   type SessionFilters,
-  type SessionResponse,
-  type SessionsResponse,
+  SessionResponse,
+  SessionsResponse,
   type SessionSummary,
   type TelemetryEvent,
   type Vital,
-  type VitalElementsResponse,
+  VitalElementsResponse,
   VITAL_SPECS,
   VITALS,
-  type VitalsResponse,
+  VitalsResponse,
   vitalRating,
 } from '@ericminassian/platform-core';
 import type { Command } from 'commander';
+import { Effect, Schema } from 'effect';
 import pc from 'picocolors';
+import { Api } from '../api.ts';
 import { formatDuration } from '../dev/pretty.ts';
-import { result, sparkline, table } from '../util/output.ts';
+import { targetApp } from '../runtime/project.ts';
+import { type CliError, Output, sparkline, table } from '../util/output.ts';
 import { shortTime, sinceRange } from '../util/time.ts';
-import { action, apiFor, appFor, collect, type CommonOpts, oneOf, usage, withTarget } from './common.ts';
+import { action, collect, type CommonOpts, oneOf, usage, wholeNumber, withTarget } from './common.ts';
 
 type TargetOpts = CommonOpts & { stage: string };
 
 // ---------------------------------------------------------------- parsing
 
 /** `page:/route` or `event:name`: a funnel step, a retention event or an experiment's goal. */
-export function parseStep(value: string, flag = 'a step'): AnalyticsStep {
+export function parseStep(value: string, flag = 'a step'): Effect.Effect<AnalyticsStep, CliError> {
   const at = value.indexOf(':');
   const kind = value.slice(0, Math.max(at, 0));
   const rest = value.slice(at + 1).trim();
-  if (kind === 'page' && rest.startsWith('/')) return { kind: 'page', route: rest };
-  if (kind === 'event' && rest) return { kind: 'event', name: rest };
-  throw usage(`${flag} is page:/route or event:name, not "${value}"`);
+  if (kind === 'page' && rest.startsWith('/')) return Effect.succeed({ kind: 'page', route: rest });
+  if (kind === 'event' && rest) return Effect.succeed({ kind: 'event', name: rest });
+  return Effect.fail(usage(`${flag} is page:/route or event:name, not "${value}"`));
 }
 
 export const formatStep = (s: AnalyticsStep): string =>
   s.kind === 'page' ? `page:${s.route}` : `event:${s.name}`;
 
 /** `--filter dim=value`: a dimension of `AnalyticsDimension` and one of its values. */
-export function parseAnalyticsFilter(pair: string): AnalyticsFilter {
+export function parseAnalyticsFilter(pair: string): Effect.Effect<AnalyticsFilter, CliError> {
   const at = pair.indexOf('=');
   const value = pair.slice(at + 1).trim();
-  if (at <= 0 || !value) throw usage(`--filter expects dimension=value, got "${pair}"`);
-  return { dim: oneOf(AnalyticsDimension.literals, pair.slice(0, at).trim(), '--filter dimension'), value };
+  if (at <= 0 || !value) return Effect.fail(usage(`--filter expects dimension=value, got "${pair}"`));
+  return Effect.map(
+    oneOf(AnalyticsDimension.literals, pair.slice(0, at).trim(), '--filter dimension'),
+    (dim) => ({
+      dim,
+      value,
+    }),
+  );
 }
 
-/** A whole number option within 1..max. */
-function count(value: string, option: string, max: number): number {
-  const n = Number(value);
-  if (!/^\d+$/.test(value.trim()) || n < 1 || n > max)
-    throw usage(`${option} takes a whole number from 1 to ${max}`);
-  return n;
-}
+/** A row count option within 1..max. */
+const count = (value: string, option: string, max: number) => wholeNumber(value, option, { min: 1, max });
+
+/** `plat analytics --json`: the totals and the breakdown, each as the API answered it. */
+const AnalyticsDocument = Schema.Struct({ summary: AnalyticsResponse, breakdown: BreakdownResponse });
 
 // ---------------------------------------------------------------- formatting
 
@@ -461,6 +468,13 @@ export function formatReplay(r: ReplayResponse): string {
 const DEVICES = ['desktop', 'mobile', 'tablet'] as const;
 const ELEMENT_VITALS = ['lcp', 'inp', 'cls'] as const;
 
+/** The epoch-ms window as the API's query takes it. */
+const windowQuery = (stage: string, w: { from: number; to: number }) => ({
+  stage,
+  from: String(w.from),
+  to: String(w.to),
+});
+
 export function registerAnalytics(program: Command): void {
   withTarget(
     program
@@ -477,32 +491,41 @@ export function registerAnalytics(program: Command): void {
       )
       .option('--limit <n>', 'breakdown rows (up to 500)', '20'),
   ).action(
-    action(async (opts: TargetOpts & { since: string; by: string; filter?: string[]; limit: string }) => {
-      const by = oneOf(AnalyticsDimension.literals, opts.by, '--by');
-      const filters = (opts.filter ?? []).map(parseAnalyticsFilter);
-      const limit = count(opts.limit, '--limit', 500);
-      const api = apiFor(opts);
-      const app = await appFor(opts);
-      const { from, to } = sinceRange(opts.since);
-      const q = { stage: opts.stage, from, to, ...(filters.length ? { filters } : {}) };
-      const [summary, breakdown] = await Promise.all([
-        api.analytics(app, q),
-        api.breakdown(app, { ...q, by, limit }),
-      ]);
-      result({ summary, breakdown }, (v) =>
-        [
-          heading(app, opts.stage, opts.since, `${v.summary.res} buckets`, ...provenance(v.summary)),
-          ...(filters.length
-            ? [pc.dim(`filtered: ${filters.map((f) => `${f.dim}=${f.value}`).join(', ')}`)]
-            : []),
-          '',
-          formatAnalytics(v.summary),
-          '',
-          `${pc.bold(`by ${DIMENSION_LABEL[by]}`)}${provenance(v.breakdown).length ? pc.dim(` · ${provenance(v.breakdown).join(' · ')}`) : ''}`,
-          formatBreakdown(v.breakdown),
-        ].join('\n'),
-      );
-    }),
+    action(
+      Effect.fn('analytics')(function* (
+        opts: TargetOpts & { since: string; by: string; filter?: string[]; limit: string },
+      ) {
+        const by = yield* oneOf(AnalyticsDimension.literals, opts.by, '--by');
+        const filters = yield* Effect.forEach(opts.filter ?? [], parseAnalyticsFilter);
+        const limit = yield* count(opts.limit, '--limit', 500);
+        const api = yield* Api;
+        const app = yield* targetApp;
+        const q = {
+          ...windowQuery(opts.stage, yield* sinceRange(opts.since)),
+          f: filters.length ? filters : undefined,
+        };
+        const [summary, breakdown] = yield* Effect.all(
+          [
+            api.analytics.summary({ params: { app }, query: q }),
+            api.analytics.breakdown({ params: { app }, query: { ...q, by, limit } }),
+          ],
+          { concurrency: 2 },
+        );
+        yield* (yield* Output).encoded(AnalyticsDocument, { summary, breakdown }, (v) =>
+          [
+            heading(app, opts.stage, opts.since, `${v.summary.res} buckets`, ...provenance(v.summary)),
+            ...(filters.length
+              ? [pc.dim(`filtered: ${filters.map((f) => `${f.dim}=${f.value}`).join(', ')}`)]
+              : []),
+            '',
+            formatAnalytics(v.summary),
+            '',
+            `${pc.bold(`by ${DIMENSION_LABEL[by]}`)}${provenance(v.breakdown).length ? pc.dim(` · ${provenance(v.breakdown).join(' · ')}`) : ''}`,
+            formatBreakdown(v.breakdown),
+          ].join('\n'),
+        );
+      }),
+    ),
   );
 
   withTarget(
@@ -516,46 +539,45 @@ export function registerAnalytics(program: Command): void {
       .option('--elements <vital>', `the elements behind poor values of ${ELEMENT_VITALS.join(', ')}`)
       .option('--limit <n>', 'rows with --elements (up to 100)', '20'),
   ).action(
-    action(async (opts: TargetOpts & { since: string; page?: string; elements?: string; limit: string }) => {
-      const api = apiFor(opts);
-      const app = await appFor(opts);
-      const { from, to } = sinceRange(opts.since);
-      if (opts.elements !== undefined) {
-        const vital = oneOf(ELEMENT_VITALS, opts.elements, '--elements');
-        const r = await api.vitalElements(app, {
-          stage: opts.stage,
-          from,
-          to,
-          vital,
-          limit: count(opts.limit, '--limit', 100),
+    action(
+      Effect.fn('vitals')(function* (
+        opts: TargetOpts & { since: string; page?: string; elements?: string; limit: string },
+      ) {
+        const api = yield* Api;
+        const out = yield* Output;
+        const app = yield* targetApp;
+        const window = windowQuery(opts.stage, yield* sinceRange(opts.since));
+        if (opts.elements !== undefined) {
+          const vital = yield* oneOf(ELEMENT_VITALS, opts.elements, '--elements');
+          const r = yield* api.analytics.vitalElements({
+            params: { app },
+            query: { ...window, vital, limit: yield* count(opts.limit, '--limit', 100) },
+          });
+          // The endpoint ranks every page's elements; --page keeps one page's.
+          const shown =
+            opts.page === undefined ? r : { ...r, rows: r.rows.filter((row) => row.route === opts.page) };
+          return yield* out.encoded(VitalElementsResponse, shown, (v) =>
+            [
+              heading(app, opts.stage, opts.since, `poor ${VITAL_LABEL[vital]}`),
+              '',
+              formatVitalElements(v),
+            ].join('\n'),
+          );
+        }
+        const filters = opts.page === undefined ? [] : [{ dim: 'page' as const, value: opts.page }];
+        const r = yield* api.analytics.vitals({
+          params: { app },
+          query: { ...window, f: filters.length ? filters : undefined },
         });
-        // The endpoint ranks every page's elements; --page keeps one page's.
-        const shown =
-          opts.page === undefined ? r : { ...r, rows: r.rows.filter((row) => row.route === opts.page) };
-        result(shown, (v) =>
+        return yield* out.encoded(VitalsResponse, r, (v) =>
           [
-            heading(app, opts.stage, opts.since, `poor ${VITAL_LABEL[vital]}`),
+            heading(app, opts.stage, opts.since, ...(opts.page ? [opts.page] : []), ...provenance(v)),
             '',
-            formatVitalElements(v),
+            formatVitals(v),
           ].join('\n'),
         );
-        return;
-      }
-      const filters = opts.page === undefined ? [] : [{ dim: 'page' as const, value: opts.page }];
-      const r = await api.vitals(app, {
-        stage: opts.stage,
-        from,
-        to,
-        ...(filters.length ? { filters } : {}),
-      });
-      result(r, (v) =>
-        [
-          heading(app, opts.stage, opts.since, ...(opts.page ? [opts.page] : []), ...provenance(v)),
-          '',
-          formatVitals(v),
-        ].join('\n'),
-      );
-    }),
+      }),
+    ),
   );
 
   withTarget(
@@ -569,35 +591,35 @@ export function registerAnalytics(program: Command): void {
       .option('--limit <n>', 'rows with --by (up to 100)', '20'),
   ).action(
     action(
-      async (name: string | undefined, opts: TargetOpts & { since: string; by?: string; limit: string }) => {
+      Effect.fn('events')(function* (
+        name: string | undefined,
+        opts: TargetOpts & { since: string; by?: string; limit: string },
+      ) {
         if (opts.by !== undefined && !name)
-          throw usage('--by needs an event name: plat events <name> --by <prop>');
-        const api = apiFor(opts);
-        const app = await appFor(opts);
-        const { from, to } = sinceRange(opts.since);
+          return yield* usage('--by needs an event name: plat events <name> --by <prop>');
+        const api = yield* Api;
+        const out = yield* Output;
+        const app = yield* targetApp;
+        const window = windowQuery(opts.stage, yield* sinceRange(opts.since));
         if (name && opts.by !== undefined) {
-          const r = await api.eventProps(app, name, {
-            stage: opts.stage,
-            from,
-            to,
-            prop: opts.by,
-            limit: count(opts.limit, '--limit', 100),
+          const r = yield* api.analytics.eventProps({
+            params: { app, name },
+            query: { ...window, prop: opts.by, limit: yield* count(opts.limit, '--limit', 100) },
           });
-          result(r, (v) =>
+          return yield* out.encoded(EventPropsResponse, r, (v) =>
             [
               heading(app, opts.stage, opts.since, `${name} by ${opts.by}`, ...provenance(v)),
               '',
               formatEventProps(v),
             ].join('\n'),
           );
-          return;
         }
-        const r = await api.events(app, { stage: opts.stage, from, to });
+        const r = yield* api.analytics.events({ params: { app }, query: window });
         const shown = name ? { ...r, events: r.events.filter((e) => e.name === name) } : r;
-        result(shown, (v) =>
+        return yield* out.encoded(EventsResponse, shown, (v) =>
           [heading(app, opts.stage, opts.since, `${v.res} buckets`), '', formatEvents(v, name)].join('\n'),
         );
-      },
+      }),
     ),
   );
 
@@ -614,35 +636,35 @@ export function registerAnalytics(program: Command): void {
         'session',
       ),
   ).action(
-    action(async (stepArgs: string[], opts: TargetOpts & { since: string; within: string }) => {
-      if (stepArgs.length < 2 || stepArgs.length > 8) throw usage('a funnel has 2 to 8 steps');
-      const steps = stepArgs.map((s) => parseStep(s));
-      const within = oneOf(FunnelWithin.literals, opts.within, '--within');
-      const api = apiFor(opts);
-      const app = await appFor(opts);
-      const { from, to } = sinceRange(opts.since);
-      // The body's window is strings, as the query parameters are.
-      const r = await api.funnel(app, {
-        stage: opts.stage,
-        from: String(from),
-        to: String(to),
-        steps,
-        within,
-      });
-      result(r, (v) =>
-        [
-          heading(
-            app,
-            opts.stage,
-            opts.since,
-            within === 'session' ? 'within a session' : `by signed-in user within ${within}`,
-            ...provenance(v),
-          ),
-          '',
-          formatFunnel(v),
-        ].join('\n'),
-      );
-    }),
+    action(
+      Effect.fn('funnel')(function* (
+        stepArgs: string[],
+        opts: TargetOpts & { since: string; within: string },
+      ) {
+        if (stepArgs.length < 2 || stepArgs.length > 8) return yield* usage('a funnel has 2 to 8 steps');
+        const steps = yield* Effect.forEach(stepArgs, (s) => parseStep(s));
+        const within = yield* oneOf(FunnelWithin.literals, opts.within, '--within');
+        const app = yield* targetApp;
+        // The body's window is strings, as the query parameters are.
+        const r = yield* (yield* Api).analytics.funnel({
+          params: { app },
+          payload: { ...windowQuery(opts.stage, yield* sinceRange(opts.since)), steps, within },
+        });
+        return yield* (yield* Output).encoded(FunnelResponse, r, (v) =>
+          [
+            heading(
+              app,
+              opts.stage,
+              opts.since,
+              within === 'session' ? 'within a session' : `by signed-in user within ${within}`,
+              ...provenance(v),
+            ),
+            '',
+            formatFunnel(v),
+          ].join('\n'),
+        );
+      }),
+    ),
   );
 
   withTarget(
@@ -659,37 +681,40 @@ export function registerAnalytics(program: Command): void {
       )
       .option('--return <step>', 'what counts as coming back (default: any page view)'),
   ).action(
-    action(async (opts: TargetOpts & { since?: string; period: string; start?: string; return?: string }) => {
-      const period = oneOf(RetentionPeriod.literals, opts.period, '--period');
-      const start = opts.start === undefined ? undefined : parseStep(opts.start, '--start');
-      const back = opts.return === undefined ? undefined : parseStep(opts.return, '--return');
-      const api = apiFor(opts);
-      const app = await appFor(opts);
-      const window =
-        opts.since === undefined ? {} : (({ from, to }) => ({ from, to }))(sinceRange(opts.since));
-      const r = await api.retention(app, {
-        stage: opts.stage,
-        ...window,
-        period,
-        ...(start ? { start } : {}),
-        ...(back ? { return: back } : {}),
-      });
-      result(r, (v) =>
-        [
-          heading(
-            app,
-            opts.stage,
-            opts.since,
-            `by ${period}`,
-            ...(start ? [`start ${formatStep(start)}`] : []),
-            ...(back ? [`return ${formatStep(back)}`] : []),
-            ...provenance(v),
-          ),
-          '',
-          formatRetention(v),
-        ].join('\n'),
-      );
-    }),
+    action(
+      Effect.fn('retention')(function* (
+        opts: TargetOpts & { since?: string; period: string; start?: string; return?: string },
+      ) {
+        const period = yield* oneOf(RetentionPeriod.literals, opts.period, '--period');
+        const start = opts.start === undefined ? undefined : yield* parseStep(opts.start, '--start');
+        const back = opts.return === undefined ? undefined : yield* parseStep(opts.return, '--return');
+        const app = yield* targetApp;
+        // Without --since, the API's window (eight periods).
+        const window =
+          opts.since === undefined
+            ? { stage: opts.stage }
+            : windowQuery(opts.stage, yield* sinceRange(opts.since));
+        const r = yield* (yield* Api).analytics.retention({
+          params: { app },
+          query: { ...window, period, start, return: back },
+        });
+        yield* (yield* Output).encoded(RetentionResponse, r, (v) =>
+          [
+            heading(
+              app,
+              opts.stage,
+              opts.since,
+              `by ${period}`,
+              ...(start ? [`start ${formatStep(start)}`] : []),
+              ...(back ? [`return ${formatStep(back)}`] : []),
+              ...provenance(v),
+            ),
+            '',
+            formatRetention(v),
+          ].join('\n'),
+        );
+      }),
+    ),
   );
 
   withTarget(
@@ -706,7 +731,7 @@ export function registerAnalytics(program: Command): void {
       .option('--limit <n>', 'max sessions (up to 500)', '50'),
   ).action(
     action(
-      async (
+      Effect.fn('sessions')(function* (
         sid: string | undefined,
         opts: TargetOpts & {
           since: string;
@@ -718,22 +743,20 @@ export function registerAnalytics(program: Command): void {
           device?: string;
           limit: string;
         },
-      ) => {
-        const api = apiFor(opts);
-        const app = await appFor(opts);
-        const { from, to } = sinceRange(opts.since);
-        const window = { stage: opts.stage, from, to };
+      ) {
+        const api = yield* Api;
+        const out = yield* Output;
+        const app = yield* targetApp;
+        const window = windowQuery(opts.stage, yield* sinceRange(opts.since));
         if (sid) {
           if (opts.errors || opts.user || opts.page || opts.country || opts.device)
-            throw usage('the filters list sessions; a session id shows that one');
+            return yield* usage('the filters list sessions; a session id shows that one');
           if (opts.replay) {
-            const r = await api.replay(app, sid, window);
-            result(r, formatReplay);
-            return;
+            const r = yield* api.analytics.replay({ params: { app, sid }, query: window });
+            return yield* out.encoded(ReplayResponse, r, formatReplay);
           }
-          const r = await api.session(app, sid, window);
-          result(r, formatSession);
-          return;
+          const r = yield* api.analytics.session({ params: { app, sid }, query: window });
+          return yield* out.encoded(SessionResponse, r, formatSession);
         }
         const filters: SessionFilters = {
           ...(opts.errors ? { errors: true } : {}),
@@ -741,10 +764,17 @@ export function registerAnalytics(program: Command): void {
           ...(opts.user ? { user: opts.user } : {}),
           ...(opts.page ? { page: opts.page } : {}),
           ...(opts.country ? { country: opts.country } : {}),
-          ...(opts.device ? { device: oneOf(DEVICES, opts.device, '--device') } : {}),
+          ...(opts.device ? { device: yield* oneOf(DEVICES, opts.device, '--device') } : {}),
         };
-        const r = await api.sessions(app, { ...window, filters, limit: count(opts.limit, '--limit', 500) });
-        result(r, (v) => {
+        const r = yield* api.analytics.sessions({
+          params: { app },
+          query: {
+            ...window,
+            f: Object.keys(filters).length ? filters : undefined,
+            limit: yield* count(opts.limit, '--limit', 500),
+          },
+        });
+        return yield* out.encoded(SessionsResponse, r, (v) => {
           const lines = [heading(app, opts.stage, opts.since, ...provenance(v)), '', formatSessions(v)];
           if (v.sessions.length)
             lines.push(
@@ -755,7 +785,7 @@ export function registerAnalytics(program: Command): void {
             );
           return lines.join('\n');
         });
-      },
+      }),
     ),
   );
 }

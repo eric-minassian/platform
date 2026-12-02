@@ -5,8 +5,8 @@ import { GetFunctionConfigurationCommand, InvokeCommand } from '@aws-sdk/client-
 import { GetParameterCommand } from '@aws-sdk/client-ssm';
 import { names, type PlatformRuntimeConfig } from '@ericminassian/platform-core';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { type Engine, type EngineLogEntry, engineContext } from '../../src/index.ts';
-import { hasEmulator, type SharedEmulator, useEmulator } from './emulator.ts';
+import type { Engine, EngineLogEntry } from '../../src/index.ts';
+import { hasEmulator, type SharedEmulator, useEmulator, awsOf } from './emulator.ts';
 import { ownFunctions, workerStage } from './worker-stage.ts';
 
 const stage = 'itest1';
@@ -54,7 +54,7 @@ describe.skipIf(!hasEmulator)('deployStage on the AWS Emulator', () => {
     stageKey = result.bindings.stageKey;
     expect(result.route).toBeUndefined(); // external web mode: no route flip
 
-    const ctx = engineContext(engine);
+    const ctx = awsOf(engine);
     const table = await ctx.clients.dynamodb.send(new DescribeTableCommand({ TableName: 'itest--itest1' }));
     expect((table.Table?.GlobalSecondaryIndexes ?? []).map((g) => g.IndexName!).toSorted()).toEqual([
       'gsi1',
@@ -71,7 +71,7 @@ describe.skipIf(!hasEmulator)('deployStage on the AWS Emulator', () => {
   });
 
   it('runs queue messages invoked the way the SDK sends them', async () => {
-    const ctx = engineContext(engine);
+    const ctx = awsOf(engine);
     const resources = await engine.listStageResources('itest', stage);
     expect(resources.filter((r) => r.type === 'queue').map((r) => r.name)).toEqual([
       names.deadLetters('itest', stage),
@@ -97,7 +97,7 @@ describe.skipIf(!hasEmulator)('deployStage on the AWS Emulator', () => {
   });
 
   it('delivers published events to the worker', async () => {
-    const ctx = engineContext(engine);
+    const ctx = awsOf(engine);
     await ctx.clients.events.send(
       new PutEventsCommand({
         Entries: [
@@ -126,7 +126,7 @@ describe.skipIf(!hasEmulator)('deployStage on the AWS Emulator', () => {
   });
 
   it('runs handlers with their own memory or timeout in functions of their own', async () => {
-    const ctx = engineContext(engine);
+    const ctx = awsOf(engine);
     const deployed = await deploy(ownFunctions);
     expect(deployed.workerFunction?.name).toBe(names.workerFunction('itest', stage));
 
@@ -191,7 +191,7 @@ describe.skipIf(!hasEmulator)('deployStage on the AWS Emulator', () => {
     const left = await engine.listStageResources('itest', stage);
     expect(left).toEqual([]);
     await expect(
-      engineContext(engine).clients.ssm.send(
+      awsOf(engine).clients.ssm.send(
         new GetParameterCommand({ Name: names.stageKeyParameter('itest', stage) }),
       ),
     ).rejects.toMatchObject({ name: 'ParameterNotFound' });

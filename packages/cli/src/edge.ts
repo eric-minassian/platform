@@ -21,9 +21,11 @@ import {
   HEALTH_PATH,
   type ResolvedManifest,
 } from '@ericminassian/platform-core';
+import { Cause, Clock, Effect, Fiber, Option, Schedule, Schema } from 'effect';
+import { HttpClient, type HttpClientResponse } from 'effect/http';
 import pc from 'picocolors';
 import { localRouteRecord } from './dev/router.ts';
-import { CliError, EXIT, info, step } from './util/output.ts';
+import { CliError, EXIT, Output } from './util/output.ts';
 
 export const INDEX_PATH = '/index.html';
 
@@ -120,165 +122,203 @@ export interface EdgeWaitResult {
 export interface EdgeCheck {
   /**
    * Waits until this machine is served the deployment, at most `timeoutMs`
-   * (default `EDGE_TIMEOUT_MS`) from now, and throws if it isn't.
+   * (default `EDGE_TIMEOUT_MS`) from now, and fails if it isn't.
    */
-  confirm(timeoutMs?: number): Promise<void>;
+  readonly confirm: (timeoutMs?: number) => Effect.Effect<void, CliError, Output>;
   /** Stops checking: the deployment won't be served. */
-  stop(): void;
+  readonly stop: Effect.Effect<void>;
 }
 
+/** How often the edge is asked again. */
+const EDGE_INTERVAL_MS = 1_000;
+
 /**
- * Starts checking that the edge nearest this machine serves `deploymentId`.
- * `plat deploy` starts it once the deployment's route is written, while the
- * control plane checks the edge nearest it, and confirms it once the
- * platform reports the deployment live: the two waits overlap instead of
- * adding up.
+ * Starts checking, in the current scope, that the edge nearest this machine
+ * serves `deploymentId`. `plat deploy` starts it once the deployment's route
+ * is written, while the control plane checks the edge nearest it, and
+ * confirms it once the platform reports the deployment live: the two waits
+ * overlap instead of adding up. Closing the scope stops it.
  */
-export function startEdgeCheck(
+export const startEdgeCheck = Effect.fn('startEdgeCheck')(function* (
   url: string,
   deploymentId: string,
   checks: EdgeChecks,
   opts: {
-    fetch?: typeof fetch;
     intervalMs?: number;
     /** The deployment's pin: check what requests carrying it are served. */
     pin?: string;
   } = {},
-): EdgeCheck {
-  if (!hasEdgeChecks(checks)) return { confirm: async () => {}, stop: () => {} };
-  const { pin, ...rest } = opts;
+) {
+  if (!hasEdgeChecks(checks)) return { confirm: () => Effect.void, stop: Effect.void } satisfies EdgeCheck;
+  const { pin } = opts;
   const asked = pin ? `requests with its ${DEPLOYMENT_HEADER} header` : 'this machine';
-  step(`waiting for ${url} to serve ${deploymentId} to ${asked}`);
-  const stop = new AbortController();
-  // `confirm` sets the deadline; this one only bounds a check nobody confirms or stops.
-  const result = waitForEdge(url, deploymentId, checks, {
-    ...rest,
+  yield* (yield* Output).step(`waiting for ${url} to serve ${deploymentId} to ${asked}`);
+  const edge = yield* edgePoller(url, deploymentId, checks, {
+    ...(opts.intervalMs === undefined ? {} : { intervalMs: opts.intervalMs }),
     ...(pin ? { headers: { [DEPLOYMENT_HEADER]: pin } } : {}),
-    timeoutMs: 60 * 60_000,
-    signal: stop.signal,
   });
+  // `confirm` sets the deadline; the scope ends a check nobody confirms.
+  const fiber = yield* Effect.forkScoped(edge.served);
   return {
-    async confirm(timeoutMs = EDGE_TIMEOUT_MS) {
-      const timer = setTimeout(() => stop.abort(), timeoutMs);
-      const r = await result.finally(() => clearTimeout(timer));
-      if (!r.ok) {
-        throw new CliError(
-          `the platform reports ${deploymentId} live, but ${url} did not serve it to ${asked} within ${Math.round(r.ms / 1000)}s`,
-          { hint: `last seen: ${r.pending.join('; ')}`, exitCode: EXIT.deployFailed },
+    confirm: (timeoutMs = EDGE_TIMEOUT_MS) =>
+      Effect.gen(function* () {
+        const served = yield* Fiber.join(fiber).pipe(Effect.timeoutOption(timeoutMs));
+        if (Option.isNone(served)) {
+          yield* Fiber.interrupt(fiber);
+          const { ms, pending } = yield* edge.status;
+          return yield* new CliError(
+            `the platform reports ${deploymentId} live, but ${url} did not serve it to ${asked} within ${Math.round(ms / 1000)}s`,
+            { hint: `last seen: ${pending.join('; ')}`, exitCode: EXIT.deployFailed },
+          );
+        }
+        return yield* (yield* Output).info(
+          `  ${pc.dim(`served to this machine after ${(served.value / 1000).toFixed(1)}s`)}`,
         );
-      }
-      info(`  ${pc.dim(`served to this machine after ${(r.ms / 1000).toFixed(1)}s`)}`);
-    },
-    stop: () => stop.abort(),
-  };
-}
+      }),
+    stop: Fiber.interrupt(fiber).pipe(Effect.asVoid),
+  } satisfies EdgeCheck;
+});
 
 /**
  * The platform reports a deployment live once the edge nearest the control
  * plane serves it; return only once the edge nearest this machine does too.
- * Throws after `timeoutMs`.
+ * Fails after `timeoutMs`.
  */
-export async function confirmServedHere(
+export const confirmServedHere = (
   url: string,
   deploymentId: string,
   checks: EdgeChecks,
-  opts: { timeoutMs?: number; fetch?: typeof fetch } = {},
-): Promise<void> {
-  await startEdgeCheck(url, deploymentId, checks, opts.fetch ? { fetch: opts.fetch } : {}).confirm(
-    opts.timeoutMs,
+  opts: { timeoutMs?: number } = {},
+): Effect.Effect<void, CliError, Output | HttpClient.HttpClient> =>
+  Effect.scoped(
+    Effect.flatMap(startEdgeCheck(url, deploymentId, checks), (check) => check.confirm(opts.timeoutMs)),
   );
-}
 
-/** Polls `url` until every check sees `deploymentId`, or `timeoutMs` passes, or `signal` aborts. */
-export async function waitForEdge(
+/** Polls `url` until every check sees `deploymentId`, or `timeoutMs` passes. */
+export const waitForEdge = Effect.fn('waitForEdge')(function* (
   url: string,
   deploymentId: string,
   checks: EdgeChecks,
   opts: {
     timeoutMs?: number;
     intervalMs?: number;
-    fetch?: typeof fetch;
-    signal?: AbortSignal;
     /** Sent with every request, e.g. the deployment's pin. */
     headers?: Record<string, string>;
   } = {},
-): Promise<EdgeWaitResult> {
-  const doFetch = opts.fetch ?? fetch;
-  const start = performance.now();
-  const deadline = start + (opts.timeoutMs ?? EDGE_TIMEOUT_MS);
-  const signal = opts.signal;
+) {
+  const timeoutMs = opts.timeoutMs ?? EDGE_TIMEOUT_MS;
+  const edge = yield* edgePoller(url, deploymentId, checks, { ...opts, timeoutMs });
+  const served = yield* edge.served.pipe(Effect.timeoutOption(timeoutMs));
+  if (Option.isSome(served)) return { ok: true, ms: served.value, pending: [] } satisfies EdgeWaitResult;
+  return { ok: false, ...(yield* edge.status) } satisfies EdgeWaitResult;
+});
+
+/** `/__platform/health`'s answer, as far as the check reads it. */
+const HealthBody = Schema.Struct({ revision: Schema.optional(Schema.Unknown) });
+const decodeHealth = Schema.decodeUnknownOption(HealthBody);
+
+/**
+ * Asks the edge, every `intervalMs`, each path not yet seen serving
+ * `deploymentId`: `served` succeeds with the time from the first request once
+ * every path has; `status` says what the ones still pending saw last. A
+ * request cut short (interrupted) saw nothing new.
+ */
+const edgePoller = Effect.fnUntraced(function* (
+  url: string,
+  deploymentId: string,
+  checks: EdgeChecks,
+  opts: { intervalMs?: number; headers?: Record<string, string>; timeoutMs?: number },
+) {
+  const http = yield* HttpClient.HttpClient;
+  const start = yield* Clock.currentTimeMillis;
+  // Each request gets up to 10 s, less near the deadline (`timeoutMs`; none for a started check).
+  const deadline = start + (opts.timeoutMs ?? Number.POSITIVE_INFINITY);
   const get = (path: string) =>
-    doFetch(new URL(path, url), {
-      headers: { ...opts.headers, 'cache-control': 'no-cache' },
-      signal: AbortSignal.any([
-        AbortSignal.timeout(Math.max(1_000, Math.min(10_000, deadline - performance.now()))),
-        ...(signal ? [signal] : []),
-      ]),
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      return yield* http
+        .get(new URL(path, url), { headers: { ...opts.headers, 'cache-control': 'no-cache' } })
+        .pipe(Effect.timeout(Math.max(1_000, Math.min(10_000, deadline - now))));
     });
 
-  // Each probe returns undefined once it sees this deployment, else what it saw instead.
-  type Probe = () => Promise<string | undefined>;
+  // Each probe succeeds with undefined once it sees this deployment, else with what it saw instead.
+  type Probe = Effect.Effect<string | undefined, unknown>;
   const probes = new Map<string, Probe>();
   if (checks.health) {
-    probes.set(HEALTH_PATH, async () => {
-      const res = await get(HEALTH_PATH);
-      if (!res.ok) return `HTTP ${await discard(res)}`;
-      const body = (await res.json().catch(() => undefined)) as { revision?: unknown } | undefined;
-      if (body?.revision === deploymentId) return undefined;
-      return typeof body?.revision === 'string' ? `revision ${body.revision}` : 'no revision';
-    });
+    probes.set(
+      HEALTH_PATH,
+      Effect.gen(function* () {
+        const res = yield* get(HEALTH_PATH);
+        if (!ok(res)) return `HTTP ${yield* discard(res)}`;
+        const body = yield* res.json.pipe(
+          Effect.map((json) => Option.getOrUndefined(decodeHealth(json))),
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (body?.revision === deploymentId) return undefined;
+        return typeof body?.revision === 'string' ? `revision ${body.revision}` : 'no revision';
+      }),
+    );
   }
   const expected = checks.indexHtml;
   if (expected) {
-    probes.set(INDEX_PATH, async () => {
-      const res = await get(INDEX_PATH);
-      if (!res.ok) return `HTTP ${await discard(res)}`;
-      return servesBuild(expected, new Uint8Array(await res.arrayBuffer()), deploymentId);
-    });
+    probes.set(
+      INDEX_PATH,
+      Effect.gen(function* () {
+        const res = yield* get(INDEX_PATH);
+        if (!ok(res)) return `HTTP ${yield* discard(res)}`;
+        return servesBuild(expected, new Uint8Array(yield* res.arrayBuffer), deploymentId);
+      }),
+    );
   }
 
   const last = new Map<string, string>();
-  for (;;) {
-    const seen = await Promise.all(
-      [...probes].map(async ([path, probe]) => {
-        // A request cut short by `signal` saw nothing new.
-        const saw = await probe().catch((e: unknown) =>
-          signal?.aborted ? (last.get(path) ?? 'no answer yet') : describeFetchError(e),
-        );
-        return [path, saw] as const;
+  // Each round asks only the paths still pending.
+  const round = Effect.suspend(() =>
+    Effect.forEach(
+      [...probes],
+      ([path, probe]) =>
+        probe.pipe(
+          Effect.catch((e) => Effect.succeed(describeFetchError(e))),
+          Effect.tap((saw) =>
+            Effect.sync(() => {
+              if (saw === undefined) probes.delete(path);
+              else last.set(path, saw);
+            }),
+          ),
+        ),
+      { concurrency: 'unbounded', discard: true },
+    ),
+  ).pipe(Effect.map(() => probes.size));
+  const elapsed = Effect.map(Clock.currentTimeMillis, (now) => now - start);
+  return {
+    served: round.pipe(
+      Effect.repeat({
+        until: (left) => left === 0,
+        schedule: Schedule.spaced(opts.intervalMs ?? EDGE_INTERVAL_MS),
       }),
-    );
-    for (const [path, saw] of seen) {
-      if (saw === undefined) probes.delete(path);
-      else last.set(path, saw);
-    }
-    const now = performance.now();
-    if (probes.size === 0) return { ok: true, ms: now - start, pending: [] };
-    if (now >= deadline || signal?.aborted) {
-      return { ok: false, ms: now - start, pending: [...probes.keys()].map((p) => `${p} → ${last.get(p)}`) };
-    }
-    await new Promise<void>((r) => {
-      const done = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', done);
-        r();
-      };
-      const timer = setTimeout(done, Math.min(opts.intervalMs ?? 1_000, deadline - now));
-      signal?.addEventListener('abort', done, { once: true });
-    });
-  }
-}
+      Effect.andThen(elapsed),
+    ),
+    status: Effect.map(elapsed, (ms) => ({
+      ms,
+      pending: [...probes.keys()].map((p) => `${p} → ${last.get(p) ?? 'no answer yet'}`),
+    })),
+  };
+});
 
-async function discard(res: Response): Promise<number> {
-  await res.body?.cancel();
-  return res.status;
-}
+const ok = (res: HttpClientResponse.HttpClientResponse) => res.status >= 200 && res.status < 300;
+
+/** Reads and drops the body, so the connection is free again; the status. */
+const discard = (res: HttpClientResponse.HttpClientResponse) =>
+  Effect.as(Effect.ignore(res.arrayBuffer), res.status);
 
 // DNS, TLS and connection errors while a new hostname propagates: keep polling until the deadline.
 function describeFetchError(err: unknown): string {
-  const cause = err instanceof Error ? err.cause : undefined;
+  if (Cause.isTimeoutError(err)) return 'The operation was aborted due to timeout';
+  // The transport failure's own cause (fetch's TypeError), then that error's (DNS, TLS).
+  const fetchError = err instanceof Error && err.cause instanceof Error ? err.cause : err;
+  const cause = fetchError instanceof Error ? fetchError.cause : undefined;
   if (cause instanceof Error) return cause.message;
-  return err instanceof Error ? err.message : String(err);
+  return fetchError instanceof Error ? fetchError.message : String(fetchError);
 }
 
 /**

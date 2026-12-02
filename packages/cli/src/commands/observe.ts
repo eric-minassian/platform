@@ -1,43 +1,54 @@
-import { readFileSync } from 'node:fs';
 import {
   checkSeriesQuery,
-  type CustomMetricsResponse,
-  type DataCollections,
+  CustomMetricsResponse,
+  DataCollections,
+  DataPage,
   describeQuery,
-  type ErrorGroup,
-  type ErrorOccurrencesResponse,
-  type InsightsResponse,
-  type LimitsResponse,
-  type LogContextResponse,
+  ErrorGroup,
+  ErrorOccurrencesResponse,
+  InsightsResponse,
+  JobStats,
+  LimitsResponse,
+  LogContextResponse,
   type LogFilters,
   type LogLevelName,
-  type LogLine,
+  LogLine,
+  LogsResponse,
   METRIC_STATS,
+  MetricsResponse,
   QueryResolution,
+  QueueStats,
+  RealtimeStatsResponse,
+  RouteStats,
   STATUS_CLASSES,
   type SeriesFilter,
   SeriesGroupBy,
   SeriesMetric,
   SeriesOutcome,
   type SeriesQuery,
-  type SeriesResponse,
+  SeriesResponse,
   SeriesStat,
   SLOW_TRACE_MS,
   type StatusClass,
+  StorageResponse,
   type TelemetryEvent,
   type TraceFilters,
-  type TracesResponse,
+  TraceResponse,
+  TracesResponse,
   TRACE_SAMPLE_RATE,
   type Vital,
   VITALS,
 } from '@ericminassian/platform-core';
 import type { Command } from 'commander';
+import { Effect, Schema, Stream } from 'effect';
 import pc from 'picocolors';
+import { Api } from '../api.ts';
 import { formatDuration, formatEvent } from '../dev/pretty.ts';
-import { CliError, EXIT, isJsonMode, result, sparkline, table } from '../util/output.ts';
+import { targetApp } from '../runtime/project.ts';
+import { CliError, EXIT, Output, sparkline, table } from '../util/output.ts';
 import { shortTime, sinceRange } from '../util/time.ts';
 import { formatBrowserEvent } from './analytics.ts';
-import { action, apiFor, appFor, collect, type CommonOpts, oneOf, usage, withTarget } from './common.ts';
+import { action, collect, type CommonOpts, oneOf, usage, wholeNumber, withTarget } from './common.ts';
 
 type TargetOpts = CommonOpts & { stage: string };
 
@@ -95,7 +106,9 @@ export interface SeriesFlags {
  * and `name` may repeat (any of them matches), `outcome`, `measure` and
  * `vital` can't.
  */
-export function parseSeriesFilter(pairs: readonly string[]): SeriesFilter | undefined {
+export const parseSeriesFilter = Effect.fnUntraced(function* (
+  pairs: readonly string[],
+): Effect.fn.Return<SeriesFilter | undefined, CliError> {
   const routes: string[] = [];
   const status: StatusClass[] = [];
   const jobs: string[] = [];
@@ -107,17 +120,20 @@ export function parseSeriesFilter(pairs: readonly string[]): SeriesFilter | unde
     const at = pair.indexOf('=');
     const key = pair.slice(0, Math.max(at, 0)).trim();
     const value = pair.slice(at + 1).trim();
-    if (at <= 0 || !value) throw usage(`--filter expects key=value, got "${pair}"`);
+    if (at <= 0 || !value) return yield* usage(`--filter expects key=value, got "${pair}"`);
     if (key === 'route') routes.push(value);
-    else if (key === 'status') status.push(oneOf(STATUS_CLASSES, value, 'status'));
+    else if (key === 'status') status.push(yield* oneOf(STATUS_CLASSES, value, 'status'));
     else if (key === 'job') jobs.push(value);
     else if (key === 'name') names.push(value);
     else if ((key === 'outcome' && outcome) || (key === 'measure' && measure) || (key === 'vital' && vital))
-      throw usage(`--filter ${key} can be given once`);
-    else if (key === 'outcome') outcome = oneOf(SeriesOutcome.literals, value, 'outcome');
+      return yield* usage(`--filter ${key} can be given once`);
+    else if (key === 'outcome') outcome = yield* oneOf(SeriesOutcome.literals, value, 'outcome');
     else if (key === 'measure') measure = value;
-    else if (key === 'vital') vital = oneOf(VITALS, value, 'vital');
-    else throw usage(`--filter keys are route, status, job, name, outcome, measure and vital, not "${key}"`);
+    else if (key === 'vital') vital = yield* oneOf(VITALS, value, 'vital');
+    else
+      return yield* usage(
+        `--filter keys are route, status, job, name, outcome, measure and vital, not "${key}"`,
+      );
   }
   const filter: SeriesFilter = {
     ...(routes.length ? { routes } : {}),
@@ -129,35 +145,37 @@ export function parseSeriesFilter(pairs: readonly string[]): SeriesFilter | unde
     ...(vital ? { vital } : {}),
   };
   return Object.keys(filter).length ? filter : undefined;
-}
+});
 
 /**
  * The query the flags describe, checked as the API would (`alert`: as a
  * rule's). Over `base` (a rule being changed), what isn't given stays as it
  * was while the metric does.
  */
-export function seriesQueryOf(
+export const seriesQueryOf = Effect.fnUntraced(function* (
   flags: SeriesFlags,
   options: { readonly alert?: boolean; readonly base?: SeriesQuery } = {},
-): SeriesQuery {
+): Effect.fn.Return<SeriesQuery, CliError> {
   const { base } = options;
   const given = flags.metric ?? base?.metric;
-  if (given === undefined) throw usage('--metric is required');
-  const metric = oneOf(SeriesMetric.literals, given, '--metric');
+  if (given === undefined) return yield* usage('--metric is required');
+  const metric = yield* oneOf(SeriesMetric.literals, given, '--metric');
   const kept = metric === base?.metric ? base : undefined;
   const stat =
     flags.stat === undefined
       ? (kept?.stat ?? METRIC_STATS[metric][0]!)
-      : oneOf(SeriesStat.literals, flags.stat, '--stat');
-  const filter = flags.filter?.length ? parseSeriesFilter(flags.filter) : kept?.filter;
-  const groupBy = flags.by === undefined ? kept?.groupBy : oneOf(SeriesGroupBy.literals, flags.by, '--by');
+      : yield* oneOf(SeriesStat.literals, flags.stat, '--stat');
+  const filter = flags.filter?.length ? yield* parseSeriesFilter(flags.filter) : kept?.filter;
+  const groupBy =
+    flags.by === undefined ? kept?.groupBy : yield* oneOf(SeriesGroupBy.literals, flags.by, '--by');
   const query: SeriesQuery = { metric, stat, ...(filter ? { filter } : {}), ...(groupBy ? { groupBy } : {}) };
   const problem = checkSeriesQuery(query, options);
-  if (problem) throw usage(problem);
+  if (problem) return yield* usage(problem);
   return query;
-}
+});
 
-export const resolutionOf = (res: string): QueryResolution => oneOf(QueryResolution.literals, res, '--res');
+export const resolutionOf = (res: string): Effect.Effect<QueryResolution, CliError> =>
+  oneOf(QueryResolution.literals, res, '--res');
 
 const UNIT_SUFFIX: Record<string, string> = { percent: '%', ms: ' ms', per_second: '/s', count: '' };
 
@@ -199,6 +217,31 @@ export function formatSeries(r: SeriesResponse, query: SeriesQuery, heading: str
   return lines.join('\n');
 }
 
+/** The epoch-ms range as the API's query takes it. */
+const rangeQuery = (stage: string, range: { from: number; to: number }) => ({
+  stage,
+  from: String(range.from),
+  to: String(range.to),
+});
+
+/** `plat metrics --json`: the stage's overview, each part as the API answered it. */
+const MetricsDocument = Schema.Struct({
+  metrics: MetricsResponse,
+  routes: Schema.Array(RouteStats),
+  jobs: Schema.Array(JobStats),
+  queues: Schema.Array(QueueStats),
+  realtime: Schema.optional(RealtimeStatsResponse),
+  customMetrics: CustomMetricsResponse.fields.metrics,
+  rateLimits: LimitsResponse.fields.limits,
+});
+
+/** Resolves when the process gets SIGINT (Ctrl-C), which then no longer ends it. */
+const interrupted = Effect.callback<void>((resume) => {
+  const stop = () => resume(Effect.void);
+  process.once('SIGINT', stop);
+  return Effect.sync(() => process.off('SIGINT', stop));
+});
+
 export function registerObserve(program: Command): void {
   withTarget(
     program
@@ -220,7 +263,7 @@ export function registerObserve(program: Command): void {
       .option('--runtime', "include the Lambda runtime's own records (hidden by default)"),
   ).action(
     action(
-      async (
+      Effect.fn('logs')(function* (
         opts: TargetOpts &
           LogFilterOpts & {
             since: string;
@@ -233,76 +276,88 @@ export function registerObserve(program: Command): void {
             insights?: string;
             runtime?: boolean;
           },
-      ) => {
-        const stream = opts.stream === undefined ? undefined : logStream(opts.stream);
-        const filters = logFilters(opts);
+      ) {
+        const stream = opts.stream === undefined ? undefined : yield* logStream(opts.stream);
+        const filters = yield* logFilters(opts);
         const runtime = opts.runtime || filters.levels?.includes('system');
         const keep = (l: LogLine) => (runtime || l.level !== 'system') && (!stream || l.stream === stream);
-        const api = apiFor(opts);
-        const app = await appFor(opts);
+        const api = yield* Api;
+        const out = yield* Output;
+        const app = yield* targetApp;
+        // Structured filters as the API takes them: none rather than an empty set.
+        const f = Object.keys(filters).length ? filters : undefined;
         if (opts.insights !== undefined) {
-          const { from, to } = sinceRange(opts.since);
-          const res = await api.insights(app, {
-            stage: opts.stage,
-            query: opts.insights,
-            from: String(from),
-            to: String(to),
+          const res = yield* api.observe.insights({
+            params: { app },
+            payload: { ...rangeQuery(opts.stage, yield* sinceRange(opts.since)), query: opts.insights },
           });
-          result(res, formatInsights);
-          return;
+          return yield* out.encoded(InsightsResponse, res, formatInsights);
         }
         if (opts.around !== undefined) {
-          if (!stream)
-            throw new CliError('--around needs --stream (web, worker or browser)', {
-              exitCode: EXIT.usage,
-            });
-          const lines = opts.context === undefined ? undefined : wholeNumber(opts.context, '--context', 200);
-          const res = await api.logContext(app, {
-            stage: opts.stage,
-            stream,
-            ts: lineTime(opts.around),
-            ...(lines === undefined ? {} : { before: lines, after: lines }),
+          if (!stream) return yield* usage('--around needs --stream (web, worker or browser)');
+          const lines =
+            opts.context === undefined
+              ? undefined
+              : yield* wholeNumber(opts.context, '--context', { max: 200 });
+          const res = yield* api.observe.logContext({
+            params: { app },
+            query: {
+              stage: opts.stage,
+              stream,
+              ts: String(yield* lineTime(opts.around)),
+              ...(lines === undefined ? {} : { before: lines, after: lines }),
+            },
           });
-          result(res, (r) => formatContext(r, { runtime: Boolean(opts.runtime) }));
-          return;
+          return yield* out.encoded(LogContextResponse, res, (r) =>
+            formatContext(r, { runtime: Boolean(opts.runtime) }),
+          );
         }
         if (opts.follow) {
-          const ac = new AbortController();
-          process.once('SIGINT', () => ac.abort());
-          try {
-            for await (const line of api.tailLogs(
-              app,
-              {
-                stage: opts.stage,
-                ...(opts.filter ? { filter: opts.filter } : {}),
-                ...(stream ? { stream } : {}),
-                filters,
-              },
-              ac.signal,
-            )) {
-              if (!keep(line)) continue;
-              process.stdout.write(`${isJsonMode() ? JSON.stringify(line) : formatLogLine(line)}\n`);
-            }
-          } catch (err) {
-            if ((err as Error).name !== 'AbortError') throw err;
-          }
-          return;
+          const lines = yield* api.observe.tail({
+            params: { app },
+            query: {
+              stage: opts.stage,
+              ...(opts.filter ? { q: opts.filter } : {}),
+              ...(stream ? { stream } : {}),
+              f,
+            },
+          });
+          const encodeLine = Schema.encodeEffect(LogLine);
+          return yield* lines.pipe(
+            Stream.runForEach((e): Effect.Effect<void, CliError | Schema.SchemaError> => {
+              // The tail ends with the reason it stopped.
+              if (e.event === 'error') return Effect.fail(new CliError(e.data));
+              if (!keep(e.data)) return Effect.void;
+              return out.json
+                ? Effect.flatMap(encodeLine(e.data), (line) => out.line(JSON.stringify(line)))
+                : out.line(formatLogLine(e.data));
+            }),
+            Effect.catchTag(['SseError', 'Retry'], (e) =>
+              Effect.fail(
+                new CliError(
+                  `the live tail stopped: ${e._tag === 'Retry' ? 'the API asked to reconnect' : e.message}`,
+                ),
+              ),
+            ),
+            // Ctrl-C ends the tail, and the command with it, as a success.
+            Effect.raceFirst(interrupted),
+          );
         }
-        const { from, to } = sinceRange(opts.since);
-        const res = await api.logs(app, {
-          stage: opts.stage,
-          from,
-          to,
-          limit: Number(opts.limit),
-          ...(opts.filter ? { filter: opts.filter } : {}),
-          ...(stream ? { stream } : {}),
-          filters,
+        const res = yield* api.observe.logs({
+          params: { app },
+          query: {
+            ...rangeQuery(opts.stage, yield* sinceRange(opts.since)),
+            limit: yield* wholeNumber(opts.limit, '--limit', { min: 1 }),
+            ...(opts.filter ? { q: opts.filter } : {}),
+            ...(stream ? { stream } : {}),
+            f,
+          },
         });
         const shown = { ...res, lines: res.lines.filter(keep) };
-        result(shown, (r) =>
+        return yield* out.encoded(LogsResponse, shown, (r) =>
           r.lines.length ? r.lines.map(formatLogLine).join('\n') : pc.dim('(no log lines)'),
         );
-      },
+      }),
     ),
   );
 
@@ -323,117 +378,135 @@ export function registerObserve(program: Command): void {
       .option('--by <dimension>', `one line per ${SeriesGroupBy.literals.join(', ')}`)
       .option('--res <res>', `bucket size: ${QueryResolution.literals.join(', ')}`),
   ).action(
-    action(async (opts: TargetOpts & SeriesFlags & { since: string; res?: string }) => {
-      const api = apiFor(opts);
-      const app = await appFor(opts);
-      if (opts.metric === undefined) {
-        if (opts.stat || opts.filter?.length || opts.by || opts.res)
-          throw new CliError('--stat, --filter, --by and --res go with --metric', { exitCode: EXIT.usage });
-      } else {
-        const query = seriesQueryOf(opts);
-        const res = opts.res === undefined ? undefined : resolutionOf(opts.res);
-        const { from, to } = sinceRange(opts.since);
-        const r = await api.series(app, { stage: opts.stage, query, from, to, ...(res ? { res } : {}) });
-        result(r, (v) =>
-          formatSeries(v, query, `${pc.bold(app)} ${pc.dim(`${opts.stage} · last ${opts.since}`)}`),
+    action(
+      Effect.fn('metrics')(function* (opts: TargetOpts & SeriesFlags & { since: string; res?: string }) {
+        const api = yield* Api;
+        const out = yield* Output;
+        const app = yield* targetApp;
+        if (opts.metric === undefined) {
+          if (opts.stat || opts.filter?.length || opts.by || opts.res)
+            return yield* usage('--stat, --filter, --by and --res go with --metric');
+        } else {
+          const query = yield* seriesQueryOf(opts);
+          const res = opts.res === undefined ? undefined : yield* resolutionOf(opts.res);
+          const r = yield* api.observe.series({
+            params: { app },
+            query: { ...rangeQuery(opts.stage, yield* sinceRange(opts.since)), q: query, res },
+          });
+          return yield* out.encoded(SeriesResponse, r, (v) =>
+            formatSeries(v, query, `${pc.bold(app)} ${pc.dim(`${opts.stage} · last ${opts.since}`)}`),
+          );
+        }
+        const range = yield* sinceRange(opts.since);
+        const params = { app };
+        const query = rangeQuery(opts.stage, range);
+        const [metrics, routes, jobs, realtime, custom, limits] = yield* Effect.all(
+          [
+            api.observe.metrics({ params, query: { ...query, res: range.res } }),
+            api.observe.routes({ params, query }).pipe(Effect.orElseSucceed(() => [])),
+            Effect.all(
+              [
+                api.observe.jobs({ params, query }),
+                api.observe.queues({ params, query: { stage: opts.stage } }),
+              ],
+              { concurrency: 2 },
+            ).pipe(
+              Effect.map(([j, queues]) => ({ jobs: j.jobs, queues })),
+              Effect.orElseSucceed(() => ({ jobs: [], queues: [] })),
+            ),
+            // Control planes from before realtime answer 404.
+            api.observe
+              .realtime({ params, query: { ...query, res: range.res } })
+              .pipe(Effect.orElseSucceed(() => undefined)),
+            // Likewise for custom metrics and rate limits.
+            api.observe.customMetrics({ params, query }).pipe(Effect.orElseSucceed(() => undefined)),
+            api.observe.limits({ params, query }).pipe(Effect.orElseSucceed(() => undefined)),
+          ],
+          { concurrency: 'unbounded' },
         );
-        return;
-      }
-      const range = sinceRange(opts.since);
-      const [metrics, routes, jobs, realtime, custom, limits] = await Promise.all([
-        api.metrics(app, { stage: opts.stage, ...range }),
-        api.routes(app, { stage: opts.stage, from: range.from, to: range.to }).catch(() => []),
-        api
-          .jobs(app, { stage: opts.stage, from: range.from, to: range.to })
-          .catch(() => ({ jobs: [], queues: [] })),
-        // Control planes from before realtime answer 404.
-        api.realtime(app, { stage: opts.stage, ...range }).catch(() => undefined),
-        // Likewise for custom metrics and rate limits.
-        api.customMetrics(app, { stage: opts.stage, from: range.from, to: range.to }).catch(() => undefined),
-        api.limits(app, { stage: opts.stage, from: range.from, to: range.to }).catch(() => undefined),
-      ]);
-      const shown = {
-        metrics,
-        routes,
-        ...jobs,
-        ...(realtime?.enabled ? { realtime } : {}),
-        customMetrics: custom?.metrics ?? [],
-        rateLimits: limits?.limits ?? [],
-      };
-      result(shown, (v) => {
-        const pts = v.metrics.points;
-        const total = pts.reduce((a, p) => a + p.req, 0);
-        const errors = pts.reduce((a, p) => a + p.s5xx, 0);
-        const p95s = pts.map((p) => p.p95).filter((x): x is number => x !== null);
-        const lines = [
-          `${pc.bold(app)} ${pc.dim(`${opts.stage} · last ${opts.since} · ${v.metrics.res} buckets`)}`,
-          '',
-          `  requests  ${String(total).padStart(8)}  ${sparkline(pts.map((p) => p.req))}`,
-          `  5xx       ${String(errors).padStart(8)}  ${pc.red(sparkline(pts.map((p) => p.s5xx)))}`,
-          `  p95 (ms)  ${String(p95s.length ? Math.max(...p95s) : '-').padStart(8)}  ${sparkline(pts.map((p) => p.p95))}`,
-          `  cold      ${String(pts.reduce((a, p) => a + p.cold, 0)).padStart(8)}  ${sparkline(pts.map((p) => p.cold))}`,
-        ];
-        if (v.routes.length) {
-          lines.push(
+        const shown = {
+          metrics,
+          routes,
+          ...jobs,
+          ...(realtime?.enabled ? { realtime } : {}),
+          customMetrics: custom?.metrics ?? [],
+          rateLimits: limits?.limits ?? [],
+        };
+        return yield* out.encoded(MetricsDocument, shown, (v) => {
+          const pts = v.metrics.points;
+          const total = pts.reduce((a, p) => a + p.req, 0);
+          const errors = pts.reduce((a, p) => a + p.s5xx, 0);
+          const p95s = pts.map((p) => p.p95).filter((x): x is number => x !== null);
+          const lines = [
+            `${pc.bold(app)} ${pc.dim(`${opts.stage} · last ${opts.since} · ${v.metrics.res} buckets`)}`,
             '',
-            pc.bold('routes'),
-            table(
-              v.routes.map((r) => ({
-                method: r.method,
-                route: r.route,
-                req: r.req,
-                '5xx': r.s5xx,
-                '4xx': r.s4xx,
-                p50: r.p50 ?? '-',
-                p95: r.p95 ?? '-',
-              })),
-            ),
-          );
-        }
-        if (v.jobs.length) {
-          lines.push(
-            '',
-            pc.bold('jobs'),
-            table(
-              v.jobs.map((j) => ({
-                job: `${j.kind}:${j.name}`,
-                ok: j.ok,
-                error: j.error,
-                p95: j.p95 ?? '-',
-                last: j.lastRun ? shortTime(j.lastRun) : '-',
-              })),
-            ),
-          );
-        }
-        if (v.realtime) {
-          const rt = v.realtime;
-          const rtPts = rt.points;
-          lines.push(
-            '',
-            `${pc.bold('realtime')} ${pc.dim(`${rt.subscribe ?? 'public'} · ${rt.channels.join(', ')}`)}`,
-            `  events    ${String(rt.totals.events).padStart(8)}  ${sparkline(rtPts.map((p) => p.events))}`,
-            `  subscribes${String(rt.totals.subscribes).padStart(8)}  ${sparkline(rtPts.map((p) => p.subscribes))}`,
-            `  errors    ${String(rt.totals.errors).padStart(8)}  ${pc.red(sparkline(rtPts.map((p) => p.errors)))}`,
-          );
-        }
-        if (v.customMetrics.length) lines.push('', ...formatCustomMetrics(v.customMetrics));
-        if (v.rateLimits.length) lines.push('', ...formatLimits(v.rateLimits));
-        if (v.queues.length) {
-          lines.push(
-            '',
-            pc.bold('queues'),
-            table(
-              v.queues.map((q) => ({
-                queue: q.name,
-                scheduled: q.scheduled,
-                dead: q.deadLetter,
-              })),
-            ),
-          );
-        }
-        return lines.join('\n');
-      });
-    }),
+            `  requests  ${String(total).padStart(8)}  ${sparkline(pts.map((p) => p.req))}`,
+            `  5xx       ${String(errors).padStart(8)}  ${pc.red(sparkline(pts.map((p) => p.s5xx)))}`,
+            `  p95 (ms)  ${String(p95s.length ? Math.max(...p95s) : '-').padStart(8)}  ${sparkline(pts.map((p) => p.p95))}`,
+            `  cold      ${String(pts.reduce((a, p) => a + p.cold, 0)).padStart(8)}  ${sparkline(pts.map((p) => p.cold))}`,
+          ];
+          if (v.routes.length) {
+            lines.push(
+              '',
+              pc.bold('routes'),
+              table(
+                v.routes.map((r) => ({
+                  method: r.method,
+                  route: r.route,
+                  req: r.req,
+                  '5xx': r.s5xx,
+                  '4xx': r.s4xx,
+                  p50: r.p50 ?? '-',
+                  p95: r.p95 ?? '-',
+                })),
+              ),
+            );
+          }
+          if (v.jobs.length) {
+            lines.push(
+              '',
+              pc.bold('jobs'),
+              table(
+                v.jobs.map((j) => ({
+                  job: `${j.kind}:${j.name}`,
+                  ok: j.ok,
+                  error: j.error,
+                  p95: j.p95 ?? '-',
+                  last: j.lastRun ? shortTime(j.lastRun) : '-',
+                })),
+              ),
+            );
+          }
+          if (v.realtime) {
+            const rt = v.realtime;
+            const rtPts = rt.points;
+            lines.push(
+              '',
+              `${pc.bold('realtime')} ${pc.dim(`${rt.subscribe ?? 'public'} · ${rt.channels.join(', ')}`)}`,
+              `  events    ${String(rt.totals.events).padStart(8)}  ${sparkline(rtPts.map((p) => p.events))}`,
+              `  subscribes${String(rt.totals.subscribes).padStart(8)}  ${sparkline(rtPts.map((p) => p.subscribes))}`,
+              `  errors    ${String(rt.totals.errors).padStart(8)}  ${pc.red(sparkline(rtPts.map((p) => p.errors)))}`,
+            );
+          }
+          if (v.customMetrics.length) lines.push('', ...formatCustomMetrics(v.customMetrics));
+          if (v.rateLimits.length) lines.push('', ...formatLimits(v.rateLimits));
+          if (v.queues.length) {
+            lines.push(
+              '',
+              pc.bold('queues'),
+              table(
+                v.queues.map((q) => ({
+                  queue: q.name,
+                  scheduled: q.scheduled,
+                  dead: q.deadLetter,
+                })),
+              ),
+            );
+          }
+          return lines.join('\n');
+        });
+      }),
+    ),
   );
 
   withTarget(
@@ -445,36 +518,36 @@ export function registerObserve(program: Command): void {
       .option('--since <duration>', 'range for --occurrences', '7d'),
   ).action(
     action(
-      async (
+      Effect.fn('errors')(function* (
         fingerprint: string | undefined,
         opts: TargetOpts & { source?: string; occurrences?: boolean; since: string },
-      ) => {
-        const source = opts.source === undefined ? undefined : oneOf(ERROR_SOURCES, opts.source, '--source');
-        const api = apiFor(opts);
-        const app = await appFor(opts);
+      ) {
+        const source =
+          opts.source === undefined ? undefined : yield* oneOf(ERROR_SOURCES, opts.source, '--source');
+        const api = yield* Api;
+        const out = yield* Output;
+        const app = yield* targetApp;
         if (opts.occurrences) {
           if (!fingerprint)
-            throw new CliError('--occurrences needs a fingerprint (the id `plat errors` lists)', {
-              exitCode: EXIT.usage,
-            });
-          const { from, to } = sinceRange(opts.since);
-          const res = await api.errorOccurrences(app, fingerprint, { stage: opts.stage, from, to });
-          result(res, (r) => formatOccurrences(r, opts.since));
-          return;
+            return yield* usage('--occurrences needs a fingerprint (the id `plat errors` lists)');
+          const res = yield* api.observe.errorOccurrences({
+            params: { app, fingerprint },
+            query: rangeQuery(opts.stage, yield* sinceRange(opts.since)),
+          });
+          return yield* out.encoded(ErrorOccurrencesResponse, res, (r) => formatOccurrences(r, opts.since));
         }
-        const all = await api.errors(app, { stage: opts.stage });
+        const all = yield* api.observe.errors({ params: { app }, query: { stage: opts.stage } });
         const groups = source ? all.filter((g) => (g.source === 'browser') === (source === 'browser')) : all;
         if (fingerprint) {
           const group = groups.find((g) => g.fingerprint === fingerprint);
           if (!group)
-            throw new CliError(`no error group ${fingerprint} on ${opts.stage}`, {
+            return yield* new CliError(`no error group ${fingerprint} on ${opts.stage}`, {
               hint: 'see `plat errors` for the stage’s groups',
               exitCode: EXIT.notFound,
             });
-          result(group, formatErrorGroup);
-          return;
+          return yield* out.encoded(ErrorGroup, group, formatErrorGroup);
         }
-        result(groups, (g) =>
+        return yield* out.encoded(Schema.Array(ErrorGroup), groups, (g) =>
           table(
             g.map((e) => ({
               id: e.fingerprint,
@@ -487,7 +560,7 @@ export function registerObserve(program: Command): void {
             })),
           ),
         );
-      },
+      }),
     ),
   );
 
@@ -506,7 +579,7 @@ export function registerObserve(program: Command): void {
       .option('--limit <n>', 'max traces (up to 1000)', '100'),
   ).action(
     action(
-      async (
+      Effect.fn('traces')(function* (
         traceId: string | undefined,
         opts: TargetOpts & {
           since: string;
@@ -517,31 +590,35 @@ export function registerObserve(program: Command): void {
           recorded?: boolean;
           limit: string;
         },
-      ) => {
-        const api = apiFor(opts);
-        const app = await appFor(opts);
+      ) {
+        const api = yield* Api;
+        const out = yield* Output;
+        const app = yield* targetApp;
         if (traceId) {
-          const t = await api.trace(app, traceId, { stage: opts.stage });
-          result(t, (v) => formatTrace(v.events));
+          const t = yield* api.observe.trace({
+            params: { app, trace: traceId },
+            query: { stage: opts.stage },
+          });
+          yield* out.encoded(TraceResponse, t, (v) => formatTrace(v.events));
           return;
         }
         const filters: TraceFilters = {
           ...(opts.route?.length ? { routes: opts.route } : {}),
           ...(opts.job?.length ? { jobs: opts.job } : {}),
           ...(opts.failed ? { outcome: 'error' as const } : {}),
-          ...(opts.minMs === undefined ? {} : { minMs: wholeNumber(opts.minMs, '--min-ms') }),
+          ...(opts.minMs === undefined ? {} : { minMs: yield* wholeNumber(opts.minMs, '--min-ms') }),
           ...(opts.recorded ? { recorded: true } : {}),
         };
-        const { from, to } = sinceRange(opts.since);
-        const res = await api.traces(app, {
-          stage: opts.stage,
-          from,
-          to,
-          filters,
-          limit: wholeNumber(opts.limit, '--limit', 1000),
+        const res = yield* api.observe.traces({
+          params: { app },
+          query: {
+            ...rangeQuery(opts.stage, yield* sinceRange(opts.since)),
+            f: Object.keys(filters).length ? filters : undefined,
+            limit: yield* wholeNumber(opts.limit, '--limit', { max: 1000 }),
+          },
         });
-        result(res, formatTraceList);
-      },
+        yield* out.encoded(TracesResponse, res, formatTraceList);
+      }),
     ),
   );
 
@@ -556,7 +633,7 @@ export function registerObserve(program: Command): void {
       .option('--limit <n>', 'page size', '50'),
   ).action(
     action(
-      async (
+      Effect.fn('data')(function* (
         collection: string | undefined,
         opts: TargetOpts & {
           partition?: string[];
@@ -565,41 +642,50 @@ export function registerObserve(program: Command): void {
           cursor?: string;
           limit: string;
         },
-      ) => {
-        const api = apiFor(opts);
-        const app = await appFor(opts);
+      ) {
+        const api = yield* Api;
+        const out = yield* Output;
+        const app = yield* targetApp;
         if (opts.store) {
-          const r = await api.files(app, {
-            stage: opts.stage,
-            store: opts.store,
-            ...(opts.prefix ? { prefix: opts.prefix } : {}),
-            ...(opts.cursor ? { cursor: opts.cursor } : {}),
+          const r = yield* api.manage.storage({
+            params: { app },
+            query: {
+              stage: opts.stage,
+              store: opts.store,
+              ...(opts.prefix ? { prefix: opts.prefix } : {}),
+              ...(opts.cursor ? { cursor: opts.cursor } : {}),
+            },
           });
-          result(
-            r,
-            (v) =>
-              `${table(v.objects.map((o) => ({ key: o.key, size: o.size, modified: o.lastModified ?? '' })))}${v.cursor ? `\n${pc.dim(`more: --cursor ${v.cursor}`)}` : ''}`,
+          yield* out.encoded(StorageResponse, r, (v) =>
+            // With `store`, the API lists its objects.
+            'objects' in v
+              ? `${table(v.objects.map((o) => ({ key: o.key, size: o.size, modified: o.lastModified ?? '' })))}${v.cursor ? `\n${pc.dim(`more: --cursor ${v.cursor}`)}` : ''}`
+              : undefined,
           );
           return;
         }
         if (!collection) {
-          const cols = await api.collections(app, { stage: opts.stage });
-          result(cols, (c) => formatCollections(c, opts.stage));
+          const cols = yield* api.manage.collections({ params: { app }, query: { stage: opts.stage } });
+          yield* out.encoded(DataCollections, cols, (c) => formatCollections(c, opts.stage));
           return;
         }
-        const page = await api.items(app, {
-          stage: opts.stage,
-          collection,
-          limit: Number(opts.limit),
-          ...(opts.partition ? { partition: parsePartition(opts.partition) } : {}),
-          ...(opts.cursor ? { cursor: opts.cursor } : {}),
+        const page = yield* api.manage.items({
+          params: { app },
+          query: {
+            stage: opts.stage,
+            collection,
+            limit: yield* wholeNumber(opts.limit, '--limit', { min: 1 }),
+            ...(opts.partition ? { partition: yield* parsePartition(opts.partition) } : {}),
+            ...(opts.cursor ? { cursor: opts.cursor } : {}),
+          },
         });
-        result(
+        yield* out.encoded(
+          DataPage,
           page,
           (v) =>
             `${v.items.map((i) => JSON.stringify(i)).join('\n') || pc.dim('(no items)')}${v.cursor ? `\n${pc.dim(`more: --cursor ${v.cursor}`)}` : ''}`,
         );
-      },
+      }),
     ),
   );
 }
@@ -610,19 +696,19 @@ export function formatCollections(d: DataCollections, stage: string): string {
 }
 
 /** `["userId=1", "kind=a"]` → `"userId=1&kind=a"` (URL-encoded pairs, as the API expects). */
-export function parsePartition(pairs: string[]): string {
+export function parsePartition(pairs: string[]): Effect.Effect<string, CliError> {
   const params = new URLSearchParams();
   for (const p of pairs) {
     const i = p.indexOf('=');
-    if (i <= 0) throw new CliError(`--partition expects key=value, got "${p}"`, { exitCode: EXIT.usage });
+    if (i <= 0) return Effect.fail(usage(`--partition expects key=value, got "${p}"`));
     params.append(p.slice(0, i), p.slice(i + 1));
   }
-  return params.toString();
+  return Effect.succeed(params.toString());
 }
 
-export function logStream(name: string): string {
-  if (name === 'web' || name === 'worker' || name === 'browser') return name;
-  throw new CliError(`--stream takes web, worker or browser, got "${name}"`, { exitCode: EXIT.usage });
+export function logStream(name: string): Effect.Effect<string, CliError> {
+  if (name === 'web' || name === 'worker' || name === 'browser') return Effect.succeed(name);
+  return Effect.fail(usage(`--stream takes web, worker or browser, got "${name}"`));
 }
 
 export function formatLogLine(l: LogLine): string {
@@ -669,14 +755,6 @@ function unrecordedCalls(e: TelemetryEvent): string | undefined {
   return `${calls}, ${formatDuration(e.callMs ?? 0)}, not recorded`;
 }
 
-export function readStdin(): string {
-  try {
-    return readFileSync(0, 'utf8').replace(/\r?\n$/, '');
-  } catch {
-    return '';
-  }
-}
-
 // ---------------------------------------------------------------- log filters, Logs Insights, traces
 
 /** A repeatable option that also takes comma-separated values. */
@@ -704,44 +782,36 @@ interface LogFilterOpts {
 }
 
 /** `--level`, `--route`, `--status`, `--rev` and `--trace` as the API's structured filters. */
-export function logFilters(opts: LogFilterOpts): LogFilters {
+export const logFilters = Effect.fnUntraced(function* (opts: LogFilterOpts) {
   const { level = [], route = [], status = [], rev = [] } = opts;
-  for (const l of level)
-    if (!LEVELS.some((known) => known === l))
-      throw new CliError(`--level takes ${LEVELS.join(', ')}, got "${l}"`, { exitCode: EXIT.usage });
-  for (const c of status)
-    if (!STATUS_CLASSES.some((s) => s === c))
-      throw new CliError(`--status takes ${STATUS_CLASSES.join(', ')}, got "${c}"`, { exitCode: EXIT.usage });
-  return {
-    ...(level.length ? { levels: level as LogLevelName[] } : {}),
+  const levels: LogLevelName[] = [];
+  for (const l of level) {
+    const known = LEVELS.find((name) => name === l);
+    if (known === undefined) return yield* usage(`--level takes ${LEVELS.join(', ')}, got "${l}"`);
+    levels.push(known);
+  }
+  const classes: StatusClass[] = [];
+  for (const c of status) {
+    const known = STATUS_CLASSES.find((s) => s === c);
+    if (known === undefined) return yield* usage(`--status takes ${STATUS_CLASSES.join(', ')}, got "${c}"`);
+    classes.push(known);
+  }
+  const filters: LogFilters = {
+    ...(levels.length ? { levels } : {}),
     ...(route.length ? { routes: route } : {}),
-    ...(status.length ? { status: status as StatusClass[] } : {}),
+    ...(classes.length ? { status: classes } : {}),
     ...(rev.length ? { revs: rev } : {}),
     ...(opts.trace ? { trace: opts.trace } : {}),
   };
-}
-
-/** A whole number option, at least 0 (and at most `max`). */
-function wholeNumber(value: string, option: string, max = Number.MAX_SAFE_INTEGER): number {
-  const n = Number(value);
-  if (!/^\d+$/.test(value.trim()) || n > max)
-    throw new CliError(
-      `${option} takes a whole number${max < Number.MAX_SAFE_INTEGER ? ` up to ${max}` : ''}`,
-      {
-        exitCode: EXIT.usage,
-      },
-    );
-  return n;
-}
+  return filters;
+});
 
 /** `--around`: epoch milliseconds, or an ISO time. */
-export function lineTime(value: string): number {
+export function lineTime(value: string): Effect.Effect<number, CliError> {
   const t = /^\d+$/.test(value) ? Number(value) : Date.parse(value);
   if (!Number.isFinite(t))
-    throw new CliError(`--around takes an ISO time or epoch milliseconds, got "${value}"`, {
-      exitCode: EXIT.usage,
-    });
-  return t;
+    return Effect.fail(usage(`--around takes an ISO time or epoch milliseconds, got "${value}"`));
+  return Effect.succeed(t);
 }
 
 /** The lines around one line, that one marked; runtime records hidden unless asked for (or the anchor). */

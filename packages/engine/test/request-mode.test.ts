@@ -1,5 +1,6 @@
+import { describe, expect, it } from '@effect/vitest';
 import type { PlatformRuntimeConfig, RouteRecord } from '@ericminassian/platform-core';
-import { describe, expect, it } from 'vitest';
+import { Effect } from 'effect';
 import {
   aliasForVersion,
   functionUrlDomain,
@@ -8,7 +9,7 @@ import {
 } from '../src/drivers/request-function.ts';
 import { createRevision, ensureEndpoint } from '../src/drivers/web-function.ts';
 import { rollbackStage, setStageAccess } from '../src/stage.ts';
-import type { EngineContext } from '../src/util.ts';
+import { asCommand, fakeAws as testAws, rejection } from './support.ts';
 
 const FUNCTION = 'shop--prod--web';
 const ALIASES = ['live', 'live-b'] as const;
@@ -128,13 +129,7 @@ function fakeAws(
       return handler(cmd.input);
     },
   };
-  const ctx = {
-    clients: { lambda: client, s3: client, kvs: client },
-    region: 'us-east-1',
-    target: 'aws',
-    log: () => {},
-    accountId: async () => '111122223333',
-  } as unknown as EngineContext;
+  const ctx = testAws((call) => client.send(asCommand(call)));
   const sent = (name: string) => calls.filter((c) => c.name === name).map((c) => c.input);
   const pinned = () => Object.fromEntries(state.aliases);
   return { ctx, calls, sent, state, pinned };
@@ -153,95 +148,114 @@ const spec = {
 };
 
 describe('publishRequestFunction', () => {
-  it('creates an arm64 handler function with quiet JSON logs, published as its first version', async () => {
-    const aws = fakeAws();
-    expect(await publishRequestFunction(aws.ctx, spec)).toMatchObject({ version: '1' });
-    expect(aws.sent('CreateFunctionCommand')[0]).toMatchObject({
-      FunctionName: FUNCTION,
-      Handler: 'index.handler',
-      Runtime: 'nodejs24.x',
-      Architectures: ['arm64'],
-      MemorySize: 1024,
-      LoggingConfig: { LogFormat: 'JSON', SystemLogLevel: 'WARN', LogGroup: '/platform/apps/shop/prod/web' },
-      Publish: true,
-    });
-    expect(aws.sent('PublishVersionCommand')).toEqual([]);
-  });
+  it.effect('creates an arm64 handler function with quiet JSON logs, published as its first version', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws();
+      expect(yield* aws.ctx.run(publishRequestFunction(spec))).toMatchObject({ version: '1' });
+      expect(aws.sent('CreateFunctionCommand')[0]).toMatchObject({
+        FunctionName: FUNCTION,
+        Handler: 'index.handler',
+        Runtime: 'nodejs24.x',
+        Architectures: ['arm64'],
+        MemorySize: 1024,
+        LoggingConfig: {
+          LogFormat: 'JSON',
+          SystemLogLevel: 'WARN',
+          LogGroup: '/platform/apps/shop/prod/web',
+        },
+        Publish: true,
+      });
+      expect(aws.sent('PublishVersionCommand')).toEqual([]);
+    }),
+  );
 
-  it('updates the settings, then the code, which publishes the version', async () => {
-    const aws = fakeAws({ versions: ['1'] });
-    expect(await publishRequestFunction(aws.ctx, { ...spec, deploymentId: 'd2' })).toMatchObject({
-      version: '2',
-    });
-    const order = aws.calls.map((c) => c.name).filter((n) => /Update|Publish|Create/.test(n));
-    expect(order).toEqual(['UpdateFunctionConfigurationCommand', 'UpdateFunctionCodeCommand']);
-    expect(aws.sent('UpdateFunctionCodeCommand')[0]).toMatchObject({ Publish: true });
-    // The function was ready, and the published version is waited for, not the function again.
-    expect(aws.calls.filter((c) => c.name === 'GetFunctionConfigurationCommand').length).toBe(3);
-  });
+  it.effect('updates the settings, then the code, which publishes the version', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({ versions: ['1'] });
+      expect(yield* aws.ctx.run(publishRequestFunction({ ...spec, deploymentId: 'd2' }))).toMatchObject({
+        version: '2',
+      });
+      const order = aws.calls.map((c) => c.name).filter((n) => /Update|Publish|Create/.test(n));
+      expect(order).toEqual(['UpdateFunctionConfigurationCommand', 'UpdateFunctionCodeCommand']);
+      expect(aws.sent('UpdateFunctionCodeCommand')[0]).toMatchObject({ Publish: true });
+      // The function was ready, and the published version is waited for, not the function again.
+      expect(aws.calls.filter((c) => c.name === 'GetFunctionConfigurationCommand').length).toBe(3);
+    }),
+  );
 
-  it('publishes a version itself when the update answers with $LATEST', async () => {
-    const aws = fakeAws({ versions: ['1'], ignorePublish: true });
-    expect(await publishRequestFunction(aws.ctx, { ...spec, deploymentId: 'd2' })).toMatchObject({
-      version: '2',
-    });
-    expect(aws.sent('PublishVersionCommand')).toEqual([{ FunctionName: FUNCTION, Description: 'd2' }]);
-  });
+  it.effect('publishes a version itself when the update answers with $LATEST', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({ versions: ['1'], ignorePublish: true });
+      expect(yield* aws.ctx.run(publishRequestFunction({ ...spec, deploymentId: 'd2' }))).toMatchObject({
+        version: '2',
+      });
+      expect(aws.sent('PublishVersionCommand')).toEqual([{ FunctionName: FUNCTION, Description: 'd2' }]);
+    }),
+  );
 });
 
 describe('aliasForVersion', () => {
   const put = (aws: ReturnType<typeof fakeAws>, version: string, liveDomain?: string) =>
-    aliasForVersion(aws.ctx, {
-      functionName: FUNCTION,
-      aliasNames: ALIASES,
-      version,
-      ...(liveDomain ? { liveDomain } : {}),
-    });
+    aws.ctx.run(
+      aliasForVersion({
+        functionName: FUNCTION,
+        aliasNames: ALIASES,
+        version,
+        ...(liveDomain ? { liveDomain } : {}),
+      }),
+    );
 
-  it('gives a first version an alias with a public, streaming function URL', async () => {
-    const aws = fakeAws({ versions: ['1'] });
-    expect(await put(aws, '1')).toEqual({ domainName: domain('live'), pinned: ['1'] });
-    expect(aws.sent('CreateFunctionUrlConfigCommand')).toEqual([
-      { FunctionName: FUNCTION, Qualifier: 'live', AuthType: 'NONE', InvokeMode: 'RESPONSE_STREAM' },
-    ]);
-    // Both grants a URL without IAM auth needs, on the alias.
-    expect(aws.sent('AddPermissionCommand')).toEqual([
-      {
-        FunctionName: FUNCTION,
-        Qualifier: 'live',
-        Principal: '*',
-        StatementId: 'FunctionUrlPublic',
-        Action: 'lambda:InvokeFunctionUrl',
-        FunctionUrlAuthType: 'NONE',
-      },
-      {
-        FunctionName: FUNCTION,
-        Qualifier: 'live',
-        Principal: '*',
-        StatementId: 'FunctionUrlInvoke',
-        Action: 'lambda:InvokeFunction',
-        InvokedViaFunctionUrl: true,
-      },
-    ]);
-  });
+  it.effect('gives a first version an alias with a public, streaming function URL', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({ versions: ['1'] });
+      expect(yield* put(aws, '1')).toEqual({ domainName: domain('live'), pinned: ['1'] });
+      expect(aws.sent('CreateFunctionUrlConfigCommand')).toEqual([
+        { FunctionName: FUNCTION, Qualifier: 'live', AuthType: 'NONE', InvokeMode: 'RESPONSE_STREAM' },
+      ]);
+      // Both grants a URL without IAM auth needs, on the alias.
+      expect(aws.sent('AddPermissionCommand')).toEqual([
+        {
+          FunctionName: FUNCTION,
+          Qualifier: 'live',
+          Principal: '*',
+          StatementId: 'FunctionUrlPublic',
+          Action: 'lambda:InvokeFunctionUrl',
+          FunctionUrlAuthType: 'NONE',
+        },
+        {
+          FunctionName: FUNCTION,
+          Qualifier: 'live',
+          Principal: '*',
+          StatementId: 'FunctionUrlInvoke',
+          Action: 'lambda:InvokeFunction',
+          InvokedViaFunctionUrl: true,
+        },
+      ]);
+    }),
+  );
 
-  it('puts each new version on the alias the live route does not use', async () => {
-    const aws = fakeAws({ versions: ['1', '2'], aliases: { live: '1' } });
-    expect(await put(aws, '2', domain('live'))).toEqual({ domainName: domain('live-b'), pinned: ['1', '2'] });
-    expect(aws.pinned()).toEqual({ live: '1', 'live-b': '2' });
+  it.effect('puts each new version on the alias the live route does not use', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({ versions: ['1', '2'], aliases: { live: '1' } });
+      expect(yield* put(aws, '2', domain('live'))).toEqual({
+        domainName: domain('live-b'),
+        pinned: ['1', '2'],
+      });
+      expect(aws.pinned()).toEqual({ live: '1', 'live-b': '2' });
 
-    aws.state.versions.push('3');
-    expect((await put(aws, '3', domain('live-b'))).domainName).toBe(domain('live'));
-    expect(aws.pinned()).toEqual({ live: '3', 'live-b': '2' });
-    // An alias that already has its URL and grants keeps them.
-    expect(aws.sent('CreateFunctionUrlConfigCommand').map((i) => i.Qualifier)).toEqual(['live-b']);
-    expect(aws.sent('AddPermissionCommand').map((i) => i.Qualifier)).toEqual([
-      'live-b',
-      'live-b',
-      'live',
-      'live',
-    ]);
-  });
+      aws.state.versions.push('3');
+      expect((yield* put(aws, '3', domain('live-b'))).domainName).toBe(domain('live'));
+      expect(aws.pinned()).toEqual({ live: '3', 'live-b': '2' });
+      // An alias that already has its URL and grants keeps them.
+      expect(aws.sent('CreateFunctionUrlConfigCommand').map((i) => i.Qualifier)).toEqual(['live-b']);
+      expect(aws.sent('AddPermissionCommand').map((i) => i.Qualifier)).toEqual([
+        'live-b',
+        'live-b',
+        'live',
+        'live',
+      ]);
+    }),
+  );
 
   it('reads the route’s domain out of a function URL', () => {
     expect(functionUrlDomain('https://abc.lambda-url.us-east-1.on.aws/')).toBe(
@@ -251,11 +265,16 @@ describe('aliasForVersion', () => {
 });
 
 describe('pruneVersions', () => {
-  it('keeps the newest versions and every one an alias points at', async () => {
-    const aws = fakeAws({ versions: ['1', '2', '3', '4', '5', '6'], aliases: { live: '6', 'live-b': '2' } });
-    await pruneVersions(aws.ctx, FUNCTION, { keepNewest: 3, keep: ['6', '2'] });
-    expect(aws.state.versions).toEqual(['2', '4', '5', '6']);
-  });
+  it.effect('keeps the newest versions and every one an alias points at', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({
+        versions: ['1', '2', '3', '4', '5', '6'],
+        aliases: { live: '6', 'live-b': '2' },
+      });
+      yield* aws.ctx.run(pruneVersions(FUNCTION, { keepNewest: 3, keep: ['6', '2'] }));
+      expect(aws.state.versions).toEqual(['2', '4', '5', '6']);
+    }),
+  );
 });
 
 describe('rollbackStage in request mode', () => {
@@ -286,79 +305,95 @@ describe('rollbackStage in request mode', () => {
     kvsArn: 'arn:kvs/x',
   };
   const rollback = (aws: ReturnType<typeof fakeAws>, route: RouteRecord, version?: string) =>
-    rollbackStage(aws.ctx, { app: 'shop', stage: 'prod', platform, route, ...(version ? { version } : {}) });
-
-  it('only writes the route when an alias still serves the previous version', async () => {
-    const aws = fakeAws({
-      versions: ['1', '2'],
-      aliases: { live: '1', 'live-b': '2' },
-      route: routeTo('d2', 'live-b'),
-    });
-    const route = await rollback(aws, { ...routeTo('d1', 'stale'), pk: 'old-key' }, '1');
-    // With a new pin key: pins issued before the rollback stop working.
-    expect(route).toEqual({ ...routeTo('d1', 'live'), pk: route.pk });
-    expect(route.pk).toMatch(/^[A-Za-z0-9_-]{22}$/);
-    expect(route.pk).not.toBe('old-key');
-    expect(aws.state.route).toEqual(route);
-    expect(aws.sent('UpdateAliasCommand')).toEqual([]);
-  });
-
-  it('repoints the alias the live route does not use for an older version', async () => {
-    const aws = fakeAws({
-      versions: ['1', '2', '3'],
-      aliases: { live: '2', 'live-b': '3' },
-      route: routeTo('d3', 'live-b'),
-    });
-    const route = await rollback(aws, routeTo('d1', 'live'), '1');
-    expect(aws.pinned()).toEqual({ live: '1', 'live-b': '3' });
-    expect(route.o).toBe(domain('live'));
-  });
-
-  it('keeps the access key in force, never the one recorded with the deployment', async () => {
-    const aws = fakeAws({
-      versions: ['1', '2'],
-      aliases: { live: '1', 'live-b': '2' },
-      route: { ...routeTo('d2', 'live-b'), g: 'key-now' },
-    });
-    const kept = await rollback(aws, { ...routeTo('d1', 'live'), g: 'key-then' }, '1');
-    expect(kept.g).toBe('key-now');
-    // Named by the caller: a new key, or none for a stage no longer protected.
-    const named = await rollbackStage(aws.ctx, {
-      app: 'shop',
-      stage: 'prod',
-      platform,
-      route: routeTo('d1', 'live'),
-      version: '1',
-      accessKey: null,
-    });
-    expect(named.g).toBeUndefined();
-  });
-
-  it('puts an access key on the live route, writing only a change', async () => {
-    const aws = fakeAws({ versions: ['1'], aliases: { live: '1' }, route: routeTo('d1', 'live') });
-    const set = (accessKey: string | null) =>
-      setStageAccess(aws.ctx, { app: 'shop', stage: 'prod', platform, accessKey });
-    expect(await set('k1')).toEqual({ ...routeTo('d1', 'live'), g: 'k1' });
-    expect(aws.state.route).toEqual({ ...routeTo('d1', 'live'), g: 'k1' });
-    await set('k1');
-    expect(aws.sent('PutKeyCommand')).toHaveLength(1);
-    expect(await set(null)).toEqual(routeTo('d1', 'live'));
-    expect(aws.sent('PutKeyCommand')).toHaveLength(2);
-    // A stage with nothing routed has nothing to protect.
-    expect(
-      await setStageAccess(fakeAws().ctx, { app: 'shop', stage: 'pr-1', platform, accessKey: 'k' }),
-    ).toBeUndefined();
-  });
-
-  it('refuses a deployment whose version was cleaned up, before changing anything', async () => {
-    const aws = fakeAws({ versions: ['4', '5'], aliases: { live: '5' }, route: routeTo('d5', 'live') });
-    await expect(rollback(aws, routeTo('d1', 'live'), '1')).rejects.toThrow(
-      "deployment d1 can't be rolled back to: its server version has been cleaned up",
+    aws.ctx.run(
+      rollbackStage({ app: 'shop', stage: 'prod', platform, route, ...(version ? { version } : {}) }),
     );
-    await expect(rollback(aws, routeTo('d1', 'live'))).rejects.toThrow('its server version was not recorded');
-    expect(aws.sent('PutKeyCommand')).toEqual([]);
-    expect(aws.sent('UpdateAliasCommand')).toEqual([]);
-  });
+
+  it.effect('only writes the route when an alias still serves the previous version', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({
+        versions: ['1', '2'],
+        aliases: { live: '1', 'live-b': '2' },
+        route: routeTo('d2', 'live-b'),
+      });
+      const route = yield* rollback(aws, { ...routeTo('d1', 'stale'), pk: 'old-key' }, '1');
+      // With a new pin key: pins issued before the rollback stop working.
+      expect(route).toEqual({ ...routeTo('d1', 'live'), pk: route.pk });
+      expect(route.pk).toMatch(/^[A-Za-z0-9_-]{22}$/);
+      expect(route.pk).not.toBe('old-key');
+      expect(aws.state.route).toEqual(route);
+      expect(aws.sent('UpdateAliasCommand')).toEqual([]);
+    }),
+  );
+
+  it.effect('repoints the alias the live route does not use for an older version', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({
+        versions: ['1', '2', '3'],
+        aliases: { live: '2', 'live-b': '3' },
+        route: routeTo('d3', 'live-b'),
+      });
+      const route = yield* rollback(aws, routeTo('d1', 'live'), '1');
+      expect(aws.pinned()).toEqual({ live: '1', 'live-b': '3' });
+      expect(route.o).toBe(domain('live'));
+    }),
+  );
+
+  it.effect('keeps the access key in force, never the one recorded with the deployment', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({
+        versions: ['1', '2'],
+        aliases: { live: '1', 'live-b': '2' },
+        route: { ...routeTo('d2', 'live-b'), g: 'key-now' },
+      });
+      const kept = yield* rollback(aws, { ...routeTo('d1', 'live'), g: 'key-then' }, '1');
+      expect(kept.g).toBe('key-now');
+      // Named by the caller: a new key, or none for a stage no longer protected.
+      const named = yield* aws.ctx.run(
+        rollbackStage({
+          app: 'shop',
+          stage: 'prod',
+          platform,
+          route: routeTo('d1', 'live'),
+          version: '1',
+          accessKey: null,
+        }),
+      );
+      expect(named.g).toBeUndefined();
+    }),
+  );
+
+  it.effect('puts an access key on the live route, writing only a change', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({ versions: ['1'], aliases: { live: '1' }, route: routeTo('d1', 'live') });
+      const set = (accessKey: string | null) =>
+        aws.ctx.run(setStageAccess({ app: 'shop', stage: 'prod', platform, accessKey }));
+      expect(yield* set('k1')).toEqual({ ...routeTo('d1', 'live'), g: 'k1' });
+      expect(aws.state.route).toEqual({ ...routeTo('d1', 'live'), g: 'k1' });
+      yield* set('k1');
+      expect(aws.sent('PutKeyCommand')).toHaveLength(1);
+      expect(yield* set(null)).toEqual(routeTo('d1', 'live'));
+      expect(aws.sent('PutKeyCommand')).toHaveLength(2);
+      // A stage with nothing routed has nothing to protect.
+      expect(
+        yield* fakeAws().ctx.run(setStageAccess({ app: 'shop', stage: 'pr-1', platform, accessKey: 'k' })),
+      ).toBeUndefined();
+    }),
+  );
+
+  it.effect('refuses a deployment whose version was cleaned up, before changing anything', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({ versions: ['4', '5'], aliases: { live: '5' }, route: routeTo('d5', 'live') });
+      expect(yield* rejection(rollback(aws, routeTo('d1', 'live'), '1'))).toThrow(
+        "deployment d1 can't be rolled back to: its server version has been cleaned up",
+      );
+      expect(yield* rejection(rollback(aws, routeTo('d1', 'live')))).toThrow(
+        'its server version was not recorded',
+      );
+      expect(aws.sent('PutKeyCommand')).toEqual([]);
+      expect(aws.sent('UpdateAliasCommand')).toEqual([]);
+    }),
+  );
 });
 
 describe('Web Functions', () => {
@@ -402,62 +437,69 @@ describe('Web Functions', () => {
         }
       },
     };
-    const ctx = {
-      clients: { lambdaWeb: client },
-      region: 'us-east-1',
-      target: 'aws',
-      log: () => {},
-    } as unknown as EngineContext;
+    const ctx = testAws((call) => client.send(asCommand(call)));
     return { ctx, sent, endpoint: () => current };
   }
 
-  it('caps an endpoint’s environments, and changes a cap that differs', async () => {
-    const created = fakeWeb();
-    await ensureEndpoint(created.ctx, {
-      functionName: 'shop--prod',
-      endpointName: 'live',
-      revisionId: 'r1',
-      maxEnvironments: 10,
-    });
-    expect(created.sent.find((c) => c.name === 'CreateWebFunctionEndpointCommand')?.input).toMatchObject({
-      scalingConfig: { maxEnvironments: 10 },
-    });
+  it.effect('caps an endpoint’s environments, and changes a cap that differs', () =>
+    Effect.gen(function* () {
+      const created = fakeWeb();
+      yield* created.ctx.run(
+        ensureEndpoint({
+          functionName: 'shop--prod',
+          endpointName: 'live',
+          revisionId: 'r1',
+          maxEnvironments: 10,
+        }),
+      );
+      expect(created.sent.find((c) => c.name === 'CreateWebFunctionEndpointCommand')?.input).toMatchObject({
+        scalingConfig: { maxEnvironments: 10 },
+      });
 
-    const capped = fakeWeb({ revisionId: 'r1', maxEnvironments: 10 });
-    await ensureEndpoint(capped.ctx, {
-      functionName: 'shop--prod',
-      endpointName: 'live',
-      revisionId: 'r1',
-      maxEnvironments: 10,
-    });
-    expect(capped.sent.map((c) => c.name)).not.toContain('UpdateWebFunctionEndpointCommand');
-    await ensureEndpoint(capped.ctx, {
-      functionName: 'shop--prod',
-      endpointName: 'live',
-      revisionId: 'r1',
-      maxEnvironments: 2,
-    });
-    expect(capped.endpoint()).toEqual({ revisionId: 'r1', maxEnvironments: 2 });
-  });
+      const capped = fakeWeb({ revisionId: 'r1', maxEnvironments: 10 });
+      yield* capped.ctx.run(
+        ensureEndpoint({
+          functionName: 'shop--prod',
+          endpointName: 'live',
+          revisionId: 'r1',
+          maxEnvironments: 10,
+        }),
+      );
+      expect(capped.sent.map((c) => c.name)).not.toContain('UpdateWebFunctionEndpointCommand');
+      yield* capped.ctx.run(
+        ensureEndpoint({
+          functionName: 'shop--prod',
+          endpointName: 'live',
+          revisionId: 'r1',
+          maxEnvironments: 2,
+        }),
+      );
+      expect(capped.endpoint()).toEqual({ revisionId: 'r1', maxEnvironments: 2 });
+    }),
+  );
 
-  it('logs only the runtime’s warnings', async () => {
-    const web = fakeWeb();
-    await createRevision(web.ctx, {
-      functionName: 'shop--prod',
-      code: { bucket: 'a', key: 'k' },
-      runtime: 'nodejs24.x',
-      roleArn: 'arn:role',
-      env: {},
-      timeoutSeconds: 30,
-      maxConcurrency: 64,
-      logGroup: '/platform/apps/shop/prod/web',
-    });
-    expect(web.sent.find((c) => c.name === 'CreateWebFunctionRevisionCommand')?.input).toMatchObject({
-      serviceConfig: {
-        telemetryConfig: {
-          loggingConfig: { logGroup: '/platform/apps/shop/prod/web', systemLogLevel: 'WARN' },
+  it.effect('logs only the runtime’s warnings', () =>
+    Effect.gen(function* () {
+      const web = fakeWeb();
+      yield* web.ctx.run(
+        createRevision({
+          functionName: 'shop--prod',
+          code: { bucket: 'a', key: 'k' },
+          runtime: 'nodejs24.x',
+          roleArn: 'arn:role',
+          env: {},
+          timeoutSeconds: 30,
+          maxConcurrency: 64,
+          logGroup: '/platform/apps/shop/prod/web',
+        }),
+      );
+      expect(web.sent.find((c) => c.name === 'CreateWebFunctionRevisionCommand')?.input).toMatchObject({
+        serviceConfig: {
+          telemetryConfig: {
+            loggingConfig: { logGroup: '/platform/apps/shop/prod/web', systemLogLevel: 'WARN' },
+          },
         },
-      },
-    });
-  });
+      });
+    }),
+  );
 });

@@ -1,8 +1,9 @@
 import { inflateSync } from 'node:zlib';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from '@effect/vitest';
+import { Effect } from 'effect';
 import { ensureLoginBranding } from '../src/drivers/cognito.ts';
 import { type LoginBranding, loginBranding } from '../src/login-branding.ts';
-import type { EngineContext, EngineLog } from '../src/util.ts';
+import { asCommand, fakeAws as testAws } from './support.ts';
 
 const branding = loginBranding({ app: 'encore', domain: 'ericminassian.com' });
 const text = (b: LoginBranding, category: string, mode: string) => {
@@ -214,76 +215,79 @@ describe('ensureLoginBranding', () => {
         return handler(cmd.input);
       },
     };
-    const log: EngineLog = (_level, msg) => logs.push(msg);
-    const ctx = {
-      clients: { cognito: client },
-      region: 'us-east-1',
-      target: 'aws',
-      log,
-      accountId: async () => '123456789012',
-    } as unknown as EngineContext;
+    const ctx = testAws((call) => client.send(asCommand(call)), { onLog: (e) => logs.push(e.msg) });
     const ensure = (b: LoginBranding = branding) =>
-      ensureLoginBranding(ctx, { userPoolId: 'pool', clientId: 'c1', name: 'encore--prod', branding: b });
+      ctx.run(ensureLoginBranding({ userPoolId: 'pool', clientId: 'c1', name: 'encore--prod', branding: b }));
     const writes = () => calls.map((c) => c.name).filter((n) => !n.startsWith('Describe'));
     return { ensure, calls, writes, logs, style: () => style };
   }
 
-  it('creates a style for a client without one', async () => {
-    const f = fakeCognito();
-    await f.ensure();
-    expect(f.writes()).toEqual(['CreateManagedLoginBrandingCommand']);
-    expect(f.calls[1]?.input).toMatchObject({
-      UserPoolId: 'pool',
-      ClientId: 'c1',
-      UseCognitoProvidedValues: false,
-    });
-    expect(f.logs).toEqual(['styled managed login']);
-  });
+  it.effect('creates a style for a client without one', () =>
+    Effect.gen(function* () {
+      const f = fakeCognito();
+      yield* f.ensure();
+      expect(f.writes()).toEqual(['CreateManagedLoginBrandingCommand']);
+      expect(f.calls[1]?.input).toMatchObject({
+        UserPoolId: 'pool',
+        ClientId: 'c1',
+        UseCognitoProvidedValues: false,
+      });
+      expect(f.logs).toEqual(['styled managed login']);
+    }),
+  );
 
-  it('leaves a style that already matches alone', async () => {
-    const f = fakeCognito();
-    await f.ensure();
-    await f.ensure();
-    expect(f.writes()).toEqual(['CreateManagedLoginBrandingCommand']);
-  });
+  it.effect('leaves a style that already matches alone', () =>
+    Effect.gen(function* () {
+      const f = fakeCognito();
+      yield* f.ensure();
+      yield* f.ensure();
+      expect(f.writes()).toEqual(['CreateManagedLoginBrandingCommand']);
+    }),
+  );
 
-  it("restyles a client on Cognito's own style in place", async () => {
-    const f = fakeCognito({ cognito: true });
-    await f.ensure();
-    expect(f.writes()).toEqual(['UpdateManagedLoginBrandingCommand']);
-    expect(f.calls[1]?.input).toMatchObject({
-      ManagedLoginBrandingId: 'style-1',
-      UseCognitoProvidedValues: false,
-    });
-    expect(f.style()).toMatchObject({ id: 'style-1', cognito: false, settings: branding.settings });
-    expect(f.logs).toEqual(['restyled managed login']);
-  });
+  it.effect("restyles a client on Cognito's own style in place", () =>
+    Effect.gen(function* () {
+      const f = fakeCognito({ cognito: true });
+      yield* f.ensure();
+      expect(f.writes()).toEqual(['UpdateManagedLoginBrandingCommand']);
+      expect(f.calls[1]?.input).toMatchObject({
+        ManagedLoginBrandingId: 'style-1',
+        UseCognitoProvidedValues: false,
+      });
+      expect(f.style()).toMatchObject({ id: 'style-1', cognito: false, settings: branding.settings });
+      expect(f.logs).toEqual(['restyled managed login']);
+    }),
+  );
 
-  it('updates changed settings or a changed asset', async () => {
-    const f = fakeCognito();
-    await f.ensure();
-    await f.ensure({ ...branding, settings: { categories: { global: { colorSchemeMode: 'LIGHT' } } } });
-    await f.ensure(loginBranding({ app: 'encore', domain: 'example.com' }));
-    expect(f.writes()).toEqual([
-      'CreateManagedLoginBrandingCommand',
-      'UpdateManagedLoginBrandingCommand',
-      'UpdateManagedLoginBrandingCommand',
-    ]);
-    expect(f.style()?.settings).toEqual(branding.settings);
-  });
+  it.effect('updates changed settings or a changed asset', () =>
+    Effect.gen(function* () {
+      const f = fakeCognito();
+      yield* f.ensure();
+      yield* f.ensure({ ...branding, settings: { categories: { global: { colorSchemeMode: 'LIGHT' } } } });
+      yield* f.ensure(loginBranding({ app: 'encore', domain: 'example.com' }));
+      expect(f.writes()).toEqual([
+        'CreateManagedLoginBrandingCommand',
+        'UpdateManagedLoginBrandingCommand',
+        'UpdateManagedLoginBrandingCommand',
+      ]);
+      expect(f.style()?.settings).toEqual(branding.settings);
+    }),
+  );
 
-  it('recreates a style holding an asset it no longer has, since an update would keep it', async () => {
-    const stray = {
-      Category: 'PAGE_BACKGROUND',
-      ColorMode: 'LIGHT',
-      Extension: 'SVG',
-      Bytes: Buffer.from('<svg/>'),
-    };
-    const f = fakeCognito({ settings: branding.settings, assets: [...branding.assets, stray] });
-    await f.ensure();
-    expect(f.writes()).toEqual(['DeleteManagedLoginBrandingCommand', 'CreateManagedLoginBrandingCommand']);
-    expect(f.style()?.assets.map((a) => a.Category)).not.toContain('PAGE_BACKGROUND');
-    await f.ensure();
-    expect(f.writes()).toHaveLength(2);
-  });
+  it.effect('recreates a style holding an asset it no longer has, since an update would keep it', () =>
+    Effect.gen(function* () {
+      const stray = {
+        Category: 'PAGE_BACKGROUND',
+        ColorMode: 'LIGHT',
+        Extension: 'SVG',
+        Bytes: Buffer.from('<svg/>'),
+      };
+      const f = fakeCognito({ settings: branding.settings, assets: [...branding.assets, stray] });
+      yield* f.ensure();
+      expect(f.writes()).toEqual(['DeleteManagedLoginBrandingCommand', 'CreateManagedLoginBrandingCommand']);
+      expect(f.style()?.assets.map((a) => a.Category)).not.toContain('PAGE_BACKGROUND');
+      yield* f.ensure();
+      expect(f.writes()).toHaveLength(2);
+    }),
+  );
 });

@@ -34,7 +34,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/copy-template.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "effect-tsgo tsc --noEmit",
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "prepack": "pnpm run build"
@@ -47,11 +47,13 @@
     "@aws-sdk/client-s3": "^3.1169.0",
     "@aws-sdk/client-sqs": "^3.1169.0",
     "@aws-sdk/client-ssm": "^3.1169.0",
+    "@effect/platform-node": "~4.1.7",
     "@ericminassian/platform": "workspace:*",
     "@ericminassian/platform-core": "workspace:*",
     "@ericminassian/platform-engine": "workspace:*",
     "commander": "^15.1.0",
     "cron-parser": "^5.10.6",
+    "effect": "~4.1.7",
     "esbuild": "^0.28.2",
     "fflate": "^0.8.3",
     "picocolors": "^1.1.1",
@@ -59,6 +61,7 @@
   },
   "devDependencies": {
     "@aws-sdk/s3-request-presigner": "^3.1169.0",
-    "effect": "~4.1.7"
+    "@effect/tsgo": "^0.73.7",
+    "@effect/vitest": "~4.1.7"
   }
 }

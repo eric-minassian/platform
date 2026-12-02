@@ -7,8 +7,8 @@ import {
 } from '@aws-sdk/client-sqs';
 import { names, type PlatformRuntimeConfig, readDeadLetter } from '@ericminassian/platform-core';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { type Engine, engineContext } from '../../src/index.ts';
-import { hasEmulator, useEmulator } from './emulator.ts';
+import type { Engine } from '../../src/index.ts';
+import { hasEmulator, useEmulator, awsOf } from './emulator.ts';
 import { workerStage } from './worker-stage.ts';
 
 // A stage of its own, beside stage.test.ts's, so the two run at once.
@@ -25,7 +25,7 @@ describe.skipIf(!hasEmulator)('a stage with queues from before 0.4.0 on the AWS 
   });
 
   it('drains a queue from before 0.4.0 and moves its dead letters into the stage’s', async () => {
-    const ctx = engineContext(engine);
+    const ctx = awsOf(engine);
     const legacy = (
       await ctx.clients.sqs.send(
         new CreateQueueCommand({ QueueName: names.legacyQueue('itest', stage, 'jobs') }),
