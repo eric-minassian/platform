@@ -7,7 +7,7 @@
  * The chart is data (`TimeChartArgs`), drawn by a mount: the view stays pure,
  * a test sees the args, and a new answer updates the drawing in place.
  */
-import { areaY, barY, defineChart, dot, lineY, rect, ruleY } from '@tanstack/charts';
+import { areaY, barY, type ChartScene, defineChart, dot, lineY, rect, ruleY } from '@tanstack/charts';
 import { crosshair } from '@tanstack/charts/crosshair';
 import { type ChartCursorController, createChartCursor, cursorHost } from '@tanstack/charts/cursor';
 import { mountChart } from '@tanstack/charts/dom';
@@ -38,6 +38,7 @@ import { ChartGroup } from './ChartGroup.ts';
 import {
   type ChartMarker,
   clusterMarkers,
+  geometryOf,
   labelSpot,
   MARKER_STRIP_PX,
   markersWithin,
@@ -582,12 +583,7 @@ export const DrawTimeChart = Mount.makeStream(
             const doc = node.ownerDocument;
             const slot = Option.getOrUndefined(group)?.cursor;
             const cursor =
-              slot === undefined
-                ? undefined
-                : ((slot.current ??= createChartCursor<Date, number>()) as ChartCursorController<
-                    Date,
-                    number
-                  >);
+              slot === undefined ? undefined : (slot.current ??= createChartCursor<Date, number>());
             let args = initial;
             let width = Math.round(node.getBoundingClientRect().width);
             let geometry: PlotGeometry | undefined;
@@ -601,48 +597,19 @@ export const DrawTimeChart = Mount.makeStream(
             const repaint = () => {
               if (geometry !== undefined) paintOverlay(overlay, args, geometry, marks, selection);
             };
-            const onRender = (context: {
-              readonly scene: {
-                readonly chart: {
-                  readonly x: number;
-                  readonly y: number;
-                  readonly width: number;
-                  readonly height: number;
-                };
-                readonly scales: Readonly<
-                  Record<
-                    string,
-                    {
-                      readonly domain: ReadonlyArray<unknown>;
-                      readonly map: (v: never) => number;
-                      readonly invert?: (px: number) => unknown;
-                    }
-                  >
-                >;
-              };
-            }) => {
-              const { chart, scales } = context.scene;
-              const x = scales.x;
-              const y = scales.y;
-              if (x === undefined || y === undefined) return;
-              geometry = {
-                plot: { x: chart.x, y: chart.y, width: chart.width, height: chart.height },
-                domain: [Number(x.domain[0]), Number(x.domain.at(-1))],
-                yDomain: [Number(y.domain[0]), Number(y.domain.at(-1))],
-                map: (ms) => (x.map as (v: Date) => number)(new Date(ms)),
-                invert: (px) => Number(x.invert?.(px) ?? Number.NaN),
-                mapY: (value) => (y.map as (v: number) => number)(value),
-              };
-              repaint();
-            };
             const options = () => {
               const fit = fitted(args, width);
               marks = marksOf(args, fit);
               return {
-                definition: definitionOf(args, fit, width, cursor) as never,
+                definition: definitionOf(args, fit, width, cursor),
                 height: args.height,
                 ariaLabel: args.ariaLabel,
-                onRender: onRender as never,
+                onRender: ({ scene }: { readonly scene: Pick<ChartScene, 'chart' | 'scales'> }) => {
+                  const next = geometryOf(scene);
+                  if (next === undefined) return;
+                  geometry = next;
+                  repaint();
+                },
               };
             };
             const host = yield* Effect.acquireRelease(

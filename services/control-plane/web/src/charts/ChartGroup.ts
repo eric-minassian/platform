@@ -4,10 +4,12 @@
  * first chart to draw makes it, so the chart library loads with the charts,
  * not with every page.
  */
+import type { ChartCursorController } from '@tanstack/charts/cursor';
 import { Context, Layer } from 'effect';
 
+/** The shared cursor. Its type is imported alone, so the library's code still loads with the first chart. */
 export interface CursorSlot {
-  current: unknown;
+  current: ChartCursorController<Date, number> | undefined;
 }
 
 export class ChartGroup extends Context.Service<ChartGroup, { readonly cursor: CursorSlot }>()(

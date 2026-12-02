@@ -4,6 +4,7 @@
  * threshold, a vital's good and poor bounds), kept off the data they'd hide.
  * Pure, so they're tested without drawing (`axis.test.ts`).
  */
+import type { ChartScene } from '@tanstack/charts';
 
 export interface ChartMarker {
   /** Epoch ms. */
@@ -25,6 +26,26 @@ export interface PlotGeometry {
   /** A y value's pixel position. */
   readonly mapY: (value: number) => number;
 }
+
+/**
+ * The plot's area and its scales, from what a chart's render reports (`onRender`): what the overlay
+ * paints and a drag measures against. `undefined` until the scene has both an x and a y scale.
+ */
+export const geometryOf = (scene: Pick<ChartScene, 'chart' | 'scales'>): PlotGeometry | undefined => {
+  const x = scene.scales['x'];
+  const y = scene.scales['y'];
+  if (x === undefined || y === undefined) return undefined;
+  const { chart } = scene;
+  return {
+    plot: { x: chart.x, y: chart.y, width: chart.width, height: chart.height },
+    domain: [Number(x.domain[0]), Number(x.domain.at(-1))],
+    yDomain: [Number(y.domain[0]), Number(y.domain.at(-1))],
+    // Every plot's x scale is a time scale, so it maps dates.
+    map: (ms) => x.map(new Date(ms)),
+    invert: (px) => Number(x.invert?.(px) ?? Number.NaN),
+    mapY: (value) => y.map(value),
+  };
+};
 
 /** Room above the plot for deployment labels, so a marker's line starts below its label. */
 export const MARKER_STRIP_PX = 22;

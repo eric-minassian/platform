@@ -13,7 +13,7 @@ import {
   timeDomain,
   timeTicks,
 } from './axis.ts';
-import { clusterMarkers, labelSpot } from './overlay.ts';
+import { clusterMarkers, geometryOf, labelSpot } from './overlay.ts';
 
 test('a linear axis ends on a round tick just above the data, at most five ticks', () => {
   expect(linearAxis(430).ticks).toEqual([0, 250, 500]);
@@ -317,4 +317,32 @@ test("a reference line's label moves off a series running along the line", () =>
     side: 'right',
     top: 83,
   });
+});
+
+test("a render's scene gives the plot, its domains and the scales' mapping both ways", () => {
+  const time = scaleUtc()
+    .domain([new Date(0), new Date(60_000)])
+    .range([40, 440]);
+  const scale = (id: string, domain: readonly [Date, Date] | readonly [number, number]) => ({
+    id,
+    type: id === 'x' ? 'utc' : 'linear',
+    domain,
+    map: (value: unknown) => (value instanceof Date ? time(value) : 200 - Number(value)),
+    invert: (px: number) => time.invert(px),
+    ticks: [],
+    bandwidth: 0,
+  });
+  const chart = { x: 40, y: 10, width: 400, height: 190 };
+  const geometry = geometryOf({
+    chart,
+    scales: { x: scale('x', [new Date(0), new Date(60_000)]), y: scale('y', [0, 100]) },
+  });
+  expect(geometry?.plot).toEqual(chart);
+  expect(geometry?.domain).toEqual([0, 60_000]);
+  expect(geometry?.yDomain).toEqual([0, 100]);
+  expect(geometry?.map(30_000)).toBe(240);
+  expect(geometry?.invert(240)).toBe(30_000);
+  expect(geometry?.mapY(50)).toBe(150);
+  // Before the scene has both scales there's nothing to paint against.
+  expect(geometryOf({ chart, scales: { x: scale('x', [new Date(0), new Date(60_000)]) } })).toBeUndefined();
 });
