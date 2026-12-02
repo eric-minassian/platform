@@ -9,6 +9,9 @@
        * Before the stylesheet arrives: the canvas in the chosen scheme, and the
        * copy of the signed-out page (for clients that don't run scripts) hidden.
        */
+      :root {
+        color-scheme: light dark;
+      }
       :root[data-color-scheme='light'] {
         color-scheme: light;
       }
@@ -16,10 +19,10 @@
         color-scheme: dark;
       }
       html {
-        background: light-dark(#fafafa, #000000);
+        background: light-dark(#f9f9f9, #100f0d);
       }
       @media (scripting: enabled) {
-        #root > [data-static] {
+        #app > [data-static] {
           display: none;
         }
       }
@@ -31,11 +34,11 @@
     />
     <link
       rel="icon"
-      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' fill='%23171717'/><rect x='4.5' y='4.5' width='7' height='7' rx='1.5' fill='%23ffffff'/></svg>"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' fill='%23262420'/><rect x='4.5' y='4.5' width='7' height='7' rx='1.5' fill='%23f9f9f9'/></svg>"
     />
   </head>
   <body>
-    <div id="root"><!--agent-guide--></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <div id="app"><!--agent-guide--></div>
+    <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

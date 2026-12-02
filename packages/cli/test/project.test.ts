@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { assert, describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 import { loadProject } from '../src/project.ts';
-import { Project, targetApp } from '../src/runtime/project.ts';
+import { givenStage, Project, targetApp, targetStage } from '../src/runtime/project.ts';
 import { CliError, EXIT } from '../src/util/output.ts';
 import { tempDir } from './helpers.ts';
 
@@ -85,6 +85,35 @@ describe('Project', () => {
       assert.instanceOf(error, CliError);
       assert.strictEqual(error.message, 'no app given');
       assert.strictEqual(error.hint, 'pass --app <name> or run inside an app directory');
+      assert.strictEqual(error.exitCode, EXIT.usage);
+    }),
+  );
+
+  it.effect('refuses a malformed --app or --stage before anything is sent, saying why', () =>
+    Effect.gen(function* () {
+      const layer = Project.layer({ cwd: tempDir(), app: 'Shop', stage: 'pr--1' });
+      const badApp = yield* targetApp.pipe(Effect.provide(layer), Effect.flip);
+      assert.instanceOf(badApp, CliError);
+      assert.match(badApp.message, /^"Shop" must be 3-30 chars/);
+      assert.strictEqual(badApp.exitCode, EXIT.error);
+      const badStage = yield* targetStage.pipe(Effect.provide(layer), Effect.flip);
+      assert.match(badStage.message, /^stage "pr--1" must be 2-20 chars/);
+      assert.strictEqual(badStage.exitCode, EXIT.error);
+    }),
+  );
+
+  it.effect('targets --stage, and asks for one when the command has no default', () =>
+    Effect.gen(function* () {
+      const given = Project.layer({ cwd: tempDir(), stage: 'pr-3' });
+      assert.strictEqual(yield* targetStage.pipe(Effect.provide(given)), 'pr-3');
+      const none = Project.layer({ cwd: tempDir() });
+      assert.isUndefined(yield* givenStage.pipe(Effect.provide(none)));
+      // An empty --stage names none: a command that covers every stage covers them all.
+      assert.isUndefined(
+        yield* givenStage.pipe(Effect.provide(Project.layer({ cwd: tempDir(), stage: '' }))),
+      );
+      const error = yield* targetStage.pipe(Effect.provide(none), Effect.flip);
+      assert.strictEqual(error.message, '--stage is required');
       assert.strictEqual(error.exitCode, EXIT.usage);
     }),
   );

@@ -1,0 +1,59 @@
+/* The Jobs, Email, Realtime, Database, Storage, Secrets, Cost and Settings pages' own styles. */
+@layer components {
+  /* ── Storage: the prefix as a path ──────────────────────────────────── */
+  .prefix-path {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 0 20px 12px;
+    border-bottom: 1px solid var(--divider-2);
+    font: 400 12px/18px var(--font-code);
+  }
+
+  /* ── Database: collections beside the items ─────────────────────────── */
+  .db-browser {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: 16px;
+    container-type: inline-size;
+  }
+  @media (min-width: 1024px) {
+    .db-browser {
+      grid-template-columns: 240px minmax(0, 1fr);
+    }
+  }
+  .db-collections {
+    display: grid;
+    gap: 1px;
+    margin: 0;
+    padding: 0 8px 8px;
+    list-style: none;
+  }
+  .db-collection {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: var(--radius-control);
+    color: var(--text-2);
+    text-decoration: none;
+  }
+  .db-collection:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .db-collection[aria-current='page'] {
+    background: var(--selected);
+    color: var(--heading);
+    font-weight: 600;
+    box-shadow: inset 2px 0 0 var(--selected-border);
+  }
+  .db-collection:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 2px var(--focus);
+  }
+}

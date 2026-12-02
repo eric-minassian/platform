@@ -1,0 +1,143 @@
+/**
+ * The console under test as a person or an agent uses it: the whole app on
+ * Effect UI's test host, at a URL (`Router.memory`), over the demo API in this
+ * process. A test acts by role and accessible name, as an agent does.
+ */
+import { resolve } from 'node:path';
+import { Effect, Layer, Option } from 'effect';
+import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http';
+import { Router } from 'effect/ui';
+import { HtmlLocator, HtmlPlay } from 'effect/ui/html/testing';
+import { Locator, TestHost } from 'effect/ui/testing';
+import { DEFAULT_PREFS, type Prefs } from '#domain/prefs';
+import { App } from '../App.ts';
+import { AppRoute } from '../routes.ts';
+
+// Server code, type-checked with the server's settings: a computed path, so this project doesn't follow it.
+const demoModule = resolve(import.meta.dirname, '../../../src/demo/fetch.ts');
+const demo = (await import(/* @vite-ignore */ demoModule)) as {
+  readonly demoFetch: (request: Request) => Promise<Response>;
+  readonly resetDemo: () => void;
+  readonly signInAs: (github: string) => void;
+};
+
+/** The demo as it starts: what earlier tests' writes changed put back, signed in as its admin. */
+export const resetDemo = demo.resetDemo;
+
+/** Signs the demo in as another of its members (it starts as `demo`, an admin), until `resetDemo`. */
+export const signInAs = demo.signInAs;
+
+const ORIGIN = 'http://console.test';
+
+/** Every URL the console asked the API for since it mounted, in order: what a page reads, and what it doesn't. */
+export const requested: Array<string> = [];
+
+/**
+ * The entry's HTTP client, answered by the demo API. The console asks for same-origin paths, which
+ * resolve against the page's location in a browser; here they get the demo's origin.
+ */
+const DemoHttp = Layer.effect(
+  HttpClient.HttpClient,
+  Effect.map(HttpClient.HttpClient, HttpClient.mapRequest(HttpClientRequest.prependUrl(ORIGIN))),
+).pipe(
+  Layer.provide(FetchHttpClient.layer),
+  Layer.provide(
+    Layer.succeed(FetchHttpClient.Fetch, (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      requested.push(request.url);
+      return demo.demoFetch(request);
+    }),
+  ),
+);
+
+/** What the entry provides at `url`: the Router and the HTTP client, on the test host. */
+export const consoleAt = (url: string) =>
+  Layer.mergeAll(Router.memory({ routes: AppRoute, url }), DemoHttp).pipe(
+    Layer.provideMerge(TestHost.layer()),
+  );
+
+export interface ConsoleOptions {
+  /** The viewer's preferences, over the defaults. */
+  readonly prefs?: Partial<Prefs> | undefined;
+  /** Another demo member to be (`jo-marsh`, `sam-ferris`); the demo's admin when absent. */
+  readonly as?: string | undefined;
+}
+
+/**
+ * Mounts the console as the entry does, with the viewer's preferences and no remembered pages, once
+ * the demo is back at its start.
+ */
+export const mountConsole = (options: ConsoleOptions = {}) =>
+  Effect.suspend(() => {
+    resetDemo();
+    if (options.as !== undefined) signInAs(options.as);
+    requested.length = 0;
+    const prefs = options.prefs ?? {};
+    return HtmlPlay.make(
+      App,
+      Effect.map(Router.props(AppRoute), ({ route }) => ({
+        route,
+        prefs: { ...DEFAULT_PREFS, ...prefs },
+        pages: {},
+      })),
+    );
+  });
+
+/** The console at `url`, for the test's steps. */
+export const withConsole = <A, E, R>(
+  url: string,
+  steps: (play: Effect.Success<ReturnType<typeof mountConsole>>) => Effect.Effect<A, E, R>,
+  options: ConsoleOptions = {},
+) => Effect.flatMap(mountConsole(options), steps).pipe(Effect.scoped, Effect.provide(consoleAt(url)));
+
+/** The route the console shows now, read back from its URL as a reload would. */
+export const currentRoute = Effect.map(Router.Router, (router) =>
+  Option.getOrThrow(AppRoute.parse(router.location().url)),
+);
+
+/** Roles a person acts on: each must have an accessible name an agent can find it by. */
+const CONTROLS = [
+  'button',
+  'link',
+  'textbox',
+  'searchbox',
+  'checkbox',
+  'radio',
+  'combobox',
+  'listbox',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'option',
+  'switch',
+  'tab',
+  'slider',
+  'spinbutton',
+] as const;
+
+/**
+ * The controls on screen without an accessible name, each as its role and tag; none is the goal.
+ * A separator counts when it can take focus (a resize handle).
+ */
+export const unnamedControls = (root: Locator.Node): ReadonlyArray<string> => {
+  const unnamed = (role: string, nodes: ReadonlyArray<Locator.Node>) =>
+    nodes
+      .filter((node) => HtmlLocator.nameOf(root, node).trim() === '')
+      .map((node) => `${role} <${node.tag}>`);
+  return [
+    ...CONTROLS.flatMap((role) => unnamed(role, Locator.all(root, HtmlLocator.role(role)))),
+    ...unnamed(
+      'separator',
+      Locator.all(root, HtmlLocator.role('separator')).filter(
+        (node) => node.attrs?.['tabindex'] !== undefined,
+      ),
+    ),
+  ];
+};
+
+/**
+ * A confirmation's button, as an agent finds it: it carries `data-agent-confirm`, so an agent
+ * acting for a person stops there and asks.
+ */
+export const confirmButton = (name: string | RegExp) =>
+  HtmlLocator.role('button', { name }).pipe(Locator.and(Locator.attr('data-agent-confirm')));

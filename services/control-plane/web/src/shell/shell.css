@@ -1,0 +1,464 @@
+/*
+ * The toolbar workspace: the navigation on the canvas, a slim toolbar over the
+ * page, a split panel under it (or beside it) for the selected row, and a
+ * drawer on the right for alerts and help.
+ */
+@layer components {
+  .shell {
+    --nav-width: 248px;
+    --toolbar-height: 44px;
+    display: grid;
+    grid-template-columns: var(--nav-width) minmax(0, 1fr) auto;
+    height: 100dvh;
+    background: var(--canvas);
+    transition: grid-template-columns var(--motion-slow) var(--ease-responsive);
+  }
+  .shell[data-nav='folded'] {
+    --nav-width: 52px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .shell {
+      transition: none;
+    }
+  }
+
+  /* ── Navigation ─────────────────────────────────────────────────────── */
+  .nav {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-height: 0;
+    padding: 12px 12px 16px;
+    overflow: hidden;
+  }
+  .nav-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 30px;
+    padding: 0 4px 0 8px;
+  }
+  .nav-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    color: var(--heading);
+    font-weight: 600;
+    font-size: 15px;
+    text-decoration: none;
+    border-radius: var(--radius-control);
+  }
+  .nav-brand > .icon {
+    width: 20px;
+    height: 20px;
+    color: var(--heading);
+  }
+  .nav-scope {
+    display: grid;
+    gap: 6px;
+    padding: 0 4px;
+  }
+  .nav-scope .picker {
+    width: 100%;
+    background: var(--surface);
+  }
+  .nav-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    margin: 0 -4px;
+    padding: 0 4px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--divider) transparent;
+  }
+  .nav-group {
+    display: grid;
+    gap: 1px;
+    margin-bottom: 12px;
+  }
+  .nav-group-label {
+    margin: 0;
+    padding: 6px 8px 4px;
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 600;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .nav-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 30px;
+    padding: 0 8px;
+    border-radius: var(--radius-control);
+    color: var(--text);
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background var(--motion-fast) var(--ease-responsive);
+  }
+  .nav-item > .icon {
+    color: var(--text-2);
+  }
+  /* Open, the navigation is words, as Cloudscape's side navigation is; folded, its icons stand in. */
+  .shell[data-nav='open'] .nav-item > .icon {
+    display: none;
+  }
+  .nav-item:hover {
+    background: var(--hover);
+  }
+  .nav-item[aria-current='page'] {
+    color: var(--nav-active);
+    font-weight: 600;
+  }
+  .nav-item[aria-current='page'] > .icon {
+    color: var(--nav-active);
+  }
+  .nav-item > .badge {
+    margin-left: auto;
+  }
+  .nav-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: opacity var(--motion-moderate);
+  }
+  .nav-arriving {
+    animation: page-in var(--motion-slow) var(--ease-expand);
+  }
+  /* Folded: icons on a rail, a filled square marks the page. */
+  .shell[data-nav='folded'] .nav {
+    padding-inline: 8px;
+  }
+  .shell[data-nav='folded'] .nav-label,
+  .shell[data-nav='folded'] .nav-group-label,
+  .shell[data-nav='folded'] .nav-scope,
+  .shell[data-nav='folded'] .nav-brand > span {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .shell[data-nav='folded'] .nav-scope {
+    display: none;
+  }
+  .shell[data-nav='folded'] .nav-group-label {
+    height: 9px;
+    padding: 4px 8px;
+    overflow: hidden;
+  }
+  .shell[data-nav='folded'] .nav-item {
+    width: 36px;
+    padding: 0 10px;
+  }
+  .shell[data-nav='folded'] .nav-item[aria-current='page'] {
+    background: var(--control-checked);
+  }
+  .shell[data-nav='folded'] .nav-item[aria-current='page'] > .icon {
+    color: var(--canvas);
+  }
+  .shell[data-nav='folded'] .nav-item > .badge {
+    position: absolute;
+    top: -2px;
+    left: 22px;
+  }
+  .shell[data-nav='folded'] .nav-top {
+    padding-left: 10px;
+  }
+
+  /* ── The page column: toolbar and content ───────────────────────────── */
+  .main {
+    display: grid;
+    grid-template-rows: var(--toolbar-height) minmax(0, 1fr);
+    min-width: 0;
+    min-height: 0;
+    border-inline: 1px solid var(--layout-border);
+    background: var(--canvas);
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--layout-border);
+  }
+  .toolbar-sep {
+    width: 1px;
+    height: 20px;
+    margin: 0 4px;
+    background: var(--divider);
+    flex: none;
+  }
+  .toolbar .btn {
+    flex: none;
+  }
+  .crumbs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .crumbs ol {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .crumbs li {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+  .crumbs li + li::before {
+    content: '';
+    width: 6px;
+    height: 12px;
+    margin: 0 6px;
+    flex: none;
+    background: var(--input-border);
+    clip-path: polygon(80% 0, 100% 0, 20% 100%, 0 100%);
+  }
+  .crumbs a,
+  .crumbs span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .crumbs [aria-current='page'] {
+    color: var(--heading);
+  }
+  .api-notice {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 26px;
+    padding: 0 4px 0 8px;
+    border-radius: var(--radius-control);
+    border-left: 2px solid var(--warn-edge);
+    background: var(--warn-flash);
+    color: var(--flash-text);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .api-notice .btn {
+    --control-height: 22px;
+    padding: 0 6px;
+    background: transparent;
+    border-color: var(--flash-control);
+    color: var(--flash-control);
+  }
+  .content {
+    position: relative;
+    display: grid;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  /* A page: its scrolling body, and the split panel when a row is open. */
+  .frame {
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+    min-width: 0;
+  }
+  .frame:has(> .split[data-side]) {
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .frame-body {
+    min-height: 0;
+    min-width: 0;
+    overflow: auto;
+    scrollbar-gutter: stable;
+  }
+  .page {
+    display: grid;
+    gap: 16px;
+    align-content: start;
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 20px 28px 40px;
+    animation: page-in var(--motion-slow) var(--ease-expand);
+  }
+  .page[data-fill] {
+    height: 100%;
+    grid-template-rows: auto minmax(0, 1fr);
+    padding-bottom: 16px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .page {
+      animation: none;
+    }
+  }
+
+  /* ── Split panel ────────────────────────────────────────────────────── */
+  .split {
+    position: relative;
+    display: grid;
+    grid-template-rows: 44px minmax(0, 1fr);
+    min-height: 0;
+    min-width: 0;
+    height: var(--split-size, 300px);
+    border-top: 1px solid var(--layout-border);
+    background: var(--surface);
+    box-shadow: var(--shadow-split-bottom);
+  }
+  .frame > .split[data-side] {
+    height: auto;
+    width: var(--split-size, 420px);
+    border-top: 0;
+    border-left: 1px solid var(--layout-border);
+    box-shadow: var(--shadow-split-side);
+  }
+  .split-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding: 0 8px 0 20px;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .split-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 16px;
+    line-height: 20px;
+    font-weight: 500;
+    color: var(--heading);
+  }
+  .split-body {
+    min-height: 0;
+    overflow: auto;
+    padding: 14px 20px 20px;
+  }
+  .split-handle {
+    position: absolute;
+    z-index: 2;
+    inset: -4px 0 auto;
+    height: 8px;
+    cursor: row-resize;
+    touch-action: none;
+  }
+  .frame > .split[data-side] > .split-handle {
+    inset: 0 auto 0 -4px;
+    width: 8px;
+    height: auto;
+    cursor: col-resize;
+  }
+  .split-handle:hover,
+  .split-handle:focus-visible {
+    background: linear-gradient(var(--focus), var(--focus)) center / 100% 2px no-repeat;
+    outline: none;
+  }
+  .frame > .split[data-side] > .split-handle:hover,
+  .frame > .split[data-side] > .split-handle:focus-visible {
+    background: linear-gradient(var(--focus), var(--focus)) center / 2px 100% no-repeat;
+  }
+
+  /* ── Drawer ─────────────────────────────────────────────────────────── */
+  .drawer {
+    display: grid;
+    grid-template-rows: var(--toolbar-height) minmax(0, 1fr);
+    width: 320px;
+    min-height: 0;
+    background: var(--surface);
+  }
+  .drawer-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 8px 0 18px;
+    border-bottom: 1px solid var(--layout-border);
+  }
+  .drawer-title {
+    font-size: 16px;
+    line-height: 20px;
+    font-weight: 500;
+    color: var(--heading);
+  }
+  .drawer-body {
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .drawer-row {
+    display: grid;
+    gap: 6px;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--divider-2);
+  }
+
+  /* ── Narrow and phone ───────────────────────────────────────────────── */
+  .nav-sheet-backdrop {
+    display: none;
+  }
+  @media (max-width: 767px) {
+    .shell,
+    .shell[data-nav='folded'] {
+      --nav-width: 0px;
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .shell > .nav {
+      position: fixed;
+      z-index: 40;
+      inset: 0 auto 0 0;
+      width: min(300px, 86vw);
+      background: var(--canvas);
+      box-shadow: var(--shadow-modal);
+      translate: -105% 0;
+      transition: translate var(--motion-slow) var(--ease-responsive);
+    }
+    .shell[data-sheet='nav'] > .nav {
+      translate: 0 0;
+    }
+    .shell[data-sheet='nav'] > .nav-sheet-backdrop {
+      display: block;
+      position: fixed;
+      z-index: 39;
+      inset: 0;
+      background: var(--overlay);
+    }
+    .shell[data-nav='folded'] .nav-label,
+    .shell[data-nav='folded'] .nav-group-label,
+    .shell[data-nav='folded'] .nav-brand > span {
+      opacity: 1;
+    }
+    .main {
+      border-inline: 0;
+    }
+    .page {
+      padding: 16px 16px 32px;
+    }
+    .drawer,
+    .frame > .split,
+    .frame > .split[data-side] {
+      position: fixed;
+      z-index: 45;
+      inset: 0;
+      width: auto;
+      height: auto;
+      border: 0;
+    }
+    .split-handle {
+      display: none;
+    }
+    .crumbs li:not(:last-child),
+    .crumbs li:last-child::before {
+      display: none;
+    }
+    .toolbar [data-wide] {
+      display: none;
+    }
+  }
+}

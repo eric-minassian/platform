@@ -92,7 +92,7 @@ function settingsOf(cmd: Command): ProgramSettings {
 
 /**
  * Wraps a command's handler: runs it once with the services its options ask
- * for (`--json`, `--api-url`, `--app`), and turns its failure into a concise
+ * for (`--json`, `--api-url`, `--app`, `--stage`), and turns its failure into a concise
  * message, hint and exit code, or a bug into its cause with the stack.
  */
 export function action<A extends unknown[]>(
@@ -105,7 +105,7 @@ export function action<A extends unknown[]>(
     const services = Layer.mergeAll(
       Output.layer({ json: !!opts.json }),
       Api.layer({ baseUrl: opts.apiUrl }),
-      Project.layer({ cwd: settings.cwd, app: opts.app }),
+      Project.layer({ cwd: settings.cwd, app: opts.app, stage: opts.stage }),
     ).pipe(
       Layer.provideMerge(settings.runtime),
       // The CLI exports no spans: a `traceparent` would hand the API, S3 and the app's own server

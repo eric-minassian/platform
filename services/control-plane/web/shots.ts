@@ -4,8 +4,9 @@
  *
  *   pnpm web:shots [--out <dir>] [--theme light|dark|both] [page…]
  *
- * Takes every page in PAGES (or the ones named) into `shots/` by default, in
- * the light theme; `both` writes `<page>-light.png` and `<page>-dark.png`.
+ * Takes every page and state in PAGES and LOOKUPS (or the ones named) into
+ * `shots/` by default, at 1440×900 (390×844 for the `phone-` ones) in the light
+ * theme; `both` writes `<page>-light.png` and `<page>-dark.png`.
  */
 import { type ChildProcess, spawn } from 'node:child_process';
 import { mkdir } from 'node:fs/promises';
@@ -57,6 +58,18 @@ const PAGES: Record<string, string> = {
   org: '/orgs/kestrel',
   platform: '/platform',
   login: '/login',
+  // States beyond a page's first look.
+  'logs-line': '/apps/atlas/logs',
+  'logs-insights': `/apps/atlas/logs?insights=${encodeURIComponent('stats count(*) by bin(1h), status')}`,
+  'deployment-panel': '/apps/atlas/deployments',
+  palette: '/apps/atlas',
+  'time-picker': '/apps/atlas',
+  'drawer-alerts': '/apps/atlas',
+  'drawer-help': '/apps/atlas',
+  'phone-apps': '/',
+  'phone-overview': '/apps/atlas',
+  'phone-logs': '/apps/atlas/logs',
+  'phone-nav': '/apps/atlas',
 };
 
 /**
@@ -64,6 +77,14 @@ const PAGES: Record<string, string> = {
  * demo started: looked up from it once it answers.
  */
 const LOOKUPS: Record<string, (api: string) => Promise<string>> = {
+  /** A trace with spans, for the waterfall and its selected span in the split panel. */
+  trace: async (api) => {
+    const f = encodeURIComponent(JSON.stringify({ recorded: true }));
+    const r = await fetch(`${api}/v1/apps/atlas/traces?stage=prod&range=24h&f=${f}&limit=1`);
+    const { traces } = (await r.json()) as { traces: ReadonlyArray<{ trace: string; ts: string }> };
+    const t = traces[0];
+    return t ? `/apps/atlas/traces/${t.trace}?at=${Date.parse(t.ts)}` : '/apps/atlas/traces';
+  },
   /** A recorded session with an error, for the replay and a timeline with every kind of moment. */
   session: async (api) => {
     const f = encodeURIComponent(JSON.stringify({ replay: true, errors: true }));
@@ -77,10 +98,48 @@ const LOOKUPS: Record<string, (api: string) => Promise<string>> = {
 /** What to do on a page once it has loaded, before its picture: open a popup, say. */
 const STEPS: Record<string, (page: import('playwright').Page) => Promise<void>> = {
   switcher: async (page) => {
-    await page.getByRole('button', { name: /switch app or stage$/ }).click();
-    await page.getByRole('option', { name: /pr-41/ }).waitFor();
+    await page.getByRole('button', { name: /Switch stage$/ }).click();
+    await page.getByRole('menuitem', { name: /pr-41/ }).waitFor();
+  },
+  'logs-line': async (page) => {
+    await page.getByRole('listbox', { name: 'Log lines' }).getByRole('option').nth(2).click();
+    await page.getByRole('region', { name: 'Log line' }).waitFor();
+  },
+  'deployment-panel': async (page) => {
+    await page
+      .getByRole('button', { name: /^Open / })
+      .nth(1)
+      .click();
+    await page
+      .getByRole('region', { name: 'Deployment' })
+      .getByRole('heading', { name: 'Event log' })
+      .waitFor();
+  },
+  palette: async (page) => {
+    await page.keyboard.press('ControlOrMeta+k');
+    await page.getByRole('combobox', { name: 'Search pages, apps, traces and sessions' }).fill('lo');
+  },
+  'time-picker': async (page) => {
+    await page.getByRole('button', { name: /^Time range:/ }).click();
+    await page.getByRole('listbox', { name: 'Time range' }).waitFor();
+  },
+  'drawer-alerts': async (page) => {
+    await page.getByRole('button', { name: /^Alerts/ }).click();
+    await page.getByRole('complementary', { name: 'Alerts' }).waitFor();
+  },
+  'drawer-help': async (page) => {
+    await page.getByRole('button', { name: 'Help' }).click();
+    await page.getByRole('complementary', { name: 'Help' }).waitFor();
+  },
+  'phone-nav': async (page) => {
+    await page.getByRole('button', { name: 'Navigation' }).click();
+    await page.waitForTimeout(400);
   },
 };
+
+/** The viewport a shot is taken at: a phone's for the `phone-` ones. */
+const viewportOf = (name: string) =>
+  name.startsWith('phone-') ? { width: 390, height: 844 } : { width: 1440, height: 900 };
 
 const { values, positionals } = parseArgs({
   options: { out: { type: 'string', default: 'shots' }, theme: { type: 'string', default: 'light' } },
@@ -125,27 +184,53 @@ async function waitFor(url: string, child: ChildProcess) {
 }
 
 /**
- * The page scrolls inside the content panel, so a full-page shot of the
- * window would stop at the fold: grow the viewport to the panel's content first.
+ * A page scrolls inside the shell's frame, so a full-page shot of the window would stop at the
+ * fold: grow the viewport to the frame's content first. A page that fills the window (the log list,
+ * the trace waterfall) and one with a popup open stay at the window's size.
  */
-async function fullPanel(page: import('playwright').Page, path: string) {
-  const extra = await page.evaluate(() => {
-    const panel = document.getElementById('main-panel');
-    return panel ? Math.max(0, panel.scrollHeight - panel.clientHeight) : 0;
-  });
-  await page.setViewportSize({ width: 1440, height: 900 + extra });
-  await page.waitForTimeout(300);
-  await page.screenshot({ path, fullPage: true });
-  await page.setViewportSize({ width: 1440, height: 900 });
+async function fullPanel(
+  page: import('playwright').Page,
+  path: string,
+  viewport: { width: number; height: number },
+  grow: boolean,
+) {
+  const extra = grow
+    ? await page.evaluate(() => {
+        const frame = document.querySelector('.frame-body');
+        return frame ? Math.max(0, frame.scrollHeight - frame.clientHeight) : 0;
+      })
+    : 0;
+  if (extra > 0) {
+    await page.setViewportSize({ width: viewport.width, height: viewport.height + extra });
+    await page.waitForTimeout(400);
+  }
+  await page.screenshot({ path });
+  await page.setViewportSize(viewport);
 }
+
+/** Shots of a popup, a panel or the phone's menu: what's open matters, not the page below the fold. */
+const AT_WINDOW = new Set([
+  'logs',
+  'logs-line',
+  'logs-insights',
+  'trace',
+  'deployment-panel',
+  'palette',
+  'time-picker',
+  'drawer-alerts',
+  'drawer-help',
+  'switcher',
+  'phone-nav',
+]);
 
 const apiPort = await freePort();
 const demo = spawn(process.execPath, [join(root, 'src/demo/server.ts')], {
   env: { ...process.env, PORT: String(apiPort) },
   stdio: ['ignore', 'ignore', 'inherit'],
 });
-// Read by web/vite.config.ts when the dev server starts.
+// Read by web/vite.config.ts when the dev server starts: the demo, and no devtools badge in the pictures.
 process.env.PLATFORM_DEV_API = `http://127.0.0.1:${apiPort}`;
+process.env.PLATFORM_DEVTOOLS = 'off';
 const vite = await createServer({
   configFile: join(root, 'web/vite.config.ts'),
   server: { host: '127.0.0.1', port: await freePort(), strictPort: true },
@@ -169,12 +254,15 @@ try {
     for (const name of pages) {
       problems.length = 0;
       const path = PAGES[name] ?? (await LOOKUPS[name]!(process.env.PLATFORM_DEV_API));
+      const viewport = viewportOf(name);
+      await page.setViewportSize(viewport);
       await page.goto(`${base}${path}`, { waitUntil: 'networkidle' });
       // Charts draw after their data arrives.
       await page.waitForTimeout(1500);
       await STEPS[name]?.(page);
+      await page.waitForTimeout(300);
       const file = join(out, themes.length > 1 ? `${name}-${theme}.png` : `${name}.png`);
-      await fullPanel(page, file);
+      await fullPanel(page, file, viewport, !AT_WINDOW.has(name));
       console.log(file);
       for (const p of problems) console.warn(`  ${name}: ${p.split('\n')[0]}`);
     }

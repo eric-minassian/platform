@@ -1,6 +1,7 @@
 import type { PublishCommandInput } from '@aws-sdk/client-sns';
 import { assert, it as effect } from '@effect/vitest';
 import type { AlertEvent, AlertRule, AlertRuleInput, SeriesQuery } from '@ericminassian/platform-core';
+import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
 import { Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
@@ -425,7 +426,7 @@ describe('alerts API', () => {
     Effect.gen(function* () {
       const alerts = withAlerts();
       const { bob } = yield* setup({ store: alerts.layer });
-      const params = { app: 'atlas' };
+      const params = { app: AppName.make('atlas') };
       const made = yield* bob.alerts.create({ params, payload: input() });
       assert.match(made.id, /^a[0-9a-z]{26}$/);
       assert.deepStrictEqual(
@@ -434,7 +435,8 @@ describe('alerts API', () => {
       );
       yield* bob.alerts.create({ params, payload: input({ stage: 'dev', name: 'Dev' }) });
 
-      const list = (stage?: string) => bob.alerts.list({ params, query: stage ? { stage } : {} });
+      const list = (stage?: string) =>
+        bob.alerts.list({ params, query: stage ? { stage: StageName.make(stage) } : {} });
       assert.deepStrictEqual(
         (yield* list()).map((r) => r.name),
         ['Errors', 'Dev'],
@@ -480,7 +482,7 @@ describe('alerts API', () => {
       const blog: SeedApp = { ...atlas, name: 'blog', repo: 'ada/blog', owners: ['ada'], createdBy: 'ada' };
       const { as, bob } = yield* setup({ store: memoryState({ apps: [atlas, blog] }) });
       const create = (payload: AlertRuleInput, client = bob, app = 'atlas') =>
-        client.alerts.create({ params: { app }, payload });
+        client.alerts.create({ params: { app: AppName.make(app) }, payload });
       const message = <A, E extends { readonly message: string }>(call: Effect.Effect<A, E>) =>
         Effect.map(Effect.flip(call), (e) => e.message);
 
@@ -497,7 +499,7 @@ describe('alerts API', () => {
 
       // Another member's app is one bob can't see; admins see every app.
       assert.deepStrictEqual(yield* refusal(create(input(), bob, 'blog')), ['NotFound', 'not_found']);
-      yield* as('ada').alerts.list({ params: { app: 'atlas' }, query: {} });
+      yield* as('ada').alerts.list({ params: { app: AppName.make('atlas') }, query: {} });
 
       const crowded = yield* setup({
         store: withAlerts({ rules: full.map((r) => ({ ...r, app: 'atlas' })) }).layer,
@@ -508,7 +510,9 @@ describe('alerts API', () => {
         ['LimitReached', 'an app has at most 25 alert rules'],
       );
       assert.deepStrictEqual(
-        yield* refusal(bob.alerts.update({ params: { app: 'atlas', id: 'nope' }, payload: input() })),
+        yield* refusal(
+          bob.alerts.update({ params: { app: AppName.make('atlas'), id: 'nope' }, payload: input() }),
+        ),
         ['NotFound', 'not_found'],
       );
     }),
@@ -567,14 +571,14 @@ describe('alerts API', () => {
           ],
         }),
       });
-      const history = (query: { readonly stage?: string; readonly range?: string }) =>
-        bob.alerts.history({ params: { app: 'atlas' }, query });
+      const history = (query: { readonly stage?: StageName; readonly range?: string }) =>
+        bob.alerts.history({ params: { app: AppName.make('atlas') }, query });
       assert.deepStrictEqual(
         (yield* history({})).events.map((e) => `${e.stage} ${e.ts}`),
         ['dev 2026-11-16T13:00:00.000Z', 'prod 2026-11-16T12:00:00.000Z'],
       );
       assert.deepStrictEqual(
-        (yield* history({ stage: 'prod', range: '30d' })).events.map((e) => e.ts),
+        (yield* history({ stage: StageName.make('prod'), range: '30d' })).events.map((e) => e.ts),
         ['2026-11-16T12:00:00.000Z', '2026-11-01T00:00:00.000Z'],
       );
     }),

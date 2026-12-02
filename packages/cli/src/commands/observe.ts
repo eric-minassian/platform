@@ -39,19 +39,17 @@ import {
   type Vital,
   VITALS,
 } from '@ericminassian/platform-core';
-import type { StageStream } from '@ericminassian/platform-core/platform-api';
+import type { StageName, StageStream } from '@ericminassian/platform-core/platform-api';
 import type { Command } from 'commander';
 import { Effect, Schema, Stream } from 'effect';
 import pc from 'picocolors';
 import { Api } from '../api.ts';
 import { formatDuration, formatEvent } from '../dev/pretty.ts';
-import { targetApp } from '../runtime/project.ts';
+import { targetApp, targetStage } from '../runtime/project.ts';
 import { CliError, EXIT, Output, sparkline, table } from '../util/output.ts';
 import { shortTime, sinceRange } from '../util/time.ts';
 import { formatBrowserEvent } from './analytics.ts';
 import { action, collect, type CommonOpts, oneOf, usage, wholeNumber, withTarget } from './common.ts';
-
-type TargetOpts = CommonOpts & { stage: string };
 
 /**
  * `plat metrics`' custom metrics: a `metrics.count` metric (unit `count`)
@@ -219,7 +217,7 @@ export function formatSeries(r: SeriesResponse, query: SeriesQuery, heading: str
 }
 
 /** The epoch-ms range as the API's query takes it. */
-const rangeQuery = (stage: string, range: { from: number; to: number }) => ({
+const rangeQuery = (stage: StageName, range: { from: number; to: number }) => ({
   stage,
   from: String(range.from),
   to: String(range.to),
@@ -265,7 +263,7 @@ export function registerObserve(program: Command): void {
   ).action(
     action(
       Effect.fn('logs')(function* (
-        opts: TargetOpts &
+        opts: CommonOpts &
           LogFilterOpts & {
             since: string;
             filter?: string;
@@ -285,12 +283,13 @@ export function registerObserve(program: Command): void {
         const api = yield* Api;
         const out = yield* Output;
         const app = yield* targetApp;
+        const stage = yield* targetStage;
         // Structured filters as the API takes them: none rather than an empty set.
         const f = Object.keys(filters).length ? filters : undefined;
         if (opts.insights !== undefined) {
           const res = yield* api.observe.insights({
             params: { app },
-            payload: { ...rangeQuery(opts.stage, yield* sinceRange(opts.since)), query: opts.insights },
+            payload: { ...rangeQuery(stage, yield* sinceRange(opts.since)), query: opts.insights },
           });
           return yield* out.encoded(InsightsResponse, res, formatInsights);
         }
@@ -303,7 +302,7 @@ export function registerObserve(program: Command): void {
           const res = yield* api.observe.logContext({
             params: { app },
             query: {
-              stage: opts.stage,
+              stage,
               stream,
               ts: String(yield* lineTime(opts.around)),
               ...(lines === undefined ? {} : { before: lines, after: lines }),
@@ -317,7 +316,7 @@ export function registerObserve(program: Command): void {
           const lines = yield* api.observe.tail({
             params: { app },
             query: {
-              stage: opts.stage,
+              stage,
               ...(opts.filter ? { q: opts.filter } : {}),
               ...(stream ? { stream } : {}),
               f,
@@ -347,7 +346,7 @@ export function registerObserve(program: Command): void {
         const res = yield* api.observe.logs({
           params: { app },
           query: {
-            ...rangeQuery(opts.stage, yield* sinceRange(opts.since)),
+            ...rangeQuery(stage, yield* sinceRange(opts.since)),
             limit: yield* wholeNumber(opts.limit, '--limit', { min: 1 }),
             ...(opts.filter ? { q: opts.filter } : {}),
             ...(stream ? { stream } : {}),
@@ -380,10 +379,11 @@ export function registerObserve(program: Command): void {
       .option('--res <res>', `bucket size: ${QueryResolution.literals.join(', ')}`),
   ).action(
     action(
-      Effect.fn('metrics')(function* (opts: TargetOpts & SeriesFlags & { since: string; res?: string }) {
+      Effect.fn('metrics')(function* (opts: CommonOpts & SeriesFlags & { since: string; res?: string }) {
         const api = yield* Api;
         const out = yield* Output;
         const app = yield* targetApp;
+        const stage = yield* targetStage;
         if (opts.metric === undefined) {
           if (opts.stat || opts.filter?.length || opts.by || opts.res)
             return yield* usage('--stat, --filter, --by and --res go with --metric');
@@ -392,24 +392,21 @@ export function registerObserve(program: Command): void {
           const res = opts.res === undefined ? undefined : yield* resolutionOf(opts.res);
           const r = yield* api.observe.series({
             params: { app },
-            query: { ...rangeQuery(opts.stage, yield* sinceRange(opts.since)), q: query, res },
+            query: { ...rangeQuery(stage, yield* sinceRange(opts.since)), q: query, res },
           });
           return yield* out.encoded(SeriesResponse, r, (v) =>
-            formatSeries(v, query, `${pc.bold(app)} ${pc.dim(`${opts.stage} · last ${opts.since}`)}`),
+            formatSeries(v, query, `${pc.bold(app)} ${pc.dim(`${stage} · last ${opts.since}`)}`),
           );
         }
         const range = yield* sinceRange(opts.since);
         const params = { app };
-        const query = rangeQuery(opts.stage, range);
+        const query = rangeQuery(stage, range);
         const [metrics, routes, jobs, realtime, custom, limits] = yield* Effect.all(
           [
             api.observe.metrics({ params, query: { ...query, res: range.res } }),
             api.observe.routes({ params, query }).pipe(Effect.orElseSucceed(() => [])),
             Effect.all(
-              [
-                api.observe.jobs({ params, query }),
-                api.observe.queues({ params, query: { stage: opts.stage } }),
-              ],
+              [api.observe.jobs({ params, query }), api.observe.queues({ params, query: { stage } })],
               { concurrency: 2 },
             ).pipe(
               Effect.map(([j, queues]) => ({ jobs: j.jobs, queues })),
@@ -439,7 +436,7 @@ export function registerObserve(program: Command): void {
           const errors = pts.reduce((a, p) => a + p.s5xx, 0);
           const p95s = pts.map((p) => p.p95).filter((x): x is number => x !== null);
           const lines = [
-            `${pc.bold(app)} ${pc.dim(`${opts.stage} · last ${opts.since} · ${v.metrics.res} buckets`)}`,
+            `${pc.bold(app)} ${pc.dim(`${stage} · last ${opts.since} · ${v.metrics.res} buckets`)}`,
             '',
             `  requests  ${String(total).padStart(8)}  ${sparkline(pts.map((p) => p.req))}`,
             `  5xx       ${String(errors).padStart(8)}  ${pc.red(sparkline(pts.map((p) => p.s5xx)))}`,
@@ -521,28 +518,29 @@ export function registerObserve(program: Command): void {
     action(
       Effect.fn('errors')(function* (
         fingerprint: string | undefined,
-        opts: TargetOpts & { source?: string; occurrences?: boolean; since: string },
+        opts: CommonOpts & { source?: string; occurrences?: boolean; since: string },
       ) {
         const source =
           opts.source === undefined ? undefined : yield* oneOf(ERROR_SOURCES, opts.source, '--source');
         const api = yield* Api;
         const out = yield* Output;
         const app = yield* targetApp;
+        const stage = yield* targetStage;
         if (opts.occurrences) {
           if (!fingerprint)
             return yield* usage('--occurrences needs a fingerprint (the id `plat errors` lists)');
           const res = yield* api.observe.errorOccurrences({
             params: { app, fingerprint },
-            query: rangeQuery(opts.stage, yield* sinceRange(opts.since)),
+            query: rangeQuery(stage, yield* sinceRange(opts.since)),
           });
           return yield* out.encoded(ErrorOccurrencesResponse, res, (r) => formatOccurrences(r, opts.since));
         }
-        const all = yield* api.observe.errors({ params: { app }, query: { stage: opts.stage } });
+        const all = yield* api.observe.errors({ params: { app }, query: { stage } });
         const groups = source ? all.filter((g) => (g.source === 'browser') === (source === 'browser')) : all;
         if (fingerprint) {
           const group = groups.find((g) => g.fingerprint === fingerprint);
           if (!group)
-            return yield* new CliError(`no error group ${fingerprint} on ${opts.stage}`, {
+            return yield* new CliError(`no error group ${fingerprint} on ${stage}`, {
               hint: 'see `plat errors` for the stage’s groups',
               exitCode: EXIT.notFound,
             });
@@ -582,7 +580,7 @@ export function registerObserve(program: Command): void {
     action(
       Effect.fn('traces')(function* (
         traceId: string | undefined,
-        opts: TargetOpts & {
+        opts: CommonOpts & {
           since: string;
           route?: string[];
           job?: string[];
@@ -595,10 +593,11 @@ export function registerObserve(program: Command): void {
         const api = yield* Api;
         const out = yield* Output;
         const app = yield* targetApp;
+        const stage = yield* targetStage;
         if (traceId) {
           const t = yield* api.observe.trace({
             params: { app, trace: traceId },
-            query: { stage: opts.stage },
+            query: { stage },
           });
           yield* out.encoded(TraceResponse, t, (v) => formatTrace(v.events));
           return;
@@ -613,7 +612,7 @@ export function registerObserve(program: Command): void {
         const res = yield* api.observe.traces({
           params: { app },
           query: {
-            ...rangeQuery(opts.stage, yield* sinceRange(opts.since)),
+            ...rangeQuery(stage, yield* sinceRange(opts.since)),
             f: Object.keys(filters).length ? filters : undefined,
             limit: yield* wholeNumber(opts.limit, '--limit', { max: 1000 }),
           },
@@ -636,7 +635,7 @@ export function registerObserve(program: Command): void {
     action(
       Effect.fn('data')(function* (
         collection: string | undefined,
-        opts: TargetOpts & {
+        opts: CommonOpts & {
           partition?: string[];
           store?: string;
           prefix?: string;
@@ -647,11 +646,12 @@ export function registerObserve(program: Command): void {
         const api = yield* Api;
         const out = yield* Output;
         const app = yield* targetApp;
+        const stage = yield* targetStage;
         if (opts.store) {
           const r = yield* api.manage.storage({
             params: { app },
             query: {
-              stage: opts.stage,
+              stage,
               store: opts.store,
               ...(opts.prefix ? { prefix: opts.prefix } : {}),
               ...(opts.cursor ? { cursor: opts.cursor } : {}),
@@ -666,14 +666,14 @@ export function registerObserve(program: Command): void {
           return;
         }
         if (!collection) {
-          const cols = yield* api.manage.collections({ params: { app }, query: { stage: opts.stage } });
-          yield* out.encoded(DataCollections, cols, (c) => formatCollections(c, opts.stage));
+          const cols = yield* api.manage.collections({ params: { app }, query: { stage } });
+          yield* out.encoded(DataCollections, cols, (c) => formatCollections(c, stage));
           return;
         }
         const page = yield* api.manage.items({
           params: { app },
           query: {
-            stage: opts.stage,
+            stage,
             collection,
             limit: yield* wholeNumber(opts.limit, '--limit', { min: 1 }),
             ...(opts.partition ? { partition: yield* parsePartition(opts.partition) } : {}),

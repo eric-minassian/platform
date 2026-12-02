@@ -29,17 +29,16 @@ import {
   VitalsResponse,
   vitalRating,
 } from '@ericminassian/platform-core';
+import type { StageName } from '@ericminassian/platform-core/platform-api';
 import type { Command } from 'commander';
 import { Effect, Schema } from 'effect';
 import pc from 'picocolors';
 import { Api } from '../api.ts';
 import { formatDuration } from '../dev/pretty.ts';
-import { targetApp } from '../runtime/project.ts';
+import { targetApp, targetStage } from '../runtime/project.ts';
 import { type CliError, Output, sparkline, table } from '../util/output.ts';
 import { shortTime, sinceRange } from '../util/time.ts';
 import { action, collect, type CommonOpts, oneOf, usage, wholeNumber, withTarget } from './common.ts';
-
-type TargetOpts = CommonOpts & { stage: string };
 
 // ---------------------------------------------------------------- parsing
 
@@ -469,7 +468,7 @@ const DEVICES = ['desktop', 'mobile', 'tablet'] as const;
 const ELEMENT_VITALS = ['lcp', 'inp', 'cls'] as const;
 
 /** The epoch-ms window as the API's query takes it. */
-const windowQuery = (stage: string, w: { from: number; to: number }) => ({
+const windowQuery = (stage: StageName, w: { from: number; to: number }) => ({
   stage,
   from: String(w.from),
   to: String(w.to),
@@ -493,15 +492,16 @@ export function registerAnalytics(program: Command): void {
   ).action(
     action(
       Effect.fn('analytics')(function* (
-        opts: TargetOpts & { since: string; by: string; filter?: string[]; limit: string },
+        opts: CommonOpts & { since: string; by: string; filter?: string[]; limit: string },
       ) {
         const by = yield* oneOf(AnalyticsDimension.literals, opts.by, '--by');
         const filters = yield* Effect.forEach(opts.filter ?? [], parseAnalyticsFilter);
         const limit = yield* count(opts.limit, '--limit', 500);
         const api = yield* Api;
         const app = yield* targetApp;
+        const stage = yield* targetStage;
         const q = {
-          ...windowQuery(opts.stage, yield* sinceRange(opts.since)),
+          ...windowQuery(stage, yield* sinceRange(opts.since)),
           f: filters.length ? filters : undefined,
         };
         const [summary, breakdown] = yield* Effect.all(
@@ -513,7 +513,7 @@ export function registerAnalytics(program: Command): void {
         );
         yield* (yield* Output).encoded(AnalyticsDocument, { summary, breakdown }, (v) =>
           [
-            heading(app, opts.stage, opts.since, `${v.summary.res} buckets`, ...provenance(v.summary)),
+            heading(app, stage, opts.since, `${v.summary.res} buckets`, ...provenance(v.summary)),
             ...(filters.length
               ? [pc.dim(`filtered: ${filters.map((f) => `${f.dim}=${f.value}`).join(', ')}`)]
               : []),
@@ -541,12 +541,13 @@ export function registerAnalytics(program: Command): void {
   ).action(
     action(
       Effect.fn('vitals')(function* (
-        opts: TargetOpts & { since: string; page?: string; elements?: string; limit: string },
+        opts: CommonOpts & { since: string; page?: string; elements?: string; limit: string },
       ) {
         const api = yield* Api;
         const out = yield* Output;
         const app = yield* targetApp;
-        const window = windowQuery(opts.stage, yield* sinceRange(opts.since));
+        const stage = yield* targetStage;
+        const window = windowQuery(stage, yield* sinceRange(opts.since));
         if (opts.elements !== undefined) {
           const vital = yield* oneOf(ELEMENT_VITALS, opts.elements, '--elements');
           const r = yield* api.analytics.vitalElements({
@@ -557,11 +558,9 @@ export function registerAnalytics(program: Command): void {
           const shown =
             opts.page === undefined ? r : { ...r, rows: r.rows.filter((row) => row.route === opts.page) };
           return yield* out.encoded(VitalElementsResponse, shown, (v) =>
-            [
-              heading(app, opts.stage, opts.since, `poor ${VITAL_LABEL[vital]}`),
-              '',
-              formatVitalElements(v),
-            ].join('\n'),
+            [heading(app, stage, opts.since, `poor ${VITAL_LABEL[vital]}`), '', formatVitalElements(v)].join(
+              '\n',
+            ),
           );
         }
         const filters = opts.page === undefined ? [] : [{ dim: 'page' as const, value: opts.page }];
@@ -571,7 +570,7 @@ export function registerAnalytics(program: Command): void {
         });
         return yield* out.encoded(VitalsResponse, r, (v) =>
           [
-            heading(app, opts.stage, opts.since, ...(opts.page ? [opts.page] : []), ...provenance(v)),
+            heading(app, stage, opts.since, ...(opts.page ? [opts.page] : []), ...provenance(v)),
             '',
             formatVitals(v),
           ].join('\n'),
@@ -593,14 +592,15 @@ export function registerAnalytics(program: Command): void {
     action(
       Effect.fn('events')(function* (
         name: string | undefined,
-        opts: TargetOpts & { since: string; by?: string; limit: string },
+        opts: CommonOpts & { since: string; by?: string; limit: string },
       ) {
         if (opts.by !== undefined && !name)
           return yield* usage('--by needs an event name: plat events <name> --by <prop>');
         const api = yield* Api;
         const out = yield* Output;
         const app = yield* targetApp;
-        const window = windowQuery(opts.stage, yield* sinceRange(opts.since));
+        const stage = yield* targetStage;
+        const window = windowQuery(stage, yield* sinceRange(opts.since));
         if (name && opts.by !== undefined) {
           const r = yield* api.analytics.eventProps({
             params: { app, name },
@@ -608,7 +608,7 @@ export function registerAnalytics(program: Command): void {
           });
           return yield* out.encoded(EventPropsResponse, r, (v) =>
             [
-              heading(app, opts.stage, opts.since, `${name} by ${opts.by}`, ...provenance(v)),
+              heading(app, stage, opts.since, `${name} by ${opts.by}`, ...provenance(v)),
               '',
               formatEventProps(v),
             ].join('\n'),
@@ -617,7 +617,7 @@ export function registerAnalytics(program: Command): void {
         const r = yield* api.analytics.events({ params: { app }, query: window });
         const shown = name ? { ...r, events: r.events.filter((e) => e.name === name) } : r;
         return yield* out.encoded(EventsResponse, shown, (v) =>
-          [heading(app, opts.stage, opts.since, `${v.res} buckets`), '', formatEvents(v, name)].join('\n'),
+          [heading(app, stage, opts.since, `${v.res} buckets`), '', formatEvents(v, name)].join('\n'),
         );
       }),
     ),
@@ -639,22 +639,23 @@ export function registerAnalytics(program: Command): void {
     action(
       Effect.fn('funnel')(function* (
         stepArgs: string[],
-        opts: TargetOpts & { since: string; within: string },
+        opts: CommonOpts & { since: string; within: string },
       ) {
         if (stepArgs.length < 2 || stepArgs.length > 8) return yield* usage('a funnel has 2 to 8 steps');
         const steps = yield* Effect.forEach(stepArgs, (s) => parseStep(s));
         const within = yield* oneOf(FunnelWithin.literals, opts.within, '--within');
         const app = yield* targetApp;
+        const stage = yield* targetStage;
         // The body's window is strings, as the query parameters are.
         const r = yield* (yield* Api).analytics.funnel({
           params: { app },
-          payload: { ...windowQuery(opts.stage, yield* sinceRange(opts.since)), steps, within },
+          payload: { ...windowQuery(stage, yield* sinceRange(opts.since)), steps, within },
         });
         return yield* (yield* Output).encoded(FunnelResponse, r, (v) =>
           [
             heading(
               app,
-              opts.stage,
+              stage,
               opts.since,
               within === 'session' ? 'within a session' : `by signed-in user within ${within}`,
               ...provenance(v),
@@ -683,17 +684,16 @@ export function registerAnalytics(program: Command): void {
   ).action(
     action(
       Effect.fn('retention')(function* (
-        opts: TargetOpts & { since?: string; period: string; start?: string; return?: string },
+        opts: CommonOpts & { since?: string; period: string; start?: string; return?: string },
       ) {
         const period = yield* oneOf(RetentionPeriod.literals, opts.period, '--period');
         const start = opts.start === undefined ? undefined : yield* parseStep(opts.start, '--start');
         const back = opts.return === undefined ? undefined : yield* parseStep(opts.return, '--return');
         const app = yield* targetApp;
+        const stage = yield* targetStage;
         // Without --since, the API's window (eight periods).
         const window =
-          opts.since === undefined
-            ? { stage: opts.stage }
-            : windowQuery(opts.stage, yield* sinceRange(opts.since));
+          opts.since === undefined ? { stage } : windowQuery(stage, yield* sinceRange(opts.since));
         const r = yield* (yield* Api).analytics.retention({
           params: { app },
           query: { ...window, period, start, return: back },
@@ -702,7 +702,7 @@ export function registerAnalytics(program: Command): void {
           [
             heading(
               app,
-              opts.stage,
+              stage,
               opts.since,
               `by ${period}`,
               ...(start ? [`start ${formatStep(start)}`] : []),
@@ -733,7 +733,7 @@ export function registerAnalytics(program: Command): void {
     action(
       Effect.fn('sessions')(function* (
         sid: string | undefined,
-        opts: TargetOpts & {
+        opts: CommonOpts & {
           since: string;
           errors?: boolean;
           replay?: boolean;
@@ -747,7 +747,8 @@ export function registerAnalytics(program: Command): void {
         const api = yield* Api;
         const out = yield* Output;
         const app = yield* targetApp;
-        const window = windowQuery(opts.stage, yield* sinceRange(opts.since));
+        const stage = yield* targetStage;
+        const window = windowQuery(stage, yield* sinceRange(opts.since));
         if (sid) {
           if (opts.errors || opts.user || opts.page || opts.country || opts.device)
             return yield* usage('the filters list sessions; a session id shows that one');
@@ -775,12 +776,12 @@ export function registerAnalytics(program: Command): void {
           },
         });
         return yield* out.encoded(SessionsResponse, r, (v) => {
-          const lines = [heading(app, opts.stage, opts.since, ...provenance(v)), '', formatSessions(v)];
+          const lines = [heading(app, stage, opts.since, ...provenance(v)), '', formatSessions(v)];
           if (v.sessions.length)
             lines.push(
               '',
               pc.dim(
-                `a session's timeline: plat sessions <session>${opts.stage === 'prod' ? '' : ` --stage ${opts.stage}`}`,
+                `a session's timeline: plat sessions <session>${stage === 'prod' ? '' : ` --stage ${stage}`}`,
               ),
             );
           return lines.join('\n');

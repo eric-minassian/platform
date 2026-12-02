@@ -1,0 +1,29 @@
+/* The Jobs, Secrets and Settings pages' own styles. */
+@layer components {
+  /* ── Secrets: a value's field, with the button that shows it at its end ── */
+  .ctl-wrap.secret-value > .ctl {
+    padding-left: 10px;
+    padding-right: 36px;
+  }
+
+  /* ── Settings: the people and addresses an app lets in ──────────────── */
+  .access-list {
+    margin: 4px 0 0;
+    padding: 0;
+    list-style: none;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+  }
+  .access-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 40px;
+    padding: 0 6px 0 12px;
+  }
+  .access-row + .access-row {
+    border-top: 1px solid var(--divider-2);
+  }
+
+  /* ── Jobs: the figures fade while a newer window's runs load over them ── */
+}

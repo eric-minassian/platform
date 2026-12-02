@@ -10,6 +10,7 @@ import {
   PROD_STAGE,
   stageProtected,
 } from '@ericminassian/platform-core';
+import type { AppName } from '@ericminassian/platform-core/platform-api';
 import type { Command } from 'commander';
 import { Effect } from 'effect';
 import pc from 'picocolors';
@@ -64,9 +65,10 @@ export function registerAccess(program: Command): void {
     action(
       Effect.fn('access.protect')(function* (given: string) {
         const protect = yield* oneOf(ACCESS_PROTECT, given, 'stages');
-        const summary = yield* (yield* Api).apps.get({ params: { app: yield* targetApp } });
+        const app = yield* targetApp;
+        const summary = yield* (yield* Api).apps.get({ params: { app } });
         const current = accessOf(summary);
-        yield* change(summary, { ...current, protect }, (next) => {
+        yield* change(app, summary, { ...current, protect }, (next) => {
           const name = summary.app.name;
           if (next.protect === 'none') return [`${pc.green('✓')} ${name}: ${PROTECTS.none}`];
           const live = protectedStages(summary, next.protect);
@@ -93,7 +95,8 @@ export function registerAccess(program: Command): void {
       Effect.fn('access.allow')(function* (who: string[]) {
         const entries = yield* Effect.forEach(who, entryOf);
         const api = yield* Api;
-        const summary = yield* api.apps.get({ params: { app: yield* targetApp } });
+        const app = yield* targetApp;
+        const summary = yield* api.apps.get({ params: { app } });
         const current = accessOf(summary);
         const logins = entries.flatMap((e) => (e.kind === 'member' ? [e.login] : []));
         const toAdd = logins.filter((l) => !current.members.some((m) => sameLogin(m, l)));
@@ -123,7 +126,7 @@ export function registerAccess(program: Command): void {
               : describeEntry(e),
           )
           .join(', ');
-        yield* change(summary, next, (n) =>
+        yield* change(app, summary, next, (n) =>
           n.protect === 'none'
             ? [
                 `${pc.green('✓')} ${summary.app.name} admits ${named} once a stage is protected`,
@@ -144,7 +147,8 @@ export function registerAccess(program: Command): void {
     action(
       Effect.fn('access.deny')(function* (who: string[]) {
         const entries = yield* Effect.forEach(who, entryOf);
-        const summary = yield* (yield* Api).apps.get({ params: { app: yield* targetApp } });
+        const target = yield* targetApp;
+        const summary = yield* (yield* Api).apps.get({ params: { app: target } });
         const { app } = summary;
         const current = accessOf(summary);
         for (const entry of entries) {
@@ -183,7 +187,7 @@ export function registerAccess(program: Command): void {
             : next.emails.find((x) => x.startsWith('@') && emailAllowed([x], e.email));
           return domain ? [`  ${e.email} still gets in through ${domain}`] : [];
         });
-        return yield* change(summary, next, () => [
+        return yield* change(target, summary, next, () => [
           `${pc.green('✓')} ${app.name} no longer admits ${entries.map(describeEntry).join(', ')}`,
           ...stillIn,
         ]);
@@ -240,11 +244,12 @@ function formatView(v: AccessView): string {
 }
 
 /**
- * PUTs `next` unless it's what the app has, since every change signs everyone
- * out of its protected stages; prints `human`'s lines and, while anything is
- * protected, says so.
+ * PUTs `next` as `app`'s access unless it's what `summary` has, since every
+ * change signs everyone out of its protected stages; prints `human`'s lines
+ * and, while anything is protected, says so.
  */
 const change = Effect.fnUntraced(function* (
+  app: AppName,
   summary: AppSummary,
   next: AppAccess,
   human: (access: AppAccess) => string[],
@@ -255,7 +260,7 @@ const change = Effect.fnUntraced(function* (
     yield* out.encoded(AppAccess, current, (a) => [...human(a), '  nothing changed'].join('\n'));
     return;
   }
-  const updated = yield* (yield* Api).apps.setAccess({ params: { app: summary.app.name }, payload: next });
+  const updated = yield* (yield* Api).apps.setAccess({ params: { app }, payload: next });
   yield* out.encoded(AppAccess, updated, (a) =>
     [
       ...human(a),

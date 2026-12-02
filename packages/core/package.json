@@ -89,9 +89,9 @@
     "prepack": "pnpm run build"
   },
   "dependencies": {
-    "effect": "~4.1.7"
+    "effect": "~4.2.0"
   },
   "devDependencies": {
-    "@effect/vitest": "~4.1.7"
+    "@effect/vitest": "~4.2.0"
   }
 }

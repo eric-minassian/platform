@@ -8,12 +8,10 @@ import type { Command } from 'commander';
 import { Effect } from 'effect';
 import pc from 'picocolors';
 import { Api } from '../api.ts';
-import { targetApp } from '../runtime/project.ts';
+import { targetApp, targetStage } from '../runtime/project.ts';
 import { Output, sparkline, table } from '../util/output.ts';
 import { shortTime, sinceRange } from '../util/time.ts';
 import { action, type CommonOpts, withTarget } from './common.ts';
-
-type TargetOpts = CommonOpts & { stage: string };
 
 export function registerEmail(program: Command): void {
   const email = program
@@ -29,11 +27,11 @@ export function registerEmail(program: Command): void {
       .option('--since <duration>', 'time range', '7d'),
   ).action(
     action(
-      Effect.fn('email.status')(function* (opts: TargetOpts & { since: string }) {
+      Effect.fn('email.status')(function* (opts: CommonOpts & { since: string }) {
         const { from, to, res } = yield* sinceRange(opts.since);
         const stats = yield* (yield* Api).observe.email({
           params: { app: yield* targetApp },
-          query: { stage: opts.stage, from: String(from), to: String(to), res },
+          query: { stage: yield* targetStage, from: String(from), to: String(to), res },
         });
         yield* (yield* Output).encoded(EmailStatsResponse, stats, (s) => formatEmailStats(s, opts.since));
       }),
@@ -47,26 +45,30 @@ export function registerEmail(program: Command): void {
       .option('--next <token>', 'continue from a previous page'),
   ).action(
     action(
-      Effect.fn('email.suppressed')(function* (opts: TargetOpts & { next?: string }) {
+      Effect.fn('email.suppressed')(function* (opts: CommonOpts & { next?: string }) {
+        const app = yield* targetApp;
+        const stage = yield* targetStage;
         const page = yield* (yield* Api).manage.suppressed({
-          params: { app: yield* targetApp },
-          query: { stage: opts.stage, ...(opts.next ? { next: opts.next } : {}) },
+          params: { app },
+          query: { stage, ...(opts.next ? { next: opts.next } : {}) },
         });
-        yield* (yield* Output).encoded(SuppressedResponse, page, (p) => formatSuppressed(p, opts.stage));
+        yield* (yield* Output).encoded(SuppressedResponse, page, (p) => formatSuppressed(p, stage));
       }),
     ),
   );
 
   withTarget(email.command('unsuppress <address>').description('let SES send to an address again')).action(
     action(
-      Effect.fn('email.unsuppress')(function* (address: string, opts: TargetOpts) {
+      Effect.fn('email.unsuppress')(function* (address: string) {
+        const app = yield* targetApp;
+        const stage = yield* targetStage;
         yield* (yield* Api).manage.unsuppress({
-          params: { app: yield* targetApp, address },
-          query: { stage: opts.stage },
+          params: { app, address },
+          query: { stage },
         });
         yield* (yield* Output).result(
-          { address, stage: opts.stage, unsuppressed: true },
-          () => `${pc.green('✓')} removed ${address} from ${opts.stage}'s suppression list`,
+          { address, stage, unsuppressed: true },
+          () => `${pc.green('✓')} removed ${address} from ${stage}'s suppression list`,
         );
       }),
     ),
@@ -74,15 +76,17 @@ export function registerEmail(program: Command): void {
 
   withTarget(email.command('resume').description('resume sending after SES paused it')).action(
     action(
-      Effect.fn('email.resume')(function* (opts: TargetOpts) {
+      Effect.fn('email.resume')(function* () {
+        const app = yield* targetApp;
+        const stage = yield* targetStage;
         const sending = yield* (yield* Api).manage.resumeEmail({
-          params: { app: yield* targetApp },
-          query: { stage: opts.stage },
+          params: { app },
+          query: { stage },
         });
         yield* (yield* Output).encoded(EmailSending, sending, (s) =>
           s.status === 'enabled'
-            ? `${pc.green('✓')} ${opts.stage} can send email`
-            : formatSending(s, opts.stage).join('\n'),
+            ? `${pc.green('✓')} ${stage} can send email`
+            : formatSending(s, stage).join('\n'),
         );
       }),
     ),

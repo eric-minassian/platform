@@ -342,19 +342,21 @@ export class RequestValidation extends HttpApiMiddleware.Service<RequestValidati
 /**
  * An app's name in a path (`naming.ts`); a malformed one is a 400 that says
  * why. Reserved names pass: the platform's own app has one, and only creating
- * an app refuses them. Not branded: clients pass plain strings, and the
- * server's check is this one.
+ * an app refuses them. Branded, so a client builds one through this check
+ * (`AppName.make`, or decoding) rather than passing any string.
  */
 export const AppName = Schema.String.check(
   Schema.makeFilter((s: string) =>
     APP_NAME_PATTERN.test(s) ? undefined : (validateAppName(s) ?? undefined),
   ),
-);
+).pipe(Schema.brand('AppName'));
+export type AppName = typeof AppName.Type;
 
 /** A stage's name in a path or `?stage=` (`naming.ts`); a malformed one is a 400 that says why. */
 export const StageName = Schema.String.check(
   Schema.makeFilter((s: string) => validateStageName(s) ?? undefined),
-);
+).pipe(Schema.brand('StageName'));
+export type StageName = typeof StageName.Type;
 
 /** A stage's log streams: its server's, its worker's, and its browsers'. */
 export const STAGE_STREAMS = ['web', 'worker', 'browser'] as const;

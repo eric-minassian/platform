@@ -5,7 +5,7 @@ import {
   FlagsDocument,
   type ResolvedManifest,
 } from '@ericminassian/platform-core';
-import { BadRequest } from '@ericminassian/platform-core/platform-api';
+import { AppName, BadRequest } from '@ericminassian/platform-core/platform-api';
 import { Effect, Schema } from 'effect';
 import { describe, it } from 'vitest';
 import { flagSummary } from '../src/api/flags.ts';
@@ -353,7 +353,8 @@ const setup = (
     });
     const { as } = yield* apiTest(testServices({ store, telemetryWrites: writes, ...options }));
     const bob = as('bob');
-    const flags = () => Effect.map(bob.flags.list({ params: { app: 'shop' }, query: {} }), (r) => r.flags);
+    const flags = () =>
+      Effect.map(bob.flags.list({ params: { app: AppName.make('shop') }, query: {} }), (r) => r.flags);
     const document = () => {
       const doc = writes.findLast((w) => w.pk === 'flags#shop#prod')?.doc;
       return typeof doc === 'string' ? Schema.decodeUnknownSync(FlagsDocument)(JSON.parse(doc)) : undefined;
@@ -361,8 +362,8 @@ const setup = (
     return { bob, flags, document };
   });
 
-const shopFlag = (flag: string) => ({ params: { app: 'shop', flag }, query: {} });
-const shopExperiment = (id: string) => ({ params: { app: 'shop', id }, query: {} });
+const shopFlag = (flag: string) => ({ params: { app: AppName.make('shop'), flag }, query: {} });
+const shopExperiment = (id: string) => ({ params: { app: AppName.make('shop'), id }, query: {} });
 
 describe('flags API', () => {
   effect.effect(
@@ -420,7 +421,11 @@ describe('flags API', () => {
       );
       assert.deepStrictEqual(
         yield* refusal(
-          bob.flags.update({ params: { app: 'other', flag: 'x' }, query: {}, payload: { enabled: true } }),
+          bob.flags.update({
+            params: { app: AppName.make('other'), flag: 'x' },
+            query: {},
+            payload: { enabled: true },
+          }),
         ),
         ['NotFound', 'not_found'],
       );
@@ -496,7 +501,7 @@ describe('flags API', () => {
         );
         assert.deepStrictEqual(counted, [['pricing', ['control', 'cheap'], Date.parse(x.startedAt)]]);
         // While it runs, its results come with the list.
-        const running = yield* bob.flags.experiments({ params: { app: 'shop' }, query: {} });
+        const running = yield* bob.flags.experiments({ params: { app: AppName.make('shop') }, query: {} });
         assert.deepStrictEqual(
           running.experiments.map((e) => [e.id, e.results?.control, e.results?.variants.map((v) => v.rate)]),
           [[x.id, 'control', [0.1, 0.16]]],
@@ -510,7 +515,7 @@ describe('flags API', () => {
           [stopped.shipped, document()?.flags.pricing?.serve, document()?.flags.pricing?.rollout],
           ['cheap', 'cheap', 100],
         );
-        const list = yield* bob.flags.experiments({ params: { app: 'shop' }, query: {} });
+        const list = yield* bob.flags.experiments({ params: { app: AppName.make('shop') }, query: {} });
         // A stopped one's results are read when it's opened.
         assert.deepStrictEqual(
           list.experiments.map((e) => [e.id, e.status, 'results' in e]),
@@ -533,7 +538,7 @@ describe('flags API', () => {
         ...shopFlag('pricing'),
         payload: { goal: { kind: 'event', name: 'signup' } },
       });
-      const list = yield* bob.flags.experiments({ params: { app: 'shop' }, query: {} });
+      const list = yield* bob.flags.experiments({ params: { app: AppName.make('shop') }, query: {} });
       assert.deepStrictEqual(
         list.experiments.map((e) => [e.id, e.status, 'results' in e]),
         [[x.id, 'running', false]],

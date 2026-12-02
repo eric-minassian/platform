@@ -1,0 +1,283 @@
+import { resolve } from 'node:path';
+import { describe, expect, it } from '@effect/vitest';
+import { CSRF_HEADER } from '@ericminassian/platform-core/platform-api';
+import { Effect } from 'effect';
+import { HtmlLocator } from 'effect/ui/html/testing';
+import { Locator } from 'effect/ui/testing';
+import { resetDemo, signInAs, unnamedControls, withConsole } from '../../../testing/console.ts';
+
+// The demo API the console runs over, called directly to read back what a save stored. Server code: a
+// computed path, so this project doesn't type-check it.
+const demoModule = resolve(import.meta.dirname, '../../../../../src/demo/fetch.ts');
+const demo = (await import(/* @vite-ignore */ demoModule)) as {
+  readonly demoFetch: (request: Request) => Promise<Response>;
+};
+const api = (path: string, init: RequestInit = {}) =>
+  Effect.promise(() =>
+    demo.demoFetch(
+      new Request(`http://console.test${path}`, {
+        ...init,
+        headers: { 'content-type': 'application/json', [CSRF_HEADER]: '1' },
+      }),
+    ),
+  );
+const json = (response: Response) => Effect.promise(() => response.json() as Promise<unknown>);
+const accessOf = (app: string) =>
+  api(`/v1/apps/${app}`).pipe(
+    Effect.flatMap(json),
+    Effect.map((body) => (body as { readonly app: { readonly access: unknown } }).app.access),
+  );
+const putAccess = (app: string, body: unknown) =>
+  api(`/v1/apps/${app}/access`, { method: 'PUT', body: JSON.stringify(body) });
+
+const button = (name: string | RegExp) => HtmlLocator.role('button', { name });
+const card = HtmlLocator.role('form', { name: 'Access' });
+const inCard = (locator: Locator.Locator) => locator.pipe(Locator.inside(card));
+const radio = (name: string) => inCard(HtmlLocator.role('radio', { name }));
+const picker = inCard(HtmlLocator.role('combobox', { name: 'Platform members' }));
+const emailField = inCard(HtmlLocator.role('textbox', { name: 'Email addresses' }));
+const save = button('Save access');
+const ADDRESS_ERROR = 'An address (name@example.com) or a domain (@example.com).';
+
+/** The entries of one of the card's lists, as text (a member's row starts with their avatar's initials). */
+const listed = (root: Locator.Node, name: string) =>
+  Locator.all(
+    root,
+    HtmlLocator.role('listitem').pipe(Locator.inside(HtmlLocator.role('list', { name }))),
+  ).map((item) => Locator.textOf(item));
+
+describe('access', () => {
+  it.live('the card shows the saved policy, and a saved change reaches the rest of the page', () =>
+    withConsole('/apps/notes/settings', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(card).toExist();
+        expect(unnamedControls(play.root.container)).toEqual([]);
+        for (const [role, name] of [
+          ['combobox', 'Platform members'],
+          ['button', 'Remove jo-marsh'],
+          ['textbox', 'Email addresses'],
+          ['button', 'Add address'],
+          ['button', 'Remove @example.org'],
+          ['button', 'Save access'],
+          ['radio', 'Public'],
+          ['radio', 'Previews protected'],
+          ['radio', 'All stages protected'],
+        ] as const) {
+          yield* play.expect(inCard(HtmlLocator.role(role, { name }))).toExist();
+        }
+        yield* play.expect(card).toHaveText(/Members of kestrel and platform admins always get in\./);
+        yield* play
+          .expect(card)
+          .toHaveText(/Saving signs everyone out of protected stages until they sign in again\./);
+        yield* play.expect(radio('All stages protected')).toBeChecked();
+        const root = play.root.container;
+        expect(listed(root, 'Platform members let in')).toEqual([expect.stringMatching(/jo-marsh$/)]);
+        expect(listed(root, 'Email addresses let in')).toEqual([
+          'lena@example.net',
+          '@example.orgevery address at example.org',
+        ]);
+        // A protected prod is left out of the directory.
+        const directory = HtmlLocator.role('region', { name: 'Public directory' });
+        yield* play.expect(directory).toHaveText(/Not listed: prod is protected/);
+
+        yield* play.expect(save).toHaveAttribute('aria-disabled', 'true');
+        yield* play.click(radio('Previews protected'));
+        yield* play.expect(save).toHaveAttribute('aria-disabled', false);
+        yield* play.click(save);
+        yield* play.expect(Locator.text("Saved notes's access")).toExist();
+        // The app's record is read again: prod is public now, so the directory may list it.
+        yield* play.expect(directory).toHaveText(/Listed: anyone can read prod's description/);
+        yield* play.expect(save).toHaveAttribute('aria-disabled', 'true');
+        expect(yield* accessOf('notes')).toEqual({
+          protect: 'previews',
+          members: ['jo-marsh'],
+          emails: ['lena@example.net', '@example.org'],
+        });
+      }),
+    ),
+  );
+
+  it.live('an address is checked before it goes on the list, and lowercased', () =>
+    withConsole('/apps/atlas/settings', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(radio('Previews protected')).toBeChecked();
+        yield* play.type(emailField, 'lena');
+        // Enter adds to the list rather than saving the card.
+        yield* play.keydown(emailField, 'Enter');
+        yield* play.expect(inCard(Locator.text(ADDRESS_ERROR))).toExist();
+        yield* play.expect(emailField).toHaveAttribute('aria-invalid', 'true');
+        yield* play.expect(HtmlLocator.role('list', { name: 'Email addresses let in' })).toBeAbsent();
+        yield* play.type(emailField, ' Lena@Example.NET ');
+        yield* play.expect(inCard(Locator.text(ADDRESS_ERROR))).toBeAbsent();
+        yield* play.keydown(emailField, 'Enter');
+        expect(listed(play.root.container, 'Email addresses let in')).toEqual(['lena@example.net']);
+        yield* play.expect(emailField).toHaveValue('');
+        // One typed but not added is saved with the rest.
+        yield* play.type(emailField, '@Example.org');
+        yield* play.click(save);
+        yield* play.expect(Locator.text("Saved atlas's access")).toExist();
+        expect(yield* accessOf('atlas')).toEqual({
+          protect: 'previews',
+          members: [],
+          emails: ['lena@example.net', '@example.org'],
+        });
+        expect(listed(play.root.container, 'Email addresses let in')).toEqual([
+          'lena@example.net',
+          '@example.orgevery address at example.org',
+        ]);
+        // Removing one is a change to save, and Discard puts it back.
+        yield* play.click(button('Remove lena@example.net'));
+        expect(listed(play.root.container, 'Email addresses let in')).toHaveLength(1);
+        yield* play.click(button('Discard access changes'));
+        expect(listed(play.root.container, 'Email addresses let in')).toHaveLength(2);
+      }),
+    ),
+  );
+
+  it.live('a bad address left in the field stops the save, and says why', () =>
+    withConsole('/apps/atlas/settings', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(radio('All stages protected'));
+        yield* play.type(emailField, 'not an address');
+        // Nothing says so while it's typed; leaving the field does.
+        yield* play.expect(inCard(Locator.text(ADDRESS_ERROR))).toBeAbsent();
+        yield* play.focus(emailField);
+        yield* play.blur(emailField);
+        yield* play.expect(inCard(Locator.text(ADDRESS_ERROR))).toExist();
+        yield* play.click(save);
+        yield* play.expect(Locator.text("Saved atlas's access")).toBeAbsent();
+        expect(yield* accessOf('atlas')).toMatchObject({ protect: 'previews' });
+      }),
+    ),
+  );
+
+  it.live('the member picker offers platform members outside the org, and adds them', () =>
+    withConsole('/apps/atlas/settings', (play) =>
+      Effect.gen(function* () {
+        // demo's members manage atlas, and admins always get in: the others are offered.
+        yield* play.expect(picker).toBeDisabled(false);
+        yield* play.expect(picker).toHaveText('Add a platform member');
+        yield* play.click(picker);
+        yield* play.click(HtmlLocator.role('option', { name: 'rin-okada' }));
+        expect(listed(play.root.container, 'Platform members let in')).toEqual([
+          expect.stringMatching(/rin-okada$/),
+        ]);
+        // The pick went to the list: the field is empty again, and closed.
+        yield* play.expect(picker).toHaveText('Add a platform member');
+        yield* play.expect(picker).toHaveAttribute('aria-expanded', 'false');
+        // Once on the list, they're not offered again.
+        yield* play.click(picker);
+        const options = Locator.all(play.root.container, HtmlLocator.role('option')).map((o) =>
+          HtmlLocator.nameOf(play.root.container, o),
+        );
+        expect(options).toEqual(['jo-marsh', 'sam-ferris']);
+        yield* play.press('Escape');
+        yield* play.click(save);
+        yield* play.expect(Locator.text("Saved atlas's access")).toExist();
+        expect(yield* accessOf('atlas')).toMatchObject({ members: ['rin-okada'] });
+      }),
+    ),
+  );
+
+  it.live('with every platform member in its org or let in, there is no one to add', () =>
+    withConsole('/apps/notes/settings', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(picker).toHaveText('No other platform members');
+        yield* play.expect(picker).toBeDisabled();
+      }),
+    ),
+  );
+
+  it.live('Public hides the lists, and keeps them for when a stage is protected again', () =>
+    withConsole('/apps/notes/settings', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(emailField).toExist();
+        yield* play.click(radio('Public'));
+        yield* play.expect(emailField).toBeAbsent();
+        yield* play.expect(save).toHaveAttribute('aria-disabled', false);
+        yield* play.click(radio('All stages protected'));
+        expect(listed(play.root.container, 'Email addresses let in')).toHaveLength(2);
+        yield* play.expect(save).toHaveAttribute('aria-disabled', 'true');
+      }),
+    ),
+  );
+
+  it.live("the demo API's rules, as the console meets them", () =>
+    Effect.gen(function* () {
+      resetDemo();
+      const notMember = yield* putAccess('notes', { protect: 'all', members: ['nobody'], emails: [] });
+      expect(notMember.status).toBe(400);
+      expect(((yield* json(notMember)) as { error: { code: string } }).error.code).toBe(
+        'not_a_platform_member',
+      );
+      const platform = yield* putAccess('platform', { protect: 'all', members: [], emails: [] });
+      expect(platform.status).toBe(403);
+      // Lists lose their duplicates; logins take the platform's spelling, addresses lowercase.
+      const ok = yield* putAccess('atlas', {
+        protect: 'all',
+        members: ['Jo-Marsh', 'jo-marsh'],
+        emails: ['A@Example.com', 'a@example.com'],
+      });
+      expect(yield* json(ok)).toEqual({ protect: 'all', members: ['jo-marsh'], emails: ['a@example.com'] });
+      const bad = yield* putAccess('atlas', { protect: 'all', members: [], emails: ['not an address'] });
+      expect(bad.status).toBe(400);
+      // An app you can't see is not found.
+      signInAs('jo-marsh');
+      expect((yield* putAccess('notes', { protect: 'none', members: [], emails: [] })).status).toBe(404);
+      resetDemo();
+    }),
+  );
+
+  it.live('protected stages carry a lock where they appear', () =>
+    withConsole('/apps/atlas/deployments', (play) =>
+      Effect.gen(function* () {
+        const stages = HtmlLocator.role('list', { name: 'Stages' });
+        yield* play.expect(stages).toExist();
+        const rows = Locator.all(
+          play.root.container,
+          HtmlLocator.role('listitem').pipe(Locator.inside(stages)),
+        ).map((row) => Locator.textOf(row));
+        expect(rows.find((row) => row.startsWith('pr-41'))).toContain('Protected');
+        expect(rows.find((row) => row.startsWith('prod'))).not.toContain('Protected');
+        // The stage picker marks the stage too.
+        yield* play.click(button('Stage: prod. Switch stage'));
+        const lock = Locator.attr('title', 'Protected');
+        yield* play
+          .expect(lock.pipe(Locator.inside(HtmlLocator.role('menuitem', { name: /^pr-41/ }))))
+          .toExist();
+        yield* play
+          .expect(lock.pipe(Locator.inside(HtmlLocator.role('menuitem', { name: /^prod/ }))))
+          .toBeAbsent();
+      }),
+    ),
+  );
+
+  it.live('the apps list marks apps whose prod is protected', () =>
+    withConsole('/', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(HtmlLocator.role('link', { name: 'notes' })).toExist();
+        const rows = Locator.all(play.root.container, HtmlLocator.role('row')).map((row) =>
+          Locator.textOf(row),
+        );
+        expect(rows.find((row) => row.startsWith('notes'))).toContain('Prod is protected');
+        // atlas protects only its previews.
+        expect(rows.find((row) => row.startsWith('atlas'))).not.toContain('Prod is protected');
+      }),
+    ),
+  );
+
+  it.live('a protected stage is marked beside its domain on the Overview', () =>
+    withConsole('/apps/notes', (play) =>
+      Effect.gen(function* () {
+        yield* play
+          .expect(Locator.text('notes.example.com').pipe(Locator.inside(HtmlLocator.role('definition'))))
+          .toExist();
+        const domain = Locator.all(play.root.container, HtmlLocator.role('definition')).find((dd) =>
+          Locator.textOf(dd).includes('notes.example.com'),
+        );
+        expect(domain === undefined ? '' : Locator.textOf(domain)).toContain('Protected');
+        yield* play.expect(button('Stage: prod (protected). Switch stage')).toExist();
+      }),
+    ),
+  );
+});

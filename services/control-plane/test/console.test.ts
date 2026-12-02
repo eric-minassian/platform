@@ -1,8 +1,8 @@
 import type { MetricsView, SeriesResponse, TelemetryEvent } from '@ericminassian/platform-core';
 import { describe, expect, it } from 'vitest';
-import { evalExpr, exprRefs, parseExpr } from '../web/src/lib/expr.ts';
-import { chartOf } from '../web/src/lib/insights.ts';
-import { dotsOnly } from '../web/src/lib/series.ts';
+import { evalExpr, exprRefs, parseExpr } from '../web/src/domain/expr.ts';
+import { chartOf } from '../web/src/domain/insights.ts';
+import { dotsOnly } from '../web/src/domain/series.ts';
 import {
   apiTime,
   describeTime,
@@ -10,9 +10,9 @@ import {
   validateTimeSearch,
   zoomOut,
   zoomTo,
-} from '../web/src/lib/time.ts';
-import { layoutTrace, type TraceSpan } from '../web/src/lib/trace.ts';
-import { resolveView, viewResolution } from '../web/src/lib/view.ts';
+} from '../web/src/domain/time.ts';
+import { layoutTrace, type TraceSpan } from '../web/src/domain/trace.ts';
+import { resolveView, viewResolution } from '../web/src/domain/view.ts';
 
 describe('expressions', () => {
   const run = (src: string, vars: Record<string, number | null>) =>
