@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { assert, describe, it } from '@effect/vitest';
 import { type AppAccess, type RouteRecord, signAccessGrant } from '@ericminassian/platform-core';
+import { AppName } from '@ericminassian/platform-core/platform-api';
 import type { SetStageAccessInput } from '@ericminassian/platform-engine';
 import { Effect } from 'effect';
 import { accessKeyFor, membersFingerprint } from '../src/access.ts';
@@ -87,7 +88,7 @@ const put = (headers: Record<string, string>, access: AppAccess) =>
 /** The API's handlers on test services, each member's client by login. */
 const handlers = (options: TestServices = {}) => Effect.map(apiTest(testServices(options)), ({ as }) => as);
 
-const shopAccess = (payload: AppAccess) => ({ params: { app: 'shop' }, payload });
+const shopAccess = (payload: AppAccess) => ({ params: { app: AppName.make('shop') }, payload });
 
 describe('access', () => {
   it.effect(
@@ -135,7 +136,7 @@ describe('access', () => {
         writes.map((w) => [w.stage, typeof w.accessKey]),
         [['pr-1', 'string']],
       );
-      const summary = yield* bob.apps.get({ params: { app: 'shop' } });
+      const summary = yield* bob.apps.get({ params: { app: AppName.make('shop') } });
       assert.deepStrictEqual(summary.app.access?.protect, 'previews');
       assert.notProperty(summary.app, 'accessEpoch');
 
@@ -168,7 +169,7 @@ describe('access', () => {
       assert.deepStrictEqual(
         yield* refusal(
           ada.apps.setAccess({
-            params: { app: 'platform' },
+            params: { app: AppName.make('platform') },
             payload: { protect: 'all', members: [], emails: [] },
           }),
         ),
@@ -213,7 +214,7 @@ describe('access', () => {
       // So does moving the app to another org.
       yield* bob.orgs.create({ payload: { name: 'team' } });
       const moved = writes.length;
-      yield* bob.apps.update({ params: { app: 'shop' }, payload: { org: 'team' } });
+      yield* bob.apps.update({ params: { app: AppName.make('shop') }, payload: { org: 'team' } });
       assert.deepStrictEqual(
         writes.slice(moved).map((w) => w.stage),
         ['prod'],

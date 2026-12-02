@@ -7,7 +7,7 @@ import {
   type ResolvedManifest,
 } from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
-import { type CiPrincipal, Conflict } from '@ericminassian/platform-core/platform-api';
+import { AppName, type CiPrincipal, Conflict, StageName } from '@ericminassian/platform-core/platform-api';
 import { Effect, Redacted, Ref } from 'effect';
 import { WorkerJobFailed } from '../src/jobs/call.ts';
 import type { DeploymentItem, StageItem } from '../src/records.ts';
@@ -106,7 +106,7 @@ const ciRun = (repository: string): CiPrincipal => ({
   eventName: 'push',
 });
 
-const shopParams = { params: { app: 'shop' } };
+const shopParams = { params: { app: AppName.make('shop') } };
 
 describe('orgs', () => {
   /** The test platform with cy, a member, beside ada (admin) and bob. */
@@ -435,7 +435,7 @@ describe('stages and deployments', () => {
         (yield* bob.stages.list(shopParams)).map((s) => [s.stage, s.status, s.url]),
         [['prod', 'deploying', 'https://shop.example.com']],
       );
-      const listed = yield* bob.deployments.list({ ...shopParams, query: { stage: 'prod' } });
+      const listed = yield* bob.deployments.list({ ...shopParams, query: { stage: StageName.make('prod') } });
       assert.deepStrictEqual(
         listed.map((d) => [d.id, d.events, 'manifest' in d]),
         [[deployment.id, [], false]],
@@ -477,7 +477,10 @@ describe('stages and deployments', () => {
         'bob',
       );
       const destroy = (stage: string, confirm?: string) =>
-        bob.stages.destroy({ params: { app: 'shop', stage }, query: confirm ? { confirm } : {} });
+        bob.stages.destroy({
+          params: { app: AppName.make('shop'), stage: StageName.make(stage) },
+          query: confirm ? { confirm } : {},
+        });
 
       const unconfirmed = yield* Effect.flip(destroy('prod'));
       assert.deepStrictEqual(
@@ -557,7 +560,7 @@ describe('stages and deployments', () => {
             : Effect.fail(new WorkerJobFailed({ message: `${to} is already live` }));
         },
       }))('bob');
-      const prod = { params: { app: 'shop', stage: 'prod' } };
+      const prod = { params: { app: AppName.make('shop'), stage: StageName.make('prod') } };
       assert.deepStrictEqual(yield* bob.stages.rollback({ ...prod, payload: { deploymentId: 'd0' } }), {
         currentDeployment: 'd0',
         url: 'https://shop.example.com',
@@ -687,7 +690,7 @@ describe('observability', () => {
         },
       }))('bob');
       assert.deepStrictEqual(
-        yield* bob.observe.limits({ ...shopParams, query: { stage: 'pr-4', range: '7d' } }),
+        yield* bob.observe.limits({ ...shopParams, query: { stage: StageName.make('pr-4'), range: '7d' } }),
         {
           app: 'shop',
           stage: 'pr-4',
@@ -727,7 +730,7 @@ describe('observability', () => {
       assert.deepStrictEqual(stats.totals, { sends: 4, deliveries: 3, bounces: 1, complaints: 0 });
       // A stage that was never deployed has no manifest to declare email.
       assert.strictEqual(
-        (yield* bob.observe.email({ ...shopParams, query: { stage: 'pr-2' } })).enabled,
+        (yield* bob.observe.email({ ...shopParams, query: { stage: StageName.make('pr-2') } })).enabled,
         false,
       );
       assert.deepStrictEqual(seen, [
@@ -803,7 +806,7 @@ describe('observability', () => {
       );
       const triage = (fingerprint: string) =>
         bob.observe.updateError({
-          params: { app: 'shop', fingerprint },
+          params: { app: AppName.make('shop'), fingerprint },
           query: {},
           payload: { status: 'resolved' },
         });
@@ -839,7 +842,13 @@ describe('logs, traces and Logs Insights', () => {
       const context = (query: Parameters<typeof bob.observe.logContext>[0]['query']) =>
         bob.observe.logContext({ ...shopParams, query });
       yield* context({ stream: 'web', ts: '1794823200000' });
-      yield* context({ stage: 'pr-1', stream: 'worker', ts: '2026-11-16T10:00:00Z', before: 0, after: 200 });
+      yield* context({
+        stage: StageName.make('pr-1'),
+        stream: 'worker',
+        ts: '2026-11-16T10:00:00Z',
+        before: 0,
+        after: 200,
+      });
       assert.deepStrictEqual(seen, [
         { stage: 'prod', stream: 'web', ts: 1794823200000, before: 50, after: 50 },
         { stage: 'pr-1', stream: 'worker', ts: Date.parse('2026-11-16T10:00:00Z'), before: 0, after: 200 },
@@ -885,7 +894,10 @@ describe('logs, traces and Logs Insights', () => {
       // Members only read their apps' logs.
       assert.deepStrictEqual(
         yield* refusal(
-          bob.observe.insights({ params: { app: 'ops' }, payload: { query: 'fields @message' } }),
+          bob.observe.insights({
+            params: { app: AppName.make('ops') },
+            payload: { query: 'fields @message' },
+          }),
         ),
         ['NotFound', 'not_found'],
       );
@@ -915,7 +927,10 @@ describe('logs, traces and Logs Insights', () => {
         ...shopParams,
         query: { range: '1h', f: { outcome: 'error', minMs: 500 }, limit: 50 },
       });
-      yield* bob.observe.errorOccurrences({ params: { app: 'shop', fingerprint: '0a1b2c3d' }, query: {} });
+      yield* bob.observe.errorOccurrences({
+        params: { app: AppName.make('shop'), fingerprint: '0a1b2c3d' },
+        query: {},
+      });
       assert.deepStrictEqual(seen, [
         { filters: { outcome: 'error', minMs: 500 }, limit: 50, span: 3_600_000 },
         { fingerprint: '0a1b2c3d', span: 7 * 86_400_000 },
@@ -952,16 +967,16 @@ describe('manage', () => {
 
       const put = (
         name: string,
-        query: { readonly scope?: 'shared'; readonly stage?: string },
+        query: { readonly scope?: 'shared'; readonly stage?: StageName },
         value: string,
       ) =>
         bob.manage.putSecret({
-          params: { app: 'shop', name },
+          params: { app: AppName.make('shop'), name },
           query,
           payload: { value: Redacted.make(value) },
         });
       yield* put('MAIL_KEY', { scope: 'shared' }, 's3cret');
-      yield* put('MAIL_KEY', { stage: 'pr-2' }, 'x');
+      yield* put('MAIL_KEY', { stage: StageName.make('pr-2') }, 'x');
       assert.deepStrictEqual(set, [
         ['MAIL_KEY', 's3cret', undefined],
         ['MAIL_KEY', 'x', 'pr-2'],
@@ -969,7 +984,7 @@ describe('manage', () => {
       assert.deepStrictEqual((yield* refusal(put('mail-key', {}, 'x')))[0], 'BadRequest');
 
       const cron = yield* Effect.flip(
-        bob.manage.runCron({ params: { app: 'shop', name: 'nightly' }, query: {} }),
+        bob.manage.runCron({ params: { app: AppName.make('shop'), name: 'nightly' }, query: {} }),
       );
       assert.deepStrictEqual([cron._tag, cron.message], ['NotFound', 'cron nightly on prod not found']);
     }),
@@ -995,10 +1010,10 @@ describe('manage', () => {
         client: typeof bob,
         name: string,
         payload?: unknown,
-        query: { readonly stage?: string } = {},
+        query: { readonly stage?: StageName } = {},
       ) =>
         client.manage.invokeJob({
-          params: { app: 'shop', name },
+          params: { app: AppName.make('shop'), name },
           query,
           payload: payload === undefined ? {} : { payload },
         });
@@ -1018,7 +1033,9 @@ describe('manage', () => {
       assert.deepStrictEqual(bare, invokePayload('update-webhooks', undefined, bare.trace ?? ''));
 
       // A stage whose live deployment has no worker, a name no handler could have, a payload too big.
-      const noWorker = yield* Effect.flip(invoke(bob, 'import', undefined, { stage: 'pr-3' }));
+      const noWorker = yield* Effect.flip(
+        invoke(bob, 'import', undefined, { stage: StageName.make('pr-3') }),
+      );
       assert.strictEqual(noWorker._tag, 'NotFound');
       assert.match(noWorker.message, /^shop\/pr-3 has no worker/);
       assert.deepStrictEqual((yield* refusal(invoke(bob, 'a/b')))[0], 'BadRequest');
@@ -1040,7 +1057,11 @@ describe('manage', () => {
       ]);
       assert.deepStrictEqual(
         yield* refusal(
-          bob.manage.invokeJob({ params: { app: 'ops', name: 'import' }, query: {}, payload: {} }),
+          bob.manage.invokeJob({
+            params: { app: AppName.make('ops'), name: 'import' },
+            query: {},
+            payload: {},
+          }),
         ),
         ['NotFound', 'not_found'],
       );
@@ -1089,7 +1110,7 @@ describe('manage', () => {
         next: 'tok-2',
       });
       const unsuppress = (address: string) =>
-        bob.manage.unsuppress({ params: { app: 'shop', address }, query: {} });
+        bob.manage.unsuppress({ params: { app: AppName.make('shop'), address }, query: {} });
       yield* unsuppress('a@x.com');
       const invalid = yield* Effect.flip(unsuppress('not-an-address'));
       assert.deepStrictEqual(
@@ -1106,7 +1127,7 @@ describe('manage', () => {
 
       // Previews have no live deployment here, so they don't send email.
       assert.deepStrictEqual(
-        yield* refusal(bob.manage.resumeEmail({ ...shopParams, query: { stage: 'pr-2' } })),
+        yield* refusal(bob.manage.resumeEmail({ ...shopParams, query: { stage: StageName.make('pr-2') } })),
         ['NotFound', 'not_found'],
       );
     }),

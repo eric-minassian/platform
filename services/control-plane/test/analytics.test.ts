@@ -11,6 +11,7 @@ import {
   vitalAttr,
   vitalBucket,
 } from '@ericminassian/platform-core';
+import { AppName } from '@ericminassian/platform-core/platform-api';
 import { Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, it } from 'vitest';
@@ -1328,7 +1329,7 @@ const setup = (options: TestServices = {}) =>
     ({ as }) => as('bob'),
   );
 
-const shopApp = { app: 'shop' };
+const shopApp = { app: AppName.make('shop') };
 
 describe('analytics API', () => {
   effect.effect('reads the stage’s analytics for members of the app, with checked filters', () =>
@@ -1408,7 +1409,10 @@ describe('analytics API', () => {
         );
         assert.deepStrictEqual(
           yield* refusal(
-            bob.analytics.eventPropNames({ params: { app: 'shop', name: 'sign up' }, query: {} }),
+            bob.analytics.eventPropNames({
+              params: { app: AppName.make('shop'), name: 'sign up' },
+              query: {},
+            }),
           ),
           ['BadRequest', 'bad_request'],
         );
@@ -1425,7 +1429,9 @@ describe('analytics API', () => {
       ]);
       const badRequest = ['BadRequest', 'bad_request'];
       assert.deepStrictEqual(
-        yield* refusal(bob.analytics.session({ params: { app: 'shop', sid: '../x' }, query: {} })),
+        yield* refusal(
+          bob.analytics.session({ params: { app: AppName.make('shop'), sid: '../x' }, query: {} }),
+        ),
         badRequest,
       );
       assert.deepStrictEqual(
@@ -1436,13 +1442,19 @@ describe('analytics API', () => {
       );
       assert.deepStrictEqual(
         yield* refusal(
-          bob.analytics.eventProps({ params: { app: 'shop', name: 'sign up' }, query: { prop: 'size' } }),
+          bob.analytics.eventProps({
+            params: { app: AppName.make('shop'), name: 'sign up' },
+            query: { prop: 'size' },
+          }),
         ),
         badRequest,
       );
       assert.deepStrictEqual(
         yield* refusal(
-          bob.analytics.eventProps({ params: { app: 'shop', name: 'signup' }, query: { prop: 'a.b' } }),
+          bob.analytics.eventProps({
+            params: { app: AppName.make('shop'), name: 'signup' },
+            query: { prop: 'a.b' },
+          }),
         ),
         badRequest,
       );

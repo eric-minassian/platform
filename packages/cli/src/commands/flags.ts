@@ -17,14 +17,12 @@ import type { Command } from 'commander';
 import { Effect } from 'effect';
 import pc from 'picocolors';
 import { Api } from '../api.ts';
-import { targetApp } from '../runtime/project.ts';
+import { targetApp, targetStage } from '../runtime/project.ts';
 import { CliError, EXIT, Output, table } from '../util/output.ts';
 import { confirmByTyping } from '../util/prompt.ts';
 import { shortTime } from '../util/time.ts';
 import { formatStep, parseStep } from './analytics.ts';
 import { action, collect, type CommonOpts, usage, withTarget } from './common.ts';
-
-type TargetOpts = CommonOpts & { stage: string };
 
 // ---------------------------------------------------------------- parsing
 
@@ -204,7 +202,7 @@ export function formatExperimentResults(r: ExperimentResults): string {
 
 // ---------------------------------------------------------------- commands
 
-type SetOpts = TargetOpts & {
+type SetOpts = CommonOpts & {
   on?: boolean;
   off?: boolean;
   rollout?: string;
@@ -240,10 +238,10 @@ export function registerFlags(program: Command): void {
     flags.command('list', { isDefault: true }).description('every flag with its rules and exposures'),
   ).action(
     action(
-      Effect.fn('flags.list')(function* (opts: TargetOpts) {
+      Effect.fn('flags.list')(function* () {
         const r = yield* (yield* Api).flags.list({
           params: { app: yield* targetApp },
-          query: { stage: opts.stage },
+          query: { stage: yield* targetStage },
         });
         yield* (yield* Output).encoded(FlagsResponse, r, (v) => formatFlags(v.flags, v.stage));
       }),
@@ -269,20 +267,21 @@ export function registerFlags(program: Command): void {
         const api = yield* Api;
         const out = yield* Output;
         const app = yield* targetApp;
-        const query = { stage: opts.stage };
+        const stage = yield* targetStage;
+        const query = { stage };
         // Variants and the current overrides come from the flag itself; the API replaces the overrides whole.
         const current =
           opts.serve !== undefined || opts.user?.length
             ? (yield* api.flags.list({ params: { app }, query })).flags.find((f) => f.name === name)
             : undefined;
         if ((opts.serve !== undefined || opts.user?.length) && !current)
-          return yield* new CliError(`no flag ${name} on ${opts.stage}`, {
+          return yield* new CliError(`no flag ${name} on ${stage}`, {
             hint: 'see `plat flags`',
             exitCode: EXIT.notFound,
           });
         const change = yield* flagChange(opts, current);
         const updated = yield* api.flags.update({ params: { app, flag: name }, query, payload: change });
-        yield* out.encoded(FlagSummary, updated, (f) => `${pc.green('✓')} ${describeFlag(f, opts.stage)}`);
+        yield* out.encoded(FlagSummary, updated, (f) => `${pc.green('✓')} ${describeFlag(f, stage)}`);
         const s = updated.state;
         return yield* !out.json && s.enabled && s.rollout === 0 && !s.split
           ? out.warn(
@@ -300,13 +299,14 @@ export function registerFlags(program: Command): void {
       .option('--yes', 'skip the confirmation prompt'),
   ).action(
     action(
-      Effect.fn('flags.rm')(function* (name: string, opts: TargetOpts & { yes?: boolean }) {
+      Effect.fn('flags.rm')(function* (name: string, opts: CommonOpts & { yes?: boolean }) {
         const app = yield* targetApp;
-        yield* confirmByTyping(`delete ${name}'s rules on ${opts.stage}?`, name, opts.yes);
-        yield* (yield* Api).flags.remove({ params: { app, flag: name }, query: { stage: opts.stage } });
+        const stage = yield* targetStage;
+        yield* confirmByTyping(`delete ${name}'s rules on ${stage}?`, name, opts.yes);
+        yield* (yield* Api).flags.remove({ params: { app, flag: name }, query: { stage } });
         yield* (yield* Output).result(
-          { flag: name, stage: opts.stage, deleted: true },
-          () => `${pc.green('✓')} deleted ${name}'s rules on ${opts.stage}`,
+          { flag: name, stage, deleted: true },
+          () => `${pc.green('✓')} deleted ${name}'s rules on ${stage}`,
         );
       }),
     ),
@@ -322,18 +322,19 @@ export function registerFlags(program: Command): void {
       .description("the stage's experiments, running and past; with an id, its results"),
   ).action(
     action(
-      Effect.fn('experiments.list')(function* (id: string | undefined, opts: TargetOpts) {
+      Effect.fn('experiments.list')(function* (id: string | undefined) {
         const api = yield* Api;
         const out = yield* Output;
         const app = yield* targetApp;
-        const query = { stage: opts.stage };
+        const stage = yield* targetStage;
+        const query = { stage };
         if (id) {
           const r = yield* api.flags.experiment({ params: { app, id }, query });
           yield* out.encoded(ExperimentResults, r, formatExperimentResults);
           return;
         }
         const r = yield* api.flags.experiments({ params: { app }, query });
-        yield* out.encoded(ExperimentsResponse, r, (v) => formatExperiments(v.experiments, opts.stage));
+        yield* out.encoded(ExperimentsResponse, r, (v) => formatExperiments(v.experiments, stage));
       }),
     ),
   );
@@ -355,14 +356,14 @@ export function registerFlags(program: Command): void {
     action(
       Effect.fn('experiments.start')(function* (
         flag: string,
-        opts: TargetOpts & { goal: string; split?: string; rollout?: string },
+        opts: CommonOpts & { goal: string; split?: string; rollout?: string },
       ) {
         const goal = yield* parseStep(opts.goal, '--goal');
         const split = opts.split === undefined ? undefined : yield* parseSplit(opts.split);
         const rollout = opts.rollout === undefined ? undefined : yield* percent(opts.rollout, '--rollout');
         const x = yield* (yield* Api).flags.startExperiment({
           params: { app: yield* targetApp, flag },
-          query: { stage: opts.stage },
+          query: { stage: yield* targetStage },
           payload: {
             goal,
             ...(rollout === undefined ? {} : { rollout }),
@@ -386,10 +387,10 @@ export function registerFlags(program: Command): void {
       .option('--ship <variant>', 'the variant everyone gets from now on (true for an on/off flag)'),
   ).action(
     action(
-      Effect.fn('experiments.stop')(function* (id: string, opts: TargetOpts & { ship?: string }) {
+      Effect.fn('experiments.stop')(function* (id: string, opts: CommonOpts & { ship?: string }) {
         const x = yield* (yield* Api).flags.stopExperiment({
           params: { app: yield* targetApp, id },
-          query: { stage: opts.stage },
+          query: { stage: yield* targetStage },
           payload: opts.ship ? { ship: opts.ship } : {},
         });
         yield* (yield* Output).encoded(

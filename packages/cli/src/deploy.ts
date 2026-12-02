@@ -33,6 +33,7 @@ import {
 } from './github.ts';
 import { appSdkVersion, loadProject } from './project.ts';
 import { Env } from './runtime/env.ts';
+import { appName } from './runtime/project.ts';
 import { attempt, attemptPromise, CliError, EXIT, Output } from './util/output.ts';
 
 export const TERMINAL_STATUSES: readonly DeploymentStatus[] = ['succeeded', 'failed', 'rolled_back'];
@@ -69,7 +70,7 @@ export const deploy = Effect.fn('deploy')(function* (opts: DeployOptions) {
   const env = yield* Env;
   const project = yield* attemptPromise(() => loadProject(opts.cwd));
   const stage = yield* attempt(() => deriveStage(opts.stage, env));
-  const app = project.manifest.name;
+  const app = yield* appName(project.manifest.name);
 
   const { files } = yield* attemptPromise(() => buildApp({ cwd: project.root, project }));
   // The API always issues an upload for manifest.json; `files` lists the optional bundles.

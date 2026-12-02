@@ -478,9 +478,9 @@ export interface WorkerConfig {
  */
 export interface HandlerConfig {
   /** 1-900. Default: the worker's `timeoutSeconds`. */
-  timeoutSeconds?: number;
+  timeoutSeconds?: number | undefined;
   /** 128-10240. Default: the worker's `memoryMb`. */
-  memoryMb?: number;
+  memoryMb?: number | undefined;
 }
 
 /** How often a failed run is tried again, for every kind of handler. */
@@ -978,7 +978,12 @@ const declaredHandlers = (
   m: WorkerManifest,
 ): Record<
   HandlerKind,
-  { readonly [name: string]: HandlerConfig & { maxAttempts?: number; concurrency?: number } }
+  {
+    readonly [name: string]: HandlerConfig & {
+      maxAttempts?: number | undefined;
+      concurrency?: number | undefined;
+    };
+  }
 > => ({
   queue: m.queues,
   event: m.eventOptions,

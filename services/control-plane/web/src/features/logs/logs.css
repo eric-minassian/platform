@@ -1,0 +1,388 @@
+/*
+ * The log workspace: facets beside a card that holds the volume (or the live
+ * bar) over a dense list of 28px rows, and the open line in the split panel.
+ */
+@layer components {
+  .logs-body {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 12px;
+    min-height: 0;
+  }
+  .logs-workspace {
+    display: grid;
+    grid-template-columns: 208px minmax(0, 1fr);
+    gap: 20px;
+    min-height: 0;
+  }
+  .logs-facets {
+    min-height: 0;
+    overflow-y: auto;
+    padding: 2px 2px 16px 0;
+    scrollbar-width: thin;
+  }
+  .btn.logs-filters-toggle {
+    display: none;
+  }
+  .logs-filters-toggle > .badge {
+    height: 18px;
+    padding: 0 6px;
+  }
+  .facet-title {
+    display: block;
+    margin-bottom: 4px;
+    padding: 0;
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 600;
+    color: var(--text-2);
+  }
+  .facet-option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 26px;
+    padding: 0 4px;
+    margin: 0 -4px;
+    border-radius: var(--radius-control);
+    cursor: pointer;
+  }
+  .facet-option:hover {
+    background: var(--hover);
+  }
+  .logs-card {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--surface);
+    border-radius: var(--radius-container);
+    box-shadow: var(--shadow-container);
+  }
+  .log-volume {
+    flex: none;
+    display: grid;
+    gap: 6px;
+    min-height: 140px;
+    padding: 12px 20px 4px;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  p.log-volume {
+    min-height: 0;
+    padding-block: 10px;
+  }
+  .live-bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 44px;
+    padding: 0 12px 0 20px;
+    border-bottom: 1px solid var(--divider-2);
+    color: var(--text-2);
+  }
+  .live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok-mark);
+    animation: live-pulse 1.6s ease-in-out infinite;
+  }
+  .live-dot[data-paused] {
+    background: var(--text-2);
+    animation: none;
+  }
+  @keyframes live-pulse {
+    50% {
+      opacity: 0.35;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .live-dot {
+      animation: none;
+    }
+  }
+
+  /* ── The list ───────────────────────────────────────────────────────── */
+  .log-list {
+    --log-cols: 104px 64px 72px minmax(0, 1fr);
+    flex: 1;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    min-height: 0;
+  }
+  .log-list[data-date] {
+    --log-cols: 164px 64px 72px minmax(0, 1fr);
+  }
+  .log-head,
+  .log-row {
+    display: grid;
+    grid-template-columns: var(--log-cols);
+    column-gap: 12px;
+    align-items: center;
+    padding: 0 20px;
+  }
+  .log-head {
+    height: 32px;
+    border-bottom: 1px solid var(--divider);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--heading);
+  }
+  .log-viewport {
+    min-height: 0;
+    overflow: auto;
+    outline: none;
+    scrollbar-gutter: stable;
+    transition: opacity var(--motion-fast);
+  }
+  .log-viewport:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--focus);
+  }
+  .log-rows {
+    position: relative;
+  }
+  .log-row {
+    height: 28px;
+    font: 400 12.5px/18px var(--font-code);
+    cursor: pointer;
+  }
+  .log-row:hover {
+    background: var(--hover);
+  }
+  .log-list[data-tinted] .log-row[data-level='error'] {
+    background: color-mix(in srgb, var(--bad-flash) 70%, transparent);
+  }
+  .log-list[data-tinted] .log-row[data-level='warn'] {
+    background: color-mix(in srgb, var(--warn-flash) 70%, transparent);
+  }
+  .log-list .log-row[aria-selected='true'] {
+    background: var(--selected);
+    box-shadow: inset 2px 0 0 var(--selected-border);
+  }
+  .log-viewport:focus-visible .log-row[data-active] {
+    box-shadow: inset 0 0 0 1px var(--focus);
+  }
+  .log-time {
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .log-level {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font: 400 12px/16px var(--font-ui);
+    color: var(--text-2);
+  }
+  .log-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+  }
+  .log-stream {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-2);
+  }
+  .log-head .log-stream {
+    color: inherit;
+  }
+  .log-message {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+  }
+  .log-match {
+    border-radius: 2px;
+    background: var(--warn-chip);
+    box-shadow: 0 0 0 1px var(--warn-edge);
+    color: inherit;
+  }
+  .log-empty {
+    min-height: 0;
+    overflow: auto;
+  }
+  .log-more {
+    display: grid;
+    place-items: center;
+    height: 32px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .log-search {
+    font-size: 13px;
+  }
+  .log-search::placeholder {
+    font-family: var(--font-ui);
+    font-size: 14px;
+  }
+
+  /* ── The open line ──────────────────────────────────────────────────── */
+  .detail-section {
+    display: grid;
+    gap: 6px;
+  }
+  .log-detail-message {
+    margin: 0;
+    padding-left: 10px;
+    border-left: 2px solid var(--level);
+    font: 400 13px/20px var(--font-code);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text);
+  }
+  .log-fields {
+    display: grid;
+    grid-template-columns: minmax(72px, auto) minmax(0, 1fr) auto;
+    column-gap: 12px;
+    margin: 0;
+    font: 400 12px/18px var(--font-code);
+  }
+  .log-field {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+    align-items: start;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .log-field:last-child {
+    border-bottom: 0;
+  }
+  .log-field > dt {
+    padding: 5px 0;
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .log-field > dd {
+    margin: 0;
+    padding: 5px 0;
+    overflow-wrap: anywhere;
+  }
+  .log-field > :last-child {
+    align-self: center;
+    min-width: 28px;
+  }
+  @media (hover: hover) {
+    .log-field-filter {
+      opacity: 0;
+    }
+    .log-field:hover .log-field-filter,
+    .log-field-filter:focus-visible {
+      opacity: 1;
+    }
+  }
+  .log-context {
+    /* The anchor's offsetTop is measured from here. */
+    position: relative;
+    max-height: 320px;
+    overflow: auto;
+    margin: 0;
+    padding: 4px 0;
+    list-style: none;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    font: 400 12px/18px var(--font-code);
+  }
+  .log-context-line {
+    display: grid;
+    grid-template-columns: 150px minmax(0, 1fr);
+    gap: 12px;
+    padding: 2px 10px;
+  }
+  .log-context-line > .log-message {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .log-context-line[data-anchor] {
+    background: var(--selected);
+    box-shadow: inset 2px 0 0 var(--selected-border);
+  }
+
+  /* ── Insights ───────────────────────────────────────────────────────── */
+  .insights-editor:focus-within {
+    box-shadow:
+      var(--shadow-container),
+      0 0 0 2px var(--focus);
+  }
+  .insights-query {
+    display: block;
+    width: 100%;
+    min-height: 120px;
+    padding: 14px 20px;
+    border: 0;
+    border-radius: var(--radius-container) var(--radius-container) 0 0;
+    background: transparent;
+    color: var(--text);
+    font: 400 13px/20px var(--font-code);
+    resize: vertical;
+    outline: none;
+  }
+  .insights-table {
+    max-height: 60vh;
+    overflow: auto;
+    border-top: 1px solid var(--divider-2);
+  }
+  .insights-cell {
+    max-width: 48rem;
+    vertical-align: top;
+    font-size: 12px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  /* ── Narrow and phone ───────────────────────────────────────────────── */
+  @media (max-width: 1023px) {
+    .logs-workspace {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr);
+      gap: 12px;
+    }
+    .logs-facets {
+      display: none;
+      max-height: 40vh;
+      padding: 12px 16px;
+      background: var(--surface);
+      border-radius: var(--radius-container);
+      box-shadow: var(--shadow-container);
+    }
+    .logs-facets[data-shown] {
+      display: block;
+    }
+    .btn.logs-filters-toggle {
+      display: inline-flex;
+    }
+  }
+  @media (max-width: 767px) {
+    .log-list,
+    .log-list[data-date] {
+      --log-cols: 84px 8px minmax(0, 1fr);
+    }
+    .log-head,
+    .log-row {
+      padding: 0 12px;
+      column-gap: 8px;
+    }
+    .log-list .log-stream {
+      display: none;
+    }
+    .log-level {
+      font-size: 0;
+    }
+    .log-head > :nth-child(2) {
+      visibility: hidden;
+    }
+    .log-volume {
+      padding-inline: 12px;
+    }
+  }
+}

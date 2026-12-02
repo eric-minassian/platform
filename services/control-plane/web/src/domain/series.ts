@@ -1,0 +1,222 @@
+/**
+ * Turning series answers into what charts draw: one formatter per unit,
+ * colors that follow the series (never its rank), and the figures a number
+ * or table view shows.
+ */
+import {
+  describeQuery,
+  type NamedSeriesQuery,
+  type SeriesQuery,
+  type SeriesResponse,
+} from '@ericminassian/platform-core';
+import { fmtMs, fmtNum, fmtUsd } from './format.ts';
+
+/**
+ * Colors for series that are categories, in their validated order (adjacent
+ * pairs stay distinguishable, also for color-blind readers). None is a status
+ * hue: red, amber and green mean an outcome (`STATUS_COLORS`), never "the
+ * third event".
+ */
+export const CATEGORICAL = [
+  'var(--series-1)',
+  'var(--series-2)',
+  'var(--series-3)',
+  'var(--series-4)',
+  'var(--series-5)',
+  'var(--series-6)',
+] as const;
+
+export const STATUS_COLORS: Record<string, string> = {
+  '2xx': 'var(--s2xx)',
+  '3xx': 'var(--s3xx)',
+  '4xx': 'var(--s4xx)',
+  '5xx': 'var(--s5xx)',
+  ok: 'var(--chart-1)',
+  allowed: 'var(--chart-1)',
+  error: 'var(--s5xx)',
+  denied: 'var(--s4xx)',
+};
+
+export const PERCENTILE_COLORS: Record<string, string> = {
+  p50: 'var(--p50)',
+  p75: 'var(--p75)',
+  p90: 'var(--p90)',
+  p95: 'var(--p95)',
+  p99: 'var(--p99)',
+};
+
+const formatters = new Map<string, (value: number) => string>();
+
+/** One formatter per unit, the same function each time (charts rebuild when it changes). */
+export function formatterFor(unit: string): (value: number) => string {
+  let f = formatters.get(unit);
+  if (!f) {
+    f = makeFormatter(unit);
+    formatters.set(unit, f);
+  }
+  return f;
+}
+
+/**
+ * A plain number to about three significant figures, so a column of averages
+ * reads at one precision: whole from 100 up (874, 1.2K), the rest to three
+ * (17.5, 6.55, 0.0523).
+ */
+const plain = (v: number): string =>
+  Math.abs(v) >= 100 ? fmtNum(Math.round(v)) : String(Number(v.toPrecision(3)));
+
+function makeFormatter(unit: string): (value: number) => string {
+  switch (unit) {
+    case 'ms':
+      return fmtMs;
+    case 'percent':
+      return (v) => `${v >= 10 || v === 0 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2)}%`;
+    case 'per_second':
+      return (v) => `${plain(v)}/s`;
+    case 'count':
+      return plain;
+    case 'usd':
+      // A bare `$0` at the axis's foot leaves room for the longer labels above it.
+      return (v) => (v === 0 ? '$0' : fmtUsd(v));
+    case 'score':
+      // CLS: a unitless score, read to two decimals against its 0.1 and 0.25 thresholds.
+      return (v) => v.toFixed(v === 0 ? 0 : 2);
+    default:
+      return (v) => `${plain(v)} ${unit}`;
+  }
+}
+
+export function unitLabel(unit: string): string {
+  switch (unit) {
+    case 'ms':
+      return 'milliseconds';
+    case 'percent':
+      return 'percent';
+    case 'per_second':
+      return 'per second';
+    case 'count':
+      return 'count';
+    default:
+      return unit;
+  }
+}
+
+/**
+ * Requests a bucket's estimate (a percentile, a share of requests) stands on
+ * before a line joins it to its neighbours. On fewer it is a dot of its own:
+ * a p95 of thirty requests is the second-slowest of them, and a line through
+ * such points draws noise as a trend. A p99 needs as many to be drawn at all
+ * (`percentileMinRequests`).
+ */
+export const STEADY_REQUESTS = 100;
+
+/**
+ * Whether a sampled series is drawn all as dots: when fewer than half the
+ * buckets that saw requests saw `STEADY_REQUESTS`, its steady stretches
+ * would be stubs of line among dots (or a lone p99 peak), not a trend.
+ */
+export function dotsOnly(samples: ReadonlyArray<number | null> | undefined): boolean {
+  if (!samples) return false;
+  let busy = 0;
+  let steady = 0;
+  for (const n of samples) {
+    if (!n) continue;
+    busy++;
+    if (n >= STEADY_REQUESTS) steady++;
+  }
+  return steady * 2 < busy;
+}
+
+/** A chart line: a query's series, or an expression's. */
+export interface ResolvedLine {
+  /** Stable identity: `<query id>:<group key>`, or the expression id. */
+  readonly id: string;
+  readonly label: string;
+  readonly unit: string;
+  readonly color: string;
+  readonly values: ReadonlyArray<number | null>;
+  /** A sampled query's requests behind each value (`SeriesLine.samples`). */
+  readonly samples?: ReadonlyArray<number | null> | undefined;
+  /** What each bucket added up (`isAdditive`): a count or a sum. */
+  readonly additive?: boolean | undefined;
+}
+
+/**
+ * The lines of one query's answer, colored by what they are: status classes
+ * and outcomes by their meaning, percentiles on the blue ramp, everything
+ * else by categorical slot in the order the lines first appear. A job is
+ * named without its kind (`refresh`, not `queue:refresh`) unless another
+ * kind has a job of that name: the Jobs table says which kind each is.
+ */
+const FIXED_ORDER = ['2xx', '3xx', '4xx', '5xx', 'ok', 'allowed', 'error', 'denied'];
+
+const jobName = (key: string) => key.slice(key.indexOf(':') + 1);
+
+export function linesOf(
+  query: NamedSeriesQuery,
+  response: SeriesResponse,
+  nextSlot: () => string,
+): ResolvedLine[] {
+  const base = query.label ?? describeQuery(query);
+  // Status classes and outcomes keep one order, so a stack always reads bottom to top the same way.
+  const ordered =
+    query.groupBy === 'status' || query.groupBy === 'outcome'
+      ? response.series.toSorted((a, b) => FIXED_ORDER.indexOf(a.key) - FIXED_ORDER.indexOf(b.key))
+      : response.series;
+  const named = (key: string) =>
+    query.groupBy === 'job' && ordered.filter((o) => jobName(o.key) === jobName(key)).length === 1
+      ? jobName(key)
+      : key;
+  return ordered.map((s) => {
+    const grouped = query.groupBy !== undefined;
+    const color =
+      (grouped && (query.groupBy === 'status' || query.groupBy === 'outcome')
+        ? STATUS_COLORS[s.key]
+        : undefined) ??
+      (!grouped &&
+      PERCENTILE_COLORS[query.stat] &&
+      (query.metric === 'latency' || query.metric === 'job_duration')
+        ? PERCENTILE_COLORS[query.stat]
+        : undefined) ??
+      nextSlot();
+    return {
+      id: `${query.id}:${s.key}`,
+      label: grouped ? named(s.key) : base,
+      unit: response.unit,
+      color,
+      values: s.values,
+      samples: s.samples,
+      additive: isAdditive(query),
+    };
+  });
+}
+
+/** A slot allocator for one chart: each call hands out the next categorical color. */
+export function colorSlots(): () => string {
+  let i = 0;
+  return () => CATEGORICAL[i++ % CATEGORICAL.length]!;
+}
+
+/** Whether a statistic adds up over time (a total means something) or is a level (average it). */
+export const isAdditive = (q: Pick<SeriesQuery, 'stat'>): boolean => q.stat === 'count' || q.stat === 'sum';
+
+export interface LineSummary {
+  readonly total: number | null;
+  readonly avg: number | null;
+  readonly min: number | null;
+  readonly max: number | null;
+  readonly last: number | null;
+}
+
+export function summarize(values: ReadonlyArray<number | null>): LineSummary {
+  const present = values.filter((v): v is number => v !== null && Number.isFinite(v));
+  if (present.length === 0) return { total: null, avg: null, min: null, max: null, last: null };
+  const total = present.reduce((a, b) => a + b, 0);
+  return {
+    total,
+    avg: total / present.length,
+    min: Math.min(...present),
+    max: Math.max(...present),
+    last: present.at(-1) ?? null,
+  };
+}

@@ -18,39 +18,39 @@ export interface PlatformRuntimeConfig {
   /** Apex domain apps live under (`ericminassian.com`, or `localhost` locally). */
   domain: string;
   /** platform.config.ts `hosts`: what decides an aliased app's public URL (`appHost`). */
-  hosts?: Hosts;
+  hosts?: Hosts | undefined;
   /** Scheme + optional port used to build public URLs (`https`, or `http` + `:3000` locally). */
   publicScheme: 'https' | 'http';
-  publicPort?: number;
+  publicPort?: number | undefined;
   artifactsBucket: string;
   sitesBucket: string;
   storageBucket: string;
   stateTable: string;
   telemetryTable: string;
   /** Permission boundary attached to every per-stage role. */
-  boundaryPolicyArn?: string;
+  boundaryPolicyArn?: string | undefined;
   /** CloudFront KeyValueStore holding host → route records (absent locally). */
-  kvsArn?: string;
+  kvsArn?: string | undefined;
   /** The router distribution; Web Function resource policies trust only this. */
-  distributionArn?: string;
+  distributionArn?: string | undefined;
   /** The edge floor's alarm and trigger; absent without `limits.edgeFloorAt`. */
-  edgeFloor?: EdgeFloorRuntimeConfig;
+  edgeFloor?: EdgeFloorRuntimeConfig | undefined;
   /** Shared Cognito user pool for app end users. */
-  userPoolId?: string;
+  userPoolId?: string | undefined;
   /** Hosted login origin, e.g. `https://login.platform.ericminassian.com`. */
-  loginUrl?: string;
+  loginUrl?: string | undefined;
   /** JWKS base URL override (emulator); defaults to the public Cognito URL. */
-  jwksBaseUrl?: string;
+  jwksBaseUrl?: string | undefined;
   /** SNS topic for platform alerts. */
-  alertsTopicArn?: string;
+  alertsTopicArn?: string | undefined;
   /** Telemetry processor: the worker the telemetry buffers' rule invokes (foundation stack). */
-  telemetryFunctionArn?: string;
+  telemetryFunctionArn?: string | undefined;
   /** The AppSync Event API stages' channel namespaces live in (absent on platforms that predate it). */
-  realtime?: RealtimeRuntimeConfig;
+  realtime?: RealtimeRuntimeConfig | undefined;
   /** The SES domain every stage sends from (absent on platforms that predate email). */
-  email?: EmailRuntimeConfig;
+  email?: EmailRuntimeConfig | undefined;
   /** Browser analytics (absent on platforms that predate it). */
-  analytics?: AnalyticsRuntimeConfig;
+  analytics?: AnalyticsRuntimeConfig | undefined;
 }
 
 export interface AnalyticsRuntimeConfig {

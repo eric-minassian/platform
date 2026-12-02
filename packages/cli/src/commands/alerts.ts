@@ -17,7 +17,7 @@ import type { Command } from 'commander';
 import { Effect, Schema, Struct } from 'effect';
 import pc from 'picocolors';
 import { Api } from '../api.ts';
-import { targetApp } from '../runtime/project.ts';
+import { givenStage, targetApp } from '../runtime/project.ts';
 import { Stdio } from '../runtime/stdio.ts';
 import { CliError, EXIT, Output, table } from '../util/output.ts';
 import { shortTime, sinceRange } from '../util/time.ts';
@@ -184,10 +184,12 @@ export function registerAlerts(program: Command): void {
     false,
   ).action(
     action(
-      Effect.fn('alerts.list')(function* (opts: CommonOpts & { stage?: string }) {
+      Effect.fn('alerts.list')(function* () {
+        const app = yield* targetApp;
+        const stage = yield* givenStage;
         const rules = yield* (yield* Api).alerts.list({
-          params: { app: yield* targetApp },
-          query: opts.stage ? { stage: opts.stage } : {},
+          params: { app },
+          query: stage === undefined ? {} : { stage },
         });
         yield* (yield* Output).encoded(Schema.Array(AlertRule), rules, formatAlertRules);
       }),
@@ -257,11 +259,13 @@ export function registerAlerts(program: Command): void {
     false,
   ).action(
     action(
-      Effect.fn('alerts.history')(function* (opts: CommonOpts & { stage?: string; since: string }) {
+      Effect.fn('alerts.history')(function* (opts: CommonOpts & { since: string }) {
         const { from, to } = yield* sinceRange(opts.since);
+        const app = yield* targetApp;
+        const stage = yield* givenStage;
         const r = yield* (yield* Api).alerts.history({
-          params: { app: yield* targetApp },
-          query: { ...(opts.stage ? { stage: opts.stage } : {}), from: String(from), to: String(to) },
+          params: { app },
+          query: { ...(stage === undefined ? {} : { stage }), from: String(from), to: String(to) },
         });
         yield* (yield* Output).encoded(AlertHistoryResponse, r, (v) => formatAlertHistory(v.events));
       }),

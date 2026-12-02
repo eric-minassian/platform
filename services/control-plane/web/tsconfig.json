@@ -1,11 +1,11 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "jsx": "react-jsx",
     "strict": true,
+    "exactOptionalPropertyTypes": true,
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
     "noEmit": true,
@@ -13,15 +13,18 @@
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "types": ["vite/client", "node"],
-    "paths": { "@/*": ["./src/*"] },
     "plugins": [
       {
         "name": "@effect/language-service",
         "diagnosticSeverity": {
-          "unstableApiUsage": "off"
+          "unstableApiUsage": "off",
+          "experimentalApiUsage": "off"
         }
       }
-    ]
+    ],
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "erasableSyntaxOnly": true
   },
-  "include": ["src", "vite.config.ts", "shots.ts"]
+  "include": ["src", "vite.config.ts", "vitest.config.ts", "shots.ts"]
 }

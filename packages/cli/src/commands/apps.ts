@@ -10,6 +10,7 @@ import type { Command } from 'commander';
 import { Effect, Schema } from 'effect';
 import pc from 'picocolors';
 import { Api } from '../api.ts';
+import { appName } from '../runtime/project.ts';
 import { CliError, EXIT, Output, table } from '../util/output.ts';
 import { confirmByTyping } from '../util/prompt.ts';
 import { shortTime } from '../util/time.ts';
@@ -121,7 +122,7 @@ export function registerApps(program: Command): void {
   withCommon(apps.command('show <name>').description('app details, stages and health')).action(
     action(
       Effect.fn('apps.show')(function* (name: string) {
-        const s = yield* (yield* Api).apps.get({ params: { app: name } });
+        const s = yield* (yield* Api).apps.get({ params: { app: yield* appName(name) } });
         yield* (yield* Output).encoded(AppSummary, s, (v) =>
           [
             `${pc.bold(v.app.name)}  ${pc.dim(v.app.description ?? '')}`,
@@ -168,6 +169,7 @@ export function registerApps(program: Command): void {
   ).action(
     action(
       Effect.fn('apps.move')(function* (name: string, opts: CommonOpts & { org: string; yes?: boolean }) {
+        const app = yield* appName(name);
         const err = validateOrgName(opts.org);
         if (err) return yield* usage(err);
         yield* confirmByTyping(
@@ -175,20 +177,18 @@ export function registerApps(program: Command): void {
           name,
           opts.yes,
         );
-        const app = yield* (yield* Api).apps
-          .update({ params: { app: name }, payload: { org: opts.org } })
-          .pipe(
-            withHints({
-              codes: {
-                not_in_org: ORGS_HINT,
-                owners_only: `plat apps show ${name} names its org, and plat orgs show <org> its owners`,
-              },
-              NotFound: 'plat apps list and plat orgs list show the apps and orgs you can see',
-            }),
-          );
+        const moved = yield* (yield* Api).apps.update({ params: { app }, payload: { org: opts.org } }).pipe(
+          withHints({
+            codes: {
+              not_in_org: ORGS_HINT,
+              owners_only: `plat apps show ${name} names its org, and plat orgs show <org> its owners`,
+            },
+            NotFound: 'plat apps list and plat orgs list show the apps and orgs you can see',
+          }),
+        );
         return yield* (yield* Output).encoded(
           AppRecord,
-          app,
+          moved,
           (a) => `${pc.green('✓')} moved ${a.name} to ${pc.bold(a.org)}; its members manage it now`,
         );
       }),
@@ -203,8 +203,9 @@ export function registerApps(program: Command): void {
   ).action(
     action(
       Effect.fn('apps.delete')(function* (name: string, opts: CommonOpts & { yes?: boolean }) {
+        const app = yield* appName(name);
         yield* confirmByTyping(`unregister ${name}?`, name, opts.yes);
-        yield* (yield* Api).apps.remove({ params: { app: name } });
+        yield* (yield* Api).apps.remove({ params: { app } });
         yield* (yield* Output).result(
           { app: name, deleted: true },
           () => `${pc.green('✓')} unregistered ${name}`,

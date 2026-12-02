@@ -16,14 +16,12 @@ import type { Command } from 'commander';
 import { Effect, Redacted, Schema } from 'effect';
 import pc from 'picocolors';
 import { Api } from '../api.ts';
-import { targetApp } from '../runtime/project.ts';
+import { givenStage, targetApp, targetStage } from '../runtime/project.ts';
 import { Stdio } from '../runtime/stdio.ts';
 import { CliError, EXIT, Output, table } from '../util/output.ts';
 import { confirmByTyping, prompt } from '../util/prompt.ts';
 import { shortTime } from '../util/time.ts';
 import { action, type CommonOpts, usage, withTarget } from './common.ts';
-
-type TargetOpts = CommonOpts & { stage: string };
 
 export function registerManage(program: Command): void {
   // ------------------------------------------------------------ secrets
@@ -31,10 +29,10 @@ export function registerManage(program: Command): void {
 
   withTarget(secrets.command('list').description('secret names for a stage (and shared ones)')).action(
     action(
-      Effect.fn('secrets.list')(function* (opts: TargetOpts) {
+      Effect.fn('secrets.list')(function* () {
         const { secrets: list } = yield* (yield* Api).manage.secrets({
           params: { app: yield* targetApp },
-          query: { stage: opts.stage },
+          query: { stage: yield* targetStage },
         });
         yield* (yield* Output).encoded(Schema.Array(SecretInfo), list, (l) =>
           table(
@@ -60,25 +58,25 @@ export function registerManage(program: Command): void {
       Effect.fn('secrets.set')(function* (
         name: string,
         value: string | undefined,
-        opts: TargetOpts & { shared?: boolean },
+        opts: CommonOpts & { shared?: boolean },
       ) {
         yield* checkSecretName(name);
         const io = yield* Stdio;
         const v = value ?? (io.isTTY ? yield* prompt(`value for ${name}: `) : yield* io.readAll);
         if (!v) return yield* new CliError('empty secret value', { exitCode: EXIT.usage });
+        const app = yield* targetApp;
+        const stage = opts.shared ? undefined : yield* targetStage;
         yield* (yield* Api).manage.putSecret({
-          params: { app: yield* targetApp, name },
-          query: opts.shared ? { scope: 'shared' } : { stage: opts.stage },
+          params: { app, name },
+          query: stage === undefined ? { scope: 'shared' } : { stage },
           payload: { value: Redacted.make(v) },
         });
         // The API answers 204; this is the secret as `plat secrets list` shows it.
-        const info: SecretInfo = opts.shared
-          ? { name, scope: 'shared' }
-          : { name, scope: 'stage', stage: opts.stage };
+        const info: SecretInfo =
+          stage === undefined ? { name, scope: 'shared' } : { name, scope: 'stage', stage };
         return yield* (yield* Output).result(
           info,
-          () =>
-            `${pc.green('✓')} set ${name} (${opts.shared ? 'shared' : opts.stage}); new value applies within ~5 minutes`,
+          () => `${pc.green('✓')} set ${name} (${stage ?? 'shared'}); new value applies within ~5 minutes`,
         );
       }),
     ),
@@ -91,11 +89,13 @@ export function registerManage(program: Command): void {
       .option('--shared', 'delete the app-wide value'),
   ).action(
     action(
-      Effect.fn('secrets.rm')(function* (name: string, opts: TargetOpts & { shared?: boolean }) {
+      Effect.fn('secrets.rm')(function* (name: string, opts: CommonOpts & { shared?: boolean }) {
         yield* checkSecretName(name);
+        const app = yield* targetApp;
+        const stage = opts.shared ? undefined : yield* targetStage;
         yield* (yield* Api).manage.deleteSecret({
-          params: { app: yield* targetApp, name },
-          query: opts.shared ? { scope: 'shared' } : { stage: opts.stage },
+          params: { app, name },
+          query: stage === undefined ? { scope: 'shared' } : { stage },
         });
         yield* (yield* Output).result({ deleted: name }, () => `${pc.green('✓')} deleted ${name}`);
       }),
@@ -105,10 +105,10 @@ export function registerManage(program: Command): void {
   // ------------------------------------------------------------ deployments & stages
   withTarget(program.command('deployments').description('recent deployments'), false).action(
     action(
-      Effect.fn('deployments')(function* (opts: CommonOpts & { stage?: string }) {
+      Effect.fn('deployments')(function* () {
         const list = yield* (yield* Api).deployments.list({
           params: { app: yield* targetApp },
-          query: { stage: opts.stage },
+          query: { stage: yield* givenStage },
         });
         yield* (yield* Output).encoded(Schema.Array(DeploymentRecord), list, (l) =>
           table(
@@ -159,9 +159,11 @@ export function registerManage(program: Command): void {
       .option('--no-wait', "don't wait for this machine to be served the deployment"),
   ).action(
     action(
-      Effect.fn('rollback')(function* (opts: TargetOpts & { to?: string; wait: boolean }) {
+      Effect.fn('rollback')(function* (opts: CommonOpts & { to?: string; wait: boolean }) {
+        const app = yield* targetApp;
+        const stage = yield* targetStage;
         const r = yield* (yield* Api).stages.rollback({
-          params: { app: yield* targetApp, stage: opts.stage },
+          params: { app, stage },
           payload: opts.to ? { deploymentId: opts.to } : {},
         });
         // Not while the name is answered elsewhere (an adopted app's prod before its DNS moves).
@@ -172,7 +174,7 @@ export function registerManage(program: Command): void {
         }
         yield* (yield* Output).encoded(RollbackResponse, r, (v) =>
           [
-            `${pc.green('✓')} rolled back ${opts.stage} to ${v.currentDeployment}: ${v.url}`,
+            `${pc.green('✓')} rolled back ${stage} to ${v.currentDeployment}: ${v.url}`,
             ...(v.servedElsewhere
               ? [pc.yellow(`  ${new URL(v.url).host} is still answered elsewhere (${v.servedElsewhere})`)]
               : []),
@@ -191,9 +193,8 @@ export function registerManage(program: Command): void {
     false,
   ).action(
     action(
-      Effect.fn('destroy')(function* (opts: CommonOpts & { stage?: string; yes?: boolean; force?: boolean }) {
-        const stage = opts.stage;
-        if (!stage) return yield* usage('--stage is required');
+      Effect.fn('destroy')(function* (opts: CommonOpts & { yes?: boolean; force?: boolean }) {
+        const stage = yield* targetStage;
         if (stage === PROD_STAGE && !opts.force) {
           return yield* new CliError('refusing to destroy prod', {
             hint: 'pass --force if you really mean it',
@@ -234,7 +235,7 @@ export function registerManage(program: Command): void {
     action(
       Effect.fn('jobs.invoke')(function* (
         name: string,
-        opts: TargetOpts & { payload?: string; payloadFile?: string },
+        opts: CommonOpts & { payload?: string; payloadFile?: string },
       ) {
         if (!INVOKE_NAME_PATTERN.test(name)) return yield* usage(`"${name}" isn't an invoke handler's name`);
         const payload = yield* invokeJobInput(opts);
@@ -248,7 +249,7 @@ export function registerManage(program: Command): void {
         const app = yield* targetApp;
         const r = yield* (yield* Api).manage.invokeJob({
           params: { app, name },
-          query: { stage: opts.stage },
+          query: { stage: yield* targetStage },
           payload: payload === undefined ? {} : { payload },
         });
         const target = `${opts.app ? ` --app ${app}` : ''} --stage ${r.stage}`;
@@ -268,10 +269,10 @@ export function registerManage(program: Command): void {
   );
   withTarget(jobs.command('dead').description('list the stage’s dead letters')).action(
     action(
-      Effect.fn('jobs.dead')(function* (opts: TargetOpts) {
+      Effect.fn('jobs.dead')(function* () {
         const res = yield* (yield* Api).observe.deadLetters({
           params: { app: yield* targetApp },
-          query: { stage: opts.stage },
+          query: { stage: yield* targetStage },
         });
         yield* (yield* Output).encoded(DeadLettersResponse, res, (r) => {
           if (r.total === 0) return pc.dim('no dead letters');
@@ -303,7 +304,7 @@ export function registerManage(program: Command): void {
       action(
         Effect.fn(`jobs.${verb}`)(function* (
           ids: string[],
-          opts: TargetOpts & { all?: boolean; yes?: boolean },
+          opts: CommonOpts & { all?: boolean; yes?: boolean },
         ) {
           // The dead letters named, or with --all every one.
           const named = opts.all
@@ -312,25 +313,22 @@ export function registerManage(program: Command): void {
               ? ids
               : yield* usage('name the dead letters to act on, or pass --all');
           const app = yield* targetApp;
+          const stage = yield* targetStage;
           if (verb === 'discard' && opts.all)
-            yield* confirmByTyping(
-              `discard every dead letter of ${app}/${opts.stage}?`,
-              opts.stage,
-              opts.yes,
-            );
+            yield* confirmByTyping(`discard every dead letter of ${app}/${stage}?`, stage, opts.yes);
           const api = yield* Api;
           const request = {
             params: { app },
-            query: { stage: opts.stage },
+            query: { stage },
             payload: named === undefined ? {} : { ids: named },
           };
           const r = yield* verb === 'redrive' ? api.manage.redrive(request) : api.manage.discard(request);
           yield* (yield* Output).result(
-            { [verb === 'redrive' ? 'redriven' : 'discarded']: r.count, stage: opts.stage },
+            { [verb === 'redrive' ? 'redriven' : 'discarded']: r.count, stage },
             () =>
               verb === 'redrive'
-                ? `${pc.green('✓')} redrove ${r.count} dead letter${r.count === 1 ? '' : 's'} on ${opts.stage}`
-                : `${pc.green('✓')} discarded ${r.count} dead letter${r.count === 1 ? '' : 's'} on ${opts.stage}`,
+                ? `${pc.green('✓')} redrove ${r.count} dead letter${r.count === 1 ? '' : 's'} on ${stage}`
+                : `${pc.green('✓')} discarded ${r.count} dead letter${r.count === 1 ? '' : 's'} on ${stage}`,
           );
         }),
       ),
@@ -342,14 +340,16 @@ export function registerManage(program: Command): void {
   const cron = program.command('cron').description('scheduled jobs');
   withTarget(cron.command('run <name>').description('run a cron now on a deployed stage')).action(
     action(
-      Effect.fn('cron.run')(function* (name: string, opts: TargetOpts) {
+      Effect.fn('cron.run')(function* (name: string) {
+        const app = yield* targetApp;
+        const stage = yield* targetStage;
         yield* (yield* Api).manage.runCron({
-          params: { app: yield* targetApp, name },
-          query: { stage: opts.stage },
+          params: { app, name },
+          query: { stage },
         });
         yield* (yield* Output).result(
-          { cron: name, stage: opts.stage, triggered: true },
-          () => `${pc.green('✓')} triggered ${name} on ${opts.stage}`,
+          { cron: name, stage, triggered: true },
+          () => `${pc.green('✓')} triggered ${name} on ${stage}`,
         );
       }),
     ),

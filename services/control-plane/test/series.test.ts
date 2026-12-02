@@ -1,6 +1,7 @@
 import type { MetricDataResult } from '@aws-sdk/client-cloudwatch';
 import { assert, it as effect } from '@effect/vitest';
 import type { AlertRule, SeriesQuery } from '@ericminassian/platform-core';
+import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
 import { Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
@@ -503,11 +504,11 @@ describe('series endpoint', () => {
       const q = { metric: 'requests', stat: 'count', groupBy: 'status' } as const;
       const from = String(T0 - 6 * 3_600_000);
       yield* bob.observe.series({
-        params: { app: 'shop' },
-        query: { q, stage: 'dev', from, to: String(T0) },
+        params: { app: AppName.make('shop') },
+        query: { q, stage: StageName.make('dev'), from, to: String(T0) },
       });
       yield* bob.observe.series({
-        params: { app: 'shop' },
+        params: { app: AppName.make('shop') },
         query: { q: { ...q, stage: 'dev' }, from, to: String(T0), res: '30m' },
       });
       assert.deepStrictEqual(
@@ -553,7 +554,7 @@ describe('series endpoint', () => {
         },
       });
       yield* bob.observe.series({
-        params: { app: 'shop' },
+        params: { app: AppName.make('shop') },
         query: { q: { metric: 'realtime', stat: 'sum', filter: { measure: 'errors' } } },
       });
       assert.deepStrictEqual(measures, ['errors']);
@@ -604,7 +605,7 @@ describe('app summaries', () => {
         list.map((s) => [s.app.name, s.traffic?.length, s.traffic?.[23], s.alerts]),
         [['shop', 24, 23, { total: 3, alarm: 1 }]],
       );
-      const one = yield* bob.apps.get({ params: { app: 'shop' } });
+      const one = yield* bob.apps.get({ params: { app: AppName.make('shop') } });
       assert.deepStrictEqual([one.traffic, one.alerts], [traffic, { total: 3, alarm: 1 }]);
     }),
   );
@@ -622,9 +623,9 @@ describe('app summaries', () => {
           db,
         ),
       });
-      const summary = yield* bob.apps.get({ params: { app: 'shop' } });
+      const summary = yield* bob.apps.get({ params: { app: AppName.make('shop') } });
       assert.deepStrictEqual([summary.traffic, summary.alerts], [undefined, { total: 1, alarm: 0 }]);
-      yield* bob.apps.remove({ params: { app: 'shop' } });
+      yield* bob.apps.remove({ params: { app: AppName.make('shop') } });
       const left = yield* AlertRules.use((r) => r.listAll).pipe(Effect.provide(memoryState({}, db)));
       assert.deepStrictEqual(
         left.map((r) => r.id),

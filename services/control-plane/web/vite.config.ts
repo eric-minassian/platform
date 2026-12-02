@@ -2,11 +2,10 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DevToolsVite } from '@effect/ui-devtools/node';
 import tailwindcss from '@tailwindcss/vite';
-import { preferencesScript } from '@ui-sdk/core';
-import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
-import { colorScheme } from './src/lib/color-scheme.ts';
+import { COLOR_SCHEME_KEY, COLOR_SCHEMES } from './src/domain/prefs.ts';
 
 // The local API (`pnpm api:dev` or `pnpm web:demo`); another port when worktrees run side by side.
 const api = process.env.PLATFORM_DEV_API ?? 'http://127.0.0.1:8787';
@@ -19,8 +18,8 @@ const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
 /**
  * Agents usually fetch the console URL without running JavaScript, so the
  * signed-out page (the agent guide plus the sign-in link) is also written into
- * index.html, where React replaces it on mount. The guide is published as
- * `/llms.txt` too, for fetch tools that summarize HTML instead of returning it.
+ * index.html, where the app replaces it when it mounts. The guide is published
+ * as `/llms.txt` too, for fetch tools that summarize HTML instead of returning it.
  */
 function agentGuide(): Plugin {
   return {
@@ -43,19 +42,24 @@ function agentGuide(): Plugin {
   };
 }
 
-/** Applies the saved color scheme as the page loads, before the app's JavaScript, so a dark choice never flashes light. */
+/**
+ * Applies the saved color scheme as the page loads, before the app's JavaScript, so a dark choice
+ * never flashes light. The stylesheet reads `data-color-scheme` on `<html>`.
+ */
 function colorSchemeScript(): Plugin {
+  const script =
+    `(function(){var v=null;try{v=localStorage.getItem(${JSON.stringify(COLOR_SCHEME_KEY)})}catch(e){}` +
+    `if(${JSON.stringify(COLOR_SCHEMES)}.indexOf(v)<0)v="system";` +
+    `document.documentElement.setAttribute("data-color-scheme",v)})()`;
   return {
     name: 'color-scheme-script',
-    transformIndexHtml: () => [
-      { tag: 'script', children: preferencesScript([colorScheme]), injectTo: 'head-prepend' },
-    ],
+    transformIndexHtml: () => [{ tag: 'script', children: script, injectTo: 'head-prepend' }],
   };
 }
 
 /** The UI fonts' latin faces: what nearly every page's text needs first. */
 const FONTS = [
-  '@fontsource-variable/geist/files/geist-latin-wght-normal.woff2',
+  '@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',
   '@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2',
 ];
 
@@ -92,21 +96,28 @@ function preloadFonts(): Plugin {
 
 export default defineConfig({
   root: fileURLToPath(new URL('.', import.meta.url)),
-  plugins: [react(), tailwindcss(), agentGuide(), colorSchemeScript(), preloadFonts()],
-  resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
+  plugins: [
+    tailwindcss(),
+    agentGuide(),
+    colorSchemeScript(),
+    preloadFonts(),
+    // The message log's inspector, during `vite dev` only: builds and tests never include it, and
+    // screenshots (`web:shots`) turn it off.
+    ...(process.env.PLATFORM_DEVTOOLS === 'off'
+      ? []
+      : [DevToolsVite.plugin({ overlay: { position: 'BottomRight' } })]),
+  ],
   build: {
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
     rolldownOptions: {
       output: {
-        // Libraries change far less often than the console: their own chunks stay cached across deploys.
+        // The chart library changes far less often than the console, so its chunk stays cached across
+        // deploys. Effect stays where the pages need it: one vendor chunk of it would pull the parts
+        // only lazy pages use (queries, the kit) into the first load.
         codeSplitting: {
           groups: [
-            // A group takes its modules' dependencies too, so React gets its own group first: inside
-            // charts, every component's `react/jsx-runtime` import made each page load the charts.
-            { name: 'react', test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/, priority: 2 },
-            { name: 'effect', test: /[\\/]node_modules[\\/](effect|@effect)[\\/]/, priority: 1 },
             {
               name: 'charts',
               test: /[\\/]node_modules[\\/](@tanstack[\\/]charts|d3-[a-z-]+|internmap)[\\/]/,
