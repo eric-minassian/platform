@@ -2,8 +2,8 @@ import { ListObjectsV2Command, PutObjectCommand } from '@aws-sdk/client-s3';
 import { names, newDeploymentId, type PlatformRuntimeConfig } from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { type Engine, engineContext } from '../../src/index.ts';
-import { hasEmulator, useEmulator } from './emulator.ts';
+import type { Engine } from '../../src/index.ts';
+import { hasEmulator, useEmulator, awsOf } from './emulator.ts';
 
 const app = 'files';
 const stage = 'itest2';
@@ -29,12 +29,12 @@ describe.skipIf(!hasEmulator)('public stores on the AWS Emulator', () => {
     });
 
   const put = (key: string) =>
-    engineContext(engine).clients.s3.send(
+    awsOf(engine).clients.s3.send(
       new PutObjectCommand({ Bucket: platform.storageBucket, Key: key, Body: 'x' }),
     );
 
   const keys = async (prefix: string) => {
-    const res = await engineContext(engine).clients.s3.send(
+    const res = await awsOf(engine).clients.s3.send(
       new ListObjectsV2Command({ Bucket: platform.storageBucket, Prefix: prefix }),
     );
     return (res.Contents ?? []).map((o) => o.Key!.slice(prefix.length)).toSorted();

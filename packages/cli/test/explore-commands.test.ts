@@ -1,6 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiClient } from '../src/api.ts';
+import { describe, expect, it } from '@effect/vitest';
+import { Effect } from 'effect';
 import {
   collectList,
   formatContext,
@@ -10,10 +10,7 @@ import {
   lineTime,
   logFilters,
 } from '../src/commands/observe.ts';
-import { saveCredentials } from '../src/credentials.ts';
-import { createProgram } from '../src/main.ts';
-import { setJsonMode } from '../src/util/output.ts';
-import { tempDir } from './helpers.ts';
+import { fakePlat, type Sent } from './helpers.ts';
 
 const plain = stripVTControlCharacters;
 
@@ -21,15 +18,21 @@ const at = '2026-11-16T10:00:00.000Z';
 describe('log filter options', () => {
   it('builds the structured filters, checking levels and status classes', () => {
     expect(
-      logFilters({ level: ['error', 'warn'], route: ['/a'], status: ['5xx'], rev: [], trace: 'abcdef01' }),
+      Effect.runSync(
+        logFilters({ level: ['error', 'warn'], route: ['/a'], status: ['5xx'], rev: [], trace: 'abcdef01' }),
+      ),
     ).toEqual({ levels: ['error', 'warn'], routes: ['/a'], status: ['5xx'], trace: 'abcdef01' });
-    expect(logFilters({ level: [], route: [], status: [], rev: [] })).toEqual({});
-    expect(() => logFilters({ level: ['fatal'], route: [], status: [], rev: [] })).toThrow(/--level takes/);
-    expect(() => logFilters({ level: [], route: [], status: ['500'], rev: [] })).toThrow(/--status takes/);
+    expect(Effect.runSync(logFilters({ level: [], route: [], status: [], rev: [] }))).toEqual({});
+    expect(() => Effect.runSync(logFilters({ level: ['fatal'], route: [], status: [], rev: [] }))).toThrow(
+      /--level takes/,
+    );
+    expect(() => Effect.runSync(logFilters({ level: [], route: [], status: ['500'], rev: [] }))).toThrow(
+      /--status takes/,
+    );
     expect(collectList('error, warn', ['info'])).toEqual(['info', 'error', 'warn']);
-    expect(lineTime('1794823200000')).toBe(1794823200000);
-    expect(lineTime('2026-11-16T10:00:00Z')).toBe(Date.parse('2026-11-16T10:00:00Z'));
-    expect(() => lineTime('noon')).toThrow(/--around takes/);
+    expect(Effect.runSync(lineTime('1794823200000'))).toBe(1794823200000);
+    expect(Effect.runSync(lineTime('2026-11-16T10:00:00Z'))).toBe(Date.parse('2026-11-16T10:00:00Z'));
+    expect(() => Effect.runSync(lineTime('noon'))).toThrow(/--around takes/);
   });
 });
 
@@ -116,97 +119,71 @@ describe('output', () => {
   });
 });
 
+/** What each endpoint answers in these tests: empty, but as the contract has it. */
+function emptyAnswer({ url }: Sent): Response {
+  const path = url.pathname;
+  const body = path.endsWith('/logs')
+    ? { lines: [] }
+    : path.endsWith('/traces')
+      ? { traces: [], truncated: false }
+      : /\/traces\/[^/]+$/.test(path)
+        ? { events: [] }
+        : path.endsWith('/insights')
+          ? { columns: [], rows: [], recordsMatched: 0, recordsScanned: 0, bytesScanned: 0 }
+          : path.endsWith('/occurrences')
+            ? { res: '1h', timestamps: [], counts: [], revs: [] }
+            : path.endsWith('/context')
+              ? { lines: [], anchor: 0 }
+              : {};
+  return Response.json(body);
+}
+
 describe('requests', () => {
   it('sends filters as JSON and calls the new endpoints', async () => {
+    const plat = fakePlat(emptyAnswer);
     const calls: string[] = [];
-    const api = new ApiClient({
-      baseUrl: 'https://api.test',
-      token: 't',
-      fetch: (async (url: string, init?: RequestInit) => {
-        calls.push(
-          `${init?.method ?? 'GET'} ${decodeURIComponent(url)}${typeof init?.body === 'string' ? ` ${init.body}` : ''}`,
-        );
-        return new Response(init?.method === 'DELETE' ? null : '[]', {
-          status: init?.method === 'DELETE' ? 204 : 200,
-        });
-      }) as unknown as typeof fetch,
-    });
-    await api.logs('shop', { stage: 'prod', from: 1, to: 2, filters: { levels: ['error'] } });
-    await api.logs('shop', { stage: 'prod', from: 1, filters: {} });
-    await api.traces('shop', { stage: 'prod', from: 1, to: 2, filters: { outcome: 'error' }, limit: 5 });
-    await api.logStats('shop', { stage: 'prod', from: 1, to: 2, filter: 'x' });
-    await api.logContext('shop', { stage: 'prod', stream: 'web', ts: 5, before: 1, after: 2 });
-    await api.insights('shop', { stage: 'prod', query: 'fields @message' });
-    await api.errorOccurrences('shop', '0a1b2c3d', { stage: 'prod', from: 1, to: 2 });
+    const run = async (...args: string[]) => {
+      await plat.run(...args, '--app', 'shop', '--api-url', 'https://api.test');
+      expect(plat.exitCode, args.join(' ')).toBeUndefined();
+      calls.push(
+        ...plat.sent.map((s) =>
+          `${s.method} ${decodeURIComponent(s.url.href)}${s.body === null ? '' : ` ${JSON.stringify(s.body)}`}`
+            .replace(/from=\d+&to=\d+/, 'from=…&to=…')
+            .replace(/"from":"\d+","to":"\d+"/, '"from":"…","to":"…"'),
+        ),
+      );
+    };
+    await run('logs', '--level', 'error');
+    await run('logs');
+    await run('traces', '--failed', '--limit', '5');
+    await run('logs', '--around', '5', '--stream', 'web', '--context', '2');
+    await run('logs', '--insights', 'fields @message');
+    await run('errors', '0a1b2c3d', '--occurrences');
     expect(calls).toEqual([
-      'GET https://api.test/v1/apps/shop/logs?stage=prod&from=1&to=2&f={"levels":["error"]}',
-      'GET https://api.test/v1/apps/shop/logs?stage=prod&from=1',
-      'GET https://api.test/v1/apps/shop/traces?stage=prod&from=1&to=2&limit=5&f={"outcome":"error"}',
-      'GET https://api.test/v1/apps/shop/logs/stats?stage=prod&from=1&to=2&q=x',
-      'GET https://api.test/v1/apps/shop/logs/context?stage=prod&stream=web&ts=5&before=1&after=2',
-      'POST https://api.test/v1/apps/shop/insights {"stage":"prod","query":"fields @message"}',
-      'GET https://api.test/v1/apps/shop/errors/0a1b2c3d/occurrences?stage=prod&from=1&to=2',
+      'GET https://api.test/v1/apps/shop/logs?stage=prod&from=…&to=…&f={"levels":["error"]}&limit=200',
+      'GET https://api.test/v1/apps/shop/logs?stage=prod&from=…&to=…&limit=200',
+      'GET https://api.test/v1/apps/shop/traces?stage=prod&from=…&to=…&f={"outcome":"error"}&limit=5',
+      'GET https://api.test/v1/apps/shop/logs/context?stage=prod&stream=web&ts=5&before=2&after=2',
+      'POST https://api.test/v1/apps/shop/insights {"stage":"prod","query":"fields @message","from":"…","to":"…"}',
+      'GET https://api.test/v1/apps/shop/errors/0a1b2c3d/occurrences?stage=prod&from=…&to=…',
     ]);
   });
 });
 
 describe('commands', () => {
-  const calls: Array<{ method: string; url: URL; body?: unknown }> = [];
-  let out = '';
-  let dir = '';
-  beforeEach(() => {
-    calls.length = 0;
-    out = '';
-    dir = tempDir();
-    vi.stubEnv('PLAT_CONFIG_DIR', dir);
-    vi.stubEnv('GITHUB_ACTIONS', '');
-    saveCredentials({
-      apiUrl: 'https://api.test',
-      token: 't',
-      github: 'bob',
-      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-    });
-    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-      const u = new URL(url);
-      calls.push({
-        method: init?.method ?? 'GET',
-        url: u,
-        ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) } : {}),
-      });
-      const path = u.pathname;
-      const body = path.endsWith('/logs')
-        ? { lines: [] }
-        : path.endsWith('/traces')
-          ? { traces: [], truncated: false }
-          : path.endsWith('/insights')
-            ? { columns: [], rows: [], recordsMatched: 0, recordsScanned: 0, bytesScanned: 0 }
-            : path.endsWith('/occurrences')
-              ? { res: '1h', timestamps: [], counts: [], revs: [] }
-              : path.endsWith('/context')
-                ? { lines: [], anchor: 0 }
-                : {};
-      return new Response(JSON.stringify(body));
-    });
-    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
-      out += String(chunk);
-      return true;
-    });
-    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-  });
-  afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
-    setJsonMode(false);
-    process.exitCode = undefined;
-  });
-  const run = (...args: string[]) =>
-    createProgram().parseAsync(['node', 'plat', ...args, '--api-url', 'https://api.test']);
+  const plat = fakePlat(emptyAnswer);
+  const run = (...args: string[]) => plat.run(...args, '--api-url', 'https://api.test');
+  const calls: Sent[] = [];
+  const runAll = async (...args: string[]) => {
+    await run(...args);
+    calls.push(...plat.sent);
+  };
   const filtersOf = (call: { url: URL } | undefined) =>
     JSON.parse(call?.url.searchParams.get('f') ?? 'null') as unknown;
 
   it('searches logs with structured filters, runs Logs Insights and reads context', async () => {
-    await run(
+    calls.length = 0;
+    await runAll(
       'logs',
       '--app',
       'shop',
@@ -229,11 +206,11 @@ describe('commands', () => {
       revs: ['d1'],
     });
 
-    await run('logs', '--app', 'shop', '--insights', 'stats count(*) by route', '--stage', 'pr-1');
+    await runAll('logs', '--app', 'shop', '--insights', 'stats count(*) by route', '--stage', 'pr-1');
     expect(calls[1]?.method).toBe('POST');
     expect(calls[1]?.body).toMatchObject({ stage: 'pr-1', query: 'stats count(*) by route' });
 
-    await run(
+    await runAll(
       'logs',
       '--app',
       'shop',
@@ -249,13 +226,36 @@ describe('commands', () => {
       `?stage=prod&stream=worker&ts=${Date.parse('2026-11-16T10:00:00Z')}&before=10&after=10`,
     );
 
-    await run('logs', '--app', 'shop', '--around', '1794823200000');
-    expect(process.exitCode).toBe(2);
+    await runAll('logs', '--app', 'shop', '--around', '1794823200000');
+    expect(plat.exitCode).toBe(2);
     expect(calls).toHaveLength(3);
   });
 
+  it('checks every numeric option the same way, before calling the API', async () => {
+    for (const [args, message] of [
+      [['logs', '--limit', 'lots'], '--limit takes a whole number of at least 1'],
+      [['logs', '--limit', '0'], '--limit takes a whole number of at least 1'],
+      [['data', 'todos', '--limit', '1.5'], '--limit takes a whole number of at least 1'],
+      [['traces', '--limit', '1001'], '--limit takes a whole number up to 1000'],
+      [['traces', '--min-ms', '-5'], '--min-ms takes a whole number'],
+      [
+        ['logs', '--around', '5', '--stream', 'web', '--context', '201'],
+        '--context takes a whole number up to 200',
+      ],
+      [['analytics', '--limit', '501'], '--limit takes a whole number from 1 to 500'],
+    ] as const) {
+      await run(...args, '--app', 'shop');
+      expect(plat.exitCode, args.join(' ')).toBe(2);
+      expect(stripVTControlCharacters(plat.io.err), args.join(' ')).toContain(message);
+      expect(plat.sent, args.join(' ')).toEqual([]);
+    }
+    await run('data', 'todos', '--limit', '25', '--app', 'shop');
+    expect(plat.sent[0]?.url.searchParams.get('limit')).toBe('25');
+  });
+
   it('lists traces with filters, or shows one', async () => {
-    await run(
+    calls.length = 0;
+    await runAll(
       'traces',
       '--app',
       'shop',
@@ -279,13 +279,13 @@ describe('commands', () => {
       minMs: 500,
       recorded: true,
     });
-    await run('traces', 'abcdef0123', '--app', 'shop');
+    await runAll('traces', 'abcdef0123', '--app', 'shop');
     expect(calls[1]?.url.pathname).toBe('/v1/apps/shop/traces/abcdef0123');
   });
 
   it('reads an error group’s occurrences', async () => {
     await run('errors', '0a1b2c3d', '--occurrences', '--since', '1d', '--app', 'shop', '--json');
-    expect(calls[0]?.url.pathname).toBe('/v1/apps/shop/errors/0a1b2c3d/occurrences');
-    expect(JSON.parse(out)).toEqual({ res: '1h', timestamps: [], counts: [], revs: [] });
+    expect(plat.sent[0]?.url.pathname).toBe('/v1/apps/shop/errors/0a1b2c3d/occurrences');
+    expect(JSON.parse(plat.io.out)).toEqual({ res: '1h', timestamps: [], counts: [], revs: [] });
   });
 });

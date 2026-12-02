@@ -1,8 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from '@effect/vitest';
 import { APP_CONFIG_FILE } from '@ericminassian/platform-core';
-import { describe, expect, it } from 'vitest';
 import { initApp, replaceAppName, rewritePackageJson, TEMPLATE_APP_NAME, templateDir } from '../src/init.ts';
 import { cliVersion, loadProject } from '../src/project.ts';
 import { tempDir } from './helpers.ts';

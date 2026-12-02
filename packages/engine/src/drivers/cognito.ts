@@ -15,8 +15,10 @@ import {
   UpdateUserPoolClientCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
 import { authScopes, CLIENT_WRITE_ATTRIBUTES } from '@ericminassian/platform-core';
+import { Effect } from 'effect';
+import { Aws, send } from '../aws.ts';
+import { ignoreNotFound } from '../errors.ts';
 import type { LoginBranding } from '../login-branding.ts';
-import { type EngineContext, ignoreNotFound } from '../util.ts';
 
 /**
  * Shared user pool for app end users: email sign-in, self sign-up, Essentials
@@ -24,21 +26,21 @@ import { type EngineContext, ignoreNotFound } from '../util.ts';
  * as the foundation's pool. `plat dev`'s, in the emulator: in AWS the
  * foundation stack owns the pool.
  */
-export async function ensureUserPool(
-  ctx: EngineContext,
-  spec: { name: string; tags?: Record<string, string> },
-): Promise<string> {
-  const cognito = ctx.clients.cognito;
+export const ensureUserPool = Effect.fn('ensureUserPool')(function* (spec: {
+  name: string;
+  tags?: Record<string, string>;
+}) {
   let id: string | undefined;
   let NextToken: string | undefined;
   do {
-    const res = await cognito.send(new ListUserPoolsCommand({ MaxResults: 60, NextToken }));
+    const res = yield* send('cognito', new ListUserPoolsCommand({ MaxResults: 60, NextToken }));
     id = (res.UserPools ?? []).find((p) => p.Name === spec.name)?.Id;
     NextToken = id ? undefined : res.NextToken;
   } while (NextToken);
-  id ??= await createUserPool(ctx, spec);
+  id ??= yield* createUserPool(spec);
   // Every run: a long-lived emulator (PLAT_EMULATOR_ENDPOINT) may hold a pool from before.
-  await cognito.send(
+  yield* send(
+    'cognito',
     new SetUserPoolMfaConfigCommand({
       UserPoolId: id,
       MfaConfiguration: 'OPTIONAL',
@@ -46,37 +48,39 @@ export async function ensureUserPool(
     }),
   );
   return id;
-}
+});
 
-async function createUserPool(
-  ctx: EngineContext,
-  spec: { name: string; tags?: Record<string, string> },
-): Promise<string> {
-  const res = await ctx.clients.cognito.send(
-    new CreateUserPoolCommand({
-      PoolName: spec.name,
-      UsernameAttributes: ['email'],
-      AutoVerifiedAttributes: ['email'],
-      UsernameConfiguration: { CaseSensitive: false },
-      AdminCreateUserConfig: { AllowAdminCreateUserOnly: false },
-      AccountRecoverySetting: { RecoveryMechanisms: [{ Name: 'verified_email', Priority: 1 }] },
-      Policies: {
-        PasswordPolicy: {
-          MinimumLength: 10,
-          RequireLowercase: false,
-          RequireUppercase: false,
-          RequireNumbers: false,
-          RequireSymbols: false,
+const createUserPool = Effect.fnUntraced(
+  function* (spec: { name: string; tags?: Record<string, string> }) {
+    const { target } = yield* Aws;
+    const res = yield* send(
+      'cognito',
+      new CreateUserPoolCommand({
+        PoolName: spec.name,
+        UsernameAttributes: ['email'],
+        AutoVerifiedAttributes: ['email'],
+        UsernameConfiguration: { CaseSensitive: false },
+        AdminCreateUserConfig: { AllowAdminCreateUserOnly: false },
+        AccountRecoverySetting: { RecoveryMechanisms: [{ Name: 'verified_email', Priority: 1 }] },
+        Policies: {
+          PasswordPolicy: {
+            MinimumLength: 10,
+            RequireLowercase: false,
+            RequireUppercase: false,
+            RequireNumbers: false,
+            RequireSymbols: false,
+          },
         },
-      },
-      UserPoolTier: ctx.target === 'aws' ? 'ESSENTIALS' : undefined,
-      DeletionProtection: ctx.target === 'aws' ? 'ACTIVE' : 'INACTIVE',
-      UserPoolTags: spec.tags,
-    }),
-  );
-  ctx.log('info', 'created user pool', `user-pool ${spec.name}`);
-  return res.UserPool!.Id!;
-}
+        UserPoolTier: target === 'aws' ? 'ESSENTIALS' : undefined,
+        DeletionProtection: target === 'aws' ? 'ACTIVE' : 'INACTIVE',
+        UserPoolTags: spec.tags,
+      }),
+    );
+    yield* Effect.logInfo('created user pool');
+    return res.UserPool!.Id!;
+  },
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `user-pool ${spec.name}` }),
+);
 
 export interface UserPoolClientSpec {
   userPoolId: string;
@@ -88,17 +92,14 @@ export interface UserPoolClientSpec {
   account: boolean;
 }
 
-export async function findUserPoolClient(
-  ctx: EngineContext,
+export const findUserPoolClient = Effect.fn('findUserPoolClient')(function* (
   userPoolId: string,
   name: string,
-): Promise<string | undefined> {
+) {
   let NextToken: string | undefined;
   do {
-    const res = await ignoreNotFound(
-      ctx.clients.cognito.send(
-        new ListUserPoolClientsCommand({ UserPoolId: userPoolId, MaxResults: 60, NextToken }),
-      ),
+    const res = yield* ignoreNotFound(
+      send('cognito', new ListUserPoolClientsCommand({ UserPoolId: userPoolId, MaxResults: 60, NextToken })),
     );
     if (!res) return undefined;
     const found = (res.UserPoolClients ?? []).find((c) => c.ClientName === name);
@@ -106,7 +107,7 @@ export async function findUserPoolClient(
     NextToken = res.NextToken;
   } while (NextToken);
   return undefined;
-}
+});
 
 /**
  * Public app client (no secret). On AWS it signs in through managed login
@@ -123,47 +124,50 @@ export async function findUserPoolClient(
  * any client, with the user's password or passkey (core's `ACCOUNT_SCOPE`
  * says what bounds that). No client may write `email`.
  */
-export async function ensureUserPoolClient(ctx: EngineContext, spec: UserPoolClientSpec): Promise<string> {
-  const cognito = ctx.clients.cognito;
-  const flows: ExplicitAuthFlowsType[] = ['ALLOW_REFRESH_TOKEN_AUTH'];
-  if (ctx.target === 'aws') flows.push('ALLOW_USER_AUTH');
-  else flows.push('ALLOW_USER_PASSWORD_AUTH', 'ALLOW_ADMIN_USER_PASSWORD_AUTH');
-  const config = {
-    UserPoolId: spec.userPoolId,
-    ClientName: spec.name,
-    ExplicitAuthFlows: flows,
-    WriteAttributes: [...CLIENT_WRITE_ATTRIBUTES],
-    ...(ctx.target === 'aws'
-      ? {
-          AllowedOAuthFlows: ['code' as const],
-          AllowedOAuthScopes: authScopes(spec.account),
-          AllowedOAuthFlowsUserPoolClient: true,
-          CallbackURLs: spec.callbackUrls,
-          LogoutURLs: spec.logoutUrls,
-        }
-      : {}),
-    SupportedIdentityProviders: ['COGNITO'],
-    PreventUserExistenceErrors: 'ENABLED' as const,
-    EnableTokenRevocation: true,
-    AccessTokenValidity: 60,
-    IdTokenValidity: 60,
-    RefreshTokenValidity: 30,
-    TokenValidityUnits: {
-      AccessToken: 'minutes' as const,
-      IdToken: 'minutes' as const,
-      RefreshToken: 'days' as const,
-    },
-  };
-  const existing = await findUserPoolClient(ctx, spec.userPoolId, spec.name);
-  if (existing) {
-    await cognito.send(new UpdateUserPoolClientCommand({ ...config, ClientId: existing }));
-    return existing;
-  }
-  const res = await cognito.send(new CreateUserPoolClientCommand({ ...config, GenerateSecret: false }));
-  const clientId = res.UserPoolClient!.ClientId!;
-  ctx.log('info', 'created app client', `user-pool-client ${spec.name}`);
-  return clientId;
-}
+export const ensureUserPoolClient = Effect.fn('ensureUserPoolClient')(
+  function* (spec: UserPoolClientSpec) {
+    const { target } = yield* Aws;
+    const flows: ExplicitAuthFlowsType[] = ['ALLOW_REFRESH_TOKEN_AUTH'];
+    if (target === 'aws') flows.push('ALLOW_USER_AUTH');
+    else flows.push('ALLOW_USER_PASSWORD_AUTH', 'ALLOW_ADMIN_USER_PASSWORD_AUTH');
+    const config = {
+      UserPoolId: spec.userPoolId,
+      ClientName: spec.name,
+      ExplicitAuthFlows: flows,
+      WriteAttributes: [...CLIENT_WRITE_ATTRIBUTES],
+      ...(target === 'aws'
+        ? {
+            AllowedOAuthFlows: ['code' as const],
+            AllowedOAuthScopes: authScopes(spec.account),
+            AllowedOAuthFlowsUserPoolClient: true,
+            CallbackURLs: spec.callbackUrls,
+            LogoutURLs: spec.logoutUrls,
+          }
+        : {}),
+      SupportedIdentityProviders: ['COGNITO'],
+      PreventUserExistenceErrors: 'ENABLED' as const,
+      EnableTokenRevocation: true,
+      AccessTokenValidity: 60,
+      IdTokenValidity: 60,
+      RefreshTokenValidity: 30,
+      TokenValidityUnits: {
+        AccessToken: 'minutes' as const,
+        IdToken: 'minutes' as const,
+        RefreshToken: 'days' as const,
+      },
+    };
+    const existing = yield* findUserPoolClient(spec.userPoolId, spec.name);
+    if (existing) {
+      yield* send('cognito', new UpdateUserPoolClientCommand({ ...config, ClientId: existing }));
+      return existing;
+    }
+    const res = yield* send('cognito', new CreateUserPoolClientCommand({ ...config, GenerateSecret: false }));
+    const clientId = res.UserPoolClient!.ClientId!;
+    yield* Effect.logInfo('created app client');
+    return clientId;
+  },
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `user-pool-client ${spec.name}` }),
+);
 
 /**
  * Gives a client's managed login pages `branding`, on every deploy, so a
@@ -176,80 +180,79 @@ export async function ensureUserPoolClient(ctx: EngineContext, spec: UserPoolCli
  * style no longer has can only go with the style, so then it's recreated.
  * Either way the pages pick it up a minute or two later.
  */
-export async function ensureLoginBranding(
-  ctx: EngineContext,
-  spec: { userPoolId: string; clientId: string; name: string; branding: LoginBranding },
-): Promise<void> {
-  const cognito = ctx.clients.cognito;
-  const { userPoolId, clientId, branding } = spec;
-  const current = (
-    await ignoreNotFound(
-      cognito.send(
+export const ensureLoginBranding = Effect.fn('ensureLoginBranding')(
+  function* (spec: { userPoolId: string; clientId: string; name: string; branding: LoginBranding }) {
+    const { userPoolId, clientId, branding } = spec;
+    const current = (yield* ignoreNotFound(
+      send(
+        'cognito',
         new DescribeManagedLoginBrandingByClientCommand({ UserPoolId: userPoolId, ClientId: clientId }),
       ),
+    ))?.ManagedLoginBranding;
+    const style = {
+      UserPoolId: userPoolId,
+      UseCognitoProvidedValues: false,
+      Settings: branding.settings,
+      Assets: branding.assets,
+    };
+    const create = send('cognito', new CreateManagedLoginBrandingCommand({ ...style, ClientId: clientId }));
+    if (!current?.ManagedLoginBrandingId) {
+      yield* create;
+      yield* Effect.logInfo('styled managed login');
+      return;
+    }
+    const key = (a: AssetType) => `${a.Category}/${a.ColorMode}`;
+    const wanted = new Map(branding.assets.map((a) => [key(a), a]));
+    const stored = current.Assets ?? [];
+    const sameAssets =
+      stored.length === wanted.size &&
+      stored.every((a) => {
+        const w = wanted.get(key(a));
+        return (
+          w !== undefined &&
+          w.Extension === a.Extension &&
+          a.Bytes !== undefined &&
+          Buffer.from(w.Bytes).equals(a.Bytes)
+        );
+      });
+    if (
+      !current.UseCognitoProvidedValues &&
+      sameAssets &&
+      isDeepStrictEqual(current.Settings, branding.settings)
     )
-  )?.ManagedLoginBranding;
-  const style = {
-    UserPoolId: userPoolId,
-    UseCognitoProvidedValues: false,
-    Settings: branding.settings,
-    Assets: branding.assets,
-  };
-  const create = () => cognito.send(new CreateManagedLoginBrandingCommand({ ...style, ClientId: clientId }));
-  if (!current?.ManagedLoginBrandingId) {
-    await create();
-    ctx.log('info', 'styled managed login', `user-pool-client ${spec.name}`);
-    return;
-  }
-  const key = (a: AssetType) => `${a.Category}/${a.ColorMode}`;
-  const wanted = new Map(branding.assets.map((a) => [key(a), a]));
-  const stored = current.Assets ?? [];
-  const sameAssets =
-    stored.length === wanted.size &&
-    stored.every((a) => {
-      const w = wanted.get(key(a));
-      return (
-        w !== undefined &&
-        w.Extension === a.Extension &&
-        a.Bytes !== undefined &&
-        Buffer.from(w.Bytes).equals(a.Bytes)
+      return;
+    if (stored.some((a) => !wanted.has(key(a)))) {
+      yield* send(
+        'cognito',
+        new DeleteManagedLoginBrandingCommand({
+          UserPoolId: userPoolId,
+          ManagedLoginBrandingId: current.ManagedLoginBrandingId,
+        }),
       );
-    });
-  if (
-    !current.UseCognitoProvidedValues &&
-    sameAssets &&
-    isDeepStrictEqual(current.Settings, branding.settings)
-  )
-    return;
-  if (stored.some((a) => !wanted.has(key(a)))) {
-    await cognito.send(
-      new DeleteManagedLoginBrandingCommand({
-        UserPoolId: userPoolId,
-        ManagedLoginBrandingId: current.ManagedLoginBrandingId,
-      }),
-    );
-    await create();
-  } else {
-    await cognito.send(
-      new UpdateManagedLoginBrandingCommand({
-        ...style,
-        ManagedLoginBrandingId: current.ManagedLoginBrandingId,
-      }),
-    );
-  }
-  ctx.log('info', 'restyled managed login', `user-pool-client ${spec.name}`);
-}
+      yield* create;
+    } else {
+      yield* send(
+        'cognito',
+        new UpdateManagedLoginBrandingCommand({
+          ...style,
+          ManagedLoginBrandingId: current.ManagedLoginBrandingId,
+        }),
+      );
+    }
+    yield* Effect.logInfo('restyled managed login');
+  },
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `user-pool-client ${spec.name}` }),
+);
 
-export async function deleteUserPoolClient(
-  ctx: EngineContext,
-  userPoolId: string,
-  name: string,
-): Promise<boolean> {
-  const id = await findUserPoolClient(ctx, userPoolId, name);
-  if (!id) return false;
-  await ignoreNotFound(
-    ctx.clients.cognito.send(new DeleteUserPoolClientCommand({ UserPoolId: userPoolId, ClientId: id })),
-  );
-  ctx.log('info', 'deleted app client', `user-pool-client ${name}`);
-  return true;
-}
+export const deleteUserPoolClient = Effect.fn('deleteUserPoolClient')(
+  function* (userPoolId: string, name: string) {
+    const id = yield* findUserPoolClient(userPoolId, name);
+    if (!id) return false;
+    yield* ignoreNotFound(
+      send('cognito', new DeleteUserPoolClientCommand({ UserPoolId: userPoolId, ClientId: id })),
+    );
+    yield* Effect.logInfo('deleted app client');
+    return true;
+  },
+  (effect, _userPoolId, name) => Effect.annotateLogs(effect, { resource: `user-pool-client ${name}` }),
+);

@@ -982,11 +982,12 @@ otherwise: the deployer polls its nearest edge every 1 s from the route
 ```
 
 - Each step starts as soon as what it needs exists, so a deploy takes as long
-  as its longest chain. Every step before the route write is awaited with the
-  others, so any failure leaves the live route as it was; cleanup (old
-  versions, revisions and static builds, dropped handlers, servers and
-  namespaces) runs after it and only warns, leaving the rest to the next
-  deploy.
+  as its longest chain. The first step before the route write to fail
+  interrupts the others, aborting their AWS calls in flight (the drivers are
+  idempotent, so the next deploy finishes what an interrupted one started),
+  and the live route stays as it was; cleanup (old versions, revisions and
+  static builds, dropped handlers, servers and namespaces) runs after it and
+  only warns, leaving the rest to the next deploy.
 - One deployment of a stage runs at a time: a deploy waits (up to 5 minutes)
   for an earlier running one and gives way to a newer one, since cancelling a
   CI run doesn't stop its deployment on the platform. A deploy also waits
@@ -1098,6 +1099,11 @@ otherwise: the deployer polls its nearest edge every 1 s from the route
 
 `plat test` does the same with a throwaway stage and runs vitest, locally and
 in CI.
+
+Everything either starts (the emulator and its temporary HOME, the worker and
+server processes, the dispatcher, crons, inbox and router) lives in one scope:
+Ctrl+C, a piece that fails to start, or vitest's exit stops the rest in
+reverse order, the emulator last, so nothing outlives the command.
 
 Emulator coverage, tested against v1.0.385 on 2026-11-14 (AppSync Events on
 2026-11-15, one-shot schedules and function URLs on 2026-11-16):
@@ -2165,3 +2171,4 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
 | Account routes only for apps with `auth.account`, which an admin must own             | The pool is shared: a token with `aws.cognito.signin.user.admin` can turn off a user's two-step sign-in, remove their passkeys or delete them on every app, and such an app's sessions (30 days), native apps and previews hold one. So only clients of apps that opt in may issue it through managed login, the control plane deploys the opt-in only for apps a platform admin owns, no client may write `email` (which would move the account), and the platform's routes keep it on the server (the refresh cookie gets one per request).                                                                                                                                 |
 | The router copies `Authorization` into a header of its own                            | OAC (`always-amz-auth`) overwrites `Authorization`, so bearer tokens (native apps, an MCP connector's) never reached a Web Function. A copy, not a move: request-mode servers on an older SDK keep reading `Authorization`, and the cache key keeps naming it.                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Response headers: a policy for the defaults, a viewer-response function for apps'     | A response headers policy is one per behavior, so it can't be per host; Lambda@Edge would add an origin-response function per uncached request and per-region logs. The policy covers every status and the router's own answers; the function reads the host's set from the route store after the cache, so cached files serve every host's. CloudFront runs no viewer-response function on an origin's 4xx and 5xx, so the not-found origin and the SDK apply the set there. The platform merges its sources into an app's CSP rather than making apps list them: apps can't name the storage bucket or the login host, and a missing source fails quietly in a browser.     |
+| The engine, CLI and foundation are Effect programs; the CLI keeps commander           | Eric's call (2026-12-02). Effect was already a runtime dependency through core, and the control plane, SDK and console use it. One `Aws` service sends every call with the fiber's AbortSignal and classifies failures once (`AwsError`, by reason), so interrupting a deploy stops it; schedules replace hand-rolled polls and retries; scopes release what `plat dev` and `plat test` start however they end; the CLI calls the API through a client generated from `PlatformApi`. Kept: commander (78 commands, help texts agents rely on); `analytics/` and the edge Lambdas stay promise-based for their cold starts.                                                    |

@@ -11,8 +11,8 @@ import {
 } from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { type Engine, engineContext, ensureLocalPlatform } from '../../src/index.ts';
-import { hasEmulator, type SharedEmulator, useEmulator } from './emulator.ts';
+import { type Engine, ensureLocalPlatform } from '../../src/index.ts';
+import { hasEmulator, type SharedEmulator, useEmulator, awsOf } from './emulator.ts';
 
 const app = 'rtest';
 const stage = 'rt1';
@@ -121,7 +121,7 @@ describe.skipIf(!hasEmulator)('realtime stages on the AWS Emulator', () => {
     });
 
   const namespace = () =>
-    engineContext(engine)
+    awsOf(engine)
       .clients.appsync.send(
         new GetChannelNamespaceCommand({
           apiId: platform.realtime!.apiId,
@@ -160,7 +160,7 @@ describe.skipIf(!hasEmulator)('realtime stages on the AWS Emulator', () => {
     expect(ns?.subscribeAuthModes).toEqual([{ authType: 'API_KEY' }]);
     expect(ns?.publishAuthModes).toEqual([{ authType: 'AWS_IAM' }]);
 
-    const policy = await engineContext(engine).clients.iam.send(
+    const policy = await awsOf(engine).clients.iam.send(
       new GetRolePolicyCommand({ RoleName: names.role(app, stage), PolicyName: 'runtime' }),
     );
     expect(decodeURIComponent(policy.PolicyDocument!)).toContain(

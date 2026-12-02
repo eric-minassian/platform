@@ -1,13 +1,10 @@
 import { stripVTControlCharacters } from 'node:util';
+import { describe, expect, it } from '@effect/vitest';
 import type { AlertRule, SeriesResponse } from '@ericminassian/platform-core';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiClient } from '../src/api.ts';
+import { Effect } from 'effect';
 import { alertRuleInputOf, formatAlertHistory, formatAlertRules } from '../src/commands/alerts.ts';
 import { formatSeries, parseSeriesFilter, seriesQueryOf } from '../src/commands/observe.ts';
-import { saveCredentials } from '../src/credentials.ts';
-import { createProgram } from '../src/main.ts';
-import { setJsonMode } from '../src/util/output.ts';
-import { tempDir } from './helpers.ts';
+import { fakePlat } from './helpers.ts';
 
 /** Output without its colors. */
 const plain = stripVTControlCharacters;
@@ -33,45 +30,63 @@ const rule: AlertRule = {
 describe('explorer queries from flags', () => {
   it('reads --filter pairs, repeating routes, statuses, jobs and names', () => {
     expect(
-      parseSeriesFilter(['route=GET /api/x', 'route=POST /api/y', 'status=5xx', 'outcome=error', 'name=a=b']),
+      Effect.runSync(
+        parseSeriesFilter([
+          'route=GET /api/x',
+          'route=POST /api/y',
+          'status=5xx',
+          'outcome=error',
+          'name=a=b',
+        ]),
+      ),
     ).toEqual({
       routes: ['GET /api/x', 'POST /api/y'],
       status: ['5xx'],
       names: ['a=b'],
       outcome: 'error',
     });
-    expect(parseSeriesFilter([])).toBeUndefined();
-    expect(() => parseSeriesFilter(['status=6xx'])).toThrow('status is one of 2xx, 3xx, 4xx, 5xx, not "6xx"');
-    expect(() => parseSeriesFilter(['route'])).toThrow('--filter expects key=value, got "route"');
-    expect(() => parseSeriesFilter(['outcome=ok', 'outcome=error'])).toThrow(
+    expect(Effect.runSync(parseSeriesFilter([]))).toBeUndefined();
+    expect(() => Effect.runSync(parseSeriesFilter(['status=6xx']))).toThrow(
+      'status is one of 2xx, 3xx, 4xx, 5xx, not "6xx"',
+    );
+    expect(() => Effect.runSync(parseSeriesFilter(['route']))).toThrow(
+      '--filter expects key=value, got "route"',
+    );
+    expect(() => Effect.runSync(parseSeriesFilter(['outcome=ok', 'outcome=error']))).toThrow(
       '--filter outcome can be given once',
     );
-    expect(() => parseSeriesFilter(['path=/x'])).toThrow(/not "path"/);
+    expect(() => Effect.runSync(parseSeriesFilter(['path=/x']))).toThrow(/not "path"/);
   });
 
   it('reads a vitals query’s vital, once', () => {
-    expect(parseSeriesFilter(['vital=lcp'])).toEqual({ vital: 'lcp' });
-    expect(() => parseSeriesFilter(['vital=speed'])).toThrow(
+    expect(Effect.runSync(parseSeriesFilter(['vital=lcp']))).toEqual({ vital: 'lcp' });
+    expect(() => Effect.runSync(parseSeriesFilter(['vital=speed']))).toThrow(
       'vital is one of lcp, inp, cls, fcp, ttfb, not "speed"',
     );
-    expect(() => parseSeriesFilter(['vital=lcp', 'vital=cls'])).toThrow('--filter vital can be given once');
-    expect(seriesQueryOf({ metric: 'vitals', filter: ['vital=inp'] })).toEqual({
+    expect(() => Effect.runSync(parseSeriesFilter(['vital=lcp', 'vital=cls']))).toThrow(
+      '--filter vital can be given once',
+    );
+    expect(Effect.runSync(seriesQueryOf({ metric: 'vitals', filter: ['vital=inp'] }))).toEqual({
       metric: 'vitals',
       stat: 'p75',
       filter: { vital: 'inp' },
     });
-    expect(() => seriesQueryOf({ metric: 'vitals' })).toThrow(/names its vital/);
+    expect(() => Effect.runSync(seriesQueryOf({ metric: 'vitals' }))).toThrow(/names its vital/);
   });
 
   it('defaults the statistic to the metric’s own and checks the query as the API does', () => {
-    expect(seriesQueryOf({ metric: 'latency', by: 'route' })).toEqual({
+    expect(Effect.runSync(seriesQueryOf({ metric: 'latency', by: 'route' }))).toEqual({
       metric: 'latency',
       stat: 'p95',
       groupBy: 'route',
     });
-    expect(() => seriesQueryOf({ metric: 'latency', stat: 'count' })).toThrow(/latency answers/);
-    expect(() => seriesQueryOf({ metric: 'traffic' })).toThrow(/--metric is one of requests/);
-    expect(() => seriesQueryOf({ metric: 'requests', by: 'route' }, { alert: true })).toThrow(/one series/);
+    expect(() => Effect.runSync(seriesQueryOf({ metric: 'latency', stat: 'count' }))).toThrow(
+      /latency answers/,
+    );
+    expect(() => Effect.runSync(seriesQueryOf({ metric: 'traffic' }))).toThrow(/--metric is one of requests/);
+    expect(() => Effect.runSync(seriesQueryOf({ metric: 'requests', by: 'route' }, { alert: true }))).toThrow(
+      /one series/,
+    );
   });
 
   it('shows each line’s total or average, its highest bucket and a sparkline', () => {
@@ -107,15 +122,17 @@ describe('explorer queries from flags', () => {
 describe('alert rules from flags', () => {
   it('builds a new rule, defaulting to prod, ok without data, notifying and enabled', () => {
     expect(
-      alertRuleInputOf({
-        name: 'Errors',
-        metric: 'requests',
-        stat: 'percent',
-        filter: ['status=5xx'],
-        op: 'above',
-        threshold: '2',
-        minutes: '5',
-      }),
+      Effect.runSync(
+        alertRuleInputOf({
+          name: 'Errors',
+          metric: 'requests',
+          stat: 'percent',
+          filter: ['status=5xx'],
+          op: 'above',
+          threshold: '2',
+          minutes: '5',
+        }),
+      ),
     ).toEqual({
       name: 'Errors',
       stage: 'prod',
@@ -125,35 +142,46 @@ describe('alert rules from flags', () => {
       notify: true,
       enabled: true,
     });
-    expect(() => alertRuleInputOf({ metric: 'requests' })).toThrow(
+    expect(() => Effect.runSync(alertRuleInputOf({ metric: 'requests' }))).toThrow(
       'a rule needs --name, --op, --threshold, --minutes',
     );
     const ok = { name: 'x', metric: 'requests', op: 'above', threshold: '1', minutes: '5' };
-    expect(() => alertRuleInputOf({ ...ok, minutes: '7' })).toThrow(
+    expect(() => Effect.runSync(alertRuleInputOf({ ...ok, minutes: '7' }))).toThrow(
       '--minutes is one of 1, 5, 10, 15, 30, 60',
     );
-    expect(() => alertRuleInputOf({ ...ok, op: 'over' })).toThrow('--op is above or below, not "over"');
-    expect(() => alertRuleInputOf({ ...ok, threshold: 'lots' })).toThrow(/--threshold is a number/);
-    expect(() => alertRuleInputOf({ ...ok, metric: 'realtime', filter: ['measure=events'] })).toThrow(
-      /can't watch realtime/,
+    expect(() => Effect.runSync(alertRuleInputOf({ ...ok, op: 'over' }))).toThrow(
+      '--op is above or below, not "over"',
     );
+    expect(() => Effect.runSync(alertRuleInputOf({ ...ok, threshold: 'lots' }))).toThrow(
+      /--threshold is a number/,
+    );
+    expect(() =>
+      Effect.runSync(alertRuleInputOf({ ...ok, metric: 'realtime', filter: ['measure=events'] })),
+    ).toThrow(/can't watch realtime/);
   });
 
   it('changes only what the flags give, and drops a filter that belonged to another metric', () => {
-    expect(alertRuleInputOf({ threshold: '5', notify: false, disable: true }, rule)).toMatchObject({
+    expect(
+      Effect.runSync(alertRuleInputOf({ threshold: '5', notify: false, disable: true }, rule)),
+    ).toMatchObject({
       name: 'Errors',
       query: rule.query,
       condition: { op: 'above', threshold: 5, minutes: 5 },
       notify: false,
       enabled: false,
     });
-    expect(alertRuleInputOf({ stat: 'count' }, rule).query).toEqual({
+    expect(Effect.runSync(alertRuleInputOf({ stat: 'count' }, rule)).query).toEqual({
       metric: 'requests',
       stat: 'count',
       filter: { status: ['5xx'] },
     });
-    expect(alertRuleInputOf({ metric: 'latency' }, rule).query).toEqual({ metric: 'latency', stat: 'p95' });
-    expect(() => alertRuleInputOf({ enable: true, disable: true }, rule)).toThrow(/contradict/);
+    expect(Effect.runSync(alertRuleInputOf({ metric: 'latency' }, rule)).query).toEqual({
+      metric: 'latency',
+      stat: 'p95',
+    });
+    expect(() => Effect.runSync(alertRuleInputOf({ enable: true, disable: true }, rule))).toThrow(
+      /contradict/,
+    );
   });
 
   it('lists rules with their state and value, and history newest first', () => {
@@ -184,55 +212,33 @@ describe('alert rules from flags', () => {
 });
 
 describe('plat metrics --metric and plat alerts', () => {
-  const calls: string[] = [];
-  let out = '';
   const series: SeriesResponse = {
     res: '5m',
     timestamps: ['2026-11-16T14:00:00.000Z'],
     unit: 'percent',
     series: [{ key: 'all', values: [3] }],
   };
-  beforeEach(() => {
-    calls.length = 0;
-    out = '';
-    const dir = tempDir();
-    vi.stubEnv('PLAT_CONFIG_DIR', dir);
-    // In CI the client would otherwise sign in with the workflow's OIDC token.
-    vi.stubEnv('GITHUB_ACTIONS', '');
-    saveCredentials({
-      apiUrl: 'https://api.test',
-      token: 't',
-      github: 'bob',
-      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-    });
-    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-      const method = init?.method ?? 'GET';
-      calls.push(`${method} ${url}${typeof init?.body === 'string' ? ` ${init.body}` : ''}`);
-      const path = new URL(url).pathname;
-      if (method === 'DELETE') return new Response(null, { status: 204 });
-      if (path.endsWith('/series')) return new Response(JSON.stringify(series));
-      if (path.endsWith('/history')) return new Response(JSON.stringify({ events: [] }));
-      if (method === 'GET') return new Response(JSON.stringify([rule]));
-      const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as object) : {};
-      return new Response(JSON.stringify({ ...rule, ...body }), {
-        status: method === 'POST' ? 201 : 200,
-      });
-    });
-    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
-      out += String(chunk);
-      return true;
-    });
+  const plat = fakePlat(({ method, url, body }) => {
+    const path = url.pathname;
+    if (method === 'DELETE') return new Response(null, { status: 204 });
+    if (path.endsWith('/series')) return Response.json(series);
+    if (path.endsWith('/history')) return Response.json({ events: [] });
+    if (method === 'GET') return Response.json([rule]);
+    return Response.json({ ...rule, ...(body as object) }, { status: method === 'POST' ? 201 : 200 });
   });
-  afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
-    setJsonMode(false);
-  });
-  const run = (...args: string[]) =>
-    createProgram().parseAsync(['node', 'plat', ...args, '--app', 'shop', '--api-url', 'https://api.test']);
+  const calls: string[] = [];
+  const run = async (...args: string[]) => {
+    await plat.run(...args, '--app', 'shop', '--api-url', 'https://api.test');
+    calls.push(
+      ...plat.sent.map(
+        (s) => `${s.method} ${s.url.href}${s.body === null ? '' : ` ${JSON.stringify(s.body)}`}`,
+      ),
+    );
+  };
+  const out = () => plat.io.out;
 
   it('sends the query and prints the raw answer with --json', async () => {
+    calls.length = 0;
     await run(
       'metrics',
       '--metric',
@@ -261,20 +267,25 @@ describe('plat metrics --metric and plat alerts', () => {
       stat: 'percent',
       filter: { routes: ['GET /a'], status: ['5xx'] },
     });
-    expect(JSON.parse(out)).toEqual(series);
+    expect(JSON.parse(out())).toEqual(series);
   });
 
   it('refuses query flags without --metric', async () => {
-    const before = process.exitCode;
+    calls.length = 0;
     await run('metrics', '--by', 'route');
-    expect(process.exitCode).toBe(2);
+    expect(plat.exitCode).toBe(2);
     expect(calls).toEqual([]);
-    process.exitCode = before;
   });
 
   it('lists, creates, updates, deletes and reads history', async () => {
-    await run('alerts', '--stage', 'prod');
-    await run(
+    calls.length = 0;
+    let printed = '';
+    const runAndKeep = async (...args: string[]) => {
+      await run(...args);
+      printed += out();
+    };
+    await runAndKeep('alerts', '--stage', 'prod');
+    await runAndKeep(
       'alerts',
       'create',
       '--name',
@@ -291,9 +302,9 @@ describe('plat metrics --metric and plat alerts', () => {
       '15',
       '--no-notify',
     );
-    await run('alerts', 'update', 'a01', '--threshold', '5', '--enable');
-    await run('alerts', 'delete', 'a01');
-    await run('alerts', 'history', '--stage', 'prod', '--since', '1d');
+    await runAndKeep('alerts', 'update', 'a01', '--threshold', '5', '--enable');
+    await runAndKeep('alerts', 'delete', 'a01');
+    await runAndKeep('alerts', 'history', '--stage', 'prod', '--since', '1d');
     expect(calls.map((c) => c.replace(/from=\d+&to=\d+/, 'from=…&to=…'))).toEqual([
       'GET https://api.test/v1/apps/shop/alerts?stage=prod',
       `POST https://api.test/v1/apps/shop/alerts ${JSON.stringify({
@@ -319,19 +330,34 @@ describe('plat metrics --metric and plat alerts', () => {
       'DELETE https://api.test/v1/apps/shop/alerts/a01',
       'GET https://api.test/v1/apps/shop/alerts/history?stage=prod&from=…&to=…',
     ]);
-    expect(plain(out)).toContain('✓ created a01 on prod: Slow (p99 latency above 800 ms over 15 min)');
-    expect(plain(out)).toContain('(no state changes in this range)');
+    expect(plain(printed)).toContain('✓ created a01 on prod: Slow (p99 latency above 800 ms over 15 min)');
+    expect(plain(printed)).toContain('(no state changes in this range)');
   });
 
   it('calls the series and alert endpoints', async () => {
-    const api = new ApiClient({ baseUrl: 'https://api.test', token: 't' });
-    await api.series('shop', { stage: 'prod', query: { metric: 'jobs', stat: 'count' }, from: 1, to: 2 });
-    await api.alertRules('shop');
-    expect(calls).toEqual([
-      `GET https://api.test/v1/apps/shop/series?stage=prod&from=1&to=2&q=${encodeURIComponent(
+    calls.length = 0;
+    await run('metrics', '--metric', 'jobs', '--stat', 'count');
+    await run('alerts');
+    expect(calls.map((c) => c.replace(/from=\d+&to=\d+/, 'from=…&to=…'))).toEqual([
+      `GET https://api.test/v1/apps/shop/series?stage=prod&from=…&to=…&q=${encodeURIComponent(
         JSON.stringify({ metric: 'jobs', stat: 'count' }),
       )}`,
       'GET https://api.test/v1/apps/shop/alerts',
     ]);
+  });
+
+  it('reads a rule from --file, refusing one that is not a rule', async () => {
+    calls.length = 0;
+    plat.io.stdin = JSON.stringify({ name: 'From file', query: { metric: 'requests', stat: 'count' } });
+    await run('alerts', 'create', '--file', '-', '--op', 'above', '--threshold', '10', '--minutes', '5');
+    expect(JSON.parse(calls[0]!.slice(calls[0]!.indexOf(' {') + 1))).toMatchObject({
+      name: 'From file',
+      query: { metric: 'requests', stat: 'count' },
+    });
+    plat.io.stdin = JSON.stringify({ name: 'x', condition: { op: 'over' } });
+    await run('alerts', 'create', '--file', '-');
+    expect(plat.exitCode).toBe(2);
+    expect(plain(plat.io.err)).toContain("stdin isn't a rule's settings");
+    expect(calls).toHaveLength(1);
   });
 });

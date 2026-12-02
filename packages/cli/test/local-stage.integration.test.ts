@@ -5,12 +5,8 @@ import { request as httpsRequest } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import {
-  CloudWatchLogsClient,
-  DescribeLogStreamsCommand,
-  GetLogEventsCommand,
-} from '@aws-sdk/client-cloudwatch-logs';
-import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DescribeLogStreamsCommand, GetLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
+import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import {
   APPSYNC_SUBPROTOCOL,
@@ -28,19 +24,20 @@ import {
   type TelemetryEvent,
   type ViewResponse,
 } from '@ericminassian/platform-core';
-import { findEmulatorBinary } from '@ericminassian/platform-engine';
+import { Aws, findEmulatorBinary } from '@ericminassian/platform-engine';
+import { Context, Effect, Exit, Scope } from 'effect';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startLocalAnalytics } from '../src/dev/analytics.ts';
 import { spawnWebServer } from '../src/dev/index.ts';
-import { emulatorClientConfig, type LocalStage, localEnv, startLocalStage } from '../src/dev/local-stage.ts';
+import { type LocalStage, localEnv, startLocalStage } from '../src/dev/local-stage.ts';
 import { createInbox, localMailUrl } from '../src/dev/mail.ts';
 import { type LocalRouterState, localRouteRecord, startLocalRouter } from '../src/dev/router.ts';
 import { relayUpload } from '../src/dev/upload-relay.ts';
 import {
+  acquireLocalWorker,
+  acquireWorkerDispatch,
   type Dispatcher,
   type LocalWorker,
-  startLocalWorker,
-  startWorkerDispatch,
 } from '../src/dev/worker.ts';
 import { loadProject } from '../src/project.ts';
 import { freePort, waitForPort } from '../src/util/net.ts';
@@ -54,29 +51,48 @@ const root = join(FIXTURES, 'basic-app');
 const { manifest } = await loadProject(root);
 
 describe.skipIf(!findEmulatorBinary())('local stage on the AWS Emulator', () => {
-  let stage: LocalStage;
+  let stage: LocalStage & { stop(): Promise<void> };
   let server: ChildProcess | undefined;
   let worker: LocalWorker | undefined;
   let dispatcher: Dispatcher | undefined;
   let workerOutput = '';
+  // The worker and its dispatcher live here, as in `plat dev`'s scope.
+  const scope = Scope.makeUnsafe();
+  const inScope = <A, E>(effect: Effect.Effect<A, E, Scope.Scope>) =>
+    Effect.runPromise(Scope.provide(effect, scope));
 
   beforeAll(async () => {
     stage = await startLocalStage({ root, manifest, stage: 'test', port: 3999 });
     const jobsPort = await freePort();
-    worker = await startLocalWorker(stage, manifest, root, {
-      watch: false,
-      jobsUrl: `http://127.0.0.1:${jobsPort}/`,
-    });
+    worker = await inScope(
+      acquireLocalWorker(stage, manifest, root, { watch: false, jobsUrl: `http://127.0.0.1:${jobsPort}/` }),
+    );
     worker.child.stdout?.on('data', (c) => (workerOutput += c));
     worker.child.stderr?.on('data', (c) => (workerOutput += c));
-    dispatcher = await startWorkerDispatch(stage, manifest, worker, () => {}, { port: jobsPort });
+    dispatcher = await inScope(acquireWorkerDispatch(stage, manifest, worker, () => {}, { port: jobsPort }));
   });
 
   afterAll(async () => {
-    dispatcher?.stop();
-    worker?.stop();
+    await Effect.runPromise(Scope.close(scope, Exit.void));
     server?.kill('SIGTERM');
     await stage?.stop();
+  });
+
+  it('stops what started before a step that fails', async () => {
+    let started: LocalWorker | undefined;
+    const exit = await Effect.runPromiseExit(
+      Effect.scoped(
+        Effect.gen(function* () {
+          started = yield* acquireLocalWorker(stage, manifest, root, { watch: false });
+          return yield* Effect.fail('the next step failed');
+        }),
+      ),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    const child = started!.child;
+    if (child.exitCode === null && child.signalCode === null)
+      await new Promise((resolve) => child.once('exit', resolve));
+    expect(child.signalCode ?? child.exitCode).not.toBeNull();
   });
 
   it('provisions the stage and returns bindings', () => {
@@ -147,7 +163,7 @@ describe.skipIf(!findEmulatorBinary())('local realtime on the AWS Emulator', () 
     name: 'basic-realtime',
     realtime: { subscribe: 'public', channels: ['board', 'boards/*'] },
   };
-  let stage: LocalStage;
+  let stage: LocalStage & { stop(): Promise<void> };
   let router: Server;
   let base: string;
 
@@ -238,7 +254,7 @@ describe.skipIf(!findEmulatorBinary())('local email on the AWS Emulator', () => 
     web: { ...manifest.web!, server: '../email-server.ts' },
     email: { name: 'Basic', dailyLimit: 2 },
   };
-  let stage: LocalStage;
+  let stage: LocalStage & { stop(): Promise<void> };
   let router: Server;
   let server: ChildProcess | undefined;
   let base: string;
@@ -347,7 +363,7 @@ describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator'
     storage: ['uploads', 'snapshots'],
     storageOptions: { uploads: { public: false }, snapshots: { public: true } },
   };
-  let stage: LocalStage;
+  let stage: LocalStage & { stop(): Promise<void> };
   let router: Server;
   let base: string;
 
@@ -366,7 +382,7 @@ describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator'
     const publicFiles = stage.publicFiles!;
     router = await startLocalRouter({ port: 0, state: () => ({ record, staticDir: root, publicFiles }) });
     base = `http://127.0.0.1:${(router.address() as AddressInfo).port}`;
-    const s3 = new S3Client({ ...emulatorClientConfig(stage.conn), forcePathStyle: true });
+    const s3 = Context.get(stage.services, Aws).clients.s3;
     await s3.send(
       new PutObjectCommand({
         Bucket: stage.bindings.storage!.bucket,
@@ -411,7 +427,7 @@ describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator'
 
   it('takes a browser upload through the router’s relay, which the emulator refuses straight', async () => {
     // Signed as the SDK signs upload URLs.
-    const s3 = new S3Client({ ...emulatorClientConfig(stage.conn), forcePathStyle: true });
+    const s3 = Context.get(stage.services, Aws).clients.s3;
     const key = `${stage.bindings.storage!.prefix}uploads/covers/a.png`;
     const signed = await getSignedUrl(
       s3,
@@ -492,7 +508,7 @@ describe.skipIf(!findEmulatorBinary())('local analytics on the AWS Emulator', ()
     flags: { beta: {} },
   };
   const printed: TelemetryEvent[] = [];
-  let stage: LocalStage;
+  let stage: LocalStage & { stop(): Promise<void> };
   let router: Server;
   let base: string;
 
@@ -555,7 +571,7 @@ describe.skipIf(!findEmulatorBinary())('local analytics on the AWS Emulator', ()
     expect((await send({ v: 1, rev: stage.deploymentId, sid: body.sid, e: [err] })).status).toBe(204);
     expect(printed.map((l) => l.t)).toEqual(['view', 'err']);
 
-    const logs = new CloudWatchLogsClient(emulatorClientConfig(stage.conn));
+    const logs = Context.get(stage.services, Aws).clients.logs;
     const group = names.logGroup(measured.name, 'test', 'browser');
     const streams = await logs.send(new DescribeLogStreamsCommand({ logGroupName: group }));
     const events = await logs.send(

@@ -48,8 +48,8 @@ import {
   s3MapSource,
   s3ReplaySink,
 } from '../../src/analytics/index.ts';
-import { type Engine, engineContext } from '../../src/index.ts';
-import { hasEmulator, type SharedEmulator, useEmulator } from './emulator.ts';
+import type { Engine } from '../../src/index.ts';
+import { hasEmulator, type SharedEmulator, useEmulator, awsOf } from './emulator.ts';
 
 const app = 'pages';
 const stage = 'itest3';
@@ -62,11 +62,11 @@ describe.skipIf(!hasEmulator)('the analytics ingest on the AWS Emulator', () => 
   let platform: PlatformRuntimeConfig;
   let ingest: Ingest;
   let deploymentId: string;
-  const ctx = () => engineContext(engine);
+  const ctx = () => awsOf(engine);
 
   beforeAll(() => {
     ({ conn, engine, platform } = useEmulator());
-    const c = engineContext(engine).clients;
+    const c = awsOf(engine).clients;
     ingest = createIngest({
       store: dynamoIngestStore(c.dynamodb, platform.telemetryTable),
       logs: cloudWatchLogSink(c.logs, { instance: 'itest' }),

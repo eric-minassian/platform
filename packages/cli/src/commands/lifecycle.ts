@@ -1,11 +1,22 @@
-import { relative } from 'node:path';
-import { DEPLOYMENT_HEADER_ENV, PLATFORM_DEFAULTS } from '@ericminassian/platform-core';
+import { relative, resolve } from 'node:path';
+import { NodeServices } from '@effect/platform-node';
+import { DeploymentRecord, DEPLOYMENT_HEADER_ENV, PLATFORM_DEFAULTS } from '@ericminassian/platform-core';
 import { type Command, Option } from 'commander';
+import { Effect, Schema } from 'effect';
 import pc from 'picocolors';
+import { Api } from '../api.ts';
 import { exportEnv, maskValue, setOutput } from '../github.ts';
 import { initApp } from '../init.ts';
-import { CliError, EXIT, result, success } from '../util/output.ts';
-import { action, apiFor, type CommonOpts, withCommon } from './common.ts';
+import { Project } from '../runtime/project.ts';
+import { attempt, attemptPromise, CliError, EXIT, Output } from '../util/output.ts';
+import { action, type CommonOpts, withCommon } from './common.ts';
+
+/** `plat deploy --json`: the deployment as the API answered it, its URL and the pin later steps send. */
+const DeployDocument = Schema.Struct({
+  deployment: DeploymentRecord,
+  url: Schema.optional(Schema.String),
+  pin: Schema.optional(Schema.String),
+});
 
 export function registerLifecycle(program: Command): void {
   withCommon(
@@ -15,30 +26,38 @@ export function registerLifecycle(program: Command): void {
       .option('--name <app>', 'app name (default: directory name)')
       .option('--force', 'write into a non-empty directory'),
   ).action(
-    action(async (dir: string | undefined, opts: CommonOpts & { name?: string; force?: boolean }) => {
-      const target = dir ?? opts.name ?? '.';
-      const r = initApp({
-        dir: target,
-        ...(opts.name ? { name: opts.name } : {}),
-        ...(opts.force ? { force: true } : {}),
-      });
-      const rel = relative(process.cwd(), r.dir) || '.';
-      result(r, (v) =>
-        [
-          `${pc.green('✓')} created ${pc.bold(v.name)} in ${rel} (${v.files.length} files)`,
-          '',
-          '  next:',
-          rel === '.' ? '' : `    cd ${rel}`,
-          '    pnpm install                               # creates the lockfile CI installs from',
-          '    pnpm dev                                   # local, on the AWS Emulator',
-          `    plat apps create ${v.name} --repo <owner>/${v.name}   # register before the first push`,
-          `    git init && git add -A && git commit -m "Initial commit"`,
-          `    gh repo create <owner>/${v.name} --private --source . --push   # CI deploys https://${v.name}.<domain>`,
-        ]
-          .filter(Boolean)
-          .join('\n'),
-      );
-    }),
+    action(
+      Effect.fn('init')(function* (
+        dir: string | undefined,
+        opts: CommonOpts & { name?: string; force?: boolean },
+      ) {
+        const { cwd } = yield* Project;
+        const target = dir ?? opts.name ?? '.';
+        const r = yield* attempt(() =>
+          initApp({
+            dir: resolve(cwd, target),
+            ...(opts.name ? { name: opts.name } : {}),
+            ...(opts.force ? { force: true } : {}),
+          }),
+        );
+        const rel = relative(cwd, r.dir) || '.';
+        yield* (yield* Output).result(r, (v) =>
+          [
+            `${pc.green('✓')} created ${pc.bold(v.name)} in ${rel} (${v.files.length} files)`,
+            '',
+            '  next:',
+            rel === '.' ? '' : `    cd ${rel}`,
+            '    pnpm install                               # creates the lockfile CI installs from',
+            '    pnpm dev                                   # local, on the AWS Emulator',
+            `    plat apps create ${v.name} --repo <owner>/${v.name}   # register before the first push`,
+            `    git init && git add -A && git commit -m "Initial commit"`,
+            `    gh repo create <owner>/${v.name} --private --source . --push   # CI deploys https://${v.name}.<domain>`,
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        );
+      }),
+    ),
   );
 
   withCommon(
@@ -48,20 +67,23 @@ export function registerLifecycle(program: Command): void {
       .option('--out <dir>', 'output directory')
       .option('--no-minify', 'skip minification'),
   ).action(
-    action(async (opts: CommonOpts & { out?: string; minify: boolean }) => {
-      const { buildApp } = await import('../build.ts');
-      const r = await buildApp({
-        cwd: process.cwd(),
-        ...(opts.out ? { outDir: opts.out } : {}),
-        minify: opts.minify,
-      });
-      result({ app: r.manifest.name, files: r.files }, (v) => {
-        success(`built ${v.app}`);
-        return Object.entries(v.files)
-          .map(([k, p]) => `  ${k.padEnd(14)} ${relative(process.cwd(), p)}`)
-          .join('\n');
-      });
-    }),
+    action(
+      Effect.fn('build')(function* (opts: CommonOpts & { out?: string; minify: boolean }) {
+        const { cwd } = yield* Project;
+        // build.ts is promise-based: its failures are CliErrors, anything else a defect.
+        const r = yield* attemptPromise(async () => {
+          const { buildApp } = await import('../build.ts');
+          return buildApp({ cwd, ...(opts.out ? { outDir: opts.out } : {}), minify: opts.minify });
+        });
+        const out = yield* Output;
+        if (!out.json) yield* out.success(`built ${r.manifest.name}`);
+        yield* out.result({ app: r.manifest.name, files: r.files }, (v) =>
+          Object.entries(v.files)
+            .map(([k, p]) => `  ${k.padEnd(14)} ${relative(cwd, p)}`)
+            .join('\n'),
+        );
+      }),
+    ),
   );
 
   withCommon(
@@ -78,16 +100,22 @@ export function registerLifecycle(program: Command): void {
         ).env('PLAT_DEPLOY_PIN'),
       ),
   ).action(
-    action(async (opts: CommonOpts & { stage?: string; wait: boolean; pin?: boolean }) => {
-      const { deploy } = await import('../deploy.ts');
-      const r = await deploy(apiFor(opts), {
-        cwd: process.cwd(),
-        ...(opts.stage ? { stage: opts.stage } : {}),
-        wait: opts.wait,
-        ...(opts.pin ? { pin: true } : {}),
-      });
-      result({ deployment: r.deployment, url: r.url, ...(r.pin ? { pin: r.pin } : {}) }, (v) => v.url);
-    }),
+    action(
+      Effect.fn('deploy')(function* (opts: CommonOpts & { stage?: string; wait: boolean; pin?: boolean }) {
+        const { deploy } = yield* Effect.promise(() => import('../deploy.ts'));
+        const r = yield* deploy({
+          cwd: (yield* Project).cwd,
+          ...(opts.stage ? { stage: opts.stage } : {}),
+          wait: opts.wait,
+          ...(opts.pin ? { pin: true } : {}),
+        });
+        yield* (yield* Output).encoded(
+          DeployDocument,
+          { deployment: r.deployment, url: r.url, ...(r.pin ? { pin: r.pin } : {}) },
+          (v) => v.url,
+        );
+      }),
+    ),
   );
 
   withCommon(
@@ -97,22 +125,26 @@ export function registerLifecycle(program: Command): void {
         "CI: a deployment's pin, for a job after the deploy's (which keeps it out of its outputs): masked, into PLATFORM_DEPLOYMENT_HEADER",
       ),
   ).action(
-    action(async (deployment: string, opts: CommonOpts) => {
-      // Only the deploy's own caller is shown it: in CI, the same repository and actor.
-      const { pin } = await apiFor(opts).getDeployment(deployment);
-      if (pin) {
-        maskValue(pin);
-        exportEnv(DEPLOYMENT_HEADER_ENV, pin);
-        setOutput('pinned', 'true');
-      }
-      result({ deployment, pinned: pin !== undefined }, (v) =>
-        v.pinned
-          ? `${deployment}'s pin is in ${DEPLOYMENT_HEADER_ENV} for the job's later steps`
-          : `${deployment} has no pin for this caller`,
-      );
-    }),
+    action(
+      Effect.fn('pin')(function* (deployment: string) {
+        // Only the deploy's own caller is shown it: in CI, the same repository and actor.
+        const { pin } = yield* (yield* Api).deployments.get({ params: { id: deployment } });
+        if (pin) {
+          yield* maskValue(pin);
+          yield* exportEnv(DEPLOYMENT_HEADER_ENV, pin);
+          yield* setOutput('pinned', 'true');
+        }
+        yield* (yield* Output).result({ deployment, pinned: pin !== undefined }, (v) =>
+          v.pinned
+            ? `${deployment}'s pin is in ${DEPLOYMENT_HEADER_ENV} for the job's later steps`
+            : `${deployment} has no pin for this caller`,
+        );
+      }),
+    ),
   );
 
+  // `plat dev` and `plat test` run dev/*'s scoped Effects on the Node child processes they start;
+  // `plat dev run-cron` is promise-based (`attemptPromise`: a thrown CliError fails it).
   const dev = withCommon(
     program
       .command('dev')
@@ -130,15 +162,19 @@ export function registerLifecycle(program: Command): void {
         [] as string[],
       ),
   ).action(
-    action(async (opts: CommonOpts & { port: string; spans?: boolean; flag: string[] }) => {
-      const { runDev } = await import('../dev/index.ts');
-      await runDev({
-        cwd: process.cwd(),
-        port: parsePort(opts.port),
-        ...(opts.spans ? { spans: true } : {}),
-        ...(opts.flag.length ? { flags: opts.flag } : {}),
-      });
-    }),
+    action(
+      Effect.fn('dev')(function* (opts: CommonOpts & { port: string; spans?: boolean; flag: string[] }) {
+        const port = yield* parsePort(opts.port);
+        const { cwd } = yield* Project;
+        const { runDev } = yield* Effect.promise(() => import('../dev/index.ts'));
+        yield* runDev({
+          cwd,
+          port,
+          ...(opts.spans ? { spans: true } : {}),
+          ...(opts.flag.length ? { flags: opts.flag } : {}),
+        }).pipe(Effect.provide(NodeServices.layer));
+      }),
+    ),
   );
 
   withCommon(
@@ -146,13 +182,19 @@ export function registerLifecycle(program: Command): void {
       .command('run-cron <name>')
       .description('fire a cron now in a running `plat dev` (same --port as `plat dev`)'),
   ).action(
-    action(async (name: string, _opts: CommonOpts, cmd: Command) => {
-      // `--port` belongs to `plat dev` (the parent); commander parses it there.
-      const port = cmd.parent?.opts<{ port?: string }>().port ?? String(PLATFORM_DEFAULTS.localPort);
-      const { runCronOnDev } = await import('../dev/index.ts');
-      await runCronOnDev(name, parsePort(port));
-      result({ cron: name, triggered: true }, () => `${pc.green('✓')} ran ${name}`);
-    }),
+    action(
+      Effect.fn('dev.run-cron')(function* (name: string, _opts: CommonOpts, cmd: Command) {
+        // `--port` belongs to `plat dev` (the parent); commander parses it there.
+        const port = yield* parsePort(
+          cmd.parent?.opts<{ port?: string }>().port ?? String(PLATFORM_DEFAULTS.localPort),
+        );
+        yield* attemptPromise(async () => {
+          const { runCronOnDev } = await import('../dev/index.ts');
+          await runCronOnDev(name, port);
+        });
+        yield* (yield* Output).result({ cron: name, triggered: true }, () => `${pc.green('✓')} ran ${name}`);
+      }),
+    ),
   );
 
   withCommon(
@@ -162,17 +204,24 @@ export function registerLifecycle(program: Command): void {
       .argument('[vitestArgs...]', 'extra arguments for vitest')
       .allowUnknownOption(),
   ).action(
-    action(async (vitestArgs: string[]) => {
-      const { runTests } = await import('../dev/test.ts');
-      const code = await runTests({ cwd: process.cwd(), args: vitestArgs ?? [] });
-      if (code !== 0) throw new CliError(`tests failed (vitest exit ${code})`, { exitCode: code });
-    }),
+    action(
+      Effect.fn('test')(function* (vitestArgs: string[] | undefined) {
+        const { cwd } = yield* Project;
+        const { runTests } = yield* Effect.promise(() => import('../dev/test.ts'));
+        const code = yield* runTests({ cwd, args: vitestArgs ?? [] }).pipe(
+          Effect.provide(NodeServices.layer),
+        );
+        return yield* code === 0
+          ? Effect.void
+          : Effect.fail(new CliError(`tests failed (vitest exit ${code})`, { exitCode: code }));
+      }),
+    ),
   );
 }
 
-export function parsePort(v: string): number {
+export function parsePort(v: string): Effect.Effect<number, CliError> {
   const n = Number(v);
   if (!Number.isInteger(n) || n <= 0 || n > 65535)
-    throw new CliError(`invalid port ${v}`, { exitCode: EXIT.usage });
-  return n;
+    return Effect.fail(new CliError(`invalid port ${v}`, { exitCode: EXIT.usage }));
+  return Effect.succeed(n);
 }

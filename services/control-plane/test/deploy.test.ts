@@ -701,7 +701,7 @@ describe('Deployer.run', () => {
             }),
           deploy: (input, log) =>
             Effect.gen(function* () {
-              input.onRouteWritten?.(deployed);
+              if (input.onRouteWritten) yield* input.onRouteWritten(deployed);
               seen.push('route written');
               // The engine goes on cleaning up; the deployer's check runs meanwhile.
               for (let i = 0; i < 100 && !seen.includes('edge asked'); i++) yield* Effect.yieldNow;
@@ -898,7 +898,7 @@ describe('recording what the edge serves', () => {
             deploy: (input) =>
               Effect.gen(function* () {
                 seen.push(yield* routeOf(store!));
-                input.onRouteWritten?.(deployed);
+                if (input.onRouteWritten) yield* input.onRouteWritten(deployed);
                 // The record lands while the engine still cleans up.
                 for (let i = 0; i < 100 && seen.length < 2; i++) {
                   const now = yield* routeOf(store!);
@@ -942,7 +942,7 @@ describe('recording what the edge serves', () => {
             Effect.gen(function* () {
               inputs.push(input);
               const result = { ...deployed, route: route(input.deploymentId) };
-              input.onRouteWritten?.(result);
+              if (input.onRouteWritten) yield* input.onRouteWritten(result);
               if (input.deploymentId === 'd1') return yield* Effect.die(new Error('the job died'));
               return result;
             }),
@@ -998,9 +998,9 @@ describe('pinned deployments', () => {
   const next = pinnedRoute(keyed('d0'), 'd1', 'fn-b.example');
   const pinnedStage: StageItem = { ...liveStage, route: keyed('d0') };
   const engineWrites = (written: RouteRecord) => (input: DeployStageInput) =>
-    Effect.sync(() => {
+    Effect.gen(function* () {
       const result = { ...deployed, route: written };
-      input.onRouteWritten?.(result);
+      if (input.onRouteWritten) yield* input.onRouteWritten(result);
       return result;
     });
 

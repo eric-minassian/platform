@@ -8,8 +8,8 @@ import {
 import { names, newDeploymentId, type PlatformRuntimeConfig, TAGS } from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { type Engine, engineContext, ensureLocalPlatform } from '../../src/index.ts';
-import { hasEmulator, type SharedEmulator, useEmulator } from './emulator.ts';
+import { type Engine, ensureLocalPlatform } from '../../src/index.ts';
+import { hasEmulator, type SharedEmulator, useEmulator, awsOf } from './emulator.ts';
 
 const app = 'etest';
 const stage = 'em1';
@@ -27,7 +27,7 @@ describe.skipIf(!hasEmulator)('email stages on the AWS Emulator', () => {
     ({ conn, engine, platform } = useEmulator());
   });
 
-  const ses = () => engineContext(engine).clients.ses;
+  const ses = () => awsOf(engine).clients.ses;
   const deploy = (manifest = withEmail) =>
     engine.deployStage({
       manifest,
@@ -48,7 +48,7 @@ describe.skipIf(!hasEmulator)('email stages on the AWS Emulator', () => {
   const configurationSet = () =>
     ses().send(new GetConfigurationSetCommand({ ConfigurationSetName: tenantName }));
   const rolePolicy = () =>
-    engineContext(engine)
+    awsOf(engine)
       .clients.iam.send(new GetRolePolicyCommand({ RoleName: names.role(app, stage), PolicyName: 'runtime' }))
       .then((r) => decodeURIComponent(r.PolicyDocument!));
   const configurationSetArn = () => `arn:aws:ses:${conn.region}:000000000000:configuration-set/${tenantName}`;

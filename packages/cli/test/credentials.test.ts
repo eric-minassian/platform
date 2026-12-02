@@ -1,13 +1,16 @@
 import { chmodSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { assert, afterEach, describe, expect, it } from '@effect/vitest';
+import { Effect, Layer } from 'effect';
 import {
   clearCredentials,
+  Credentials,
   credentialsPath,
   isExpired,
   loadCredentials,
   saveCredentials,
 } from '../src/credentials.ts';
+import { Env } from '../src/runtime/env.ts';
 import { tempDir } from './helpers.ts';
 
 const creds = {
@@ -47,10 +50,41 @@ describe('credentials', () => {
     expect(loadCredentials(join(dir, 'nope.json'))).toBeNull();
     writeFileSync(join(dir, 'bad.json'), 'not json');
     expect(loadCredentials(join(dir, 'bad.json'))).toBeNull();
+    // A file that isn't a login (no token): as good as none.
+    writeFileSync(join(dir, 'partial.json'), JSON.stringify({ ...creds, token: '' }));
+    expect(loadCredentials(join(dir, 'partial.json'))).toBeNull();
+    writeFileSync(join(dir, 'odd.json'), JSON.stringify({ ...creds, expiresAt: 5 }));
+    expect(loadCredentials(join(dir, 'odd.json'))).toBeNull();
     expect(isExpired({ ...creds, expiresAt: '2000-01-01T00:00:00Z' })).toBe(true);
     expect(isExpired(creds)).toBe(false);
     saveCredentials(creds, join(dir, 'c.json'));
     expect(clearCredentials(join(dir, 'c.json'))).toBe(true);
     expect(clearCredentials(join(dir, 'c.json'))).toBe(false);
   });
+
+  it.effect('keeps the login in the config directory the environment names', () =>
+    Effect.gen(function* () {
+      const dir = join(tempDir(), 'plat');
+      const credentials = yield* Credentials.pipe(
+        Effect.provide(Credentials.layer.pipe(Layer.provide(Layer.succeed(Env, { PLAT_CONFIG_DIR: dir })))),
+      );
+      assert.strictEqual(credentials.path, join(dir, 'credentials.json'));
+      assert.isUndefined(yield* credentials.load);
+      yield* credentials.save(creds);
+      assert.deepStrictEqual(loadCredentials(credentials.path), creds);
+      assert.deepStrictEqual(yield* credentials.load, creds);
+      assert.strictEqual(yield* credentials.clear, true);
+      assert.strictEqual(yield* credentials.clear, false);
+    }),
+  );
+
+  it.effect('falls back to XDG_CONFIG_HOME', () =>
+    Effect.gen(function* () {
+      const xdg = tempDir();
+      const credentials = yield* Credentials.pipe(
+        Effect.provide(Credentials.layer.pipe(Layer.provide(Layer.succeed(Env, { XDG_CONFIG_HOME: xdg })))),
+      );
+      assert.strictEqual(credentials.path, join(xdg, 'plat', 'credentials.json'));
+    }),
+  );
 });

@@ -8,9 +8,8 @@ import { strToU8, zipSync } from 'fflate';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { ensureRole } from '../../src/drivers/iam.ts';
 import { createRevision, ensureWebFunction, pruneRevisions } from '../../src/drivers/web-function.ts';
-import { type Engine, engineContext, policies } from '../../src/index.ts';
-import { isNotImplemented } from '../../src/util.ts';
-import { hasEmulator, useEmulator } from './emulator.ts';
+import { AwsError, type Engine, policies } from '../../src/index.ts';
+import { hasEmulator, useEmulator, awsOf } from './emulator.ts';
 
 // The emulator implements Web Functions, revisions and (since after 1.0.385)
 // endpoints and revision deletion; this exercises the driver and the
@@ -24,12 +23,14 @@ describe.skipIf(!hasEmulator)('Web Function revisions on the emulator', () => {
   });
 
   it('creates a function, revisions, and prunes old ones', async () => {
-    const ctx = engineContext(engine);
-    const role = await ensureRole(ctx, {
-      name: 'web--test',
-      path: '/platform/apps/',
-      trust: policies.stageTrustPolicy(),
-    });
+    const ctx = awsOf(engine);
+    const role = await ctx.run(
+      ensureRole({
+        name: 'web--test',
+        path: '/platform/apps/',
+        trust: policies.stageTrustPolicy(),
+      }),
+    );
     const fnName = names.webFunction('web', 'test');
     const revision = async (i: number) => ({
       functionName: fnName,
@@ -47,33 +48,37 @@ describe.skipIf(!hasEmulator)('Web Function revisions on the emulator', () => {
     });
 
     // AWS creates a function together with its first revision and endpoint.
-    const created = await ensureWebFunction(ctx, {
-      name: fnName,
-      initial: { revision: await revision(0), endpointName: names.webEndpoints()[0] },
-    });
+    const created = await ctx.run(
+      ensureWebFunction({
+        name: fnName,
+        initial: { revision: await revision(0), endpointName: names.webEndpoints()[0] },
+      }),
+    );
     expect(created.arn).toContain(':web-function/');
-    const again = await ensureWebFunction(ctx, {
-      name: fnName,
-      initial: { revision: await revision(0), endpointName: names.webEndpoints()[0] },
-    });
+    const again = await ctx.run(
+      ensureWebFunction({
+        name: fnName,
+        initial: { revision: await revision(0), endpointName: names.webEndpoints()[0] },
+      }),
+    );
     expect(again).toEqual({ arn: created.arn });
 
     const ids: string[] = created.initialRevisionId ? [created.initialRevisionId] : [];
-    while (ids.length < 4) ids.push(await createRevision(ctx, await revision(ids.length)));
+    while (ids.length < 4) ids.push(await ctx.run(createRevision(await revision(ids.length))));
     expect(new Set(ids).size).toBe(4);
     const lw = ctx.clients.lambdaWeb;
 
     // The first revision serves the endpoint, so it's kept the way a stage keeps
     // its endpoints' revisions: AWS refuses to delete one serving traffic.
     const [serving, , ...newest] = ids as [string, string, string, string];
-    await pruneRevisions(ctx, fnName, { keepNewest: 2, keep: [serving] });
+    await ctx.run(pruneRevisions(fnName, { keepNewest: 2, keep: [serving] }));
     const after = (await lw.send(new ListWebFunctionRevisionsCommand({ functionName: fnName }))).revisions;
     // Emulator 1.0.385 doesn't implement deleting revisions, so pruning leaves them all there.
     const deletes = await lw
       .send(new DeleteWebFunctionRevisionCommand({ functionName: fnName, revisionId: randomUUID() }))
       .then(
         () => true,
-        (e: unknown) => !isNotImplemented(e),
+        (e: unknown) => !(e instanceof AwsError && e.reason._tag === 'NotImplemented'),
       );
     expect((after ?? []).map((r) => r.revisionId ?? '').toSorted()).toEqual(
       (deletes ? [serving, ...newest] : ids).toSorted(),

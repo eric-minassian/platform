@@ -10,7 +10,9 @@ import {
   SetQueueAttributesCommand,
   TagQueueCommand,
 } from '@aws-sdk/client-sqs';
-import { type EngineContext, ignoreNotFound } from '../util.ts';
+import { Effect } from 'effect';
+import { send } from '../aws.ts';
+import { ignoreNotFound, ResourceFailed } from '../errors.ts';
 
 export interface QueueState {
   name: string;
@@ -19,84 +21,83 @@ export interface QueueState {
   created: boolean;
 }
 
-export async function getQueueUrl(ctx: EngineContext, name: string): Promise<string | undefined> {
-  const res = await ignoreNotFound(ctx.clients.sqs.send(new GetQueueUrlCommand({ QueueName: name })));
+export const getQueueUrl = Effect.fn('getQueueUrl')(function* (name: string) {
+  const res = yield* ignoreNotFound(send('sqs', new GetQueueUrlCommand({ QueueName: name })));
   return res?.QueueUrl;
-}
+});
 
 /** A queue's visibility timeout in seconds; undefined when the queue doesn't exist. */
-export async function getQueueVisibility(ctx: EngineContext, name: string): Promise<number | undefined> {
-  const url = await getQueueUrl(ctx, name);
+export const getQueueVisibility = Effect.fn('getQueueVisibility')(function* (name: string) {
+  const url = yield* getQueueUrl(name);
   if (!url) return undefined;
-  const res = await ignoreNotFound(
-    ctx.clients.sqs.send(
-      new GetQueueAttributesCommand({ QueueUrl: url, AttributeNames: ['VisibilityTimeout'] }),
-    ),
+  const res = yield* ignoreNotFound(
+    send('sqs', new GetQueueAttributesCommand({ QueueUrl: url, AttributeNames: ['VisibilityTimeout'] })),
   );
   const value = res?.Attributes?.VisibilityTimeout;
   return value === undefined ? undefined : Number(value);
-}
+});
 
-export async function setQueueAttributes(
-  ctx: EngineContext,
+export const setQueueAttributes = Effect.fn('setQueueAttributes')(function* (
   url: string,
   attributes: Record<string, string>,
-): Promise<void> {
-  await ctx.clients.sqs.send(new SetQueueAttributesCommand({ QueueUrl: url, Attributes: attributes }));
-}
+) {
+  yield* send('sqs', new SetQueueAttributesCommand({ QueueUrl: url, Attributes: attributes }));
+});
 
-export async function ensureQueue(
-  ctx: EngineContext,
-  spec: { name: string; attributes?: Record<string, string>; tags?: Record<string, string> },
-): Promise<QueueState> {
-  const sqs = ctx.clients.sqs;
-  let url = await getQueueUrl(ctx, spec.name);
-  let created = false;
-  if (!url) {
-    const res = await sqs.send(
-      new CreateQueueCommand({ QueueName: spec.name, Attributes: spec.attributes, tags: spec.tags }),
-    );
-    url = res.QueueUrl!;
-    created = true;
-    ctx.log('info', 'created queue', `queue ${spec.name}`);
-  } else {
-    if (spec.attributes && Object.keys(spec.attributes).length) {
-      await sqs.send(new SetQueueAttributesCommand({ QueueUrl: url, Attributes: spec.attributes }));
+export const ensureQueue = Effect.fn('ensureQueue')(
+  function* (spec: { name: string; attributes?: Record<string, string>; tags?: Record<string, string> }) {
+    let url = yield* getQueueUrl(spec.name);
+    let created = false;
+    if (!url) {
+      const res = yield* send(
+        'sqs',
+        new CreateQueueCommand({ QueueName: spec.name, Attributes: spec.attributes, tags: spec.tags }),
+      );
+      url = res.QueueUrl!;
+      created = true;
+      yield* Effect.logInfo('created queue');
+    } else {
+      if (spec.attributes && Object.keys(spec.attributes).length) {
+        yield* send('sqs', new SetQueueAttributesCommand({ QueueUrl: url, Attributes: spec.attributes }));
+      }
+      if (spec.tags) yield* send('sqs', new TagQueueCommand({ QueueUrl: url, Tags: spec.tags }));
     }
-    if (spec.tags) await sqs.send(new TagQueueCommand({ QueueUrl: url, Tags: spec.tags }));
-  }
-  const attrs = await sqs.send(
-    new GetQueueAttributesCommand({ QueueUrl: url, AttributeNames: ['QueueArn'] }),
-  );
-  return { name: spec.name, url, arn: attrs.Attributes!.QueueArn!, created };
-}
+    const attrs = yield* send(
+      'sqs',
+      new GetQueueAttributesCommand({ QueueUrl: url, AttributeNames: ['QueueArn'] }),
+    );
+    return { name: spec.name, url, arn: attrs.Attributes!.QueueArn!, created } satisfies QueueState;
+  },
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `queue ${spec.name}` }),
+);
 
-export async function deleteQueue(ctx: EngineContext, name: string): Promise<boolean> {
-  const url = await getQueueUrl(ctx, name);
-  if (!url) return false;
-  await ignoreNotFound(ctx.clients.sqs.send(new DeleteQueueCommand({ QueueUrl: url })));
-  ctx.log('info', 'deleted queue', `queue ${name}`);
-  return true;
-}
+export const deleteQueue = Effect.fn('deleteQueue')(
+  function* (name: string) {
+    const url = yield* getQueueUrl(name);
+    if (!url) return false;
+    yield* ignoreNotFound(send('sqs', new DeleteQueueCommand({ QueueUrl: url })));
+    yield* Effect.logInfo('deleted queue');
+    return true;
+  },
+  (effect, name) => Effect.annotateLogs(effect, { resource: `queue ${name}` }),
+);
 
-export async function listQueues(
-  ctx: EngineContext,
-  prefix: string,
-): Promise<Array<{ name: string; url: string }>> {
+export const listQueues = Effect.fn('listQueues')(function* (prefix: string) {
   const out: Array<{ name: string; url: string }> = [];
   let NextToken: string | undefined;
   do {
-    const res = await ctx.clients.sqs.send(new ListQueuesCommand({ QueueNamePrefix: prefix, NextToken }));
+    const res = yield* send('sqs', new ListQueuesCommand({ QueueNamePrefix: prefix, NextToken }));
     for (const url of res.QueueUrls ?? []) out.push({ url, name: url.slice(url.lastIndexOf('/') + 1) });
     NextToken = res.NextToken;
   } while (NextToken);
   return out;
-}
+});
 
 /** Messages a queue holds (visible, in flight and delayed); undefined when it doesn't exist. */
-export async function queueDepth(ctx: EngineContext, url: string): Promise<number | undefined> {
-  const res = await ignoreNotFound(
-    ctx.clients.sqs.send(
+export const queueDepth = Effect.fn('queueDepth')(function* (url: string) {
+  const res = yield* ignoreNotFound(
+    send(
+      'sqs',
       new GetQueueAttributesCommand({
         QueueUrl: url,
         AttributeNames: [
@@ -114,23 +115,22 @@ export async function queueDepth(ctx: EngineContext, url: string): Promise<numbe
     Number(a.ApproximateNumberOfMessagesNotVisible ?? 0) +
     Number(a.ApproximateNumberOfMessagesDelayed ?? 0)
   );
-}
+});
 
 /**
  * Moves every message visible on `from` to `to`, rewritten by `transform`,
  * deleting each once it's sent. Answers how many moved. Messages in flight
  * elsewhere stay where they are.
  */
-export async function moveMessages(
-  ctx: EngineContext,
+export const moveMessages = Effect.fn('moveMessages')(function* (
   from: string,
   to: string,
   transform: (body: string, receiveCount: number) => string,
-): Promise<number> {
-  const sqs = ctx.clients.sqs;
+) {
   let moved = 0;
   for (;;) {
-    const res = await sqs.send(
+    const res = yield* send(
+      'sqs',
       new ReceiveMessageCommand({
         QueueUrl: from,
         MaxNumberOfMessages: 10,
@@ -140,7 +140,8 @@ export async function moveMessages(
     );
     const messages = res.Messages ?? [];
     if (messages.length === 0) return moved;
-    const sent = await sqs.send(
+    const sent = yield* send(
+      'sqs',
       new SendMessageBatchCommand({
         QueueUrl: to,
         Entries: messages.map((m, i) => ({
@@ -152,7 +153,8 @@ export async function moveMessages(
     const ok = new Set((sent.Successful ?? []).map((e) => e.Id));
     const done = messages.filter((_, i) => ok.has(String(i)));
     if (done.length)
-      await sqs.send(
+      yield* send(
+        'sqs',
         new DeleteMessageBatchCommand({
           QueueUrl: from,
           Entries: done.map((m, i) => ({ Id: String(i), ReceiptHandle: m.ReceiptHandle! })),
@@ -160,6 +162,8 @@ export async function moveMessages(
       );
     moved += done.length;
     if (done.length < messages.length)
-      throw new Error(`could not move ${messages.length - done.length} messages from ${from}`);
+      return yield* new ResourceFailed({
+        message: `could not move ${messages.length - done.length} messages from ${from}`,
+      });
   }
-}
+});

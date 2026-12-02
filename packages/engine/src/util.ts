@@ -1,152 +1,62 @@
 import { TAGS } from '@ericminassian/platform-core';
-import type { AwsClients } from './clients.ts';
-
-export type EngineLog = (level: 'info' | 'warn' | 'error', msg: string, resource?: string) => void;
-
-/** What every driver receives. */
-export interface EngineContext {
-  clients: AwsClients;
-  region: string;
-  target: 'aws' | 'emulator';
-  log: EngineLog;
-  accountId(): Promise<string>;
-}
-
-export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-export function errorName(e: unknown): string {
-  const err = e as { name?: string; Code?: string; code?: string; __type?: string } | undefined;
-  return err?.name ?? err?.Code ?? err?.code ?? err?.__type ?? '';
-}
-
-export function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
-const NOT_FOUND = new Set([
-  'ResourceNotFoundException',
-  'ResourceNotFound',
-  'NoSuchEntity',
-  'NoSuchEntityException',
-  'NotFoundException',
-  'NotFound',
-  'NoSuchBucket',
-  'NoSuchKey',
-  'ParameterNotFound',
-  'QueueDoesNotExist',
-  'AWS.SimpleQueueService.NonExistentQueue',
-  'NoSuchHostedZone',
-  'NoSuchFunctionExists',
-  'NoSuchOriginAccessControl',
-  'NoSuchCachePolicy',
-  'NoSuchDistribution',
-  'EntityNotFound',
-]);
-
-export function isNotFound(e: unknown): boolean {
-  const name = errorName(e);
-  if (NOT_FOUND.has(name)) return true;
-  const status = (e as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
-  return status === 404 && !name.includes('Conflict');
-}
-
-export function isNotImplemented(e: unknown): boolean {
-  return errorName(e) === 'NotImplemented' || /not implemented/i.test(errorMessage(e));
-}
-
-/** Swallow not-found errors (for deletes and probes). */
-export async function ignoreNotFound<T>(p: Promise<T>): Promise<T | undefined> {
-  try {
-    return await p;
-  } catch (e) {
-    if (isNotFound(e)) return undefined;
-    throw e;
-  }
-}
-
-/** How long `waitFor` polls at its flat interval before it backs off. */
-const FLAT_POLL_MS = 30_000;
+import { Duration, Effect, Schedule } from 'effect';
+import { ResourceFailed } from './errors.ts';
 
 /**
- * Poll until `fn` returns a truthy value: every `intervalMs` (default 400 ms)
- * for the first 30 s, which is when nearly every update, version or table
- * settles and a late look costs the deploy that long; then backing off to
- * 5 s, so a long wait doesn't spend the API's rate limit.
+ * How `waitFor` polls: every 400 ms for the first 30 s, which is when nearly
+ * every update, version or table settles and a late look costs the deploy
+ * that long; then backing off ×1.5 to 5 s apart, so a long wait doesn't spend
+ * the API's rate limit.
  */
-export async function waitFor<T>(
-  what: string,
-  fn: () => Promise<T | undefined | null | false>,
-  opts: { timeoutMs?: number; intervalMs?: number } = {},
-): Promise<T> {
-  const start = Date.now();
-  const deadline = start + (opts.timeoutMs ?? 120_000);
-  let interval = opts.intervalMs ?? 400;
-  for (;;) {
-    const v = await fn();
-    if (v) return v;
-    const now = Date.now();
-    if (now > deadline) throw new Error(`Timed out waiting for ${what}`);
-    await sleep(interval);
-    if (now - start >= FLAT_POLL_MS) interval = Math.min(interval * 1.5, 5_000);
-  }
-}
+export const POLL = Schedule.concat(
+  Schedule.spaced('400 millis').pipe(Schedule.upTo({ duration: '30 seconds' })),
+  Schedule.min([Schedule.exponential('600 millis', 1.5), Schedule.spaced('5 seconds')]),
+);
 
-/** Retry while `when(error)` is true (e.g. IAM eventual consistency). */
-export async function retry<T>(
-  fn: () => Promise<T>,
-  opts: { when: (e: unknown) => boolean; attempts?: number; delayMs?: number; maxDelayMs?: number },
-): Promise<T> {
-  const attempts = opts.attempts ?? 10;
-  let delay = opts.delayMs ?? 1_000;
-  for (let i = 1; ; i++) {
-    try {
-      return await fn();
-    } catch (e) {
-      if (i >= attempts || !opts.when(e)) throw e;
-      await sleep(delay);
-      delay = Math.min(delay * 1.5, opts.maxDelayMs ?? 10_000);
-    }
-  }
-}
+/**
+ * Up to `attempts` tries in all, `delay` apart at first and ×1.5 after each,
+ * up to `maxDelay` (default 10 s): for a domain's eventual consistency. The
+ * SDK's own retries (`maxAttempts`) handle throttling.
+ */
+export const backoff = (options: {
+  attempts: number;
+  delay: Duration.Input;
+  maxDelay?: Duration.Input;
+}): Schedule.Schedule<Duration.Duration> =>
+  Schedule.min([
+    Schedule.exponential(options.delay, 1.5),
+    Schedule.spaced(options.maxDelay ?? '10 seconds'),
+  ]).pipe(Schedule.upTo({ times: options.attempts - 1 }));
+
+/** The default domain retry: 10 tries, 1 s apart at first, backing off to 10 s. */
+export const RETRY = backoff({ attempts: 10, delay: '1 second' });
 
 /**
  * Retrying a call that names a role created moments ago: IAM takes ~10 s
- * before Lambda can assume it. Polled about every 1.5 s, so the call goes
+ * before Lambda can assume it. Tried about every 1.5 s, so the call goes
  * through soon after it can, for up to ~90 s.
  */
-export const ROLE_PROPAGATION = { attempts: 60, delayMs: 1_000, maxDelayMs: 1_500 } as const;
+export const ROLE_PROPAGATION = backoff({ attempts: 60, delay: '1 second', maxDelay: '1.5 seconds' });
 
-/** Waits for every promise, then fails with the first failure, so nothing runs on after a deploy fails. */
-export async function settleAll<T extends readonly unknown[] | []>(
-  promises: T,
-): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
-  const results: ReadonlyArray<PromiseSettledResult<unknown>> = await Promise.allSettled(
-    promises as readonly unknown[],
+/**
+ * Runs `probe` on `POLL` until it answers something truthy, which it
+ * returns; after `timeout` (default 2 minutes) fails with "Timed out waiting
+ * for `what`".
+ */
+export const waitFor = <A, E, R>(
+  what: string,
+  probe: Effect.Effect<A | undefined | null | false, E, R>,
+  options: { timeout?: Duration.Input } = {},
+): Effect.Effect<A, E | ResourceFailed, R> =>
+  probe.pipe(
+    Effect.repeat({ until: Boolean, schedule: POLL }),
+    // POLL never ends, so the repeat answers only once `until` holds.
+    Effect.map((v) => v as A),
+    Effect.timeoutOrElse({
+      duration: options.timeout ?? '2 minutes',
+      orElse: () => Effect.fail(new ResourceFailed({ message: `Timed out waiting for ${what}` })),
+    }),
   );
-  const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-  if (failed) throw failed.reason;
-  return results.map((r) => (r as PromiseFulfilledResult<unknown>).value) as {
-    -readonly [K in keyof T]: Awaited<T[K]>;
-  };
-}
-
-/** Run async work over items with bounded concurrency. */
-export async function mapLimit<T, R>(
-  items: readonly T[],
-  limit: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const out = Array.from<R>({ length: items.length });
-  let next = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const i = next++;
-      out[i] = await fn(items[i]!);
-    }
-  });
-  await Promise.all(workers);
-  return out;
-}
 
 // ------------------------------------------------------------------ tags
 

@@ -1,14 +1,15 @@
 import { stripVTControlCharacters } from 'node:util';
+import { beforeEach, describe, expect, it } from '@effect/vitest';
 import type {
   AnalyticsResponse,
   ErrorGroup,
+  Experiment,
   ExperimentResults,
   FlagSummary,
   SessionResponse,
   VitalsResponse,
 } from '@ericminassian/platform-core';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiClient } from '../src/api.ts';
+import { Effect } from 'effect';
 import {
   change,
   compact,
@@ -33,10 +34,7 @@ import {
   variantOf,
 } from '../src/commands/flags.ts';
 import { formatErrorGroup, logStream } from '../src/commands/observe.ts';
-import { saveCredentials } from '../src/credentials.ts';
-import { createProgram } from '../src/main.ts';
-import { setJsonMode } from '../src/util/output.ts';
-import { tempDir } from './helpers.ts';
+import { fakePlat, type Sent } from './helpers.ts';
 
 const plain = stripVTControlCharacters;
 const at = '2026-11-16T10:00:00.000Z';
@@ -79,58 +77,70 @@ const legacy: FlagSummary = {
 
 describe('parsing', () => {
   it('reads steps as page:/route or event:name', () => {
-    expect(parseStep('page:/board/:id')).toEqual({ kind: 'page', route: '/board/:id' });
-    expect(parseStep('event:list.shared')).toEqual({ kind: 'event', name: 'list.shared' });
-    expect(() => parseStep('view:/')).toThrow('a step is page:/route or event:name, not "view:/"');
-    expect(() => parseStep('page:board', '--goal')).toThrow(/^--goal is page:/);
+    expect(Effect.runSync(parseStep('page:/board/:id'))).toEqual({ kind: 'page', route: '/board/:id' });
+    expect(Effect.runSync(parseStep('event:list.shared'))).toEqual({ kind: 'event', name: 'list.shared' });
+    expect(() => Effect.runSync(parseStep('view:/'))).toThrow(
+      'a step is page:/route or event:name, not "view:/"',
+    );
+    expect(() => Effect.runSync(parseStep('page:board', '--goal'))).toThrow(/^--goal is page:/);
   });
 
   it('reads filters as a dimension and its value', () => {
-    expect(parseAnalyticsFilter('country=DE')).toEqual({ dim: 'country', value: 'DE' });
-    expect(parseAnalyticsFilter('page=/a=b')).toEqual({ dim: 'page', value: '/a=b' });
-    expect(() => parseAnalyticsFilter('city=Paris')).toThrow(
+    expect(Effect.runSync(parseAnalyticsFilter('country=DE'))).toEqual({ dim: 'country', value: 'DE' });
+    expect(Effect.runSync(parseAnalyticsFilter('page=/a=b'))).toEqual({ dim: 'page', value: '/a=b' });
+    expect(() => Effect.runSync(parseAnalyticsFilter('city=Paris'))).toThrow(
       /--filter dimension is one of page, entry, channel/,
     );
-    expect(() => parseAnalyticsFilter('country=')).toThrow(
+    expect(() => Effect.runSync(parseAnalyticsFilter('country='))).toThrow(
       '--filter expects dimension=value, got "country="',
     );
   });
 
   it('reads percentages and splits', () => {
-    expect(percent('12.5', '--rollout')).toBe(12.5);
-    expect(() => percent('101', '--rollout')).toThrow('--rollout takes a percentage from 0 to 100');
-    expect(() => percent('', '--rollout')).toThrow('--rollout takes a percentage from 0 to 100');
-    expect(parseSplit('control=50, cheap=50')).toEqual({ control: 50, cheap: 50 });
-    expect(() => parseSplit('control=50')).toThrow('--split names at least two variants');
-    expect(() => parseSplit('a=50,b')).toThrow(/variant=weight/);
+    expect(Effect.runSync(percent('12.5', '--rollout'))).toBe(12.5);
+    expect(() => Effect.runSync(percent('101', '--rollout'))).toThrow(
+      '--rollout takes a percentage from 0 to 100',
+    );
+    expect(() => Effect.runSync(percent('', '--rollout'))).toThrow(
+      '--rollout takes a percentage from 0 to 100',
+    );
+    expect(Effect.runSync(parseSplit('control=50, cheap=50'))).toEqual({ control: 50, cheap: 50 });
+    expect(() => Effect.runSync(parseSplit('control=50'))).toThrow('--split names at least two variants');
+    expect(() => Effect.runSync(parseSplit('a=50,b'))).toThrow(/variant=weight/);
   });
 
   it('merges user overrides: an empty variant unpins, on and off name an on/off flag’s variants', () => {
-    expect(mergeUsers(pricing, pricing.state.users, ['Bob@X.com=control', 'ada@x.com='])).toEqual({
+    expect(
+      Effect.runSync(mergeUsers(pricing, pricing.state.users, ['Bob@X.com=control', 'ada@x.com='])),
+    ).toEqual({
       'bob@x.com': 'control',
     });
-    expect(mergeUsers(legacy, undefined, ['0a1b2c3d=on', 'e@x.com=off'])).toEqual({
+    expect(Effect.runSync(mergeUsers(legacy, undefined, ['0a1b2c3d=on', 'e@x.com=off']))).toEqual({
       '0a1b2c3d': 'true',
       'e@x.com': 'false',
     });
-    expect(() => mergeUsers(legacy, undefined, ['=on'])).toThrow(/--user expects/);
+    expect(() => Effect.runSync(mergeUsers(legacy, undefined, ['=on']))).toThrow(/--user expects/);
     expect(variantOf(pricing, 'on')).toBe('on');
     expect(variantOf(legacy, 'on')).toBe('true');
   });
 
   it('builds a flag change, refusing contradictions and no change at all', () => {
-    expect(flagChange({ stage: 'prod', on: true, rollout: '25' }, undefined)).toEqual({
+    expect(Effect.runSync(flagChange({ stage: 'prod', on: true, rollout: '25' }, undefined))).toEqual({
       enabled: true,
       rollout: 25,
     });
-    expect(flagChange({ stage: 'prod', serve: 'on' }, legacy)).toEqual({ serve: 'true' });
-    expect(() => flagChange({ stage: 'prod', on: true, off: true }, undefined)).toThrow(/contradict/);
-    expect(() => flagChange({ stage: 'prod' }, undefined)).toThrow(/^nothing to change/);
+    expect(Effect.runSync(flagChange({ stage: 'prod', serve: 'on' }, legacy))).toEqual({ serve: 'true' });
+    expect(() => Effect.runSync(flagChange({ stage: 'prod', on: true, off: true }, undefined))).toThrow(
+      /contradict/,
+    );
+    expect(() => Effect.runSync(flagChange({ stage: 'prod' }, undefined))).toThrow(/^nothing to change/);
   });
 
   it('takes browser as a log stream', () => {
-    expect(logStream('browser')).toBe('browser');
-    expect(() => logStream('edge')).toThrow('--stream takes web, worker or browser, got "edge"');
+    expect(Effect.runSync(logStream('browser'))).toBe('browser');
+    expect(() => Effect.runSync(logStream('edge'))).toThrow(
+      '--stream takes web, worker or browser, got "edge"',
+    );
   });
 });
 
@@ -447,67 +457,107 @@ describe('flags output', () => {
   });
 });
 
+const experiment: Experiment = {
+  id: 'x_1',
+  flag: 'pricing',
+  stage: 'prod',
+  goal: { kind: 'page', route: '/paid' },
+  variants: ['control', 'cheap'],
+  split: { control: 50, cheap: 50 },
+  rollout: 100,
+  startedAt: at,
+  startedBy: 'bob',
+  status: 'running',
+};
+const sessionSummary = {
+  sid: '0123456789abcdef',
+  start: at,
+  end: at,
+  durationMs: 0,
+  pages: 1,
+  entry: '/',
+  errors: 0,
+  events: 0,
+  replay: true,
+};
+const window = { stage: 'prod', from: at, to: at, res: '1h' };
+
+/** A DELETE's answer: the flag endpoint declares an empty 200 (`Schema.Void`), the others a 204. */
+const deleted = ({ url }: Sent) =>
+  new Response(null, { status: url.pathname.includes('/flags/') ? 200 : 204 });
+
+/** Each endpoint's answer when a test sets none: empty, but as the contract has it. */
+function emptyAnswer({ method, url }: Sent): unknown {
+  const route = `${method} ${url.pathname.replace(/^\/v1\/apps\/[^/]+/, '')}`;
+  if (route === 'GET /analytics') return summary;
+  if (route === 'GET /analytics/breakdown')
+    return { by: url.searchParams.get('by'), rows: [], source: 'rollups' };
+  if (route === 'GET /vitals')
+    return { ...window, vitals: [], series: [], pages: [], devices: [], source: 'rollups' };
+  if (route === 'GET /vitals/elements') return { vital: url.searchParams.get('vital'), rows: [] };
+  if (route === 'GET /events') return { ...window, events: [], series: [] };
+  if (/^GET \/events\/[^/]+\/props$/.test(route)) return { name: 'list.shared', prop: 'size', rows: [] };
+  if (route === 'POST /funnel') return { unit: 'session', steps: [] };
+  if (route === 'GET /retention') return { period: 'day', cohorts: [] };
+  if (route === 'GET /sessions') return { sessions: [] };
+  if (/^GET \/sessions\/[^/]+\/replay$/.test(route)) return { sid: sessionSummary.sid, chunks: [] };
+  if (/^GET \/sessions\/[^/]+$/.test(route)) return { session: sessionSummary, items: [] };
+  if (route === 'GET /flags') return { stage: url.searchParams.get('stage'), flags: [pricing, legacy] };
+  if (route.startsWith('PATCH /flags/')) return pricing;
+  if (route === 'GET /experiments') return { experiments: [] };
+  if (/^GET \/experiments\/[^/]+$/.test(route))
+    return { experiment, control: 'control', variants: [], decided: false };
+  if (/^POST \/(flags\/[^/]+\/experiment|experiments\/[^/]+\/stop)$/.test(route)) return experiment;
+  if (route === 'GET /errors') return [];
+  return {};
+}
+
 describe('requests', () => {
   it('calls the analytics and flags endpoints', async () => {
-    const calls: string[] = [];
-    const api = new ApiClient({
-      baseUrl: 'https://api.test',
-      token: 't',
-      fetch: (async (url: string, init?: RequestInit) => {
-        calls.push(
-          `${init?.method} ${decodeURIComponent(url)}${typeof init?.body === 'string' ? ` ${init.body}` : ''}`,
-        );
-        return new Response('{}');
-      }) as unknown as typeof fetch,
-    });
-    const w = { stage: 'prod', from: 1, to: 2 };
-    const f = [{ dim: 'country' as const, value: 'DE' }];
-    await api.analytics('shop', { ...w, filters: f });
-    await api.analytics('shop', { ...w, filters: [] });
-    await api.breakdown('shop', { ...w, by: 'referrer', limit: 5 });
-    await api.vitals('shop', { ...w, filters: [{ dim: 'page', value: '/a' }] });
-    await api.vitalElements('shop', { ...w, vital: 'inp' });
-    await api.events('shop', w);
-    await api.eventProps('shop', 'list.shared', { ...w, prop: 'size' });
-    await api.funnel('shop', {
-      stage: 'prod',
-      from: '1',
-      to: '2',
-      steps: [
-        { kind: 'page', route: '/' },
-        { kind: 'event', name: 'a' },
-      ],
-      within: '1d',
-    });
-    await api.retention('shop', { stage: 'prod', period: 'day', start: { kind: 'event', name: 'a' } });
-    await api.sessions('shop', { ...w, filters: { errors: true }, limit: 10 });
-    await api.session('shop', 'abc', w);
-    await api.replay('shop', 'abc', w);
-    await api.flags('shop', { stage: 'prod' });
-    await api.updateFlag('shop', 'pricing', { stage: 'pr-3' }, { enabled: true, rollout: 10 });
-    await api.removeFlag('shop', 'old-nav', { stage: 'prod' });
-    await api.experiments('shop', { stage: 'prod' });
-    await api.startExperiment(
-      'shop',
-      'pricing',
-      { stage: 'prod' },
-      { goal: { kind: 'page', route: '/paid' } },
+    const plat = fakePlat((request) =>
+      request.method === 'DELETE' ? deleted(request) : Response.json(emptyAnswer(request)),
     );
-    await api.stopExperiment('shop', 'x_1', { stage: 'prod' }, { ship: 'cheap' });
-    await api.experiment('shop', 'x_1', { stage: 'prod' });
+    const calls: string[] = [];
+    const run = async (...args: string[]) => {
+      await plat.run(...args, '--app', 'shop', '--api-url', 'https://api.test');
+      expect(plat.exitCode, args.join(' ')).toBeUndefined();
+      calls.push(
+        ...plat.sent.map((c) =>
+          `${c.method} ${decodeURIComponent(c.url.href)}${c.body === null ? '' : ` ${JSON.stringify(c.body)}`}`
+            .replace(/from=\d+&to=\d+/, 'from=…&to=…')
+            .replace(/"from":"\d+","to":"\d+"/, '"from":"…","to":"…"'),
+        ),
+      );
+    };
+    await run('analytics', '--filter', 'country=DE', '--by', 'referrer', '--limit', '5');
+    await run('vitals', '--page', '/a');
+    await run('vitals', '--elements', 'inp');
+    await run('events');
+    await run('events', 'list.shared', '--by', 'size');
+    await run('funnel', 'page:/', 'event:a', '--within', '1d');
+    await run('retention', '--period', 'day', '--start', 'event:a');
+    await run('sessions', '--errors', '--limit', '10');
+    await run('sessions', 'abc');
+    await run('sessions', 'abc', '--replay');
+    await run('flags');
+    await run('flags', 'set', 'pricing', '--on', '--rollout', '10', '--stage', 'pr-3');
+    await run('flags', 'rm', 'old-nav', '--yes');
+    await run('experiments');
+    await run('experiments', 'start', 'pricing', '--goal', 'page:/paid');
+    await run('experiments', 'stop', 'x_1', '--ship', 'cheap');
+    await run('experiments', 'x_1');
     expect(calls).toEqual([
-      'GET https://api.test/v1/apps/shop/analytics?stage=prod&from=1&to=2&f=[{"dim":"country","value":"DE"}]',
-      'GET https://api.test/v1/apps/shop/analytics?stage=prod&from=1&to=2',
-      'GET https://api.test/v1/apps/shop/analytics/breakdown?stage=prod&from=1&to=2&by=referrer&limit=5',
-      'GET https://api.test/v1/apps/shop/vitals?stage=prod&from=1&to=2&f=[{"dim":"page","value":"/a"}]',
-      'GET https://api.test/v1/apps/shop/vitals/elements?stage=prod&from=1&to=2&vital=inp',
-      'GET https://api.test/v1/apps/shop/events?stage=prod&from=1&to=2',
-      'GET https://api.test/v1/apps/shop/events/list.shared/props?stage=prod&from=1&to=2&prop=size',
-      'POST https://api.test/v1/apps/shop/funnel {"stage":"prod","from":"1","to":"2","steps":[{"kind":"page","route":"/"},{"kind":"event","name":"a"}],"within":"1d"}',
+      'GET https://api.test/v1/apps/shop/analytics?stage=prod&from=…&to=…&f=[{"dim":"country","value":"DE"}]',
+      'GET https://api.test/v1/apps/shop/analytics/breakdown?stage=prod&from=…&to=…&by=referrer&f=[{"dim":"country","value":"DE"}]&limit=5',
+      'GET https://api.test/v1/apps/shop/vitals?stage=prod&from=…&to=…&f=[{"dim":"page","value":"/a"}]',
+      'GET https://api.test/v1/apps/shop/vitals/elements?stage=prod&from=…&to=…&vital=inp&limit=20',
+      'GET https://api.test/v1/apps/shop/events?stage=prod&from=…&to=…',
+      'GET https://api.test/v1/apps/shop/events/list.shared/props?stage=prod&from=…&to=…&prop=size&limit=20',
+      'POST https://api.test/v1/apps/shop/funnel {"stage":"prod","from":"…","to":"…","steps":[{"kind":"page","route":"/"},{"kind":"event","name":"a"}],"within":"1d"}',
       'GET https://api.test/v1/apps/shop/retention?stage=prod&period=day&start={"kind":"event","name":"a"}',
-      'GET https://api.test/v1/apps/shop/sessions?stage=prod&from=1&to=2&limit=10&f={"errors":true}',
-      'GET https://api.test/v1/apps/shop/sessions/abc?stage=prod&from=1&to=2',
-      'GET https://api.test/v1/apps/shop/sessions/abc/replay?stage=prod&from=1&to=2',
+      'GET https://api.test/v1/apps/shop/sessions?stage=prod&from=…&to=…&f={"errors":true}&limit=10',
+      'GET https://api.test/v1/apps/shop/sessions/abc?stage=prod&from=…&to=…',
+      'GET https://api.test/v1/apps/shop/sessions/abc/replay?stage=prod&from=…&to=…',
       'GET https://api.test/v1/apps/shop/flags?stage=prod',
       'PATCH https://api.test/v1/apps/shop/flags/pricing?stage=pr-3 {"enabled":true,"rollout":10}',
       'DELETE https://api.test/v1/apps/shop/flags/old-nav?stage=prod',
@@ -520,54 +570,25 @@ describe('requests', () => {
 });
 
 describe('commands', () => {
-  const calls: Array<{ method: string; url: URL; body?: unknown }> = [];
-  let out = '';
   const answers: Record<string, unknown> = {};
+  const plat = fakePlat((request) => {
+    const key = `${request.method} ${request.url.pathname}`;
+    return request.method === 'DELETE'
+      ? deleted(request)
+      : Response.json(answers[key] ?? emptyAnswer(request));
+  });
   beforeEach(() => {
-    calls.length = 0;
-    out = '';
-    vi.stubEnv('PLAT_CONFIG_DIR', tempDir());
-    // In CI the client would otherwise sign in with the workflow's OIDC token.
-    vi.stubEnv('GITHUB_ACTIONS', '');
-    saveCredentials({
-      apiUrl: 'https://api.test',
-      token: 't',
-      github: 'bob',
-      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-    });
-    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-      const u = new URL(url);
-      calls.push({
-        method: init?.method ?? 'GET',
-        url: u,
-        ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) as unknown } : {}),
-      });
-      const key = `${init?.method ?? 'GET'} ${u.pathname}`;
-      return init?.method === 'DELETE'
-        ? new Response(null, { status: 204 })
-        : new Response(JSON.stringify(answers[key] ?? {}));
-    });
-    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
-      out += String(chunk);
-      return true;
-    });
-    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    for (const key of Object.keys(answers)) delete answers[key];
   });
-  afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
-    setJsonMode(false);
-    process.exitCode = undefined;
-  });
-  const run = (...args: string[]) =>
-    createProgram().parseAsync(['node', 'plat', ...args, '--app', 'shop', '--api-url', 'https://api.test']);
+  const calls = () => plat.sent;
+  const out = () => plat.io.out;
+  const run = (...args: string[]) => plat.run(...args, '--app', 'shop', '--api-url', 'https://api.test');
 
   it('reads the totals and a breakdown together, filtered', async () => {
     answers['GET /v1/apps/shop/analytics'] = summary;
     answers['GET /v1/apps/shop/analytics/breakdown'] = { by: 'channel', rows: [], source: 'insights' };
     await run('analytics', '--by', 'channel', '--filter', 'country=DE', '--since', '30d', '--json');
-    const [a, b] = calls;
+    const [a, b] = calls();
     expect(a?.url.pathname).toBe('/v1/apps/shop/analytics');
     expect(JSON.parse(a?.url.searchParams.get('f') ?? '')).toEqual([{ dim: 'country', value: 'DE' }]);
     expect(Number(a?.url.searchParams.get('to')) - Number(a?.url.searchParams.get('from'))).toBe(
@@ -575,19 +596,22 @@ describe('commands', () => {
     );
     expect(b?.url.searchParams.get('by')).toBe('channel');
     expect(b?.url.searchParams.get('limit')).toBe('20');
-    expect(JSON.parse(out)).toEqual({ summary, breakdown: answers['GET /v1/apps/shop/analytics/breakdown'] });
+    expect(JSON.parse(out())).toEqual({
+      summary,
+      breakdown: answers['GET /v1/apps/shop/analytics/breakdown'],
+    });
   });
 
   it('refuses an unknown dimension before calling the API', async () => {
     await run('analytics', '--by', 'city');
-    expect(calls).toEqual([]);
-    expect(process.exitCode).toBe(2);
+    expect(calls()).toEqual([]);
+    expect(plat.exitCode).toBe(2);
   });
 
   it('posts a funnel’s steps and window', async () => {
     answers['POST /v1/apps/shop/funnel'] = { unit: 'user', steps: [] };
     await run('funnel', 'page:/pricing', 'event:signup', '--within', '7d', '--stage', 'pr-3');
-    const body = calls[0]?.body as Record<string, unknown>;
+    const body = calls()[0]?.body as Record<string, unknown>;
     expect(body).toMatchObject({
       stage: 'pr-3',
       within: '7d',
@@ -603,20 +627,22 @@ describe('commands', () => {
     answers['GET /v1/apps/shop/sessions'] = { sessions: [] };
     answers['GET /v1/apps/shop/sessions/0123456789abcdef/replay'] = { sid: '0123456789abcdef', chunks: [] };
     await run('sessions', '--errors', '--device', 'mobile', '--page', '/board');
+    const list = calls()[0];
     await run('sessions', '0123456789abcdef', '--replay');
-    expect(JSON.parse(calls[0]?.url.searchParams.get('f') ?? '')).toEqual({
+    expect(JSON.parse(list?.url.searchParams.get('f') ?? '')).toEqual({
       errors: true,
       page: '/board',
       device: 'mobile',
     });
-    expect(calls[1]?.url.pathname).toBe('/v1/apps/shop/sessions/0123456789abcdef/replay');
-    expect(plain(out)).toContain('(session 0123456789abcdef has no replay in this range)');
+    expect(calls()[0]?.url.pathname).toBe('/v1/apps/shop/sessions/0123456789abcdef/replay');
+    expect(plain(out())).toContain('(session 0123456789abcdef has no replay in this range)');
   });
 
   it('lists flags by default, and sets one keeping the other overrides', async () => {
     answers['GET /v1/apps/shop/flags'] = { stage: 'prod', flags: [pricing] };
     answers['PATCH /v1/apps/shop/flags/pricing'] = pricing;
     await run('flags', '--stage', 'prod');
+    const listed = calls().map((c) => `${c.method} ${c.url.pathname}`);
     await run(
       'flags',
       'set',
@@ -628,29 +654,29 @@ describe('commands', () => {
       '--rollout',
       '30',
     );
-    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
+    expect([...listed, ...calls().map((c) => `${c.method} ${c.url.pathname}`)]).toEqual([
       'GET /v1/apps/shop/flags',
       'GET /v1/apps/shop/flags',
       'PATCH /v1/apps/shop/flags/pricing',
     ]);
-    expect(calls[2]?.body).toEqual({
+    expect(calls()[1]?.body).toEqual({
       rollout: 30,
       serve: 'cheap',
       users: { 'ada@x.com': 'cheap', 'bob@x.com': 'control' },
     });
-    expect(plain(out)).toContain('✓ pricing on prod is on: 50% get cheap');
+    expect(plain(out())).toContain('✓ pricing on prod is on: 50% get cheap');
   });
 
   it('turns a flag on without reading it first, and deletes one after --yes', async () => {
     answers['PATCH /v1/apps/shop/flags/old-nav'] = { ...legacy, state: { ...legacy.state, enabled: true } };
     await run('flags', 'set', 'old-nav', '--on');
+    const set = calls().map((c) => [`${c.method} ${c.url.pathname}`, c.body]);
     await run('flags', 'rm', 'old-nav', '--yes', '--json');
-    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
-      'PATCH /v1/apps/shop/flags/old-nav',
-      'DELETE /v1/apps/shop/flags/old-nav',
+    expect([...set, ...calls().map((c) => [`${c.method} ${c.url.pathname}`, c.body])]).toEqual([
+      ['PATCH /v1/apps/shop/flags/old-nav', { enabled: true }],
+      ['DELETE /v1/apps/shop/flags/old-nav', null],
     ]);
-    expect(calls[0]?.body).toEqual({ enabled: true });
-    expect(JSON.parse(out.slice(out.indexOf('{')))).toEqual({
+    expect(JSON.parse(out())).toEqual({
       flag: 'old-nav',
       stage: 'prod',
       deleted: true,
@@ -659,8 +685,9 @@ describe('commands', () => {
 
   it('shows an experiment’s results from `plat experiments <id>`', async () => {
     await run('experiments', 'x_1', '--stage', 'pr-3', '--json');
+    const results = calls().map((c) => `${c.url.pathname}${c.url.search}`);
     await run('experiments');
-    expect(calls.map((c) => `${c.url.pathname}${c.url.search}`)).toEqual([
+    expect([...results, ...calls().map((c) => `${c.url.pathname}${c.url.search}`)]).toEqual([
       '/v1/apps/shop/experiments/x_1?stage=pr-3',
       '/v1/apps/shop/experiments?stage=prod',
     ]);
@@ -668,21 +695,23 @@ describe('commands', () => {
 
   it('starts and stops experiments', async () => {
     answers['POST /v1/apps/shop/flags/pricing/experiment'] = {
+      ...experiment,
       id: 'x_2',
-      flag: 'pricing',
       goal: { kind: 'event', name: 'signup' },
       split: { control: 70, cheap: 30 },
     };
-    answers['POST /v1/apps/shop/experiments/x_2/stop'] = { id: 'x_2', flag: 'pricing' };
+    answers['POST /v1/apps/shop/experiments/x_2/stop'] = { ...experiment, id: 'x_2', status: 'stopped' };
     await run('experiments', 'start', 'pricing', '--goal', 'event:signup', '--split', 'control=70,cheap=30');
+    const started = calls()[0]?.body;
+    const startOut = out();
     await run('experiments', 'stop', 'x_2');
-    expect(calls[0]?.body).toEqual({
+    expect(started).toEqual({
       goal: { kind: 'event', name: 'signup' },
       split: { control: 70, cheap: 30 },
     });
-    expect(calls[1]?.body).toEqual({});
-    expect(plain(out)).toContain('✓ started x_2 on pricing: control 70 · cheap 30, goal event:signup');
-    expect(plain(out)).toContain('✓ stopped x_2: pricing is off');
+    expect(calls()[0]?.body).toEqual({});
+    expect(plain(startOut)).toContain('✓ started x_2 on pricing: control 70 · cheap 30, goal event:signup');
+    expect(plain(out())).toContain('✓ stopped x_2: pricing is off');
   });
 
   it('filters error groups by source', async () => {
@@ -700,7 +729,7 @@ describe('commands', () => {
     });
     answers['GET /v1/apps/shop/errors'] = [group('b1', 'browser'), group('s1', 'http'), group('s2', 'job')];
     await run('errors', '--source', 'server', '--json');
-    expect((JSON.parse(out) as Array<{ fingerprint: string }>).map((g) => g.fingerprint)).toEqual([
+    expect((JSON.parse(out()) as Array<{ fingerprint: string }>).map((g) => g.fingerprint)).toEqual([
       's1',
       's2',
     ]);

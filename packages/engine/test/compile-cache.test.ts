@@ -7,9 +7,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { crc32 } from 'node:zlib';
-import { S3Client } from '@aws-sdk/client-s3';
+import { afterAll, describe, expect, it } from '@effect/vitest';
+import { Effect } from 'effect';
 import { strToU8, unzipSync, zipSync } from 'fflate';
-import { afterAll, describe, expect, it } from 'vitest';
 import {
   addCompileCache,
   cacheFile,
@@ -20,7 +20,7 @@ import {
 } from '../src/compile-cache/build.ts';
 import { compileCacheJob, compileCacheKey, runtimeVersion } from '../src/compile-cache/deploy.ts';
 import { appendToZip, entryData, readZip } from '../src/compile-cache/zip.ts';
-import type { EngineContext } from '../src/util.ts';
+import { awsError, type Call, fakeAws, until } from './support.ts';
 
 const byName = (a: string | undefined, b: string | undefined) => (a ?? '').localeCompare(b ?? '');
 const BUILD = pathToFileURL(fileURLToPath(new URL('../src/compile-cache/build.ts', import.meta.url))).href;
@@ -332,75 +332,69 @@ describe('a deploy’s compile cache job', () => {
   const sha = (b: Uint8Array) => createHash('sha256').update(b);
   const artifact = { bucket: 'artifacts', key: 'shop/prod/d1/worker.zip', versionId: 'a1' };
   const runtime = 'arn:aws:lambda:us-east-1::runtime:0123456789abcdef0123456789abcdef';
-  const notFound = (name: string) => Object.assign(new Error(name), { name });
+  const notFound = (name: string) => awsError(name);
 
   /**
    * An account with the artifacts bucket (by key; `versionId`s count up) and, unless `builder` is
-   * false, the builder, which does what `answer` says with the request's presigned URLs.
+   * false, the builder, which does what `answer` says with the request's presigned URLs. `runs`
+   * answers what runtime a function other than the builder runs.
    */
   function account(opts: {
     builder?: false;
     objects?: Record<string, Uint8Array>;
     answer?: (request: { source: URL; target: URL }, signal: AbortSignal | undefined) => Promise<unknown>;
     target?: 'aws' | 'emulator';
+    runs?: Record<string, string>;
   }) {
     const objects = new Map(
       Object.entries(opts.objects ?? {}).map(([k, v]) => [k, { bytes: v, version: 'v1' }]),
     );
     const calls: string[] = [];
-    const logs: string[] = [];
     const aborted: string[] = [];
     let versions = 1;
-    const send = async (
-      cmd: { constructor: { name: string }; input: Record<string, unknown> },
-      options?: { abortSignal?: AbortSignal },
-    ) => {
-      const name = cmd.constructor.name;
-      calls.push(name);
-      options?.abortSignal?.addEventListener('abort', () => aborted.push(name));
-      if (name === 'GetObjectCommand') {
-        const o = objects.get(String(cmd.input.Key));
-        if (!o) throw notFound('NoSuchKey');
-        return { Body: { transformToByteArray: async () => o.bytes }, VersionId: o.version };
-      }
-      if (name === 'GetFunctionConfigurationCommand') {
-        if (opts.builder === false) throw notFound('ResourceNotFoundException');
-        if (cmd.input.FunctionName !== COMPILE_CACHE_FUNCTION) throw new Error('not the builder');
-        return { RuntimeVersionConfig: { RuntimeVersionArn: runtime } };
-      }
-      if (name === 'InvokeCommand') {
-        const req = JSON.parse(new TextDecoder().decode(cmd.input.Payload as Uint8Array)) as {
-          source: string;
-          target: string;
-        };
-        const answer = await opts.answer!(
-          { source: new URL(req.source), target: new URL(req.target) },
-          options?.abortSignal,
-        );
-        return 'FunctionError' in (answer as object)
-          ? answer
-          : { Payload: new TextEncoder().encode(JSON.stringify(answer)) };
-      }
-      throw new Error(`unexpected ${name}`);
-    };
-    const s3 = Object.assign(
-      new S3Client({ region: 'us-east-1', credentials: { accessKeyId: 'AKID', secretAccessKey: 'secret' } }),
-      { send },
+    const aws = fakeAws(
+      async ({ name, input, signal }: Call) => {
+        calls.push(name);
+        signal?.addEventListener('abort', () => aborted.push(name));
+        if (name === 'GetObjectCommand') {
+          const o = objects.get(String(input.Key));
+          if (!o) throw notFound('NoSuchKey');
+          return { Body: { transformToByteArray: async () => o.bytes }, VersionId: o.version };
+        }
+        if (name === 'GetFunctionConfigurationCommand') {
+          const runs = opts.runs?.[input.FunctionName as string];
+          if (runs) return { RuntimeVersionConfig: { RuntimeVersionArn: runs } };
+          if (opts.builder === false) throw notFound('ResourceNotFoundException');
+          if (input.FunctionName !== COMPILE_CACHE_FUNCTION) throw new Error('not the builder');
+          return { RuntimeVersionConfig: { RuntimeVersionArn: runtime } };
+        }
+        if (name === 'InvokeCommand') {
+          const req = JSON.parse(new TextDecoder().decode(input.Payload as Uint8Array)) as {
+            source: string;
+            target: string;
+          };
+          const answer = await opts.answer!(
+            { source: new URL(req.source), target: new URL(req.target) },
+            signal,
+          );
+          return 'FunctionError' in (answer as object)
+            ? answer
+            : { Payload: new TextEncoder().encode(JSON.stringify(answer)) };
+        }
+        throw new Error(`unexpected ${name}`);
+      },
+      { target: opts.target ?? 'aws' },
     );
-    const ctx = {
-      clients: { s3, lambda: { send } },
-      region: 'us-east-1',
-      target: opts.target ?? 'aws',
-      log: (level: string, msg: string) => logs.push(`${level} ${msg}`),
-      accountId: async () => '111122223333',
-    } as unknown as EngineContext;
     /** The builder's PUT through its presigned URL. */
     const write = (target: URL, bytes: Uint8Array) =>
       objects.set(decodeURIComponent(target.pathname.replace(/^\/(artifacts\/)?/, '')), {
         bytes,
         version: `v${++versions}`,
       });
-    return { ctx, calls, logs, aborted, objects, write };
+    /** A job for `spec` in a scope of its own, taken at once. */
+    const take = (spec: Parameters<typeof compileCacheJob>[0]) =>
+      aws.run(Effect.scoped(Effect.flatMap(compileCacheJob(spec), (job) => job.take)));
+    return { ...aws, calls, aborted, objects, write, take };
   }
 
   const zip = bundle();
@@ -409,108 +403,132 @@ describe('a deploy’s compile cache job', () => {
   const cacheKey = compileCacheKey(hex, runtimeVersion(runtime));
   const withCache = strToU8('the bundle and its cache');
 
-  it('ships the bundle with its cache: the zip the builder wrote, at that version, with its hash', async () => {
-    const aws = account({
-      objects: { [artifact.key]: zip },
-      answer: async ({ source, target }) => {
-        expect(source.pathname).toContain(artifact.key);
-        expect(source.searchParams.get('versionId')).toBe('a1');
-        expect(source.searchParams.get('X-Amz-Signature')).toBeTruthy();
-        expect(decodeURIComponent(target.pathname)).toContain(cacheKey);
-        aws.write(target, withCache);
-        return { ok: true, tag: 'v24-arm64-x-993', modules: 17, bytes: 1_500_000, ms: 300 };
-      },
-    });
-    const job = compileCacheJob(aws.ctx, { artifact, resource: 'function shop--prod--worker' });
-    expect(await job.take()).toEqual({
-      code: { bucket: 'artifacts', key: cacheKey, versionId: 'v2' },
-      codeSha256: sha(withCache).digest('base64'),
-    });
-    expect(aws.logs).toContain('info compile cache for v24-arm64-x-993: 17 modules, 1465 KiB, 300 ms');
-  });
-
-  it('says when a function runs another runtime than the one that built its cache', async () => {
-    const newer = 'arn:aws:lambda:us-east-1::runtime:fedcba9876543210fedcba9876543210';
-    const aws = account({ objects: { [artifact.key]: zip, [cacheKey]: withCache } });
-    const send = aws.ctx.clients.lambda.send.bind(aws.ctx.clients.lambda);
-    const runs: Record<string, string> = { 'shop--prod--worker': newer, 'shop--prod--web': runtime };
-    Object.assign(aws.ctx.clients.lambda, {
-      send: (cmd: { input: { FunctionName?: string } }, o?: unknown) => {
-        const name = cmd.input.FunctionName;
-        if (name && runs[name])
-          return Promise.resolve({ RuntimeVersionConfig: { RuntimeVersionArn: runs[name] } });
-        return send(cmd as never, o as never);
-      },
-    });
-    const job = compileCacheJob(aws.ctx, { artifact, resource: 'r' });
-    await job.take();
-    await job.checkRuntime('shop--prod--web');
-    expect(aws.logs).toEqual([]);
-    await job.checkRuntime('shop--prod--worker');
-    expect(aws.logs).toEqual([
-      `warn shop--prod--worker runs runtime fedcba9876543210 and its compile cache was built on 0123456789abcdef: unused until ${COMPILE_CACHE_FUNCTION} runs it too`,
-    ]);
-    // Shipped as built, there's no cache to check.
-    const none = account({ builder: false, objects: { [artifact.key]: zip } });
-    const plain = compileCacheJob(none.ctx, { artifact, resource: 'r' });
-    await plain.take();
-    await plain.checkRuntime('shop--prod--worker');
-    // Only the builder was looked up.
-    expect(none.calls.filter((c) => c === 'GetFunctionConfigurationCommand')).toHaveLength(1);
-  });
-
-  it('reuses the cache an earlier deploy of the same build made, for the builder’s runtime', async () => {
-    const aws = account({ objects: { [artifact.key]: zip, [cacheKey]: withCache } });
-    const job = compileCacheJob(aws.ctx, { artifact, resource: 'r' });
-    expect(await job.take()).toEqual({
-      code: { bucket: 'artifacts', key: cacheKey, versionId: 'v1' },
-      codeSha256: sha(withCache).digest('base64'),
-    });
-    expect(aws.calls).not.toContain('InvokeCommand');
-  });
-
-  it('ships the bundle as built on a platform without the builder, or under the emulator', async () => {
-    const none = account({ builder: false, objects: { [artifact.key]: zip } });
-    expect(await compileCacheJob(none.ctx, { artifact, resource: 'r' }).take()).toEqual(asBuilt);
-    expect(none.logs).toEqual([
-      `info no compile cache: the platform has no ${COMPILE_CACHE_FUNCTION} function yet`,
-    ]);
-    const local = account({ target: 'emulator', objects: { [artifact.key]: zip } });
-    expect(await compileCacheJob(local.ctx, { artifact, resource: 'r' }).take()).toEqual(asBuilt);
-    expect(local.calls).toEqual(['GetObjectCommand']);
-  });
-
-  it('ships the bundle as built when the builder makes nothing, or fails', async () => {
-    const old = account({
-      objects: { [artifact.key]: zip },
-      answer: async () => ({
-        ok: false,
-        reason: 'the bundle has no main.mjs: its CLI predates the compile cache',
+  it.effect(
+    'ships the bundle with its cache: the zip the builder wrote, at that version, with its hash',
+    () =>
+      Effect.gen(function* () {
+        const aws = account({
+          objects: { [artifact.key]: zip },
+          answer: async ({ source, target }) => {
+            expect(source.pathname).toContain(artifact.key);
+            expect(source.searchParams.get('versionId')).toBe('a1');
+            expect(source.searchParams.get('X-Amz-Signature')).toBeTruthy();
+            expect(decodeURIComponent(target.pathname)).toContain(cacheKey);
+            aws.write(target, withCache);
+            return { ok: true, tag: 'v24-arm64-x-993', modules: 17, bytes: 1_500_000, ms: 300 };
+          },
+        });
+        expect(yield* aws.take({ artifact, resource: 'function shop--prod--worker' })).toEqual({
+          code: { bucket: 'artifacts', key: cacheKey, versionId: 'v2' },
+          codeSha256: sha(withCache).digest('base64'),
+        });
+        expect(aws.logs).toContain('info compile cache for v24-arm64-x-993: 17 modules, 1465 KiB, 300 ms');
       }),
-    });
-    expect(await compileCacheJob(old.ctx, { artifact, resource: 'r' }).take()).toEqual(asBuilt);
-    expect(old.logs).toEqual([
-      'info no compile cache: the bundle has no main.mjs: its CLI predates the compile cache',
-    ]);
-    const crashed = account({
-      objects: { [artifact.key]: zip },
-      answer: async () => ({
-        FunctionError: 'Unhandled',
-        Payload: strToU8('{"errorType":"Runtime.ExitError"}'),
-      }),
-    });
-    expect(await compileCacheJob(crashed.ctx, { artifact, resource: 'r' }).take()).toEqual(asBuilt);
-    expect(crashed.logs).toEqual([
-      `warn deploying without a compile cache: ${COMPILE_CACHE_FUNCTION} failed: {"errorType":"Runtime.ExitError"}`,
-    ]);
-    const silent = account({ objects: { [artifact.key]: zip }, answer: async () => ({ ok: true }) });
-    expect(await compileCacheJob(silent.ctx, { artifact, resource: 'r' }).take()).toEqual(asBuilt);
-    expect(silent.logs).toEqual([
-      `warn deploying without a compile cache: ${COMPILE_CACHE_FUNCTION} answered but wrote nothing`,
-    ]);
-  });
+  );
 
-  /** A builder that answers only when its call is stopped, as an aborted SDK call fails. */
+  it.effect('says when a function runs another runtime than the one that built its cache', () =>
+    Effect.gen(function* () {
+      const newer = 'arn:aws:lambda:us-east-1::runtime:fedcba9876543210fedcba9876543210';
+      const aws = account({
+        objects: { [artifact.key]: zip, [cacheKey]: withCache },
+        runs: { 'shop--prod--worker': newer, 'shop--prod--web': runtime },
+      });
+      yield* aws.run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const job = yield* compileCacheJob({ artifact, resource: 'r' });
+            yield* job.take;
+            yield* job.checkRuntime('shop--prod--web');
+            expect(aws.logs).toEqual([]);
+            yield* job.checkRuntime('shop--prod--worker');
+          }),
+        ),
+      );
+      expect(aws.logs).toEqual([
+        `warn shop--prod--worker runs runtime fedcba9876543210 and its compile cache was built on 0123456789abcdef: unused until ${COMPILE_CACHE_FUNCTION} runs it too`,
+      ]);
+      // Shipped as built, there's no cache to check.
+      const none = account({ builder: false, objects: { [artifact.key]: zip } });
+      yield* none.run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const plain = yield* compileCacheJob({ artifact, resource: 'r' });
+            yield* plain.take;
+            yield* plain.checkRuntime('shop--prod--worker');
+          }),
+        ),
+      );
+      // Only the builder was looked up.
+      expect(none.calls.filter((c) => c === 'GetFunctionConfigurationCommand')).toHaveLength(1);
+    }),
+  );
+
+  it.effect('reuses the cache an earlier deploy of the same build made, for the builder’s runtime', () =>
+    Effect.gen(function* () {
+      const aws = account({ objects: { [artifact.key]: zip, [cacheKey]: withCache } });
+      expect(yield* aws.take({ artifact, resource: 'r' })).toEqual({
+        code: { bucket: 'artifacts', key: cacheKey, versionId: 'v1' },
+        codeSha256: sha(withCache).digest('base64'),
+      });
+      expect(aws.calls).not.toContain('InvokeCommand');
+    }),
+  );
+
+  it.effect('ships the bundle as built on a platform without the builder, or under the emulator', () =>
+    Effect.gen(function* () {
+      const none = account({ builder: false, objects: { [artifact.key]: zip } });
+      expect(yield* none.take({ artifact, resource: 'r' })).toEqual(asBuilt);
+      expect(none.logs).toEqual([
+        `info no compile cache: the platform has no ${COMPILE_CACHE_FUNCTION} function yet`,
+      ]);
+      const local = account({ target: 'emulator', objects: { [artifact.key]: zip } });
+      expect(yield* local.take({ artifact, resource: 'r' })).toEqual(asBuilt);
+      expect(local.calls).toEqual(['GetObjectCommand']);
+    }),
+  );
+
+  it.effect('ships the bundle as built when the builder makes nothing, or fails', () =>
+    Effect.gen(function* () {
+      const old = account({
+        objects: { [artifact.key]: zip },
+        answer: async () => ({
+          ok: false,
+          reason: 'the bundle has no main.mjs: its CLI predates the compile cache',
+        }),
+      });
+      expect(yield* old.take({ artifact, resource: 'r' })).toEqual(asBuilt);
+      expect(old.logs).toEqual([
+        'info no compile cache: the bundle has no main.mjs: its CLI predates the compile cache',
+      ]);
+      const crashed = account({
+        objects: { [artifact.key]: zip },
+        answer: async () => ({
+          FunctionError: 'Unhandled',
+          Payload: strToU8('{"errorType":"Runtime.ExitError"}'),
+        }),
+      });
+      expect(yield* crashed.take({ artifact, resource: 'r' })).toEqual(asBuilt);
+      expect(crashed.logs).toEqual([
+        `warn deploying without a compile cache: ${COMPILE_CACHE_FUNCTION} failed: {"errorType":"Runtime.ExitError"}`,
+      ]);
+      const silent = account({
+        objects: { [artifact.key]: zip },
+        answer: async () => ({ ok: true, tag: 'v24-arm64-x-993', modules: 1, bytes: 1, ms: 1 }),
+      });
+      expect(yield* silent.take({ artifact, resource: 'r' })).toEqual(asBuilt);
+      expect(silent.logs).toEqual([
+        `warn deploying without a compile cache: ${COMPILE_CACHE_FUNCTION} answered but wrote nothing`,
+      ]);
+      // An answer the deploy can't read is a failure like any other.
+      const garbled = account({ objects: { [artifact.key]: zip }, answer: async () => ({ ok: true }) });
+      expect(yield* garbled.take({ artifact, resource: 'r' })).toEqual(asBuilt);
+      expect(garbled.logs).toEqual([
+        expect.stringMatching(/^warn deploying without a compile cache: Missing key/),
+      ]);
+    }),
+  );
+
+  /** A builder that never answers: its call ends only when it's stopped. */
   const hanging = async (_: unknown, signal: AbortSignal | undefined) =>
     new Promise((_resolve, reject) =>
       signal?.addEventListener('abort', () =>
@@ -518,34 +536,50 @@ describe('a deploy’s compile cache job', () => {
       ),
     );
 
-  it('waits for a cache still being made only so long, then stops making it', async () => {
-    const aws = account({ objects: { [artifact.key]: zip }, answer: hanging });
-    const job = compileCacheJob(aws.ctx, { artifact, resource: 'r', graceMs: 50 });
-    await new Promise((r) => setTimeout(r, 20));
-    const started = performance.now();
-    expect(await job.take()).toEqual(asBuilt);
-    expect(performance.now() - started).toBeLessThan(1_000);
-    await job.settled;
-    expect(aws.aborted).toContain('InvokeCommand');
-    expect(aws.logs).toEqual(['info deploying without a compile cache: not ready within 50 ms']);
-  });
+  it.effect('waits for a cache still being made only so long, then stops making it', () =>
+    Effect.gen(function* () {
+      const aws = account({ objects: { [artifact.key]: zip }, answer: hanging });
+      const taken = yield* aws.run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const job = yield* compileCacheJob({ artifact, resource: 'r', grace: '50 millis' });
+            const shipped = yield* job.take;
+            // Nothing in the builder's call runs on once it's given up on.
+            expect(aws.aborted).toContain('InvokeCommand');
+            return shipped;
+          }),
+        ),
+      );
+      expect(taken).toEqual(asBuilt);
+      expect(aws.logs).toEqual(['info deploying without a compile cache: not ready within 50 ms']);
+    }),
+  );
 
-  it('stops at once for a deploy that failed before it needed the code', async () => {
-    const aws = account({ objects: { [artifact.key]: zip }, answer: hanging });
-    const job = compileCacheJob(aws.ctx, { artifact, resource: 'r' });
-    await new Promise((r) => setTimeout(r, 20));
-    job.cancel();
-    await job.settled;
-    expect(aws.aborted).toContain('InvokeCommand');
-    expect(aws.logs).toEqual([]);
-  });
+  it.effect('stops at once for a deploy that failed before it needed the code', () =>
+    Effect.gen(function* () {
+      const aws = account({ objects: { [artifact.key]: zip }, answer: hanging });
+      yield* aws.run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* compileCacheJob({ artifact, resource: 'r' });
+            yield* until('the builder’s call', () => aws.calls.includes('InvokeCommand'));
+          }),
+        ),
+      );
+      // The deploy's scope closed without taking the code: the builder's call was stopped.
+      expect(aws.aborted).toContain('InvokeCommand');
+      expect(aws.logs).toEqual([]);
+    }),
+  );
 
-  it('has nothing to ship without an artifact, and ships one it can’t read without its hash', async () => {
-    const aws = account({});
-    expect(await compileCacheJob(aws.ctx, { artifact: undefined, resource: 'r' }).take()).toBeUndefined();
-    expect(await compileCacheJob(aws.ctx, { artifact, resource: 'r' }).take()).toEqual({ code: artifact });
-    expect(aws.calls).toEqual(['GetObjectCommand']);
-  });
+  it.effect('has nothing to ship without an artifact, and ships one it can’t read without its hash', () =>
+    Effect.gen(function* () {
+      const aws = account({});
+      expect(yield* aws.take({ artifact: undefined, resource: 'r' })).toBeUndefined();
+      expect(yield* aws.take({ artifact, resource: 'r' })).toEqual({ code: artifact });
+      expect(aws.calls).toEqual(['GetObjectCommand']);
+    }),
+  );
 
   it('names a cache by the bundle’s hash and a short form of the runtime version', () => {
     expect(runtimeVersion(runtime)).toBe('0123456789abcdef');

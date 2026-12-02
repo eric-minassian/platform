@@ -1,12 +1,8 @@
 import { stripVTControlCharacters } from 'node:util';
+import { describe, expect, it } from '@effect/vitest';
 import type { EmailStatsResponse } from '@ericminassian/platform-core';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiClient } from '../src/api.ts';
 import { formatEmailStats, formatSending, formatSuppressed } from '../src/commands/email.ts';
-import { saveCredentials } from '../src/credentials.ts';
-import { createProgram } from '../src/main.ts';
-import { setJsonMode } from '../src/util/output.ts';
-import { tempDir } from './helpers.ts';
+import { fakePlat } from './helpers.ts';
 
 /** Output without its colors. */
 const plain = stripVTControlCharacters;
@@ -85,24 +81,31 @@ describe('plat email output', () => {
 });
 
 describe('plat email requests', () => {
+  const plat = fakePlat(({ method, url }) => {
+    if (method === 'DELETE') return new Response(null, { status: 204 });
+    const path = url.pathname;
+    if (path.endsWith('/email')) return Response.json(stats);
+    if (path.endsWith('/resume')) return Response.json({ status: 'enabled' });
+    return Response.json({ items: [] });
+  });
+  const run = (...args: string[]) => plat.run(...args, '--app', 'shop', '--api-url', 'https://api.test');
+
   it('calls the email endpoints', async () => {
     const calls: string[] = [];
-    const api = new ApiClient({
-      baseUrl: 'https://api.test',
-      token: 't',
-      fetch: (async (url: string, init?: RequestInit) => {
-        calls.push(`${init?.method} ${url}${typeof init?.body === 'string' ? ` ${init.body}` : ''}`);
-        return new Response(init?.method === 'DELETE' ? null : '{}', {
-          status: init?.method === 'DELETE' ? 204 : 200,
-        });
-      }) as unknown as typeof fetch,
-    });
-    await api.email('shop', { stage: 'prod', from: 1, to: 2, res: '1h' });
-    await api.suppressed('shop', { stage: 'pr-3', next: 'tok' });
-    await api.unsuppress('shop', 'a+b@x.com', { stage: 'prod' });
-    await api.resumeEmail('shop', { stage: 'prod' });
+    for (const args of [
+      ['email', '--since', '1h'],
+      ['email', 'suppressed', '--stage', 'pr-3', '--next', 'tok'],
+      ['email', 'unsuppress', 'a+b@x.com'],
+      ['email', 'resume'],
+    ]) {
+      await run(...args);
+      expect(plat.exitCode, args.join(' ')).toBeUndefined();
+      calls.push(
+        ...plat.sent.map((c) => `${c.method} ${c.url.href}`.replace(/from=\d+&to=\d+/, 'from=…&to=…')),
+      );
+    }
     expect(calls).toEqual([
-      'GET https://api.test/v1/apps/shop/email?stage=prod&from=1&to=2&res=1h',
+      'GET https://api.test/v1/apps/shop/email?stage=prod&from=…&to=…&res=1m',
       'GET https://api.test/v1/apps/shop/email/suppressed?stage=pr-3&next=tok',
       'DELETE https://api.test/v1/apps/shop/email/suppressed/a%2Bb%40x.com?stage=prod',
       'POST https://api.test/v1/apps/shop/email/resume?stage=prod',
@@ -110,51 +113,19 @@ describe('plat email requests', () => {
   });
 
   describe('options', () => {
-    const urls: string[] = [];
-    let out = '';
-    beforeEach(() => {
-      urls.length = 0;
-      out = '';
-      const dir = tempDir();
-      vi.stubEnv('PLAT_CONFIG_DIR', dir);
-      // In CI the client would otherwise sign in with the workflow's OIDC token.
-      vi.stubEnv('GITHUB_ACTIONS', '');
-      saveCredentials({
-        apiUrl: 'https://api.test',
-        token: 't',
-        github: 'bob',
-        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-      });
-      vi.stubGlobal('fetch', async (url: string) => {
-        urls.push(url);
-        const path = new URL(url).pathname;
-        return new Response(JSON.stringify(path.endsWith('/email') ? stats : { items: [] }));
-      });
-      vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
-        out += String(chunk);
-        return true;
-      });
-    });
-    afterEach(() => {
-      vi.unstubAllEnvs();
-      vi.unstubAllGlobals();
-      vi.restoreAllMocks();
-      setJsonMode(false);
-    });
-    const run = (...args: string[]) =>
-      createProgram().parseAsync(['node', 'plat', ...args, '--app', 'shop', '--api-url', 'https://api.test']);
-
     it('runs the status by default, and gives each subcommand its own --stage', async () => {
       await run('email', '--stage', 'pr-3', '--since', '30d', '--json');
+      const status = plat.sent[0]?.url;
+      const statusOut = plat.io.out;
       await run('email', 'suppressed', '--stage', 'pr-4', '--next', 'tok');
-      const [status, suppressed] = urls.map((u) => new URL(u));
+      const suppressed = plat.sent[0]?.url;
       expect(status?.pathname).toBe('/v1/apps/shop/email');
       expect(status?.searchParams.get('stage')).toBe('pr-3');
       expect(status?.searchParams.get('res')).toBe('1d');
       expect(suppressed?.pathname).toBe('/v1/apps/shop/email/suppressed');
       expect(suppressed?.search).toBe('?stage=pr-4&next=tok');
-      expect(JSON.parse(out.slice(0, out.indexOf('\n}') + 2))).toEqual(stats);
-      expect(plain(out)).toContain('(no suppressed addresses on pr-4)');
+      expect(JSON.parse(statusOut)).toEqual(stats);
+      expect(plain(plat.io.out)).toContain('(no suppressed addresses on pr-4)');
     });
   });
 });

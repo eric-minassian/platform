@@ -1,21 +1,21 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from '@effect/vitest';
+import { Effect } from 'effect';
 import { ensureTable } from '../src/drivers/dynamodb.ts';
-import type { EngineContext } from '../src/util.ts';
+import { awsError, type Call, fakeAws, rejection } from './support.ts';
 
 /**
- * A new table in a context whose DynamoDB refuses `refusals` point-in-time
+ * A new table in an account whose DynamoDB refuses `refusals` point-in-time
  * recovery changes while it's still turning the table's backups on.
  */
 function newTable(refusals: number) {
   const sent: string[] = [];
   let created = false;
   let refused = 0;
-  const send = async (cmd: { constructor: { name: string } }) => {
-    const name = cmd.constructor.name;
+  const send = ({ name }: Call) => {
     sent.push(name);
     switch (name) {
       case 'DescribeTableCommand':
-        if (!created) throw Object.assign(new Error('not found'), { name: 'ResourceNotFoundException' });
+        if (!created) throw awsError('ResourceNotFoundException', 'not found');
         return {
           Table: {
             TableArn: 'arn:aws:dynamodb:us-east-1:111122223333:table/shop--prod',
@@ -34,11 +34,9 @@ function newTable(refusals: number) {
       case 'UpdateContinuousBackupsCommand':
         if (refused < refusals) {
           refused++;
-          throw Object.assign(
-            new Error('Backups are being enabled for the table: shop--prod. Please retry later'),
-            {
-              name: 'ContinuousBackupsUnavailableException',
-            },
+          throw awsError(
+            'ContinuousBackupsUnavailableException',
+            'Backups are being enabled for the table: shop--prod. Please retry later',
           );
         }
         return {};
@@ -46,51 +44,41 @@ function newTable(refusals: number) {
         return {};
     }
   };
-  const ctx = {
-    clients: new Proxy({}, { get: () => ({ send }) }),
-    region: 'us-east-1',
-    target: 'aws',
-    log: () => {},
-    accountId: async () => '111122223333',
-  } as unknown as EngineContext;
-  return { ctx, sent };
+  return { send, sent };
 }
 
 describe('ensureTable', () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
+  it.effect('turns on point-in-time recovery once DynamoDB has finished enabling a new table’s backups', () =>
+    Effect.gen(function* () {
+      const { send, sent } = newTable(2);
+      const table = yield* fakeAws(send).run(
+        ensureTable({ name: 'shop--prod', pk: 'pk', sk: 'sk', pointInTimeRecovery: true }),
+      );
+      expect(table).toMatchObject({ name: 'shop--prod', created: true });
+      expect(sent.filter((name) => name === 'UpdateContinuousBackupsCommand')).toHaveLength(3);
+    }),
+  );
 
-  it('turns on point-in-time recovery once DynamoDB has finished enabling a new table’s backups', async () => {
-    vi.useFakeTimers();
-    const { ctx, sent } = newTable(2);
-    const done = ensureTable(ctx, { name: 'shop--prod', pk: 'pk', sk: 'sk', pointInTimeRecovery: true });
-    await vi.runAllTimersAsync();
-    await expect(done).resolves.toMatchObject({ name: 'shop--prod', created: true });
-    expect(sent.filter((name) => name === 'UpdateContinuousBackupsCommand')).toHaveLength(3);
-  });
-
-  it('fails on any other error', async () => {
-    const { ctx } = newTable(0);
-    const failing = {
-      ...ctx,
-      clients: new Proxy(
-        {},
-        {
-          get: () => ({
-            send: async (cmd: { constructor: { name: string } }) => {
-              if (cmd.constructor.name === 'UpdateContinuousBackupsCommand')
-                throw Object.assign(new Error('denied'), { name: 'AccessDeniedException' });
-              return (ctx.clients.dynamodb as unknown as { send: (c: unknown) => Promise<unknown> }).send(
-                cmd,
-              );
-            },
-          }),
-        },
-      ),
-    } as unknown as EngineContext;
-    await expect(
-      ensureTable(failing, { name: 'shop--prod', pk: 'pk', pointInTimeRecovery: true }),
-    ).rejects.toMatchObject({ name: 'AccessDeniedException' });
-  });
+  it.effect('fails on any other error', () =>
+    Effect.gen(function* () {
+      const { send } = newTable(0);
+      const failing = fakeAws((call) => {
+        if (call.name === 'UpdateContinuousBackupsCommand') throw awsError('AccessDeniedException', 'denied');
+        return send(call);
+      });
+      expect(
+        yield* failing.run(
+          rejection(ensureTable({ name: 'shop--prod', pk: 'pk', pointInTimeRecovery: true })),
+        ),
+      ).toThrow('denied');
+      expect(
+        yield* failing.run(
+          Effect.flip(ensureTable({ name: 'shop--prod', pk: 'pk', pointInTimeRecovery: true })),
+        ),
+      ).toMatchObject({
+        _tag: 'AwsError',
+        code: 'AccessDeniedException',
+      });
+    }),
+  );
 });

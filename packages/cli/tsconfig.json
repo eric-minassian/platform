@@ -1,5 +1,15 @@
 {
   "extends": "../../tsconfig.base.json",
   "include": ["src", "test", "scripts", "vitest.config.ts", "vitest.integration.config.ts"],
-  "exclude": ["test/fixtures"]
+  "exclude": ["test/fixtures"],
+  "compilerOptions": {
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "diagnosticSeverity": {
+          "unstableApiUsage": "off"
+        }
+      }
+    ]
+  }
 }

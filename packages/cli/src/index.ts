@@ -2,7 +2,7 @@
  * @ericminassian/plat — programmatic API of the CLI. The foundation deploy
  * and tests import `buildApp`; everything else is for the `plat` binary.
  */
-export { ApiClient, ApiError, apiBaseUrl } from './api.ts';
+export { Api, ApiFailure, apiBaseUrl, authorization, platformClient } from './api.ts';
 export {
   type BuildOptions,
   type BuildPart,
@@ -11,7 +11,14 @@ export {
   bundleWorker,
   validateForBuild,
 } from './build.ts';
-export { configDir, credentialsPath, loadCredentials, type StoredCredentials } from './credentials.ts';
+export { type CliRuntime, liveRuntime } from './commands/common.ts';
+export {
+  configDir,
+  Credentials,
+  credentialsPath,
+  loadCredentials,
+  StoredCredentials,
+} from './credentials.ts';
 export {
   type DeployOptions,
   type DeployResult,
@@ -23,5 +30,8 @@ export { type LocalStage, localEnv, startLocalStage } from './dev/local-stage.ts
 export { deriveStage, fetchOidcToken, gitInfo, isGitHubActions } from './github.ts';
 export { type InitOptions, type InitResult, initApp, TEMPLATE_APP_NAME } from './init.ts';
 export { createProgram, main } from './main.ts';
-export { findProjectRoot, loadProject, type Project } from './project.ts';
-export { CliError, EXIT } from './util/output.ts';
+export { findProjectRoot, type LoadedProject, loadProject } from './project.ts';
+export { Env } from './runtime/env.ts';
+export { Project } from './runtime/project.ts';
+export { Stdio } from './runtime/stdio.ts';
+export { CliError, EXIT, Output } from './util/output.ts';

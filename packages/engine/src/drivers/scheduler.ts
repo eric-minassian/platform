@@ -8,27 +8,33 @@ import {
   ListSchedulesCommand,
   UpdateScheduleCommand,
 } from '@aws-sdk/client-scheduler';
-import { type EngineContext, ignoreNotFound, retry, tagList, waitFor } from '../util.ts';
+import { Effect } from 'effect';
+import { send } from '../aws.ts';
+import { ignoreNotFound, isReason } from '../errors.ts';
+import { backoff, tagList, waitFor } from '../util.ts';
 
-export async function ensureScheduleGroup(
-  ctx: EngineContext,
-  spec: { name: string; tags?: Record<string, string> },
-): Promise<string> {
-  const sch = ctx.clients.scheduler;
-  const get = () => ignoreNotFound(sch.send(new GetScheduleGroupCommand({ Name: spec.name })));
-  let existing = await get();
-  if (existing?.State === 'DELETING') {
-    // Groups are deleted asynchronously; one deleted by the previous deploy may still be going.
-    await waitFor(`schedule group ${spec.name} to finish deleting`, async () => !(await get()));
-    existing = undefined;
-  }
-  if (existing?.Arn) return existing.Arn;
-  const res = await sch.send(
-    new CreateScheduleGroupCommand({ Name: spec.name, Tags: spec.tags ? tagList(spec.tags) : undefined }),
-  );
-  ctx.log('info', 'created schedule group', `schedule-group ${spec.name}`);
-  return res.ScheduleGroupArn!;
-}
+export const ensureScheduleGroup = Effect.fn('ensureScheduleGroup')(
+  function* (spec: { name: string; tags?: Record<string, string> }) {
+    const get = ignoreNotFound(send('scheduler', new GetScheduleGroupCommand({ Name: spec.name })));
+    let existing = yield* get;
+    if (existing?.State === 'DELETING') {
+      // Groups are deleted asynchronously; one deleted by the previous deploy may still be going.
+      yield* waitFor(
+        `schedule group ${spec.name} to finish deleting`,
+        Effect.map(get, (group) => !group),
+      );
+      existing = undefined;
+    }
+    if (existing?.Arn) return existing.Arn;
+    const res = yield* send(
+      'scheduler',
+      new CreateScheduleGroupCommand({ Name: spec.name, Tags: spec.tags ? tagList(spec.tags) : undefined }),
+    );
+    yield* Effect.logInfo('created schedule group');
+    return res.ScheduleGroupArn!;
+  },
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `schedule-group ${spec.name}` }),
+);
 
 export interface ScheduleSpec {
   group: string;
@@ -41,64 +47,70 @@ export interface ScheduleSpec {
   deadLetterArn?: string;
 }
 
-export async function ensureSchedule(ctx: EngineContext, spec: ScheduleSpec): Promise<void> {
-  const sch = ctx.clients.scheduler;
-  const definition = {
-    Name: spec.name,
-    GroupName: spec.group,
-    ScheduleExpression: spec.expression,
-    ScheduleExpressionTimezone: spec.timezone,
-    FlexibleTimeWindow: { Mode: 'OFF' as const },
-    State: 'ENABLED' as const,
-    Target: {
-      Arn: spec.target.arn,
-      RoleArn: spec.target.roleArn,
-      Input: spec.target.input,
-      RetryPolicy: { MaximumRetryAttempts: 2, MaximumEventAgeInSeconds: 3600 },
-      ...(spec.deadLetterArn ? { DeadLetterConfig: { Arn: spec.deadLetterArn } } : {}),
-    },
-  };
-  const existing = await ignoreNotFound(
-    sch.send(new GetScheduleCommand({ Name: spec.name, GroupName: spec.group })),
-  );
-  // A freshly created role may not be assumable by Scheduler yet.
-  await retry(
-    () =>
+export const ensureSchedule = Effect.fn('ensureSchedule')(
+  function* (spec: ScheduleSpec) {
+    const definition = {
+      Name: spec.name,
+      GroupName: spec.group,
+      ScheduleExpression: spec.expression,
+      ScheduleExpressionTimezone: spec.timezone,
+      FlexibleTimeWindow: { Mode: 'OFF' as const },
+      State: 'ENABLED' as const,
+      Target: {
+        Arn: spec.target.arn,
+        RoleArn: spec.target.roleArn,
+        Input: spec.target.input,
+        RetryPolicy: { MaximumRetryAttempts: 2, MaximumEventAgeInSeconds: 3600 },
+        ...(spec.deadLetterArn ? { DeadLetterConfig: { Arn: spec.deadLetterArn } } : {}),
+      },
+    };
+    const existing = yield* ignoreNotFound(
+      send('scheduler', new GetScheduleCommand({ Name: spec.name, GroupName: spec.group })),
+    );
+    // A freshly created role may not be assumable by Scheduler yet.
+    yield* (
       existing
-        ? sch.send(new UpdateScheduleCommand(definition))
-        : sch.send(new CreateScheduleCommand(definition)),
-    { when: (e) => /assume the role|execution role/i.test((e as Error).message), attempts: 12 },
-  );
-  if (!existing) ctx.log('info', 'created schedule', `schedule ${spec.group}/${spec.name}`);
-}
+        ? send('scheduler', new UpdateScheduleCommand(definition))
+        : send('scheduler', new CreateScheduleCommand(definition))
+    ).pipe(
+      Effect.retry({
+        while: isReason('RolePropagation'),
+        schedule: backoff({ attempts: 12, delay: '1 second' }),
+      }),
+    );
+    if (!existing) yield* Effect.logInfo('created schedule');
+  },
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `schedule ${spec.group}/${spec.name}` }),
+);
 
-export async function listSchedules(ctx: EngineContext, group: string): Promise<string[]> {
+export const listSchedules = Effect.fn('listSchedules')(function* (group: string) {
   const out: string[] = [];
   let NextToken: string | undefined;
   do {
-    const res = await ignoreNotFound(
-      ctx.clients.scheduler.send(new ListSchedulesCommand({ GroupName: group, NextToken })),
+    const res = yield* ignoreNotFound(
+      send('scheduler', new ListSchedulesCommand({ GroupName: group, NextToken })),
     );
     if (!res) return out;
     for (const s of res.Schedules ?? []) if (s.Name) out.push(s.Name);
     NextToken = res.NextToken;
   } while (NextToken);
   return out;
-}
+});
 
-export async function deleteSchedule(ctx: EngineContext, group: string, name: string): Promise<void> {
-  const res = await ignoreNotFound(
-    ctx.clients.scheduler.send(new DeleteScheduleCommand({ Name: name, GroupName: group })),
+export const deleteSchedule = Effect.fn('deleteSchedule')(function* (group: string, name: string) {
+  const res = yield* ignoreNotFound(
+    send('scheduler', new DeleteScheduleCommand({ Name: name, GroupName: group })),
   );
-  if (res) ctx.log('info', 'deleted schedule', `schedule ${group}/${name}`);
-}
+  if (res)
+    yield* Effect.logInfo('deleted schedule').pipe(
+      Effect.annotateLogs({ resource: `schedule ${group}/${name}` }),
+    );
+});
 
 /** Delete the group and every schedule in it. */
-export async function deleteScheduleGroup(ctx: EngineContext, group: string): Promise<void> {
-  for (const s of await listSchedules(ctx, group)) await deleteSchedule(ctx, group, s);
-  const exists = await ignoreNotFound(
-    ctx.clients.scheduler.send(new GetScheduleGroupCommand({ Name: group })),
-  );
+export const deleteScheduleGroup = Effect.fn('deleteScheduleGroup')(function* (group: string) {
+  for (const s of yield* listSchedules(group)) yield* deleteSchedule(group, s);
+  const exists = yield* ignoreNotFound(send('scheduler', new GetScheduleGroupCommand({ Name: group })));
   if (!exists || exists.State === 'DELETING') return;
-  await ignoreNotFound(ctx.clients.scheduler.send(new DeleteScheduleGroupCommand({ Name: group })));
-}
+  yield* ignoreNotFound(send('scheduler', new DeleteScheduleGroupCommand({ Name: group })));
+});

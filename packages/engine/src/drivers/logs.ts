@@ -8,7 +8,9 @@ import {
   PutRetentionPolicyCommand,
   PutSubscriptionFilterCommand,
 } from '@aws-sdk/client-cloudwatch-logs';
-import { type EngineContext, errorName, ignoreNotFound } from '../util.ts';
+import { Effect, Schema } from 'effect';
+import { Aws, send } from '../aws.ts';
+import { ignoreNotFound } from '../errors.ts';
 
 /** Retention values CloudWatch Logs accepts. */
 const RETENTION_DAYS = [
@@ -19,43 +21,40 @@ export function snapRetention(days: number): number {
   return RETENTION_DAYS.find((d) => d >= days) ?? 3653;
 }
 
-export async function ensureLogGroup(
-  ctx: EngineContext,
-  spec: { name: string; retentionDays: number; tags?: Record<string, string> },
-): Promise<string> {
-  const logs = ctx.clients.logs;
-  try {
-    await logs.send(new CreateLogGroupCommand({ logGroupName: spec.name, tags: spec.tags }));
-    ctx.log('info', 'created log group', `log-group ${spec.name}`);
-  } catch (e) {
-    if (errorName(e) !== 'ResourceAlreadyExistsException') throw e;
-  }
-  await logs.send(
-    new PutRetentionPolicyCommand({
-      logGroupName: spec.name,
-      retentionInDays: snapRetention(spec.retentionDays),
-    }),
-  );
-  const acct = await ctx.accountId();
-  return `arn:aws:logs:${ctx.region}:${acct}:log-group:${spec.name}`;
-}
+export const ensureLogGroup = Effect.fn('ensureLogGroup')(
+  function* (spec: { name: string; retentionDays: number; tags?: Record<string, string> }) {
+    yield* send('logs', new CreateLogGroupCommand({ logGroupName: spec.name, tags: spec.tags })).pipe(
+      Effect.andThen(Effect.logInfo('created log group')),
+      Effect.catchReason('AwsError', 'AlreadyExists', () => Effect.void),
+    );
+    yield* send(
+      'logs',
+      new PutRetentionPolicyCommand({
+        logGroupName: spec.name,
+        retentionInDays: snapRetention(spec.retentionDays),
+      }),
+    );
+    const aws = yield* Aws;
+    const acct = yield* aws.accountId;
+    return `arn:aws:logs:${aws.region}:${acct}:log-group:${spec.name}`;
+  },
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `log-group ${spec.name}` }),
+);
 
-export async function deleteLogGroup(ctx: EngineContext, name: string): Promise<void> {
-  await ignoreNotFound(ctx.clients.logs.send(new DeleteLogGroupCommand({ logGroupName: name })));
-}
+export const deleteLogGroup = Effect.fn('deleteLogGroup')(function* (name: string) {
+  yield* ignoreNotFound(send('logs', new DeleteLogGroupCommand({ logGroupName: name })));
+});
 
-export async function listLogGroups(ctx: EngineContext, prefix: string): Promise<string[]> {
+export const listLogGroups = Effect.fn('listLogGroups')(function* (prefix: string) {
   const out: string[] = [];
   let nextToken: string | undefined;
   do {
-    const res = await ctx.clients.logs.send(
-      new DescribeLogGroupsCommand({ logGroupNamePrefix: prefix, nextToken }),
-    );
+    const res = yield* send('logs', new DescribeLogGroupsCommand({ logGroupNamePrefix: prefix, nextToken }));
     for (const g of res.logGroups ?? []) if (g.logGroupName) out.push(g.logGroupName);
     nextToken = res.nextToken;
   } while (nextToken);
   return out;
-}
+});
 
 /**
  * The one account-level subscription filter: every log group in the region
@@ -64,17 +63,15 @@ export async function listLogGroups(ctx: EngineContext, prefix: string): Promise
  * Kinesis stream) destination takes `roleArn`, the role CloudWatch Logs puts
  * records with; a Lambda function takes its resource policy instead.
  */
-export async function ensureAccountSubscriptionFilter(
-  ctx: EngineContext,
-  spec: {
-    name: string;
-    destinationArn: string;
-    roleArn?: string;
-    filterPattern: string;
-    excludeLogGroups: string[];
-  },
-): Promise<void> {
-  await ctx.clients.logs.send(
+export const ensureAccountSubscriptionFilter = Effect.fn('ensureAccountSubscriptionFilter')(function* (spec: {
+  name: string;
+  destinationArn: string;
+  roleArn?: string;
+  filterPattern: string;
+  excludeLogGroups: string[];
+}) {
+  yield* send(
+    'logs',
     new PutAccountPolicyCommand({
       policyName: spec.name,
       policyType: 'SUBSCRIPTION_FILTER_POLICY',
@@ -89,20 +86,28 @@ export async function ensureAccountSubscriptionFilter(
         : undefined,
     }),
   );
-  ctx.log('info', 'put account subscription filter', `account-policy ${spec.name}`);
-}
+  yield* Effect.logInfo('put account subscription filter').pipe(
+    Effect.annotateLogs({ resource: `account-policy ${spec.name}` }),
+  );
+});
+
+const SubscriptionPolicy = Schema.fromJsonString(
+  Schema.Struct({ DestinationArn: Schema.optional(Schema.String) }),
+);
 
 /** Where the account-level subscription filter `name` sends lines; undefined while there is none. */
-export async function accountSubscriptionDestination(
-  ctx: EngineContext,
+export const accountSubscriptionDestination = Effect.fn('accountSubscriptionDestination')(function* (
   name: string,
-): Promise<string | undefined> {
-  const res = await ctx.clients.logs.send(
+) {
+  const res = yield* send(
+    'logs',
     new DescribeAccountPoliciesCommand({ policyType: 'SUBSCRIPTION_FILTER_POLICY', policyName: name }),
   );
   const doc = res.accountPolicies?.find((p) => p.policyName === name)?.policyDocument;
-  return doc ? (JSON.parse(doc) as { DestinationArn?: string }).DestinationArn : undefined;
-}
+  return doc
+    ? (yield* Effect.orDie(Schema.decodeUnknownEffect(SubscriptionPolicy)(doc))).DestinationArn
+    : undefined;
+});
 
 /**
  * A subscription filter on one log group, for lines the account-level one
@@ -110,11 +115,15 @@ export async function accountSubscriptionDestination(
  * `filterPattern` (empty: all of them) streams to `destinationArn`, with
  * `roleArn` as for `ensureAccountSubscriptionFilter`.
  */
-export async function ensureSubscriptionFilter(
-  ctx: EngineContext,
-  spec: { name: string; logGroup: string; destinationArn: string; roleArn?: string; filterPattern: string },
-): Promise<void> {
-  await ctx.clients.logs.send(
+export const ensureSubscriptionFilter = Effect.fn('ensureSubscriptionFilter')(function* (spec: {
+  name: string;
+  logGroup: string;
+  destinationArn: string;
+  roleArn?: string;
+  filterPattern: string;
+}) {
+  yield* send(
+    'logs',
     new PutSubscriptionFilterCommand({
       filterName: spec.name,
       logGroupName: spec.logGroup,
@@ -123,19 +132,18 @@ export async function ensureSubscriptionFilter(
       filterPattern: spec.filterPattern,
     }),
   );
-  ctx.log('info', 'put subscription filter', `log-group ${spec.logGroup}`);
-}
+  yield* Effect.logInfo('put subscription filter').pipe(
+    Effect.annotateLogs({ resource: `log-group ${spec.logGroup}` }),
+  );
+});
 
 /** Where `logGroup`'s subscription filter `name` sends lines; undefined while there is none. */
-export async function subscriptionDestination(
-  ctx: EngineContext,
+export const subscriptionDestination = Effect.fn('subscriptionDestination')(function* (
   logGroup: string,
   name: string,
-): Promise<string | undefined> {
-  const res = await ignoreNotFound(
-    ctx.clients.logs.send(
-      new DescribeSubscriptionFiltersCommand({ logGroupName: logGroup, filterNamePrefix: name }),
-    ),
+) {
+  const res = yield* ignoreNotFound(
+    send('logs', new DescribeSubscriptionFiltersCommand({ logGroupName: logGroup, filterNamePrefix: name })),
   );
   return res?.subscriptionFilters?.find((f) => f.filterName === name)?.destinationArn;
-}
+});

@@ -12,13 +12,16 @@ import { CliError, EXIT } from './util/output.ts';
 /** Apps configured with JSON before `plat.config.ts`; only detected to say how to move. */
 const LEGACY_MANIFEST_FILE = 'platform.json';
 
-export interface Project {
+export interface LoadedProject {
   /** Directory containing plat.config.ts. */
   root: string;
   /** The config's default export as JSON: exactly what is validated, built and deployed. */
   raw: Record<string, unknown>;
   manifest: ResolvedManifest;
 }
+
+/** The promise-based modules (build.ts, dev/*) still name it this; commands use the `Project` service. */
+export type Project = LoadedProject;
 
 /** Walk up from `cwd` to the nearest directory containing `name`. */
 function findUp(cwd: string, name: string): string | null {
@@ -36,7 +39,7 @@ export function findProjectRoot(cwd: string): string | null {
   return findUp(cwd, APP_CONFIG_FILE);
 }
 
-export async function loadProject(cwd: string): Promise<Project> {
+export async function loadProject(cwd: string): Promise<LoadedProject> {
   const root = findProjectRoot(cwd);
   if (!root) {
     const legacy = findUp(cwd, LEGACY_MANIFEST_FILE);
@@ -100,18 +103,6 @@ async function importConfig(root: string): Promise<unknown> {
   } finally {
     rmSync(outfile, { force: true });
   }
-}
-
-/** App name from `--app`, else the nearest plat.config.ts. */
-export async function resolveAppName(opt: string | undefined, cwd = process.cwd()): Promise<string> {
-  if (opt) return opt;
-  if (!findProjectRoot(cwd)) {
-    throw new CliError('no app given', {
-      hint: 'pass --app <name> or run inside an app directory',
-      exitCode: EXIT.usage,
-    });
-  }
-  return (await loadProject(cwd)).manifest.name;
 }
 
 export function cliVersion(): string {

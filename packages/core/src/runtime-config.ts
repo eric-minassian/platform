@@ -1,3 +1,4 @@
+import { Schema } from 'effect';
 import { PROD_STAGE } from './constants.ts';
 import { type Hosts, hostsOf } from './hosts.ts';
 import { APPSYNC_PUBLISH_PATH, APPSYNC_REALTIME_PATH } from './realtime.ts';
@@ -82,6 +83,45 @@ export interface RealtimeRuntimeConfig {
   /** Realtime (WebSocket) domain. */
   realtimeDomain: string;
 }
+
+/**
+ * `PlatformRuntimeConfig` as it is stored (JSON in SSM), for whoever reads it
+ * back: unknown fields are dropped, missing required ones refused.
+ */
+export const PlatformRuntimeConfigSchema = Schema.Struct({
+  v: Schema.Literal(1),
+  target: Schema.Literals(['aws', 'emulator']),
+  accountId: Schema.String,
+  region: Schema.String,
+  domain: Schema.String,
+  hosts: Schema.optional(
+    Schema.Record(
+      Schema.String,
+      Schema.Union([Schema.Struct({ app: Schema.String }), Schema.Struct({ redirect: Schema.String })]),
+    ),
+  ),
+  publicScheme: Schema.Literals(['https', 'http']),
+  publicPort: Schema.optional(Schema.Int),
+  artifactsBucket: Schema.String,
+  sitesBucket: Schema.String,
+  storageBucket: Schema.String,
+  stateTable: Schema.String,
+  telemetryTable: Schema.String,
+  boundaryPolicyArn: Schema.optional(Schema.String),
+  kvsArn: Schema.optional(Schema.String),
+  distributionArn: Schema.optional(Schema.String),
+  edgeFloor: Schema.optional(Schema.Struct({ alarmArn: Schema.String, ruleArn: Schema.String })),
+  userPoolId: Schema.optional(Schema.String),
+  loginUrl: Schema.optional(Schema.String),
+  jwksBaseUrl: Schema.optional(Schema.String),
+  alertsTopicArn: Schema.optional(Schema.String),
+  telemetryFunctionArn: Schema.optional(Schema.String),
+  realtime: Schema.optional(
+    Schema.Struct({ apiId: Schema.String, httpDomain: Schema.String, realtimeDomain: Schema.String }),
+  ),
+  email: Schema.optional(Schema.Struct({ domain: Schema.String, identityArn: Schema.String })),
+  analytics: Schema.optional(Schema.Struct({ replayBucket: Schema.String })),
+}) satisfies Schema.Codec<PlatformRuntimeConfig, unknown>;
 
 /**
  * Where to publish and connect. AWS serves TLS; the emulator serves plain

@@ -522,9 +522,7 @@ export class Deployer extends Context.Service<
             // finished recording it.
             ...liveRouteOf(previous),
             ...(yield* accessKeyOf(app, stage)),
-            onRouteWritten: (r) => {
-              Deferred.doneUnsafe(routed, Effect.succeed(r));
-            },
+            onRouteWritten: (r) => Effect.asVoid(Deferred.succeed(routed, r)),
           },
           push,
         );

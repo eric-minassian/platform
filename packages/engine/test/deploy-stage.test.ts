@@ -1,4 +1,4 @@
-import { S3Client } from '@aws-sdk/client-s3';
+import { describe, expect, it } from '@effect/vitest';
 import {
   agentPath,
   encodeHeaderChunks,
@@ -13,18 +13,20 @@ import {
   type RouteRecord,
 } from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
+import { Clock, Effect, Layer } from 'effect';
+import { TestClock } from 'effect/testing';
 import { strToU8, zipSync } from 'fflate';
-import { describe, expect, it } from 'vitest';
 import { agentBundle } from '../src/agent-bundle.ts';
 import { COMPILE_CACHE_FUNCTION } from '../src/compile-cache/build.ts';
 import { ensureRealtimePlatform } from '../src/drivers/appsync.ts';
 import { deleteKey, putKey, syncPlatformEntry } from '../src/drivers/kvs.ts';
 import { ensureFunction } from '../src/drivers/lambda.ts';
 import { publishRequestFunction } from '../src/drivers/request-function.ts';
-import { createEngine, type DeployStageResult, engineContext } from '../src/index.ts';
+import { type DeployStageInput, type DeployStageResult, StageEngine } from '../src/index.ts';
 import { deployStage, destroyStage, rollbackStage } from '../src/stage.ts';
 import { cacheControlFor, IMMUTABLE } from '../src/static.ts';
-import { type EngineContext, retry, waitFor } from '../src/util.ts';
+import { backoff, ROLE_PROPAGATION, waitFor } from '../src/util.ts';
+import { asCommand, fakeAws as testAws, finish, rejection, runToEnd, until } from './support.ts';
 
 const ACCT = '111122223333';
 const KVS = 'arn:aws:cloudfront::111122223333:key-value-store/routes';
@@ -285,18 +287,11 @@ function fakeAccount(
     return {};
   };
   const logs: string[] = [];
-  const s3 = Object.assign(
-    new S3Client({ region: 'us-east-1', credentials: { accessKeyId: 'AKID', secretAccessKey: 'secret' } }),
-    { send },
-  );
-  const ctx = {
-    // S3's a real client, sending here, so URLs can be presigned with it.
-    clients: new Proxy({}, { get: (_, client) => (client === 's3' ? s3 : { send }) }),
-    region: 'us-east-1',
-    target: 'aws',
-    log: (level: string, msg: string) => logs.push(`${level} ${msg}`),
-    accountId: async () => ACCT,
-  } as unknown as EngineContext;
+  // The test layer's clients are real ones sending here, so URLs can be presigned with S3's.
+  const ctx = testAws((call) => send(asCommand(call)), {
+    accountId: ACCT,
+    onLog: (e) => logs.push(`${e.level} ${e.msg}`),
+  });
   const index = (name: string, match: (input: Input) => boolean = () => true) =>
     calls.findIndex((c) => c.name === name && match(c.input));
   const count = (name: string) => calls.filter((c) => c.name === name).length;
@@ -347,25 +342,25 @@ const route = (d: string, over: Partial<RouteRecord> = {}): RouteRecord => ({
 });
 const tags = { 'platform:managed': 'true', 'platform:app': 'shop', 'platform:stage': 'prod' };
 
+const deployInput = (
+  config: Record<string, unknown> = {},
+  over: Record<string, unknown> = {},
+): DeployStageInput => ({
+  manifest: parseManifestSync({ name: 'shop', web: { server: 'src/server.ts', static: 'dist' }, ...config }),
+  stage: 'prod',
+  deploymentId: 'd2',
+  platform: platform(),
+  artifacts,
+  webMode: 'function',
+  webCompute: 'request',
+  ...over,
+});
+
 const deploy = (
   aws: ReturnType<typeof fakeAccount>,
   config: Record<string, unknown> = {},
   over: Record<string, unknown> = {},
-) =>
-  deployStage(aws.ctx, {
-    manifest: parseManifestSync({
-      name: 'shop',
-      web: { server: 'src/server.ts', static: 'dist' },
-      ...config,
-    }),
-    stage: 'prod',
-    deploymentId: 'd2',
-    platform: platform(),
-    artifacts,
-    webMode: 'function',
-    webCompute: 'request',
-    ...over,
-  });
+) => aws.ctx.run(deployStage(deployInput(config, over)));
 
 describe('response headers', () => {
   const csp = "default-src 'self'";
@@ -373,446 +368,562 @@ describe('response headers', () => {
   const stored = (aws: ReturnType<typeof fakeAccount>) =>
     [...aws.kvs.keys.keys()].filter((k) => k.includes('#h')).toSorted();
 
-  it('writes the route and its header pieces in one billed call, and the 404 page’s copy', async () => {
-    const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
-    const result = await deploy(
-      aws,
-      { web: { server: 'src/server.ts', static: 'dist', headers } },
-      { liveRoute: route('d1') },
-    );
-    expect(aws.kvsCalls()).toBe(1);
-    expect(result.route?.h).toBe(1);
-    // With the set's fingerprint, so a later deploy that changes it isn't pinned.
-    expect(result.route?.hs).toBe(headerSetFingerprint(encodeHeaderChunks(result.responseHeaders!)));
-    // A same-origin app needs nothing more of its CSP than frame-ancestors' default.
-    expect(result.responseHeaders).toEqual({
-      'content-security-policy': `${csp}; frame-ancestors 'self'`,
-      'permissions-policy': 'camera=()',
-    });
-    expect(JSON.parse(aws.kvs.keys.get('shop.example.com')!)).toMatchObject({ d: 'd2', h: 1 });
-    expect(JSON.parse(aws.kvs.keys.get(headersKvsKey('shop.example.com', 0))!)).toEqual(
-      result.responseHeaders,
-    );
-    const file = aws.sent('PutObjectCommand').find((p) => p.Key === `shop/prod/d2/${HEADERS_FILE}`);
-    expect(JSON.parse(String(file?.Body))).toEqual(result.responseHeaders);
-  });
+  it.effect('writes the route and its header pieces in one billed call, and the 404 page’s copy', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
+      const result = yield* deploy(
+        aws,
+        { web: { server: 'src/server.ts', static: 'dist', headers } },
+        { liveRoute: route('d1') },
+      );
+      expect(aws.kvsCalls()).toBe(1);
+      expect(result.route?.h).toBe(1);
+      // With the set's fingerprint, so a later deploy that changes it isn't pinned.
+      expect(result.route?.hs).toBe(headerSetFingerprint(encodeHeaderChunks(result.responseHeaders!)));
+      // A same-origin app needs nothing more of its CSP than frame-ancestors' default.
+      expect(result.responseHeaders).toEqual({
+        'content-security-policy': `${csp}; frame-ancestors 'self'`,
+        'permissions-policy': 'camera=()',
+      });
+      expect(JSON.parse(aws.kvs.keys.get('shop.example.com')!)).toMatchObject({ d: 'd2', h: 1 });
+      expect(JSON.parse(aws.kvs.keys.get(headersKvsKey('shop.example.com', 0))!)).toEqual(
+        result.responseHeaders,
+      );
+      const file = aws.sent('PutObjectCommand').find((p) => p.Key === `shop/prod/d2/${HEADERS_FILE}`);
+      expect(JSON.parse(String(file?.Body))).toEqual(result.responseHeaders);
+    }),
+  );
 
-  it('adds what the stage’s storage and sign-in need, from its bindings', async () => {
-    const aws = fakeAccount({ params: remembered('e1') });
-    const result = await deploy(
-      aws,
-      {
-        web: {
-          server: 'src/server.ts',
-          static: 'dist',
-          headers: { 'Content-Security-Policy': "default-src 'self'; form-action 'self'" },
+  it.effect('adds what the stage’s storage and sign-in need, from its bindings', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ params: remembered('e1') });
+      const result = yield* deploy(
+        aws,
+        {
+          web: {
+            server: 'src/server.ts',
+            static: 'dist',
+            headers: { 'Content-Security-Policy': "default-src 'self'; form-action 'self'" },
+          },
+          storage: ['receipts'],
+          auth: true,
         },
-        storage: ['receipts'],
-        auth: true,
-      },
-      { liveRoute: null, platform: platform({ userPoolId: 'pool', loginUrl: 'https://login.example.com' }) },
-    );
-    expect(result.responseHeaders?.['content-security-policy']).toBe(
-      [
-        "default-src 'self'",
-        "form-action 'self' https://login.example.com",
-        "connect-src 'self' https://store.s3.us-east-1.amazonaws.com",
-        "img-src 'self' https://store.s3.us-east-1.amazonaws.com",
-        "media-src 'self' https://store.s3.us-east-1.amazonaws.com",
-        "frame-ancestors 'self'",
-      ].join('; '),
-    );
-  });
+        {
+          liveRoute: null,
+          platform: platform({ userPoolId: 'pool', loginUrl: 'https://login.example.com' }),
+        },
+      );
+      expect(result.responseHeaders?.['content-security-policy']).toBe(
+        [
+          "default-src 'self'",
+          "form-action 'self' https://login.example.com",
+          "connect-src 'self' https://store.s3.us-east-1.amazonaws.com",
+          "img-src 'self' https://store.s3.us-east-1.amazonaws.com",
+          "media-src 'self' https://store.s3.us-east-1.amazonaws.com",
+          "frame-ancestors 'self'",
+        ].join('; '),
+      );
+    }),
+  );
 
-  it('names the agent’s scripts on every origin prod serves, its hosts aliases too', async () => {
-    const aws = fakeAccount({ params: remembered('e1') });
-    const result = await deploy(
-      aws,
-      {
-        web: { static: 'dist', headers: { 'Content-Security-Policy': "script-src 'sha256-x='" } },
-        analytics: { replay: true },
-      },
-      {
-        liveRoute: null,
-        artifacts: { static: artifacts.static },
-        platform: platform({
-          hosts: { 'www.example.com': { app: 'shop' } },
-          analytics: { replayBucket: 'replays' },
+  it.effect('names the agent’s scripts on every origin prod serves, its hosts aliases too', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ params: remembered('e1') });
+      const result = yield* deploy(
+        aws,
+        {
+          web: { static: 'dist', headers: { 'Content-Security-Policy': "script-src 'sha256-x='" } },
+          analytics: { replay: true },
+        },
+        {
+          liveRoute: null,
+          artifacts: { static: artifacts.static },
+          platform: platform({
+            hosts: { 'www.example.com': { app: 'shop' } },
+            analytics: { replayBucket: 'replays' },
+          }),
+        },
+      );
+      const scripts = [agentPath(agentBundle.agent.hash), agentPath(agentBundle.recorder.hash)];
+      expect(result.responseHeaders?.['content-security-policy']).toBe(
+        `script-src 'sha256-x=' ${['https://shop.example.com', 'https://www.example.com']
+          .flatMap((o) => scripts.map((p) => `${o}${p}`))
+          .join(' ')}; frame-ancestors 'self'`,
+      );
+    }),
+  );
+
+  it.effect(
+    'drops the pieces a smaller set no longer names once the route is written, and a set that went',
+    () =>
+      Effect.gen(function* () {
+        const aws = fakeAccount({ route: route('d1', { h: 3 }), params: remembered('e1') });
+        for (const i of [0, 1, 2]) aws.kvs.keys.set(headersKvsKey('shop.example.com', i), 'x');
+        const result = yield* deploy(aws, {}, { liveRoute: route('d1', { h: 3 }) });
+        expect(result.route?.h).toBeUndefined();
+        expect(result.responseHeaders).toBeUndefined();
+        expect(stored(aws)).toEqual([]);
+        expect(aws.index('PutKeyCommand')).toBeLessThan(aws.index('DeleteKeyCommand'));
+      }),
+  );
+
+  it.effect('writes a rollback target’s headers back with its route, and a destroy deletes them', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({
+        route: route('d2'),
+        params: remembered('e1'),
+        functions: { 'shop--prod--web': tags },
+        prefixes: ['shop/prod/d1/', 'shop/prod/d2/'],
+      });
+      aws.fns.get('shop--prod--web')!.versions.push('1', '2');
+      const written = yield* aws.ctx.run(
+        rollbackStage({
+          app: 'shop',
+          stage: 'prod',
+          platform: platform(),
+          // As recorded at its deploy, before a later deploy's set replaced its pieces.
+          route: route('d1', { h: 1 }),
+          version: '1',
+          liveRoute: route('d2'),
+          responseHeaders: { 'permissions-policy': 'camera=()' },
         }),
-      },
-    );
-    const scripts = [agentPath(agentBundle.agent.hash), agentPath(agentBundle.recorder.hash)];
-    expect(result.responseHeaders?.['content-security-policy']).toBe(
-      `script-src 'sha256-x=' ${['https://shop.example.com', 'https://www.example.com']
-        .flatMap((o) => scripts.map((p) => `${o}${p}`))
-        .join(' ')}; frame-ancestors 'self'`,
-    );
-  });
+      );
+      expect([written.h, written.hs]).toEqual([
+        1,
+        headerSetFingerprint(['{"permissions-policy":"camera=()"}']),
+      ]);
+      expect(aws.kvs.keys.get(headersKvsKey('shop.example.com', 0))).toBe(
+        '{"permissions-policy":"camera=()"}',
+      );
 
-  it('drops the pieces a smaller set no longer names once the route is written, and a set that went', async () => {
-    const aws = fakeAccount({ route: route('d1', { h: 3 }), params: remembered('e1') });
-    for (const i of [0, 1, 2]) aws.kvs.keys.set(headersKvsKey('shop.example.com', i), 'x');
-    const result = await deploy(aws, {}, { liveRoute: route('d1', { h: 3 }) });
-    expect(result.route?.h).toBeUndefined();
-    expect(result.responseHeaders).toBeUndefined();
-    expect(stored(aws)).toEqual([]);
-    expect(aws.index('PutKeyCommand')).toBeLessThan(aws.index('DeleteKeyCommand'));
-  });
-
-  it('writes a rollback target’s headers back with its route, and a destroy deletes them', async () => {
-    const aws = fakeAccount({
-      route: route('d2'),
-      params: remembered('e1'),
-      functions: { 'shop--prod--web': tags },
-      prefixes: ['shop/prod/d1/', 'shop/prod/d2/'],
-    });
-    aws.fns.get('shop--prod--web')!.versions.push('1', '2');
-    const written = await rollbackStage(aws.ctx, {
-      app: 'shop',
-      stage: 'prod',
-      platform: platform(),
-      // As recorded at its deploy, before a later deploy's set replaced its pieces.
-      route: route('d1', { h: 1 }),
-      version: '1',
-      liveRoute: route('d2'),
-      responseHeaders: { 'permissions-policy': 'camera=()' },
-    });
-    expect([written.h, written.hs]).toEqual([
-      1,
-      headerSetFingerprint(['{"permissions-policy":"camera=()"}']),
-    ]);
-    expect(aws.kvs.keys.get(headersKvsKey('shop.example.com', 0))).toBe('{"permissions-policy":"camera=()"}');
-
-    await destroyStage(aws.ctx, {
-      app: 'shop',
-      stage: 'prod',
-      platform: platform(),
-      liveRoute: written,
-      keepData: true,
-    });
-    expect(stored(aws)).toEqual([]);
-    expect(aws.kvs.keys.has('shop.example.com')).toBe(false);
-  });
+      yield* aws.ctx.run(
+        destroyStage({
+          app: 'shop',
+          stage: 'prod',
+          platform: platform(),
+          liveRoute: written,
+          keepData: true,
+        }),
+      );
+      expect(stored(aws)).toEqual([]);
+      expect(aws.kvs.keys.has('shop.example.com')).toBe(false);
+    }),
+  );
 });
 
 describe('deployStage and the route store', () => {
-  it('makes a single billed call when told the live route and the store’s ETag is remembered', async () => {
-    const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
-    await deploy(aws, {}, { liveRoute: route('d1') });
-    expect(aws.kvsCalls()).toBe(1);
-    expect(aws.sent('PutKeyCommand')).toMatchObject([{ Key: 'shop.example.com', IfMatch: 'e1' }]);
-    // The next write starts from the ETag this one left.
-    expect(JSON.parse(aws.params.get(platformNames.routeStoreETagParameter)!)).toEqual({
-      arn: KVS,
-      etag: 'e2',
-    });
-  });
+  it.effect('makes a single billed call when told the live route and the store’s ETag is remembered', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
+      yield* deploy(aws, {}, { liveRoute: route('d1') });
+      expect(aws.kvsCalls()).toBe(1);
+      expect(aws.sent('PutKeyCommand')).toMatchObject([{ Key: 'shop.example.com', IfMatch: 'e1' }]);
+      // The next write starts from the ETag this one left.
+      expect(JSON.parse(aws.params.get(platformNames.routeStoreETagParameter)!)).toEqual({
+        arn: KVS,
+        etag: 'e2',
+      });
+    }),
+  );
 
-  it('reads the route and the ETag when nobody passes or remembers them, as before', async () => {
-    const aws = fakeAccount({ route: route('d1') });
-    await deploy(aws);
-    expect(aws.calls.map((c) => c.name).filter((n) => /Key|KeyValueStore/.test(n))).toEqual([
-      'GetKeyCommand',
-      'DescribeKeyValueStoreCommand',
-      'PutKeyCommand',
-    ]);
-  });
+  it.effect('reads the route and the ETag when nobody passes or remembers them, as before', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ route: route('d1') });
+      yield* deploy(aws);
+      expect(aws.calls.map((c) => c.name).filter((n) => /Key|KeyValueStore/.test(n))).toEqual([
+        'GetKeyCommand',
+        'DescribeKeyValueStoreCommand',
+        'PutKeyCommand',
+      ]);
+    }),
+  );
 
-  it('takes `null` for a stage that serves nothing yet', async () => {
-    const aws = fakeAccount({ params: remembered('e1') });
-    await deploy(aws, {}, { liveRoute: null });
-    expect(aws.kvsCalls()).toBe(1);
-  });
+  it.effect('takes `null` for a stage that serves nothing yet', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ params: remembered('e1') });
+      yield* deploy(aws, {}, { liveRoute: null });
+      expect(aws.kvsCalls()).toBe(1);
+    }),
+  );
 
-  it('reads the store’s ETag and writes again when another writer moved it on', async () => {
-    const aws = fakeAccount({ etag: 'e7', params: remembered('e1') });
-    await putKey(aws.ctx, KVS, 'shop.example.com', '{}');
-    expect(aws.calls.map((c) => c.name).filter((n) => /Key/.test(n))).toEqual([
-      'PutKeyCommand',
-      'DescribeKeyValueStoreCommand',
-      'PutKeyCommand',
-    ]);
-    expect(aws.kvs.keys.get('shop.example.com')).toBe('{}');
-  });
+  it.effect('reads the store’s ETag and writes again when another writer moved it on', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ etag: 'e7', params: remembered('e1') });
+      yield* aws.ctx.run(putKey(KVS, 'shop.example.com', '{}'));
+      expect(aws.calls.map((c) => c.name).filter((n) => /Key/.test(n))).toEqual([
+        'PutKeyCommand',
+        'DescribeKeyValueStoreCommand',
+        'PutKeyCommand',
+      ]);
+      expect(aws.kvs.keys.get('shop.example.com')).toBe('{}');
+    }),
+  );
 
-  it('never takes another store’s remembered ETag', async () => {
-    const aws = fakeAccount({
-      params: { [platformNames.routeStoreETagParameter]: JSON.stringify({ arn: 'arn:other', etag: 'e1' }) },
-    });
-    await putKey(aws.ctx, KVS, 'a', '1');
-    expect(aws.calls.map((c) => c.name).filter((n) => /Key/.test(n))).toEqual([
-      'DescribeKeyValueStoreCommand',
-      'PutKeyCommand',
-    ]);
-  });
+  it.effect('never takes another store’s remembered ETag', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({
+        params: { [platformNames.routeStoreETagParameter]: JSON.stringify({ arn: 'arn:other', etag: 'e1' }) },
+      });
+      yield* aws.ctx.run(putKey(KVS, 'a', '1'));
+      expect(aws.calls.map((c) => c.name).filter((n) => /Key/.test(n))).toEqual([
+        'DescribeKeyValueStoreCommand',
+        'PutKeyCommand',
+      ]);
+    }),
+  );
 
-  it('lets concurrent writers each land', async () => {
-    const aws = fakeAccount({ params: remembered('e1') });
-    await Promise.all(['a', 'b', 'c'].map((k) => putKey(aws.ctx, KVS, `${k}.example.com`, k)));
-    expect([...aws.kvs.keys.keys()].toSorted()).toEqual(['a.example.com', 'b.example.com', 'c.example.com']);
-  });
+  it.effect('lets concurrent writers each land', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ params: remembered('e1') });
+      yield* aws.ctx.run(
+        Effect.all(
+          ['a', 'b', 'c'].map((k) => putKey(KVS, `${k}.example.com`, k)),
+          { concurrency: 'unbounded' },
+        ),
+      );
+      expect([...aws.kvs.keys.keys()].toSorted()).toEqual([
+        'a.example.com',
+        'b.example.com',
+        'c.example.com',
+      ]);
+    }),
+  );
 
-  it('deletes with one call, and leaves the ETag alone when there was nothing to delete', async () => {
-    const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
-    await deleteKey(aws.ctx, KVS, 'shop.example.com');
-    await deleteKey(aws.ctx, KVS, 'shop.example.com');
-    expect(aws.calls.map((c) => c.name).filter((n) => /Key/.test(n))).toEqual([
-      'DeleteKeyCommand',
-      'DeleteKeyCommand',
-    ]);
-    expect(JSON.parse(aws.params.get(platformNames.routeStoreETagParameter)!) as unknown).toMatchObject({
-      etag: 'e2',
-    });
-  });
+  it.effect('deletes with one call, and leaves the ETag alone when there was nothing to delete', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
+      yield* aws.ctx.run(deleteKey(KVS, 'shop.example.com'));
+      yield* aws.ctx.run(deleteKey(KVS, 'shop.example.com'));
+      expect(aws.calls.map((c) => c.name).filter((n) => /Key/.test(n))).toEqual([
+        'DeleteKeyCommand',
+        'DeleteKeyCommand',
+      ]);
+      expect(JSON.parse(aws.params.get(platformNames.routeStoreETagParameter)!) as unknown).toMatchObject({
+        etag: 'e2',
+      });
+    }),
+  );
 
-  it('gives a stage’s first route a pin key, and each later one the same', async () => {
-    const aws = fakeAccount({ params: remembered('e1'), functions: { 'shop--prod--web': tags } });
-    const first = (await deploy(aws, {}, { liveRoute: null })).route!;
-    expect(first.pk).toMatch(/^[A-Za-z0-9_-]{22}$/);
-    expect(JSON.parse(aws.kvs.keys.get('shop.example.com')!)).toEqual(first);
-    const second = (await deploy(aws, {}, { liveRoute: first, deploymentId: 'd3' })).route!;
-    expect(second).toMatchObject({ d: 'd3', s: 'shop/prod/d3', pk: first.pk });
-    // It differs only in its build, so the deployer can pin it.
-    expect(pinnable([first], second)).toBe(true);
-    const routes = { web: { server: 'src/server.ts', static: 'dist', serverRoutes: ['/api/', '/rpc/'] } };
-    const third = (await deploy(aws, routes, { liveRoute: second, deploymentId: 'd4' })).route!;
-    expect(third.pk).toBe(first.pk);
-    expect(pinnable([second], third)).toBe(false);
-  });
+  it.effect('gives a stage’s first route a pin key, and each later one the same', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ params: remembered('e1'), functions: { 'shop--prod--web': tags } });
+      const first = (yield* deploy(aws, {}, { liveRoute: null })).route!;
+      expect(first.pk).toMatch(/^[A-Za-z0-9_-]{22}$/);
+      expect(JSON.parse(aws.kvs.keys.get('shop.example.com')!)).toEqual(first);
+      const second = (yield* deploy(aws, {}, { liveRoute: first, deploymentId: 'd3' })).route!;
+      expect(second).toMatchObject({ d: 'd3', s: 'shop/prod/d3', pk: first.pk });
+      // It differs only in its build, so the deployer can pin it.
+      expect(pinnable([first], second)).toBe(true);
+      const routes = { web: { server: 'src/server.ts', static: 'dist', serverRoutes: ['/api/', '/rpc/'] } };
+      const third = (yield* deploy(aws, routes, { liveRoute: second, deploymentId: 'd4' })).route!;
+      expect(third.pk).toBe(first.pk);
+      expect(pinnable([second], third)).toBe(false);
+    }),
+  );
 
-  it('leaves the pin key out of a route the store has no room left for', async () => {
-    const aws = fakeAccount({ params: remembered('e1'), functions: { 'shop--prod--web': tags } });
-    // 1,010 bytes without the key, 1,040 with it.
-    const serverRoutes = Array.from({ length: 38 }, (_, i) => `/route-number-${String(i).padStart(4, '0')}/`);
-    const { route: written } = await deploy(
-      aws,
-      { web: { server: 'src/server.ts', static: 'dist', serverRoutes } },
-      { liveRoute: null },
-    );
-    expect(written?.r).toHaveLength(38);
-    expect(written).not.toHaveProperty('pk');
-    const stored = aws.kvs.keys.get('shop.example.com') ?? '';
-    expect(new TextEncoder().encode(stored).length).toBeLessThanOrEqual(1024);
-  });
+  it.effect('leaves the pin key out of a route the store has no room left for', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ params: remembered('e1'), functions: { 'shop--prod--web': tags } });
+      // 1,010 bytes without the key, 1,040 with it.
+      const serverRoutes = Array.from(
+        { length: 38 },
+        (_, i) => `/route-number-${String(i).padStart(4, '0')}/`,
+      );
+      const { route: written } = yield* deploy(
+        aws,
+        { web: { server: 'src/server.ts', static: 'dist', serverRoutes } },
+        { liveRoute: null },
+      );
+      expect(written?.r).toHaveLength(38);
+      expect(written).not.toHaveProperty('pk');
+      const stored = aws.kvs.keys.get('shop.example.com') ?? '';
+      expect(new TextEncoder().encode(stored).length).toBeLessThanOrEqual(1024);
+    }),
+  );
 
-  it('rolls back with a new pin key, revoking pins issued before it', async () => {
-    const aws = fakeAccount({
-      route: route('d2', { pk: 'stage-key' }),
-      params: remembered('e1'),
-      functions: { 'shop--prod--web': tags },
-      prefixes: ['shop/prod/d1/', 'shop/prod/d2/'],
-    });
-    aws.fns.get('shop--prod--web')!.versions.push('1', '2');
-    const written = await rollbackStage(aws.ctx, {
-      app: 'shop',
-      stage: 'prod',
-      platform: platform(),
-      route: route('d1', { pk: 'stage-key' }),
-      version: '1',
-      liveRoute: route('d2', { pk: 'stage-key' }),
-    });
-    expect(written.pk).toMatch(/^[A-Za-z0-9_-]{22}$/);
-    expect(written.pk).not.toBe('stage-key');
-    expect((JSON.parse(aws.kvs.keys.get('shop.example.com')!) as RouteRecord).pk).toBe(written.pk);
-  });
+  it.effect('rolls back with a new pin key, revoking pins issued before it', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({
+        route: route('d2', { pk: 'stage-key' }),
+        params: remembered('e1'),
+        functions: { 'shop--prod--web': tags },
+        prefixes: ['shop/prod/d1/', 'shop/prod/d2/'],
+      });
+      aws.fns.get('shop--prod--web')!.versions.push('1', '2');
+      const written = yield* aws.ctx.run(
+        rollbackStage({
+          app: 'shop',
+          stage: 'prod',
+          platform: platform(),
+          route: route('d1', { pk: 'stage-key' }),
+          version: '1',
+          liveRoute: route('d2', { pk: 'stage-key' }),
+        }),
+      );
+      expect(written.pk).toMatch(/^[A-Za-z0-9_-]{22}$/);
+      expect(written.pk).not.toBe('stage-key');
+      expect((JSON.parse(aws.kvs.keys.get('shop.example.com')!) as RouteRecord).pk).toBe(written.pk);
+    }),
+  );
 
-  it('rolls back with one call when told the live route', async () => {
-    const aws = fakeAccount({
-      route: route('d2'),
-      params: remembered('e1'),
-      functions: { 'shop--prod--web': tags },
-      prefixes: ['shop/prod/d1/', 'shop/prod/d2/'],
-    });
-    aws.fns.get('shop--prod--web')!.versions.push('1', '2');
-    await rollbackStage(aws.ctx, {
-      app: 'shop',
-      stage: 'prod',
-      platform: platform(),
-      route: route('d1'),
-      version: '1',
-      liveRoute: route('d2'),
-    });
-    expect(aws.kvsCalls()).toBe(1);
-  });
+  it.effect('rolls back with one call when told the live route', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({
+        route: route('d2'),
+        params: remembered('e1'),
+        functions: { 'shop--prod--web': tags },
+        prefixes: ['shop/prod/d1/', 'shop/prod/d2/'],
+      });
+      aws.fns.get('shop--prod--web')!.versions.push('1', '2');
+      yield* aws.ctx.run(
+        rollbackStage({
+          app: 'shop',
+          stage: 'prod',
+          platform: platform(),
+          route: route('d1'),
+          version: '1',
+          liveRoute: route('d2'),
+        }),
+      );
+      expect(aws.kvsCalls()).toBe(1);
+    }),
+  );
 });
 
 describe('the platform’s own route-store entries', () => {
-  it('skip the store while what they would write is what was last written, for a week', async () => {
-    const aws = fakeAccount({ params: remembered('e1') });
-    let synced = 0;
-    const sync = (content: string, now: number) =>
-      syncPlatformEntry(aws.ctx, { kvsArn: KVS, entry: 'hosts', content, now }, async () => {
-        synced++;
+  it.effect('skip the store while what they would write is what was last written, for a week', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ params: remembered('e1') });
+      let synced = 0;
+      const sync = (content: string, now: number) =>
+        TestClock.setTime(now).pipe(
+          Effect.andThen(
+            aws.ctx.run(
+              syncPlatformEntry(
+                { kvsArn: KVS, entry: 'hosts', content },
+                Effect.sync(() => {
+                  synced++;
+                }),
+              ),
+            ),
+          ),
+        );
+      const day = 86_400_000;
+      expect(yield* sync('a', 0)).toBe(true);
+      expect(yield* sync('a', day)).toBe(false);
+      expect(yield* sync('b', 2 * day)).toBe(true);
+      expect(yield* sync('b', 8 * day)).toBe(false);
+      // A week after it was last written, the store is checked again.
+      expect(yield* sync('b', 9 * day + 1)).toBe(true);
+      expect(synced).toBe(3);
+    }),
+  );
+
+  it.effect('keep the nightly realtime run off the store while its entry is current', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ params: remembered('e1') });
+      const realtime = platform({
+        realtime: { apiId: 'api', httpDomain: 'http.example', realtimeDomain: 'rt.example' },
       });
-    const day = 86_400_000;
-    expect(await sync('a', 0)).toBe(true);
-    expect(await sync('a', day)).toBe(false);
-    expect(await sync('b', 2 * day)).toBe(true);
-    expect(await sync('b', 8 * day)).toBe(false);
-    // A week after it was last written, the store is checked again.
-    expect(await sync('b', 9 * day + 1)).toBe(true);
-    expect(synced).toBe(3);
-  });
+      yield* aws.ctx.run(ensureRealtimePlatform(realtime));
+      expect(aws.kvsCalls()).toBe(2);
+      expect(JSON.parse(aws.kvs.keys.get(REALTIME_KVS_KEY)!)).toMatchObject({ k: 'key1' });
+      yield* aws.ctx.run(ensureRealtimePlatform(realtime));
+      yield* aws.ctx.run(ensureRealtimePlatform(realtime));
+      expect(aws.kvsCalls()).toBe(2);
+    }),
+  );
 
-  it('keep the nightly realtime run off the store while its entry is current', async () => {
-    const aws = fakeAccount({ params: remembered('e1') });
-    const realtime = platform({
-      realtime: { apiId: 'api', httpDomain: 'http.example', realtimeDomain: 'rt.example' },
-    });
-    await ensureRealtimePlatform(aws.ctx, realtime);
-    expect(aws.kvsCalls()).toBe(2);
-    expect(JSON.parse(aws.kvs.keys.get(REALTIME_KVS_KEY)!)).toMatchObject({ k: 'key1' });
-    await ensureRealtimePlatform(aws.ctx, realtime);
-    await ensureRealtimePlatform(aws.ctx, realtime);
-    expect(aws.kvsCalls()).toBe(2);
-  });
-
-  it('skip listing the store for hosts that are what was last written', async () => {
-    const engine = createEngine({ region: 'us-east-1' });
-    const aws = fakeAccount({ params: remembered('e1') });
-    Object.assign(engineContext(engine), { clients: aws.ctx.clients });
-    const hosts = platform({ hosts: { 'www.example.com': { app: 'shop' } } });
-    expect(await engine.ensureHosts(hosts)).toEqual(['www.example.com']);
-    expect(await engine.ensureHosts(hosts)).toEqual([]);
-    expect(aws.count('ListKeysCommand')).toBe(1);
-  });
+  it.effect('skip listing the store for hosts that are what was last written', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ params: remembered('e1') });
+      const hosts = platform({ hosts: { 'www.example.com': { app: 'shop' } } });
+      yield* Effect.gen(function* () {
+        const engine = yield* StageEngine;
+        expect(yield* engine.ensureHosts(hosts)).toEqual(['www.example.com']);
+        expect(yield* engine.ensureHosts(hosts)).toEqual([]);
+      }).pipe(Effect.provide(StageEngine.layer.pipe(Layer.provide(aws.ctx.layer))));
+      expect(aws.count('ListKeysCommand')).toBe(1);
+    }),
+  );
 });
 
 describe('deployStage ordering', () => {
-  it('cleans up old versions and files only after the route is written, and says so first', async () => {
-    const aws = fakeAccount({
-      route: route('d1'),
-      params: remembered('e1'),
-      functions: { 'shop--prod--web': tags },
-      prefixes: ['shop/prod/d0a/', 'shop/prod/d0b/', 'shop/prod/d0c/', 'shop/prod/d1/'],
-    });
-    aws.fns.get('shop--prod--web')!.versions.push('1', '2', '3', '4');
-    let routedAt = -1;
-    const result = await deploy(
-      aws,
-      {},
-      {
-        liveRoute: route('d1'),
-        onRouteWritten: (r: DeployStageResult) => {
-          routedAt = aws.calls.length;
-          expect(r.route?.d).toBe('d2');
+  it.effect('cleans up old versions and files only after the route is written, and says so first', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({
+        route: route('d1'),
+        params: remembered('e1'),
+        functions: { 'shop--prod--web': tags },
+        prefixes: ['shop/prod/d0a/', 'shop/prod/d0b/', 'shop/prod/d0c/', 'shop/prod/d1/'],
+      });
+      aws.fns.get('shop--prod--web')!.versions.push('1', '2', '3', '4');
+      let routedAt = -1;
+      const result = yield* deploy(
+        aws,
+        {},
+        {
+          liveRoute: route('d1'),
+          onRouteWritten: (r: DeployStageResult) =>
+            Effect.sync(() => {
+              routedAt = aws.calls.length;
+              expect(r.route?.d).toBe('d2');
+            }),
         },
-      },
-    );
-    const put = aws.index('PutKeyCommand');
-    expect(routedAt).toBeGreaterThan(put);
-    // Old versions (beyond the newest three and the aliases') and static prefixes go after it.
-    const pruned = aws.index('DeleteFunctionCommand', (i) => Boolean(i.Qualifier));
-    const listed = aws.index('ListObjectsV2Command', (i) => Boolean(i.Delimiter));
-    expect(pruned).toBeGreaterThanOrEqual(routedAt);
-    expect(listed).toBeGreaterThanOrEqual(routedAt);
-    expect(aws.deleted).toEqual(['shop/prod/d0a/']);
-    expect(result.route?.d).toBe('d2');
-  });
+      );
+      const put = aws.index('PutKeyCommand');
+      expect(routedAt).toBeGreaterThan(put);
+      // Old versions (beyond the newest three and the aliases') and static prefixes go after it.
+      const pruned = aws.index('DeleteFunctionCommand', (i) => Boolean(i.Qualifier));
+      const listed = aws.index('ListObjectsV2Command', (i) => Boolean(i.Delimiter));
+      expect(pruned).toBeGreaterThanOrEqual(routedAt);
+      expect(listed).toBeGreaterThanOrEqual(routedAt);
+      expect(aws.deleted).toEqual(['shop/prod/d0a/']);
+      expect(result.route?.d).toBe('d2');
+    }),
+  );
 
-  it('only warns when cleanup fails: the deployment is live', async () => {
-    const aws = fakeAccount({ route: route('d1'), params: remembered('e1'), fail: 'ListObjectsV2Command' });
-    await deploy(aws, {}, { liveRoute: route('d1') });
-    expect(aws.kvs.keys.get('shop.example.com')).toContain('"d":"d2"');
-    expect(aws.logs).toContainEqual(expect.stringMatching(/^warn could not clean up old static files/));
-  });
+  it.effect('only warns when cleanup fails: the deployment is live', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ route: route('d1'), params: remembered('e1'), fail: 'ListObjectsV2Command' });
+      yield* deploy(aws, {}, { liveRoute: route('d1') });
+      expect(aws.kvs.keys.get('shop.example.com')).toContain('"d":"d2"');
+      expect(aws.logs).toContainEqual(expect.stringMatching(/^warn could not clean up old static files/));
+    }),
+  );
 
-  it('leaves the route alone when something fails before it', async () => {
-    const aws = fakeAccount({
-      route: route('d1'),
-      params: remembered('e1'),
-      fail: 'CreateFunctionUrlConfigCommand',
-    });
-    await expect(deploy(aws, {}, { liveRoute: route('d1') })).rejects.toThrow(
-      /CreateFunctionUrlConfigCommand failed/,
-    );
-    expect(aws.count('PutKeyCommand')).toBe(0);
-    expect(JSON.parse(aws.kvs.keys.get('shop.example.com')!) as unknown).toMatchObject({ d: 'd1' });
-  });
+  it.effect('leaves the route alone when something fails before it', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({
+        route: route('d1'),
+        params: remembered('e1'),
+        fail: 'CreateFunctionUrlConfigCommand',
+      });
+      expect(yield* rejection(deploy(aws, {}, { liveRoute: route('d1') }))).toThrow(
+        /CreateFunctionUrlConfigCommand failed/,
+      );
+      expect(aws.count('PutKeyCommand')).toBe(0);
+      expect(JSON.parse(aws.kvs.keys.get('shop.example.com')!) as unknown).toMatchObject({ d: 'd1' });
+    }),
+  );
 
-  it('builds a new stage’s worker while its table becomes ACTIVE, and points triggers at it only after', async () => {
-    const aws = fakeAccount({ params: remembered('e1'), tableActive: false });
-    const deployed = deploy(aws, { db: true, crons: { tick: '*/5 * * * *' } }, { liveRoute: null });
-    await waitFor(
-      'the worker',
-      async () => aws.index('CreateFunctionCommand', (i) => i.FunctionName === 'shop--prod--worker') >= 0,
-      { timeoutMs: 5_000, intervalMs: 5 },
-    );
-    expect(aws.count('CreateScheduleCommand')).toBe(0);
-    expect(aws.count('PutKeyCommand')).toBe(0);
-    aws.activateTable();
-    await deployed;
-    expect(aws.index('CreateScheduleCommand')).toBeGreaterThan(
-      aws.index('CreateFunctionCommand', (i) => i.FunctionName === 'shop--prod--worker'),
-    );
-  });
+  it.effect('stops every other step when one fails, aborting their calls in flight', () =>
+    Effect.gen(function* () {
+      // The table never becomes ACTIVE, so the worker's chain waits on it; the static files fail.
+      const aws = fakeAccount({ params: remembered('e1'), tableActive: false, fail: 'PutObjectCommand' });
+      const error = yield* Effect.flip(
+        deploy(aws, { db: true, crons: { tick: '*/5 * * * *' } }, { liveRoute: null }),
+      );
+      expect(error).toMatchObject({ _tag: 'AwsError', message: 'PutObjectCommand failed' });
+      // Nothing runs on: the table's polls stopped with the deploy, and nothing was routed.
+      const looks = aws.count('DescribeTableCommand');
+      yield* TestClock.adjust('10 minutes');
+      expect(aws.count('DescribeTableCommand')).toBe(looks);
+      expect(aws.count('CreateScheduleCommand')).toBe(0);
+      expect(aws.count('PutKeyCommand')).toBe(0);
+    }),
+  );
 
-  it('keeps a reachable worker off a new table until it is ACTIVE, even on a stage without a route', async () => {
-    // A worker-only stage (crons, no route) turning `db` on. Its function hasn't shown up in the
-    // tagging API yet, which a consistent read still finds.
-    const aws = fakeAccount({
-      params: remembered('e1'),
-      tableActive: false,
-      functions: { 'shop--prod--worker': {} },
-    });
-    const deployed = deployStage(aws.ctx, {
-      manifest: parseManifestSync({ name: 'shop', db: true, crons: { tick: '*/5 * * * *' } }),
-      stage: 'prod',
-      deploymentId: 'd2',
-      platform: platform(),
-      artifacts: { worker: artifacts.worker },
-      liveRoute: null,
-    });
-    await waitFor('the table', async () => aws.count('CreateTableCommand') > 0, {
-      timeoutMs: 5_000,
-      intervalMs: 5,
-    });
-    await waitFor('a look at the table', async () => aws.count('DescribeTableCommand') > 2, {
-      timeoutMs: 5_000,
-      intervalMs: 5,
-    });
-    expect(aws.count('UpdateFunctionConfigurationCommand')).toBe(0);
-    aws.activateTable();
-    await deployed;
-    expect(aws.sent('UpdateFunctionConfigurationCommand')).toMatchObject([
-      { FunctionName: 'shop--prod--worker' },
-    ]);
-  });
+  it.effect(
+    'builds a new stage’s worker while its table becomes ACTIVE, and points triggers at it only after',
+    () =>
+      Effect.gen(function* () {
+        const aws = fakeAccount({ params: remembered('e1'), tableActive: false });
+        const deployed = yield* Effect.forkChild(
+          Effect.provide(
+            deployStage(deployInput({ db: true, crons: { tick: '*/5 * * * *' } }, { liveRoute: null })),
+            aws.ctx.layer,
+          ),
+        );
+        yield* until(
+          'the worker',
+          () => aws.index('CreateFunctionCommand', (i) => i.FunctionName === 'shop--prod--worker') >= 0,
+        );
+        // A minute of the table's polls on: the worker is there, its triggers and the route aren't.
+        yield* TestClock.adjust('1 minute');
+        expect(aws.count('CreateScheduleCommand')).toBe(0);
+        expect(aws.count('PutKeyCommand')).toBe(0);
+        aws.activateTable();
+        yield* finish(deployed);
+        expect(aws.index('CreateScheduleCommand')).toBeGreaterThan(
+          aws.index('CreateFunctionCommand', (i) => i.FunctionName === 'shop--prod--worker'),
+        );
+      }),
+  );
 
-  it('finds the stage’s worker functions by tag and deletes the undeclared after the route flip', async () => {
-    const aws = fakeAccount({
-      route: route('d1'),
-      params: remembered('e1'),
-      functions: {
-        'shop--prod--worker': tags,
-        [names.handlerFunction('shop', 'prod', 'queue', 'gone')]: tags,
-        'other--prod--worker': { ...tags, 'platform:app': 'other' },
-      },
-    });
-    await deploy(aws, { queues: { jobs: {} } }, { liveRoute: route('d1') });
-    expect(aws.count('ListFunctionsCommand')).toBe(0);
-    expect(aws.deleted).toEqual([names.handlerFunction('shop', 'prod', 'queue', 'gone')]);
-    expect(aws.index('DeleteFunctionCommand', (i) => !i.Qualifier)).toBeGreaterThan(
-      aws.index('PutKeyCommand'),
-    );
-  });
+  it.effect(
+    'keeps a reachable worker off a new table until it is ACTIVE, even on a stage without a route',
+    () =>
+      Effect.gen(function* () {
+        // A worker-only stage (crons, no route) turning `db` on. Its function hasn't shown up in the
+        // tagging API yet, which a consistent read still finds.
+        const aws = fakeAccount({
+          params: remembered('e1'),
+          tableActive: false,
+          functions: { 'shop--prod--worker': {} },
+        });
+        const deployed = yield* Effect.forkChild(
+          Effect.provide(
+            deployStage({
+              manifest: parseManifestSync({ name: 'shop', db: true, crons: { tick: '*/5 * * * *' } }),
+              stage: 'prod',
+              deploymentId: 'd2',
+              platform: platform(),
+              artifacts: { worker: artifacts.worker },
+              liveRoute: null,
+            }),
+            aws.ctx.layer,
+          ),
+        );
+        yield* until('the table', () => aws.count('CreateTableCommand') > 0);
+        yield* until('a look at the table', () => aws.count('DescribeTableCommand') > 2);
+        expect(aws.count('UpdateFunctionConfigurationCommand')).toBe(0);
+        aws.activateTable();
+        yield* finish(deployed);
+        expect(aws.sent('UpdateFunctionConfigurationCommand')).toMatchObject([
+          { FunctionName: 'shop--prod--worker' },
+        ]);
+      }),
+  );
+
+  it.effect('finds the stage’s worker functions by tag and deletes the undeclared after the route flip', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({
+        route: route('d1'),
+        params: remembered('e1'),
+        functions: {
+          'shop--prod--worker': tags,
+          [names.handlerFunction('shop', 'prod', 'queue', 'gone')]: tags,
+          'other--prod--worker': { ...tags, 'platform:app': 'other' },
+        },
+      });
+      yield* deploy(aws, { queues: { jobs: {} } }, { liveRoute: route('d1') });
+      expect(aws.count('ListFunctionsCommand')).toBe(0);
+      expect(aws.deleted).toEqual([names.handlerFunction('shop', 'prod', 'queue', 'gone')]);
+      expect(aws.index('DeleteFunctionCommand', (i) => !i.Qualifier)).toBeGreaterThan(
+        aws.index('PutKeyCommand'),
+      );
+    }),
+  );
 });
 
 describe('request-mode servers’ reserved concurrency', () => {
-  it('reserves `web.reservedConcurrency` for the server, and removes it once unset', async () => {
-    const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
-    const web = { server: 'src/server.ts', static: 'dist' };
-    await deploy(
-      aws,
-      { web: { ...web, compute: 'request', reservedConcurrency: 50 } },
-      { liveRoute: route('d1') },
-    );
-    expect(aws.fns.get('shop--prod--web')!.concurrency).toBe(50);
-    expect(aws.index('PutFunctionConcurrencyCommand')).toBeLessThan(aws.index('PutKeyCommand'));
-    await deploy(aws, { web }, { liveRoute: route('d1'), deploymentId: 'd3' });
-    expect(aws.fns.get('shop--prod--web')!.concurrency).toBeUndefined();
-    expect(aws.sent('DeleteFunctionConcurrencyCommand')).toEqual([{ FunctionName: 'shop--prod--web' }]);
-  });
+  it.effect('reserves `web.reservedConcurrency` for the server, and removes it once unset', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
+      const web = { server: 'src/server.ts', static: 'dist' };
+      yield* deploy(
+        aws,
+        { web: { ...web, compute: 'request', reservedConcurrency: 50 } },
+        { liveRoute: route('d1') },
+      );
+      expect(aws.fns.get('shop--prod--web')!.concurrency).toBe(50);
+      expect(aws.index('PutFunctionConcurrencyCommand')).toBeLessThan(aws.index('PutKeyCommand'));
+      yield* deploy(aws, { web }, { liveRoute: route('d1'), deploymentId: 'd3' });
+      expect(aws.fns.get('shop--prod--web')!.concurrency).toBeUndefined();
+      expect(aws.sent('DeleteFunctionConcurrencyCommand')).toEqual([{ FunctionName: 'shop--prod--web' }]);
+    }),
+  );
 });
 
 describe('the stage’s user pool client', () => {
@@ -821,36 +932,42 @@ describe('the stage’s user pool client', () => {
   };
   const created = (aws: ReturnType<typeof fakeAccount>) => aws.sent('CreateUserPoolClientCommand').at(-1)!;
 
-  it('signs in with passkeys and never lets an app without `auth.account` hold the account scope', async () => {
-    const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
-    const result = await deploy(aws, { auth: true }, { liveRoute: route('d1'), ...pooled });
-    expect(created(aws)).toMatchObject({
-      ExplicitAuthFlows: ['ALLOW_REFRESH_TOKEN_AUTH', 'ALLOW_USER_AUTH'],
-      AllowedOAuthScopes: ['openid', 'email', 'profile'],
-      CallbackURLs: ['https://shop.example.com/__platform/auth/callback'],
-      LogoutURLs: ['https://shop.example.com/'],
-    });
-    expect(result.bindings.auth).not.toHaveProperty('account');
-    expect(result.bindings.auth).not.toHaveProperty('native');
-    expect(result.bindings.auth?.domain).toBe('example.com');
-  });
+  it.effect(
+    'signs in with passkeys and never lets an app without `auth.account` hold the account scope',
+    () =>
+      Effect.gen(function* () {
+        const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
+        const result = yield* deploy(aws, { auth: true }, { liveRoute: route('d1'), ...pooled });
+        expect(created(aws)).toMatchObject({
+          ExplicitAuthFlows: ['ALLOW_REFRESH_TOKEN_AUTH', 'ALLOW_USER_AUTH'],
+          AllowedOAuthScopes: ['openid', 'email', 'profile'],
+          CallbackURLs: ['https://shop.example.com/__platform/auth/callback'],
+          LogoutURLs: ['https://shop.example.com/'],
+        });
+        expect(result.bindings.auth).not.toHaveProperty('account');
+        expect(result.bindings.auth).not.toHaveProperty('native');
+        expect(result.bindings.auth?.domain).toBe('example.com');
+      }),
+  );
 
-  it('gives an `auth.account` app the account scope, and native callbacks on its own host', async () => {
-    const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
-    const native = { callbacks: ['com.example.shop:/callback', '/native/callback'] };
-    const result = await deploy(
-      aws,
-      { auth: { account: true, native } },
-      { liveRoute: route('d1'), ...pooled },
-    );
-    const urls = ['com.example.shop:/callback', 'https://shop.example.com/native/callback'];
-    expect(created(aws)).toMatchObject({
-      AllowedOAuthScopes: ['openid', 'email', 'profile', 'aws.cognito.signin.user.admin'],
-      CallbackURLs: ['https://shop.example.com/__platform/auth/callback', ...urls],
-      LogoutURLs: ['https://shop.example.com/', ...urls],
-    });
-    expect(result.bindings.auth).toMatchObject({ account: true, native: urls });
-  });
+  it.effect('gives an `auth.account` app the account scope, and native callbacks on its own host', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
+      const native = { callbacks: ['com.example.shop:/callback', '/native/callback'] };
+      const result = yield* deploy(
+        aws,
+        { auth: { account: true, native } },
+        { liveRoute: route('d1'), ...pooled },
+      );
+      const urls = ['com.example.shop:/callback', 'https://shop.example.com/native/callback'];
+      expect(created(aws)).toMatchObject({
+        AllowedOAuthScopes: ['openid', 'email', 'profile', 'aws.cognito.signin.user.admin'],
+        CallbackURLs: ['https://shop.example.com/__platform/auth/callback', ...urls],
+        LogoutURLs: ['https://shop.example.com/', ...urls],
+      });
+      expect(result.bindings.auth).toMatchObject({ account: true, native: urls });
+    }),
+  );
 });
 
 describe('static files’ caching', () => {
@@ -865,35 +982,65 @@ describe('static files’ caching', () => {
 });
 
 describe('waiting and retrying', () => {
-  it('polls at a flat interval rather than backing off at once', async () => {
+  /** When `effect` ran, by the test clock, for `runs` runs that fail or answer nothing until the last. */
+  const times = Effect.fnUntraced(function* (
+    run: (probe: Effect.Effect<boolean>) => Effect.Effect<unknown, unknown>,
+    runs: number,
+  ) {
     const at: number[] = [];
-    const start = Date.now();
-    await waitFor(
-      'ready',
-      async () => {
-        at.push(Date.now() - start);
-        return at.length >= 5;
-      },
-      { intervalMs: 20 },
+    yield* runToEnd(
+      run(
+        Effect.map(Clock.currentTimeMillis, (now) => {
+          at.push(now);
+          return at.length >= runs;
+        }),
+      ),
     );
-    const gaps = at.slice(1).map((t, i) => t - at[i]!);
-    // Backing off ×1.5 would make the last gap ~68 ms.
-    expect(Math.max(...gaps)).toBeLessThan(45);
+    return at.slice(1).map((t, i) => t - at[i]!);
   });
 
-  it('caps a retry’s delay at `maxDelayMs`', async () => {
-    const at: number[] = [];
-    const start = Date.now();
-    await retry(
-      async () => {
-        at.push(Date.now() - start);
-        if (at.length < 5) throw new Error('later');
-      },
-      { when: () => true, delayMs: 10, maxDelayMs: 15 },
-    );
-    const gaps = at.slice(1).map((t, i) => t - at[i]!);
-    expect(Math.max(...gaps)).toBeLessThan(40);
-  });
+  it.effect('polls every 400 ms for the first 30 s, then backs off to 5 s apart', () =>
+    Effect.gen(function* () {
+      const gaps = yield* times((probe) => waitFor('ready', probe, { timeout: '10 minutes' }), 95);
+      // 30 s of 400 ms polls (the one at 30 s included), then ×1.5 apart.
+      expect(gaps.slice(0, 76)).toEqual(Array.from({ length: 76 }, () => 400));
+      expect(gaps.slice(76, 81)).toEqual([600, 900, 1350, 2025, 3037.5]);
+      expect(gaps.slice(-3)).toEqual([5000, 5000, 5000]);
+    }),
+  );
+
+  it.effect('gives up after its timeout, naming what it waited for', () =>
+    Effect.gen(function* () {
+      const error = yield* Effect.flip(
+        runToEnd(waitFor('the table', Effect.succeed(false), { timeout: '2 minutes' })),
+      );
+      expect(error).toMatchObject({ _tag: 'ResourceFailed', message: 'Timed out waiting for the table' });
+    }),
+  );
+
+  it.effect('retries ×1.5 apart, capped at the schedule’s maximum, as many times as it allows', () =>
+    Effect.gen(function* () {
+      const failing = (probe: Effect.Effect<boolean>) =>
+        Effect.flatMap(probe, (done) => (done ? Effect.void : Effect.fail('later')));
+      const gaps = yield* times(
+        (probe) =>
+          Effect.retry(failing(probe), {
+            schedule: backoff({ attempts: 10, delay: '1 second', maxDelay: '3 seconds' }),
+          }),
+        6,
+      );
+      expect(gaps).toEqual([1000, 1500, 2250, 3000, 3000]);
+      const exhausted = yield* Effect.flip(
+        runToEnd(
+          Effect.retry(Effect.fail('never'), { schedule: backoff({ attempts: 3, delay: '1 second' }) }),
+        ),
+      );
+      expect(exhausted).toBe('never');
+      expect(
+        yield* times((probe) => Effect.retry(failing(probe), { schedule: ROLE_PROPAGATION }), 4),
+      ).toEqual([1000, 1500, 1500]);
+    }),
+  );
 });
 
 describe('updating a function only where it differs', () => {
@@ -935,13 +1082,7 @@ describe('updating a function only where it differs', () => {
       calls.push({ name: cmd.constructor.name, input: cmd.input });
       return handlers[cmd.constructor.name]?.(cmd.input) ?? {};
     };
-    const ctx = {
-      clients: { lambda: { send } },
-      region: 'us-east-1',
-      target: 'aws',
-      log: () => {},
-      accountId: async () => ACCT,
-    } as unknown as EngineContext;
+    const ctx = testAws((call) => send(asCommand(call)), { accountId: ACCT });
     const updates = () => calls.map((c) => c.name).filter((n) => /Update|Publish/.test(n));
     return { ctx, updates };
   };
@@ -961,24 +1102,28 @@ describe('updating a function only where it differs', () => {
     ...over,
   });
 
-  it('leaves a worker function alone that already has its settings and code', async () => {
-    const aws = fakeLambda();
-    await ensureFunction(aws.ctx, worker());
-    expect(aws.updates()).toEqual([]);
-  });
+  it.effect('leaves a worker function alone that already has its settings and code', () =>
+    Effect.gen(function* () {
+      const aws = fakeLambda();
+      yield* aws.ctx.run(ensureFunction(worker()));
+      expect(aws.updates()).toEqual([]);
+    }),
+  );
 
-  it('updates only the settings, or only the code, that changed', async () => {
-    const settingsOnly = fakeLambda();
-    await ensureFunction(settingsOnly.ctx, worker({ env: { A: '1', B: '3' } }));
-    expect(settingsOnly.updates()).toEqual(['UpdateFunctionConfigurationCommand']);
-    const codeOnly = fakeLambda();
-    await ensureFunction(codeOnly.ctx, worker({ codeSha256: 'sha-new' }));
-    expect(codeOnly.updates()).toEqual(['UpdateFunctionCodeCommand']);
-    // Without the bundle's hash it can't tell, so the code goes up.
-    const unknown = fakeLambda();
-    await ensureFunction(unknown.ctx, worker({ codeSha256: undefined, memoryMb: 1024 }));
-    expect(unknown.updates()).toEqual(['UpdateFunctionConfigurationCommand', 'UpdateFunctionCodeCommand']);
-  });
+  it.effect('updates only the settings, or only the code, that changed', () =>
+    Effect.gen(function* () {
+      const settingsOnly = fakeLambda();
+      yield* settingsOnly.ctx.run(ensureFunction(worker({ env: { A: '1', B: '3' } })));
+      expect(settingsOnly.updates()).toEqual(['UpdateFunctionConfigurationCommand']);
+      const codeOnly = fakeLambda();
+      yield* codeOnly.ctx.run(ensureFunction(worker({ codeSha256: 'sha-new' })));
+      expect(codeOnly.updates()).toEqual(['UpdateFunctionCodeCommand']);
+      // Without the bundle's hash it can't tell, so the code goes up.
+      const unknown = fakeLambda();
+      yield* unknown.ctx.run(ensureFunction(worker({ codeSha256: undefined, memoryMb: 1024 })));
+      expect(unknown.updates()).toEqual(['UpdateFunctionConfigurationCommand', 'UpdateFunctionCodeCommand']);
+    }),
+  );
 
   const server = (over: Record<string, unknown> = {}) => ({
     name: 'shop--prod--web',
@@ -994,55 +1139,65 @@ describe('updating a function only where it differs', () => {
     ...over,
   });
 
-  it('publishes a request-mode server’s new settings as a version when its code is the same', async () => {
-    const aws = fakeLambda();
-    expect(
-      await publishRequestFunction(aws.ctx, server({ description: 'shop/prod server (d2)' })),
-    ).toMatchObject({
-      version: '4',
-    });
-    expect(aws.updates()).toEqual(['UpdateFunctionConfigurationCommand', 'PublishVersionCommand']);
-  });
+  it.effect('publishes a request-mode server’s new settings as a version when its code is the same', () =>
+    Effect.gen(function* () {
+      const aws = fakeLambda();
+      expect(
+        yield* aws.ctx.run(publishRequestFunction(server({ description: 'shop/prod server (d2)' }))),
+      ).toMatchObject({
+        version: '4',
+      });
+      expect(aws.updates()).toEqual(['UpdateFunctionConfigurationCommand', 'PublishVersionCommand']);
+    }),
+  );
 
-  it('publishes the code update as the version, and only that when the settings are the same', async () => {
-    const aws = fakeLambda();
-    expect(await publishRequestFunction(aws.ctx, server({ codeSha256: 'sha-new' }))).toMatchObject({
-      version: '4',
-    });
-    expect(aws.updates()).toEqual(['UpdateFunctionCodeCommand']);
-  });
+  it.effect('publishes the code update as the version, and only that when the settings are the same', () =>
+    Effect.gen(function* () {
+      const aws = fakeLambda();
+      expect(yield* aws.ctx.run(publishRequestFunction(server({ codeSha256: 'sha-new' })))).toMatchObject({
+        version: '4',
+      });
+      expect(aws.updates()).toEqual(['UpdateFunctionCodeCommand']);
+    }),
+  );
 });
 
 describe('request mode’s reserved concurrency follows the mode', () => {
-  it('releases the idle request-mode server’s reservation once the stage serves from its Web Function', async () => {
-    const aws = fakeAccount({
-      route: route('d1'),
-      params: remembered('e1'),
-      functions: { 'shop--prod--web': tags },
-    });
-    aws.fns.get('shop--prod--web')!.concurrency = 50;
-    const web = { server: 'src/server.ts', static: 'dist', compute: 'instance' };
-    await deploy(aws, { web }, { liveRoute: route('d1'), webCompute: 'instance' });
-    expect(aws.fns.get('shop--prod--web')!.concurrency).toBeUndefined();
-    expect(aws.index('DeleteFunctionConcurrencyCommand')).toBeGreaterThan(aws.index('PutKeyCommand'));
-  });
+  it.effect(
+    'releases the idle request-mode server’s reservation once the stage serves from its Web Function',
+    () =>
+      Effect.gen(function* () {
+        const aws = fakeAccount({
+          route: route('d1'),
+          params: remembered('e1'),
+          functions: { 'shop--prod--web': tags },
+        });
+        aws.fns.get('shop--prod--web')!.concurrency = 50;
+        const web = { server: 'src/server.ts', static: 'dist', compute: 'instance' };
+        yield* deploy(aws, { web }, { liveRoute: route('d1'), webCompute: 'instance' });
+        expect(aws.fns.get('shop--prod--web')!.concurrency).toBeUndefined();
+        expect(aws.index('DeleteFunctionConcurrencyCommand')).toBeGreaterThan(aws.index('PutKeyCommand'));
+      }),
+  );
 
-  it('moves with a rollback across modes', async () => {
-    const aws = fakeAccount({
-      route: route('d2', { c: undefined, k: undefined, o: 'endpoint.example' }),
-      params: remembered('e1'),
-      functions: { 'shop--prod--web': tags },
-      prefixes: ['shop/prod/d1/', 'shop/prod/d2/', 'shop/prod/d3/'],
-    });
-    aws.fns.get('shop--prod--web')!.versions.push('1');
-    const rollback = (to: RouteRecord, over: Record<string, unknown>) =>
-      rollbackStage(aws.ctx, { app: 'shop', stage: 'prod', platform: platform(), route: to, ...over });
-    await rollback(route('d1'), { version: '1', reservedConcurrency: 50 });
-    expect(aws.fns.get('shop--prod--web')!.concurrency).toBe(50);
-    expect(aws.index('PutFunctionConcurrencyCommand')).toBeLessThan(aws.index('PutKeyCommand'));
-    await rollback(route('d3', { c: undefined, k: undefined, o: 'endpoint.example' }), {});
-    expect(aws.fns.get('shop--prod--web')!.concurrency).toBeUndefined();
-  });
+  it.effect('moves with a rollback across modes', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({
+        route: route('d2', { c: undefined, k: undefined, o: 'endpoint.example' }),
+        params: remembered('e1'),
+        functions: { 'shop--prod--web': tags },
+        prefixes: ['shop/prod/d1/', 'shop/prod/d2/', 'shop/prod/d3/'],
+      });
+      aws.fns.get('shop--prod--web')!.versions.push('1');
+      const rollback = (to: RouteRecord, over: Record<string, unknown>) =>
+        aws.ctx.run(rollbackStage({ app: 'shop', stage: 'prod', platform: platform(), route: to, ...over }));
+      yield* rollback(route('d1'), { version: '1', reservedConcurrency: 50 });
+      expect(aws.fns.get('shop--prod--web')!.concurrency).toBe(50);
+      expect(aws.index('PutFunctionConcurrencyCommand')).toBeLessThan(aws.index('PutKeyCommand'));
+      yield* rollback(route('d3', { c: undefined, k: undefined, o: 'endpoint.example' }), {});
+      expect(aws.fns.get('shop--prod--web')!.concurrency).toBeUndefined();
+    }),
+  );
 });
 
 describe('the bundles a deploy ships', () => {
@@ -1081,35 +1236,39 @@ describe('the bundles a deploy ships', () => {
     return { aws, invoked, written };
   };
 
-  it('deploys the worker and the server with their compile caches when the builder makes them', async () => {
-    const { aws, invoked, written } = withBuilder('builds');
-    await deploy(aws, { queues: { jobs: {} }, worker: { entry: 'src/worker.ts' } }, { liveRoute: null });
-    expect(invoked).toEqual([COMPILE_CACHE_FUNCTION, COMPILE_CACHE_FUNCTION]);
-    const keys = [...written.keys()].toSorted();
-    expect(keys).toHaveLength(2);
-    for (const key of keys) expect(key).toMatch(/^compile-cache\/[0-9a-f]{64}\/unknown\.zip$/);
-    const deployed = [
-      ...aws
-        .sent('CreateFunctionCommand')
-        .map((i) => (i.Code as { S3Key: string; S3ObjectVersion: string }).S3Key),
-      ...aws.sent('UpdateFunctionCodeCommand').map((i) => String(i.S3Key)),
-    ];
-    expect(deployed.toSorted()).toEqual(keys);
-    expect(
-      aws.sent('CreateFunctionCommand').map((i) => (i.Code as { S3ObjectVersion: string }).S3ObjectVersion),
-    ).toEqual(expect.arrayContaining([`v-${keys[0]}`]));
-  });
+  it.effect('deploys the worker and the server with their compile caches when the builder makes them', () =>
+    Effect.gen(function* () {
+      const { aws, invoked, written } = withBuilder('builds');
+      yield* deploy(aws, { queues: { jobs: {} }, worker: { entry: 'src/worker.ts' } }, { liveRoute: null });
+      expect(invoked).toEqual([COMPILE_CACHE_FUNCTION, COMPILE_CACHE_FUNCTION]);
+      const keys = [...written.keys()].toSorted();
+      expect(keys).toHaveLength(2);
+      for (const key of keys) expect(key).toMatch(/^compile-cache\/[0-9a-f]{64}\/unknown\.zip$/);
+      const deployed = [
+        ...aws
+          .sent('CreateFunctionCommand')
+          .map((i) => (i.Code as { S3Key: string; S3ObjectVersion: string }).S3Key),
+        ...aws.sent('UpdateFunctionCodeCommand').map((i) => String(i.S3Key)),
+      ];
+      expect(deployed.toSorted()).toEqual(keys);
+      expect(
+        aws.sent('CreateFunctionCommand').map((i) => (i.Code as { S3ObjectVersion: string }).S3ObjectVersion),
+      ).toEqual(expect.arrayContaining([`v-${keys[0]}`]));
+    }),
+  );
 
-  it('deploys them as built when the builder fails', async () => {
-    const { aws, invoked } = withBuilder('fails');
-    await deploy(aws, { queues: { jobs: {} }, worker: { entry: 'src/worker.ts' } }, { liveRoute: null });
-    expect(invoked).toHaveLength(2);
-    expect(
-      aws
-        .sent('CreateFunctionCommand')
-        .map((i) => (i.Code as { S3Key: string }).S3Key)
-        .toSorted(),
-    ).toEqual([artifacts.server.key, artifacts.worker.key]);
-    expect(aws.logs.filter((l) => l.includes('compile cache'))).toHaveLength(2);
-  });
+  it.effect('deploys them as built when the builder fails', () =>
+    Effect.gen(function* () {
+      const { aws, invoked } = withBuilder('fails');
+      yield* deploy(aws, { queues: { jobs: {} }, worker: { entry: 'src/worker.ts' } }, { liveRoute: null });
+      expect(invoked).toHaveLength(2);
+      expect(
+        aws
+          .sent('CreateFunctionCommand')
+          .map((i) => (i.Code as { S3Key: string }).S3Key)
+          .toSorted(),
+      ).toEqual([artifacts.server.key, artifacts.worker.key]);
+      expect(aws.logs.filter((l) => l.includes('compile cache'))).toHaveLength(2);
+    }),
+  );
 });

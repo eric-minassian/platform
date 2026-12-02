@@ -15,7 +15,8 @@ import {
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { strToU8, zipSync } from 'fflate';
 import { listEventSourceMappings, listPermissionIds } from '../../src/drivers/lambda.ts';
-import { type Engine, engineContext } from '../../src/index.ts';
+import type { Engine } from '../../src/index.ts';
+import { awsOf } from './emulator.ts';
 
 /** A worker that logs what it is handed, for the tests to find. */
 const WORKER = `
@@ -74,7 +75,7 @@ export function workerStage(stage: string, use: () => { engine: Engine; platform
   };
 
   async function workerLines(): Promise<string[]> {
-    const ctx = engineContext(use().engine);
+    const ctx = awsOf(use().engine);
     const out: string[] = [];
     // Lambda's default groups too, in case the emulator writes there.
     const defaults = await ctx.clients.logs.send(
@@ -160,12 +161,12 @@ export function workerStage(stage: string, use: () => { engine: Engine; platform
 
   /** Where each trigger points now. */
   async function triggers() {
-    const ctx = engineContext(use().engine);
+    const ctx = awsOf(use().engine);
     // Mappings being deleted aren't listed.
     const mappings = async (fn: string) =>
-      (await listEventSourceMappings(ctx, fn)).map((m) => m.sourceArn.split(':').pop());
+      (await ctx.run(listEventSourceMappings(fn))).map((m) => m.sourceArn.split(':').pop());
     const grants = async (fn: string) =>
-      (await listPermissionIds(ctx, fn)).filter((sid) => sid.startsWith('events-'));
+      (await ctx.run(listPermissionIds(fn))).filter((sid) => sid.startsWith('events-'));
     const rule = await ctx.clients.events.send(
       new ListTargetsByRuleCommand({
         Rule: names.eventRule('itest', stage, 'thing.happened'),

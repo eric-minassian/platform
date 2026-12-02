@@ -1,10 +1,16 @@
 import { spawnSync } from 'node:child_process';
+import { MeResponse } from '@ericminassian/platform-core';
 import { type Command, Option } from 'commander';
+import { Effect, Schema } from 'effect';
 import pc from 'picocolors';
-import { ApiClient, apiBaseUrl } from '../api.ts';
-import { clearCredentials, credentialsPath, loadCredentials, saveCredentials } from '../credentials.ts';
-import { CliError, EXIT, result, success } from '../util/output.ts';
-import { action, apiFor, type CommonOpts, withCommon } from './common.ts';
+import { Api, apiBaseUrl, platformClient } from '../api.ts';
+import { Credentials } from '../credentials.ts';
+import { Env } from '../runtime/env.ts';
+import { CliError, EXIT, Output } from '../util/output.ts';
+import { action, type CommonOpts, withCommon } from './common.ts';
+
+/** `plat whoami --json`: the member, and until when the stored login lasts. */
+const WhoAmI = Schema.Struct({ ...MeResponse.fields, expiresAt: Schema.optional(Schema.String) });
 
 export function registerAccount(program: Command): void {
   withCommon(
@@ -17,46 +23,67 @@ export function registerAccount(program: Command): void {
         ),
       ),
   ).action(
-    action(async (opts: CommonOpts & { githubToken?: string }) => {
-      const baseUrl = opts.apiUrl ?? apiBaseUrl();
-      const githubToken = opts.githubToken ?? ghToken();
-      const api = new ApiClient({ baseUrl, auth: 'none' });
-      const res = await api.login({ githubToken });
-      saveCredentials({ apiUrl: baseUrl, token: res.token, github: res.github, expiresAt: res.expiresAt });
-      result({ github: res.github, role: res.role, expiresAt: res.expiresAt, apiUrl: baseUrl }, (r) => {
-        success(`signed in as ${pc.bold(r.github)} (${r.role}) until ${r.expiresAt}`);
-        return undefined;
-      });
-    }),
+    action(
+      Effect.fn('login')(function* (opts: CommonOpts & { githubToken?: string }) {
+        const baseUrl = opts.apiUrl ?? apiBaseUrl(yield* Env);
+        const githubToken = opts.githubToken ?? (yield* ghToken);
+        // Signs in without a platform token: this is where it comes from.
+        const client = yield* platformClient({ baseUrl: baseUrl.replace(/\/$/, '') });
+        const res = yield* client.session.cliLogin({ payload: { githubToken } });
+        yield* (yield* Credentials).save({
+          apiUrl: baseUrl,
+          token: res.token,
+          github: res.github,
+          expiresAt: res.expiresAt,
+        });
+        const out = yield* Output;
+        if (!out.json)
+          yield* out.success(`signed in as ${pc.bold(res.github)} (${res.role}) until ${res.expiresAt}`);
+        yield* out.result(
+          { github: res.github, role: res.role, expiresAt: res.expiresAt, apiUrl: baseUrl },
+          () => undefined,
+        );
+      }),
+    ),
   );
 
   withCommon(program.command('logout').description('forget the stored platform login')).action(
-    action(async () => {
-      const removed = clearCredentials();
-      result({ loggedOut: removed, path: credentialsPath() }, (r) =>
-        r.loggedOut ? 'logged out' : 'not logged in',
-      );
-    }),
+    action(
+      Effect.fn('logout')(function* () {
+        const credentials = yield* Credentials;
+        const removed = yield* credentials.clear;
+        yield* (yield* Output).result({ loggedOut: removed, path: credentials.path }, (r) =>
+          r.loggedOut ? 'logged out' : 'not logged in',
+        );
+      }),
+    ),
   );
 
   withCommon(program.command('whoami').description('show the signed-in platform member')).action(
-    action(async (opts: CommonOpts) => {
-      const me = await apiFor(opts).me();
-      const stored = loadCredentials();
-      result({ ...me, expiresAt: stored?.expiresAt }, (r) => `${pc.bold(r.github)} (${r.role})`);
-    }),
+    action(
+      Effect.fn('whoami')(function* () {
+        const me = yield* (yield* Api).session.me();
+        const stored = yield* (yield* Credentials).load;
+        yield* (yield* Output).encoded(
+          WhoAmI,
+          { ...me, expiresAt: stored?.expiresAt },
+          (r) => `${pc.bold(r.github)} (${r.role})`,
+        );
+      }),
+    ),
   );
 }
 
-function ghToken(): string {
-  const env = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
-  const r = spawnSync('gh', ['auth', 'token'], { encoding: 'utf8' });
-  const token = r.status === 0 ? r.stdout.trim() : env;
+/** `gh auth token`, else GH_TOKEN or GITHUB_TOKEN. */
+const ghToken = Effect.gen(function* () {
+  const env = yield* Env;
+  const r = yield* Effect.sync(() => spawnSync('gh', ['auth', 'token'], { encoding: 'utf8' }));
+  const token = r.status === 0 ? r.stdout.trim() : env.GH_TOKEN || env.GITHUB_TOKEN;
   if (!token) {
-    throw new CliError('could not get a GitHub token', {
+    return yield* new CliError('could not get a GitHub token', {
       hint: 'install the GitHub CLI and run `gh auth login`, or pass --github-token',
       exitCode: EXIT.auth,
     });
   }
   return token;
-}
+});

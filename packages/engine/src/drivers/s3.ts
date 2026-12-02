@@ -17,17 +17,13 @@ import {
   PutObjectCommand,
   PutPublicAccessBlockCommand,
 } from '@aws-sdk/client-s3';
+import { Effect } from 'effect';
 import { strFromU8, unzipSync } from 'fflate';
+import { Aws, send } from '../aws.ts';
+import { AwsError, ResourceFailed } from '../errors.ts';
 import type { S3Location } from '../index.ts';
 import { cacheControlFor, contentTypeFor } from '../static.ts';
-import {
-  type EngineContext,
-  errorName,
-  isNotFound,
-  mapLimit,
-  type PolicyDocument,
-  tagList,
-} from '../util.ts';
+import { type PolicyDocument, tagList } from '../util.ts';
 
 export interface BucketSpec {
   name: string;
@@ -38,74 +34,81 @@ export interface BucketSpec {
   tags?: Record<string, string>;
 }
 
-export async function ensureBucket(ctx: EngineContext, spec: BucketSpec): Promise<string> {
-  const s3 = ctx.clients.s3;
-  let exists = true;
-  try {
-    await s3.send(new HeadBucketCommand({ Bucket: spec.name }));
-  } catch (e) {
-    if (!isNotFound(e) && errorName(e) !== 'NotFound') throw e;
-    exists = false;
-  }
-  if (!exists) {
-    await s3.send(
-      new CreateBucketCommand({
+export const ensureBucket = Effect.fn('ensureBucket')(
+  function* (spec: BucketSpec) {
+    const { region } = yield* Aws;
+    const exists = yield* send('s3', new HeadBucketCommand({ Bucket: spec.name })).pipe(
+      Effect.as(true),
+      Effect.catchReason('AwsError', 'NotFound', () => Effect.succeed(false)),
+    );
+    if (!exists) {
+      yield* send(
+        's3',
+        new CreateBucketCommand({
+          Bucket: spec.name,
+          ...(region === 'us-east-1'
+            ? {}
+            : { CreateBucketConfiguration: { LocationConstraint: region as never } }),
+        }),
+      );
+      yield* Effect.logInfo('created bucket');
+    }
+    yield* send(
+      's3',
+      new PutPublicAccessBlockCommand({
         Bucket: spec.name,
-        ...(ctx.region === 'us-east-1'
-          ? {}
-          : { CreateBucketConfiguration: { LocationConstraint: ctx.region as never } }),
+        PublicAccessBlockConfiguration: {
+          BlockPublicAcls: true,
+          IgnorePublicAcls: true,
+          BlockPublicPolicy: true,
+          RestrictPublicBuckets: true,
+        },
       }),
     );
-    ctx.log('info', 'created bucket', `bucket ${spec.name}`);
-  }
-  await s3.send(
-    new PutPublicAccessBlockCommand({
-      Bucket: spec.name,
-      PublicAccessBlockConfiguration: {
-        BlockPublicAcls: true,
-        IgnorePublicAcls: true,
-        BlockPublicPolicy: true,
-        RestrictPublicBuckets: true,
-      },
-    }),
-  );
-  if (spec.versioned) {
-    await s3.send(
-      new PutBucketVersioningCommand({ Bucket: spec.name, VersioningConfiguration: { Status: 'Enabled' } }),
-    );
-  }
-  if (spec.cors)
-    await s3.send(
-      new PutBucketCorsCommand({ Bucket: spec.name, CORSConfiguration: { CORSRules: spec.cors } }),
-    );
-  if (spec.lifecycle) {
-    await s3.send(
-      new PutBucketLifecycleConfigurationCommand({
-        Bucket: spec.name,
-        LifecycleConfiguration: { Rules: spec.lifecycle },
-      }),
-    );
-  }
-  if (spec.policy)
-    await s3.send(new PutBucketPolicyCommand({ Bucket: spec.name, Policy: JSON.stringify(spec.policy) }));
-  if (spec.tags)
-    await s3.send(
-      new PutBucketTaggingCommand({ Bucket: spec.name, Tagging: { TagSet: tagList(spec.tags) } }),
-    );
-  return `arn:aws:s3:::${spec.name}`;
-}
-
-export async function putObject(
-  ctx: EngineContext,
-  spec: {
-    bucket: string;
-    key: string;
-    body: Uint8Array | string;
-    contentType?: string;
-    cacheControl?: string;
+    if (spec.versioned) {
+      yield* send(
+        's3',
+        new PutBucketVersioningCommand({ Bucket: spec.name, VersioningConfiguration: { Status: 'Enabled' } }),
+      );
+    }
+    if (spec.cors)
+      yield* send(
+        's3',
+        new PutBucketCorsCommand({ Bucket: spec.name, CORSConfiguration: { CORSRules: spec.cors } }),
+      );
+    if (spec.lifecycle) {
+      yield* send(
+        's3',
+        new PutBucketLifecycleConfigurationCommand({
+          Bucket: spec.name,
+          LifecycleConfiguration: { Rules: spec.lifecycle },
+        }),
+      );
+    }
+    if (spec.policy)
+      yield* send(
+        's3',
+        new PutBucketPolicyCommand({ Bucket: spec.name, Policy: JSON.stringify(spec.policy) }),
+      );
+    if (spec.tags)
+      yield* send(
+        's3',
+        new PutBucketTaggingCommand({ Bucket: spec.name, Tagging: { TagSet: tagList(spec.tags) } }),
+      );
+    return `arn:aws:s3:::${spec.name}`;
   },
-): Promise<S3Location> {
-  const res = await ctx.clients.s3.send(
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `bucket ${spec.name}` }),
+);
+
+export const putObject = Effect.fn('putObject')(function* (spec: {
+  bucket: string;
+  key: string;
+  body: Uint8Array | string;
+  contentType?: string;
+  cacheControl?: string;
+}) {
+  const res = yield* send(
+    's3',
     new PutObjectCommand({
       Bucket: spec.bucket,
       Key: spec.key,
@@ -114,36 +117,40 @@ export async function putObject(
       CacheControl: spec.cacheControl,
     }),
   );
-  return { bucket: spec.bucket, key: spec.key, ...(res.VersionId ? { versionId: res.VersionId } : {}) };
-}
+  return {
+    bucket: spec.bucket,
+    key: spec.key,
+    ...(res.VersionId ? { versionId: res.VersionId } : {}),
+  } satisfies S3Location;
+});
 
-export async function getObjectBytes(ctx: EngineContext, loc: S3Location): Promise<Uint8Array> {
-  const res = await ctx.clients.s3.send(
-    new GetObjectCommand({ Bucket: loc.bucket, Key: loc.key, VersionId: loc.versionId }),
-  );
-  return res.Body!.transformToByteArray();
-}
+export const getObjectBytes = Effect.fn('getObjectBytes')(function* (loc: S3Location) {
+  const command = new GetObjectCommand({ Bucket: loc.bucket, Key: loc.key, VersionId: loc.versionId });
+  const res = yield* send('s3', command);
+  // The body streams in after the response: reading it is part of the call.
+  return yield* Effect.tryPromise({
+    try: () => res.Body!.transformToByteArray(),
+    catch: (cause) => AwsError.classify(command, cause),
+  });
+});
 
 /**
  * An object's SHA-256, base64: how Lambda reports a function's code
  * (`CodeSha256`), so a deploy can tell an artifact a function already runs.
  */
-export async function objectSha256(ctx: EngineContext, loc: S3Location): Promise<string> {
+export const objectSha256 = Effect.fn('objectSha256')(function* (loc: S3Location) {
   return createHash('sha256')
-    .update(await getObjectBytes(ctx, loc))
+    .update(yield* getObjectBytes(loc))
     .digest('base64');
-}
+});
 
 /** Whether `key` exists in `bucket`. */
-export async function objectExists(ctx: EngineContext, bucket: string, key: string): Promise<boolean> {
-  try {
-    await ctx.clients.s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
-    return true;
-  } catch (e) {
-    if (isNotFound(e)) return false;
-    throw e;
-  }
-}
+export const objectExists = Effect.fn('objectExists')(function* (bucket: string, key: string) {
+  return yield* send('s3', new HeadObjectCommand({ Bucket: bucket, Key: key })).pipe(
+    Effect.as(true),
+    Effect.catchReason('AwsError', 'NotFound', () => Effect.succeed(false)),
+  );
+});
 
 export interface PublishStaticOptions {
   source: S3Location;
@@ -160,76 +167,75 @@ export interface PublishStaticOptions {
  * headers. Returns how many files it published there (maps moved elsewhere
  * not counted).
  */
-export async function publishStaticZip(ctx: EngineContext, spec: PublishStaticOptions): Promise<number> {
-  const zip = await getObjectBytes(ctx, spec.source);
-  const files = Object.entries(unzipSync(zip)).filter(([path]) => !path.endsWith('/'));
-  const { maps, html } = spec;
-  let moved = 0;
-  // Each PUT is a round trip of its own; S3 takes thousands a second per prefix.
-  await mapLimit(files, 64, async ([path, body]) => {
-    const rel = path.replace(/^\/+/, '');
-    if (maps && rel.endsWith('.map')) {
-      moved++;
-      await putObject(ctx, {
-        bucket: maps.bucket,
-        key: maps.key(rel),
-        body,
-        contentType: 'application/json',
-      });
-      return;
-    }
-    await putObject(ctx, {
-      bucket: spec.bucket,
-      key: `${spec.prefix}/${rel}`,
-      body: html && /\.html?$/i.test(rel) ? html(strFromU8(body)) : body,
-      contentType: contentTypeFor(rel),
-      cacheControl: cacheControlFor(rel),
-    });
-  });
-  const published = files.length - moved;
-  ctx.log(
-    'info',
-    `published ${published} static files${moved ? ` (${moved} source maps kept private)` : ''}`,
-    `static ${spec.prefix}`,
-  );
-  return published;
-}
+export const publishStaticZip = Effect.fn('publishStaticZip')(
+  function* (spec: PublishStaticOptions) {
+    const zip = yield* getObjectBytes(spec.source);
+    const files = Object.entries(unzipSync(zip)).filter(([path]) => !path.endsWith('/'));
+    const { maps, html } = spec;
+    let moved = 0;
+    // Each PUT is a round trip of its own; S3 takes thousands a second per prefix.
+    yield* Effect.forEach(
+      files,
+      ([path, body]) => {
+        const rel = path.replace(/^\/+/, '');
+        if (maps && rel.endsWith('.map')) {
+          moved++;
+          return putObject({
+            bucket: maps.bucket,
+            key: maps.key(rel),
+            body,
+            contentType: 'application/json',
+          });
+        }
+        return putObject({
+          bucket: spec.bucket,
+          key: `${spec.prefix}/${rel}`,
+          body: html && /\.html?$/i.test(rel) ? html(strFromU8(body)) : body,
+          contentType: contentTypeFor(rel),
+          cacheControl: cacheControlFor(rel),
+        });
+      },
+      { concurrency: 64, discard: true },
+    );
+    const published = files.length - moved;
+    yield* Effect.logInfo(
+      `published ${published} static files${moved ? ` (${moved} source maps kept private)` : ''}`,
+    );
+    return published;
+  },
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `static ${spec.prefix}` }),
+);
 
 /** Whether any object exists under `prefix`. */
-export async function hasObjects(ctx: EngineContext, bucket: string, prefix: string): Promise<boolean> {
-  const res = await ctx.clients.s3.send(
-    new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, MaxKeys: 1 }),
-  );
+export const hasObjects = Effect.fn('hasObjects')(function* (bucket: string, prefix: string) {
+  const res = yield* send('s3', new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, MaxKeys: 1 }));
   return (res.KeyCount ?? res.Contents?.length ?? 0) > 0;
-}
+});
 
 /** Immediate child "directories" under `prefix` (ends with `/`). */
-export async function listChildPrefixes(
-  ctx: EngineContext,
-  bucket: string,
-  prefix: string,
-): Promise<string[]> {
+export const listChildPrefixes = Effect.fn('listChildPrefixes')(function* (bucket: string, prefix: string) {
   const out: string[] = [];
   let ContinuationToken: string | undefined;
   do {
-    const res = await ctx.clients.s3.send(
+    const res = yield* send(
+      's3',
       new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, Delimiter: '/', ContinuationToken }),
     );
     for (const p of res.CommonPrefixes ?? []) if (p.Prefix) out.push(p.Prefix);
     ContinuationToken = res.NextContinuationToken;
   } while (ContinuationToken);
   return out;
-}
+});
 
 /** Delete every object (and, in versioned buckets, every version) under `prefix`. */
-export async function deletePrefix(ctx: EngineContext, bucket: string, prefix: string): Promise<number> {
-  const s3 = ctx.clients.s3;
+export const deletePrefix = Effect.fn('deletePrefix')(function* (bucket: string, prefix: string) {
   let deleted = 0;
-  try {
+  return yield* Effect.gen(function* () {
     let KeyMarker: string | undefined;
     let VersionIdMarker: string | undefined;
     do {
-      const res = await s3.send(
+      const res = yield* send(
+        's3',
         new ListObjectVersionsCommand({ Bucket: bucket, Prefix: prefix, KeyMarker, VersionIdMarker }),
       );
       const objects = [...(res.Versions ?? []), ...(res.DeleteMarkers ?? [])].map((v) => ({
@@ -239,7 +245,8 @@ export async function deletePrefix(ctx: EngineContext, bucket: string, prefix: s
       for (let i = 0; i < objects.length; i += 1000) {
         const batch = objects.slice(i, i + 1000);
         if (batch.length) {
-          await s3.send(
+          yield* send(
+            's3',
             new DeleteObjectsCommand({ Bucket: bucket, Delete: { Objects: batch, Quiet: true } }),
           );
           deleted += batch.length;
@@ -248,28 +255,24 @@ export async function deletePrefix(ctx: EngineContext, bucket: string, prefix: s
       KeyMarker = res.IsTruncated ? res.NextKeyMarker : undefined;
       VersionIdMarker = res.IsTruncated ? res.NextVersionIdMarker : undefined;
     } while (KeyMarker);
-  } catch (e) {
-    if (isNotFound(e)) return deleted;
-    throw e;
-  }
-  return deleted;
-}
+    return deleted;
+  }).pipe(Effect.catchReason('AwsError', 'NotFound', () => Effect.succeed(deleted)));
+});
 
 /**
  * Delete the objects under `prefix` last written before `cutoff` (an
  * unversioned bucket). Returns how many were deleted.
  */
-export async function deleteObjectsOlderThan(
-  ctx: EngineContext,
+export const deleteObjectsOlderThan = Effect.fn('deleteObjectsOlderThan')(function* (
   bucket: string,
   prefix: string,
   cutoff: Date,
-): Promise<number> {
-  const s3 = ctx.clients.s3;
+) {
   let deleted = 0;
   let ContinuationToken: string | undefined;
   do {
-    const res = await s3.send(
+    const res = yield* send(
+      's3',
       new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken }),
     );
     const stale = (res.Contents ?? [])
@@ -277,18 +280,19 @@ export async function deleteObjectsOlderThan(
       .map((o) => ({ Key: o.Key! }));
     // A page is at most 1,000 keys, which is what one DeleteObjects takes.
     if (stale.length) {
-      const out = await s3.send(
+      const out = yield* send(
+        's3',
         new DeleteObjectsCommand({ Bucket: bucket, Delete: { Objects: stale, Quiet: true } }),
       );
       if (out.Errors?.length) {
         const first = out.Errors[0]!;
-        throw new Error(
-          `could not delete ${out.Errors.length} of ${stale.length} files under ${prefix}: ${first.Code} ${first.Message} (${first.Key})`,
-        );
+        return yield* new ResourceFailed({
+          message: `could not delete ${out.Errors.length} of ${stale.length} files under ${prefix}: ${first.Code} ${first.Message} (${first.Key})`,
+        });
       }
       deleted += stale.length;
     }
     ContinuationToken = res.NextContinuationToken;
   } while (ContinuationToken);
   return deleted;
-}
+});

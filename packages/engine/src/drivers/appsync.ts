@@ -19,7 +19,9 @@ import {
   type RealtimeEdgeEntry,
   type RealtimeSubscribe,
 } from '@ericminassian/platform-core';
-import { type EngineContext, errorName, ignoreNotFound } from '../util.ts';
+import { Clock, Effect } from 'effect';
+import { send } from '../aws.ts';
+import { DeployRejected, ignoreNotFound, ResourceFailed } from '../errors.ts';
 import { getKey, putKey, syncPlatformEntry } from './kvs.ts';
 
 /**
@@ -48,80 +50,82 @@ export function namespaceAuthModes(subscribe: RealtimeSubscribe): {
 const QUOTA_NAME = 'Event APIs - Channel namespaces per API';
 
 /** The Event API with this name (the platform's is `platformNames.realtimeApi`), if it exists. */
-export async function findEventApi(ctx: EngineContext, name: string): Promise<Api | undefined> {
+export const findEventApi = Effect.fn('findEventApi')(function* (name: string) {
   let nextToken: string | undefined;
   do {
-    const res = await ctx.clients.appsync.send(new ListApisCommand(nextToken ? { nextToken } : {}));
-    const found = (res.apis ?? []).find((a) => a.name === name && a.eventConfig);
+    const res = yield* send('appsync', new ListApisCommand(nextToken ? { nextToken } : {}));
+    const found: Api | undefined = (res.apis ?? []).find((a) => a.name === name && a.eventConfig);
     if (found) return found;
     nextToken = res.nextToken;
   } while (nextToken);
   return undefined;
-}
+});
 
-export async function getChannelNamespace(
-  ctx: EngineContext,
-  apiId: string,
-  name: string,
-): Promise<ChannelNamespace | undefined> {
-  const res = await ignoreNotFound(ctx.clients.appsync.send(new GetChannelNamespaceCommand({ apiId, name })));
-  return res?.channelNamespace;
-}
+export const getChannelNamespace = Effect.fn('getChannelNamespace')(function* (apiId: string, name: string) {
+  const res = yield* ignoreNotFound(send('appsync', new GetChannelNamespaceCommand({ apiId, name })));
+  return res?.channelNamespace satisfies ChannelNamespace | undefined;
+});
 
 /** Create the stage's namespace, or bring an existing one's auth modes in line. */
-export async function ensureChannelNamespace(
-  ctx: EngineContext,
-  spec: { apiId: string; name: string; subscribe: RealtimeSubscribe; tags: Record<string, string> },
-): Promise<{ name: string; arn?: string }> {
-  const modes = namespaceAuthModes(spec.subscribe);
-  const existing = await getChannelNamespace(ctx, spec.apiId, spec.name);
-  if (existing) {
-    if (
-      !sameModes(existing.subscribeAuthModes, modes.subscribeAuthModes) ||
-      !sameModes(existing.publishAuthModes, modes.publishAuthModes)
-    ) {
-      await ctx.clients.appsync.send(
-        new UpdateChannelNamespaceCommand({ apiId: spec.apiId, name: spec.name, ...modes }),
-      );
-      ctx.log('info', `subscribers now ${spec.subscribe}`, `channel-namespace ${spec.name}`);
+export const ensureChannelNamespace = Effect.fn('ensureChannelNamespace')(
+  function* (spec: {
+    apiId: string;
+    name: string;
+    subscribe: RealtimeSubscribe;
+    tags: Record<string, string>;
+  }) {
+    const modes = namespaceAuthModes(spec.subscribe);
+    const existing = yield* getChannelNamespace(spec.apiId, spec.name);
+    if (existing) {
+      if (
+        !sameModes(existing.subscribeAuthModes, modes.subscribeAuthModes) ||
+        !sameModes(existing.publishAuthModes, modes.publishAuthModes)
+      ) {
+        yield* send(
+          'appsync',
+          new UpdateChannelNamespaceCommand({ apiId: spec.apiId, name: spec.name, ...modes }),
+        );
+        yield* Effect.logInfo(`subscribers now ${spec.subscribe}`);
+      }
+      return {
+        name: spec.name,
+        ...(existing.channelNamespaceArn ? { arn: existing.channelNamespaceArn } : {}),
+      };
     }
-    return {
-      name: spec.name,
-      ...(existing.channelNamespaceArn ? { arn: existing.channelNamespaceArn } : {}),
-    };
-  }
-  try {
-    const res = await ctx.clients.appsync.send(
+    const res = yield* send(
+      'appsync',
       new CreateChannelNamespaceCommand({ apiId: spec.apiId, name: spec.name, ...modes, tags: spec.tags }),
+    ).pipe(
+      Effect.catchIf(
+        (e) => e.code === 'ServiceQuotaExceededException',
+        (e) =>
+          Effect.fail(
+            new DeployRejected({
+              message:
+                `The platform's realtime API has no room for another channel namespace. Every stage with ` +
+                `realtime (preview stages too) has one; destroy unused previews or raise the "${QUOTA_NAME}" ` +
+                'quota (default 50, adjustable) in Service Quotas.',
+              cause: e,
+            }),
+          ),
+      ),
     );
-    ctx.log('info', 'created channel namespace', `channel-namespace ${spec.name}`);
+    yield* Effect.logInfo('created channel namespace');
     const arn = res.channelNamespace?.channelNamespaceArn;
     return { name: spec.name, ...(arn ? { arn } : {}) };
-  } catch (e) {
-    if (errorName(e) === 'ServiceQuotaExceededException') {
-      throw new Error(
-        `The platform's realtime API has no room for another channel namespace. Every stage with ` +
-          `realtime (preview stages too) has one; destroy unused previews or raise the "${QUOTA_NAME}" ` +
-          'quota (default 50, adjustable) in Service Quotas.',
-        { cause: e },
-      );
-    }
-    throw e;
-  }
-}
+  },
+  (effect, spec) => Effect.annotateLogs(effect, { resource: `channel-namespace ${spec.name}` }),
+);
 
-export async function deleteChannelNamespace(
-  ctx: EngineContext,
-  apiId: string,
-  name: string,
-): Promise<boolean> {
-  const res = await ignoreNotFound(
-    ctx.clients.appsync.send(new DeleteChannelNamespaceCommand({ apiId, name })),
-  );
-  if (res === undefined) return false;
-  ctx.log('info', 'deleted channel namespace', `channel-namespace ${name}`);
-  return true;
-}
+export const deleteChannelNamespace = Effect.fn('deleteChannelNamespace')(
+  function* (apiId: string, name: string) {
+    const res = yield* ignoreNotFound(send('appsync', new DeleteChannelNamespaceCommand({ apiId, name })));
+    if (res === undefined) return false;
+    yield* Effect.logInfo('deleted channel namespace');
+    return true;
+  },
+  (effect, _apiId, name) => Effect.annotateLogs(effect, { resource: `channel-namespace ${name}` }),
+);
 
 function sameModes(a: AuthMode[] | undefined, b: AuthMode[]): boolean {
   const key = (m: AuthMode[] | undefined) =>
@@ -150,46 +154,51 @@ const KEY_RENEW_BELOW = 335 * DAY;
  * left. The control plane calls this nightly and on every realtime deploy.
  * Returns the key (its id is the value browsers send).
  */
-export async function ensurePublicApiKey(
-  ctx: EngineContext,
-  apiId: string,
-  nowSeconds = Math.floor(Date.now() / 1000),
-): Promise<string> {
-  const keys: ApiKey[] = [];
-  let nextToken: string | undefined;
-  do {
-    const res = await ctx.clients.appsync.send(
-      new ListApiKeysCommand({ apiId, ...(nextToken ? { nextToken } : {}) }),
-    );
-    keys.push(...(res.apiKeys ?? []));
-    nextToken = res.nextToken;
-  } while (nextToken);
-  const live = keys
-    .filter((k) => k.description === platformNames.realtimePublicKey && k.id && (k.expires ?? 0) > nowSeconds)
-    .toSorted((a, b) => (b.expires ?? 0) - (a.expires ?? 0))[0];
-  if (live?.id) {
-    if ((live.expires ?? 0) - nowSeconds < KEY_RENEW_BELOW) {
-      await ctx.clients.appsync.send(
-        new UpdateApiKeyCommand({ apiId, id: live.id, expires: nowSeconds + KEY_LIFETIME }),
+export const ensurePublicApiKey = Effect.fn('ensurePublicApiKey')(
+  function* (apiId: string, now?: number) {
+    const nowSeconds = now ?? Math.floor((yield* Clock.currentTimeMillis) / 1000);
+    const keys: ApiKey[] = [];
+    let nextToken: string | undefined;
+    do {
+      const res = yield* send(
+        'appsync',
+        new ListApiKeysCommand({ apiId, ...(nextToken ? { nextToken } : {}) }),
       );
-      ctx.log('info', 'extended the public subscribe key', `api-key ${platformNames.realtimePublicKey}`);
+      keys.push(...(res.apiKeys ?? []));
+      nextToken = res.nextToken;
+    } while (nextToken);
+    const live = keys
+      .filter(
+        (k) => k.description === platformNames.realtimePublicKey && k.id && (k.expires ?? 0) > nowSeconds,
+      )
+      .toSorted((a, b) => (b.expires ?? 0) - (a.expires ?? 0))[0];
+    if (live?.id) {
+      if ((live.expires ?? 0) - nowSeconds < KEY_RENEW_BELOW) {
+        yield* send(
+          'appsync',
+          new UpdateApiKeyCommand({ apiId, id: live.id, expires: nowSeconds + KEY_LIFETIME }),
+        );
+        yield* Effect.logInfo('extended the public subscribe key');
+      }
+      return live.id;
     }
-    return live.id;
-  }
-  const created = await ctx.clients.appsync.send(
-    new CreateApiKeyCommand({
-      apiId,
-      description: platformNames.realtimePublicKey,
-      expires: nowSeconds + KEY_LIFETIME,
-    }),
-  );
-  const id = created.apiKey?.id;
-  if (!id) throw new Error('AppSync created an API key without an id');
-  // A new value only reaches browsers through the route-store entry; public
-  // stages' open connections keep working, new ones pick up the new key.
-  ctx.log('warn', 'created a new public subscribe key', `api-key ${platformNames.realtimePublicKey}`);
-  return id;
-}
+    const created = yield* send(
+      'appsync',
+      new CreateApiKeyCommand({
+        apiId,
+        description: platformNames.realtimePublicKey,
+        expires: nowSeconds + KEY_LIFETIME,
+      }),
+    );
+    const id = created.apiKey?.id;
+    if (!id) return yield* new ResourceFailed({ message: 'AppSync created an API key without an id' });
+    // A new value only reaches browsers through the route-store entry; public
+    // stages' open connections keep working, new ones pick up the new key.
+    yield* Effect.logWarning('created a new public subscribe key');
+    return id;
+  },
+  (effect) => Effect.annotateLogs(effect, { resource: `api-key ${platformNames.realtimePublicKey}` }),
+);
 
 // ---------------------------------------------------------------- platform entry
 
@@ -203,24 +212,28 @@ export async function ensurePublicApiKey(
  * a platform without realtime. Without a route store (the emulator) nothing
  * is written.
  */
-export async function ensureRealtimePlatform(
-  ctx: EngineContext,
+export const ensureRealtimePlatform = Effect.fn('ensureRealtimePlatform')(function* (
   platform: PlatformRuntimeConfig,
-): Promise<RealtimeEdgeEntry | undefined> {
+) {
   const rt = platform.realtime;
   if (!rt) return undefined;
-  const key = await ensurePublicApiKey(ctx, rt.apiId);
+  const key = yield* ensurePublicApiKey(rt.apiId);
   const entry: RealtimeEdgeEntry = { v: 1, o: rt.realtimeDomain, h: rt.httpDomain, k: key };
   const kvsArn = platform.kvsArn;
   if (kvsArn) {
     const value = JSON.stringify(entry);
     // Every realtime deploy and the nightly job get here: the store is read only when the entry
     // changed (a new key) or for the weekly check.
-    await syncPlatformEntry(ctx, { kvsArn, entry: 'realtime', content: value }, async () => {
-      if ((await getKey(ctx, kvsArn, REALTIME_KVS_KEY)) === value) return;
-      await putKey(ctx, kvsArn, REALTIME_KVS_KEY, value);
-      ctx.log('info', 'updated the realtime route entry', `route ${REALTIME_KVS_KEY}`);
-    });
+    yield* syncPlatformEntry(
+      { kvsArn, entry: 'realtime', content: value },
+      Effect.gen(function* () {
+        if ((yield* getKey(kvsArn, REALTIME_KVS_KEY)) === value) return;
+        yield* putKey(kvsArn, REALTIME_KVS_KEY, value);
+        yield* Effect.logInfo('updated the realtime route entry').pipe(
+          Effect.annotateLogs({ resource: `route ${REALTIME_KVS_KEY}` }),
+        );
+      }),
+    );
   }
   return entry;
-}
+});

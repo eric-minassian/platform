@@ -1,4 +1,5 @@
 import { CronExpressionParser } from 'cron-parser';
+import { Clock, Effect } from 'effect';
 
 /**
  * Local stand-in for EventBridge Scheduler (the emulator creates schedules but
@@ -28,42 +29,32 @@ export function nextRun(cron: LocalCron, from = new Date()): Date {
 
 export interface CronScheduler {
   next(name: string): Date | undefined;
-  stop(): void;
 }
 
-export function scheduleCrons(
+/**
+ * Fires each cron at its times for as long as the current scope: a fiber per
+ * cron, sleeping until its next run. `fire` reports its own failures; a run
+ * that fails doesn't stop the next.
+ */
+export const forkCrons = Effect.fn('forkCrons')(function* (
   crons: LocalCron[],
-  fire: (name: string) => void | Promise<void>,
-): CronScheduler {
-  const timers = new Map<string, NodeJS.Timeout>();
+  fire: (name: string) => Effect.Effect<void>,
+) {
   const nexts = new Map<string, Date>();
-  const tick = async (c: LocalCron, at: Date) => {
-    if (Date.now() >= at.getTime() - 5) {
-      try {
-        await fire(c.name);
-      } catch {
-        // reported by `fire`
-      }
-    }
-    // Can't throw: the same expression already parsed when this run was armed.
-    arm(c);
-  };
-  const arm = (c: LocalCron) => {
-    const at = nextRun(c);
-    nexts.set(c.name, at);
-    // setTimeout caps at ~24.8 days; re-arm in steps.
-    const delay = Math.min(at.getTime() - Date.now(), 2 ** 31 - 1);
-    timers.set(
-      c.name,
-      setTimeout(() => void tick(c, at), Math.max(delay, 0)),
-    );
-  };
-  for (const c of crons) arm(c);
-  return {
-    next: (name) => nexts.get(name),
-    stop: () => {
-      for (const t of timers.values()) clearTimeout(t);
-      timers.clear();
-    },
-  };
-}
+  for (const c of crons) {
+    // Can't throw past the first run: the same expression already parsed when it was armed.
+    const at = Effect.map(Clock.currentTimeMillis, (now) => {
+      const next = nextRun(c, new Date(now));
+      nexts.set(c.name, next);
+      return { now, next };
+    });
+    nexts.set(c.name, nextRun(c, new Date(yield* Clock.currentTimeMillis)));
+    yield* Effect.gen(function* () {
+      const { now, next } = yield* at;
+      yield* Effect.sleep(next.getTime() - now);
+      yield* fire(c.name);
+    }).pipe(Effect.forever, Effect.forkScoped);
+  }
+  const scheduler: CronScheduler = { next: (name) => nexts.get(name) };
+  return scheduler;
+});

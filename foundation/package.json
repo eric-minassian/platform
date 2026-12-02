@@ -16,14 +16,17 @@
     "@aws-sdk/client-s3": "^3.1169.0",
     "@aws-sdk/client-ssm": "^3.1169.0",
     "@aws-sdk/lib-dynamodb": "^3.1169.0",
+    "@effect/platform-node": "~4.1.7",
     "@ericminassian/plat": "workspace:*",
     "@ericminassian/platform-control-plane": "workspace:*",
     "@ericminassian/platform-core": "workspace:*",
     "@ericminassian/platform-engine": "workspace:*",
     "aws-cdk-lib": "^2.277.0",
-    "constructs": "^10.8.1"
+    "constructs": "^10.8.1",
+    "effect": "~4.1.7"
   },
   "devDependencies": {
+    "@effect/vitest": "~4.1.7",
     "aws-cdk": "^2.1148.1",
     "esbuild": "^0.28.2"
   }

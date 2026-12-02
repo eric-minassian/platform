@@ -1,5 +1,6 @@
 import type { ApiKey, ChannelNamespace } from '@aws-sdk/client-appsync';
 import type { Tag } from '@aws-sdk/client-sesv2';
+import { describe, expect, it } from '@effect/vitest';
 import {
   hostRecords,
   names,
@@ -9,7 +10,7 @@ import {
   type RouteRecord,
 } from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
-import { describe, expect, it } from 'vitest';
+import { Effect } from 'effect';
 import { fixTimestamps } from '../src/compat.ts';
 import {
   ensureChannelNamespace,
@@ -34,7 +35,8 @@ import {
   rollbackStage,
   staleStaticPrefixes,
 } from '../src/stage.ts';
-import type { EngineContext, EngineLog, PolicyDocument } from '../src/util.ts';
+import type { PolicyDocument } from '../src/util.ts';
+import { asCommand, fakeAws as testAws, rejection } from './support.ts';
 
 const platform = (over: Partial<PlatformRuntimeConfig> = {}): PlatformRuntimeConfig => ({
   v: 1,
@@ -298,44 +300,50 @@ describe('host entries', () => {
       send: async (cmd: { constructor: { name: string }; input: Record<string, string> }) =>
         handlers[cmd.constructor.name]!(cmd.input),
     };
-    const ctx = { clients: { kvs: client }, log: () => {} } as unknown as EngineContext;
+    const ctx = testAws((call) => client.send(asCommand(call) as never));
     return { ctx, state, put, deleted };
   }
 
   const app: RouteRecord = { v: 1, app: 'shop', stage: 'prod', d: 'd1', s: 'shop/prod/d1', spa: 1 };
 
-  it('writes new and changed hosts, deletes removed ones, and leaves everything else alone', async () => {
-    const s = store({
-      'shop.example.com': app,
-      '__platform/realtime': { v: 1, o: 'rt', h: 'http', k: 'key' },
-      'example.com': { v: 1, x: 'www.example.com' },
-      'www.example.com': { v: 1, a: 'old.example.com' },
-      'gone.example.com': { v: 1, a: 'shop.example.com' },
-    });
-    const changed = await ensureHostRecords(s.ctx, 'arn:kvs', {
-      'example.com': { v: 1, x: 'www.example.com' },
-      'www.example.com': { v: 1, a: 'shop.example.com' },
-    });
-    expect(changed).toEqual(['www.example.com', 'gone.example.com']);
-    expect([s.put, s.deleted]).toEqual([['www.example.com'], ['gone.example.com']]);
-    expect(JSON.parse(s.state.get('www.example.com')!)).toEqual({ v: 1, a: 'shop.example.com' });
-    expect(s.state.has('shop.example.com') && s.state.has('__platform/realtime')).toBe(true);
-    expect(
-      await ensureHostRecords(
-        s.ctx,
-        'arn:kvs',
-        hostRecords({ 'www.example.com': { app: 'shop' } }, 'example.com'),
-      ),
-    ).toEqual(['example.com']);
-  });
+  it.effect('writes new and changed hosts, deletes removed ones, and leaves everything else alone', () =>
+    Effect.gen(function* () {
+      const s = store({
+        'shop.example.com': app,
+        '__platform/realtime': { v: 1, o: 'rt', h: 'http', k: 'key' },
+        'example.com': { v: 1, x: 'www.example.com' },
+        'www.example.com': { v: 1, a: 'old.example.com' },
+        'gone.example.com': { v: 1, a: 'shop.example.com' },
+      });
+      const changed = yield* s.ctx.run(
+        ensureHostRecords('arn:kvs', {
+          'example.com': { v: 1, x: 'www.example.com' },
+          'www.example.com': { v: 1, a: 'shop.example.com' },
+        }),
+      );
+      expect(changed).toEqual(['www.example.com', 'gone.example.com']);
+      expect([s.put, s.deleted]).toEqual([['www.example.com'], ['gone.example.com']]);
+      expect(JSON.parse(s.state.get('www.example.com')!)).toEqual({ v: 1, a: 'shop.example.com' });
+      expect(s.state.has('shop.example.com') && s.state.has('__platform/realtime')).toBe(true);
+      expect(
+        yield* s.ctx.run(
+          ensureHostRecords('arn:kvs', hostRecords({ 'www.example.com': { app: 'shop' } }, 'example.com')),
+        ),
+      ).toEqual(['example.com']);
+    }),
+  );
 
-  it('refuses a host an app already serves under its own name', async () => {
-    const s = store({ 'shop.example.com': app });
-    await expect(
-      ensureHostRecords(s.ctx, 'arn:kvs', { 'shop.example.com': { v: 1, x: 'www.example.com' } }),
-    ).rejects.toThrow(/already route somewhere else: shop.example.com/);
-    expect(s.put).toEqual([]);
-  });
+  it.effect('refuses a host an app already serves under its own name', () =>
+    Effect.gen(function* () {
+      const s = store({ 'shop.example.com': app });
+      expect(
+        yield* rejection(
+          s.ctx.run(ensureHostRecords('arn:kvs', { 'shop.example.com': { v: 1, x: 'www.example.com' } })),
+        ),
+      ).toThrow(/already route somewhere else: shop.example.com/);
+      expect(s.put).toEqual([]);
+    }),
+  );
 });
 
 describe('misc', () => {
@@ -448,13 +456,7 @@ function fakeAws(
       return handler(cmd.input as Input);
     },
   };
-  const ctx = {
-    clients: { s3: client, lambdaWeb: client, kvs: client },
-    region: 'us-east-1',
-    target: 'aws',
-    log: () => {},
-    accountId: async () => '111122223333',
-  } as unknown as EngineContext;
+  const ctx = testAws((call) => client.send(asCommand(call)));
   const pinned = () => Object.fromEntries([...endpoints].map(([n, e]) => [n, e.revisionId]));
   const routerArns = () =>
     (JSON.parse(state.policy ?? '{"Statement":[]}') as { Statement: Array<{ Resource?: string | string[] }> })
@@ -483,78 +485,92 @@ describe('endpointForRevision', () => {
     ...(liveDomain ? { liveDomain } : {}),
   });
 
-  it('uses the endpoint a new function was created with for its first revision', async () => {
-    const aws = fakeAws({ endpoints: { live: 'r1' } });
-    const r = await endpointForRevision(aws.ctx, spec('r1'));
-    expect(r).toEqual({ domainName: aws.domain('live'), pinned: ['r1'] });
-    expect(aws.calls).not.toContain('UpdateWebFunctionEndpointCommand');
-    expect(aws.routerArns()).toBe('arn:fn/shop--prod/endpoint/live');
-  });
+  it.effect('uses the endpoint a new function was created with for its first revision', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({ endpoints: { live: 'r1' } });
+      const r = yield* aws.ctx.run(endpointForRevision(spec('r1')));
+      expect(r).toEqual({ domainName: aws.domain('live'), pinned: ['r1'] });
+      expect(aws.calls).not.toContain('UpdateWebFunctionEndpointCommand');
+      expect(aws.routerArns()).toBe('arn:fn/shop--prod/endpoint/live');
+    }),
+  );
 
-  it('puts a new revision on the endpoint the live route does not use', async () => {
-    const aws = fakeAws({ endpoints: { live: 'r1' } });
-    const r = await endpointForRevision(aws.ctx, spec('r2', aws.domain('live')));
-    expect(r).toEqual({ domainName: aws.domain('live-b'), pinned: ['r1', 'r2'] });
-    expect(aws.pinned()).toEqual({ live: 'r1', 'live-b': 'r2' });
-    expect(aws.routerArns()).toEqual([
-      'arn:fn/shop--prod/endpoint/live',
-      'arn:fn/shop--prod/endpoint/live-b',
-    ]);
+  it.effect('puts a new revision on the endpoint the live route does not use', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({ endpoints: { live: 'r1' } });
+      const r = yield* aws.ctx.run(endpointForRevision(spec('r2', aws.domain('live'))));
+      expect(r).toEqual({ domainName: aws.domain('live-b'), pinned: ['r1', 'r2'] });
+      expect(aws.pinned()).toEqual({ live: 'r1', 'live-b': 'r2' });
+      expect(aws.routerArns()).toEqual([
+        'arn:fn/shop--prod/endpoint/live',
+        'arn:fn/shop--prod/endpoint/live-b',
+      ]);
 
-    const next = await endpointForRevision(aws.ctx, spec('r3', aws.domain('live-b')));
-    expect(next.domainName).toBe(aws.domain('live'));
-    expect(aws.pinned()).toEqual({ live: 'r3', 'live-b': 'r2' });
-  });
+      const next = yield* aws.ctx.run(endpointForRevision(spec('r3', aws.domain('live-b'))));
+      expect(next.domainName).toBe(aws.domain('live'));
+      expect(aws.pinned()).toEqual({ live: 'r3', 'live-b': 'r2' });
+    }),
+  );
 });
 
 describe('rollbackStage', () => {
   const rollback = (aws: ReturnType<typeof fakeAws>, target: RouteRecord, revisionId: string) =>
-    rollbackStage(aws.ctx, {
-      app: 'shop',
-      stage: 'prod',
-      platform: platform({ kvsArn: 'arn:kvs/x', distributionArn: 'arn:cloudfront::dist/E1' }),
-      route: target,
-      revisionId,
-    });
-
-  it('only writes the route when an endpoint still serves the previous revision', async () => {
-    const aws = fakeAws({
-      endpoints: { live: 'r1', 'live-b': 'r2' },
-      route: routeTo('d2', 'live-b.fn.example'),
-    });
-    // The target's recorded endpoint is stale on purpose: the engine finds the right one.
-    const route = await rollback(aws, routeTo('d1', 'stale.fn.example'), 'r1');
-    expect(route).toEqual({ ...routeTo('d1', aws.domain('live')), pk: route.pk });
-    expect(route.pk).toBeTypeOf('string');
-    expect(aws.state.route).toEqual(route);
-    expect(aws.calls).not.toContain('UpdateWebFunctionEndpointCommand');
-    expect(aws.calls).not.toContain('CreateWebFunctionEndpointCommand');
-  });
-
-  it('repoints the endpoint the live route does not use for an older revision', async () => {
-    const aws = fakeAws({
-      endpoints: { live: 'r2', 'live-b': 'r3' },
-      route: routeTo('d3', 'live-b.fn.example'),
-    });
-    const route = await rollback(aws, routeTo('d1', 'live.fn.example'), 'r1');
-    expect(aws.pinned()).toEqual({ live: 'r1', 'live-b': 'r3' });
-    expect(route.o).toBe(aws.domain('live'));
-  });
-
-  it('migrates a stage that has only one endpoint', async () => {
-    const aws = fakeAws({ endpoints: { live: 'r2' }, route: routeTo('d2', 'live.fn.example') });
-    const route = await rollback(aws, routeTo('d1', 'live.fn.example'), 'r1');
-    expect(aws.pinned()).toEqual({ live: 'r2', 'live-b': 'r1' });
-    expect(route.o).toBe(aws.domain('live-b'));
-  });
-
-  it('refuses a deployment whose static files were cleaned up, before changing anything', async () => {
-    const aws = fakeAws({ staticFiles: false, route: routeTo('d2', 'live.fn.example') });
-    await expect(rollback(aws, routeTo('d1', 'live.fn.example'), 'r1')).rejects.toThrow(
-      "deployment d1 can't be rolled back to: its static files have been cleaned up",
+    aws.ctx.run(
+      rollbackStage({
+        app: 'shop',
+        stage: 'prod',
+        platform: platform({ kvsArn: 'arn:kvs/x', distributionArn: 'arn:cloudfront::dist/E1' }),
+        route: target,
+        revisionId,
+      }),
     );
-    expect(aws.calls).toEqual(['ListObjectsV2Command']);
-  });
+
+  it.effect('only writes the route when an endpoint still serves the previous revision', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({
+        endpoints: { live: 'r1', 'live-b': 'r2' },
+        route: routeTo('d2', 'live-b.fn.example'),
+      });
+      // The target's recorded endpoint is stale on purpose: the engine finds the right one.
+      const route = yield* rollback(aws, routeTo('d1', 'stale.fn.example'), 'r1');
+      expect(route).toEqual({ ...routeTo('d1', aws.domain('live')), pk: route.pk });
+      expect(route.pk).toBeTypeOf('string');
+      expect(aws.state.route).toEqual(route);
+      expect(aws.calls).not.toContain('UpdateWebFunctionEndpointCommand');
+      expect(aws.calls).not.toContain('CreateWebFunctionEndpointCommand');
+    }),
+  );
+
+  it.effect('repoints the endpoint the live route does not use for an older revision', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({
+        endpoints: { live: 'r2', 'live-b': 'r3' },
+        route: routeTo('d3', 'live-b.fn.example'),
+      });
+      const route = yield* rollback(aws, routeTo('d1', 'live.fn.example'), 'r1');
+      expect(aws.pinned()).toEqual({ live: 'r1', 'live-b': 'r3' });
+      expect(route.o).toBe(aws.domain('live'));
+    }),
+  );
+
+  it.effect('migrates a stage that has only one endpoint', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({ endpoints: { live: 'r2' }, route: routeTo('d2', 'live.fn.example') });
+      const route = yield* rollback(aws, routeTo('d1', 'live.fn.example'), 'r1');
+      expect(aws.pinned()).toEqual({ live: 'r2', 'live-b': 'r1' });
+      expect(route.o).toBe(aws.domain('live-b'));
+    }),
+  );
+
+  it.effect('refuses a deployment whose static files were cleaned up, before changing anything', () =>
+    Effect.gen(function* () {
+      const aws = fakeAws({ staticFiles: false, route: routeTo('d2', 'live.fn.example') });
+      expect(yield* rejection(rollback(aws, routeTo('d1', 'live.fn.example'), 'r1'))).toThrow(
+        "deployment d1 can't be rolled back to: its static files have been cleaned up",
+      );
+      expect(aws.calls).toEqual(['ListObjectsV2Command']);
+    }),
+  );
 });
 
 describe('realtime', () => {
@@ -625,13 +641,7 @@ describe('realtime', () => {
         return handler(cmd.input);
       },
     };
-    const ctx = {
-      clients: { appsync: client, kvs: client },
-      region: 'us-east-1',
-      target: 'aws',
-      log: () => {},
-      accountId: async () => '111122223333',
-    } as unknown as EngineContext;
+    const ctx = testAws((call) => client.send(asCommand(call)));
     const sent = (name: string) => calls.filter((c) => c.name === name);
     return { ctx, sent, keys, namespaces, state };
   }
@@ -643,38 +653,46 @@ describe('realtime', () => {
   });
 
   describe('public subscribe key', () => {
-    it('creates one valid for just under a year', async () => {
-      const f = fakeRealtime();
-      expect(await ensurePublicApiKey(f.ctx, 'api1', now)).toBe('da2-new0');
-      expect(f.sent('CreateApiKeyCommand')[0]?.input).toEqual({
-        apiId: 'api1',
-        description: platformNames.realtimePublicKey,
-        expires: now + 364 * day,
-      });
-    });
+    it.effect('creates one valid for just under a year', () =>
+      Effect.gen(function* () {
+        const f = fakeRealtime();
+        expect(yield* f.ctx.run(ensurePublicApiKey('api1', now))).toBe('da2-new0');
+        expect(f.sent('CreateApiKeyCommand')[0]?.input).toEqual({
+          apiId: 'api1',
+          description: platformNames.realtimePublicKey,
+          expires: now + 364 * day,
+        });
+      }),
+    );
 
-    it('leaves a key with most of its life alone', async () => {
-      const f = fakeRealtime({ keys: [publicKey(now + 340 * day)] });
-      expect(await ensurePublicApiKey(f.ctx, 'api1', now)).toBe('da2-live');
-      expect(f.sent('UpdateApiKeyCommand')).toEqual([]);
-      expect(f.sent('CreateApiKeyCommand')).toEqual([]);
-    });
+    it.effect('leaves a key with most of its life alone', () =>
+      Effect.gen(function* () {
+        const f = fakeRealtime({ keys: [publicKey(now + 340 * day)] });
+        expect(yield* f.ctx.run(ensurePublicApiKey('api1', now))).toBe('da2-live');
+        expect(f.sent('UpdateApiKeyCommand')).toEqual([]);
+        expect(f.sent('CreateApiKeyCommand')).toEqual([]);
+      }),
+    );
 
-    it('extends the same key (same value) once under 335 days remain', async () => {
-      const f = fakeRealtime({ keys: [publicKey(now + 300 * day)] });
-      expect(await ensurePublicApiKey(f.ctx, 'api1', now)).toBe('da2-live');
-      expect(f.keys[0]?.expires).toBe(now + 364 * day);
-    });
+    it.effect('extends the same key (same value) once under 335 days remain', () =>
+      Effect.gen(function* () {
+        const f = fakeRealtime({ keys: [publicKey(now + 300 * day)] });
+        expect(yield* f.ctx.run(ensurePublicApiKey('api1', now))).toBe('da2-live');
+        expect(f.keys[0]?.expires).toBe(now + 364 * day);
+      }),
+    );
 
-    it('replaces an expired key and ignores keys it does not own', async () => {
-      const f = fakeRealtime({
-        keys: [
-          publicKey(now - day, 'da2-old'),
-          { id: 'da2-other', description: 'someone else', expires: now + 300 * day },
-        ],
-      });
-      expect(await ensurePublicApiKey(f.ctx, 'api1', now)).toBe('da2-new2');
-    });
+    it.effect('replaces an expired key and ignores keys it does not own', () =>
+      Effect.gen(function* () {
+        const f = fakeRealtime({
+          keys: [
+            publicKey(now - day, 'da2-old'),
+            { id: 'da2-other', description: 'someone else', expires: now + 300 * day },
+          ],
+        });
+        expect(yield* f.ctx.run(ensurePublicApiKey('api1', now))).toBe('da2-new2');
+      }),
+    );
   });
 
   describe('channel namespaces', () => {
@@ -686,52 +704,66 @@ describe('realtime', () => {
       expect(namespaceAuthModes('signed-in').subscribeAuthModes).toEqual([{ authType: 'AWS_LAMBDA' }]);
     });
 
-    it('creates a namespace, then only updates it when the subscribe mode changes', async () => {
-      const f = fakeRealtime();
-      const spec = { apiId: 'api1', name: 'draw--prod', subscribe: 'public' as const, tags: { a: 'b' } };
-      expect(await ensureChannelNamespace(f.ctx, spec)).toEqual({
-        name: 'draw--prod',
-        arn: 'arn:ns/draw--prod',
-      });
-      expect(f.sent('CreateChannelNamespaceCommand')[0]?.input.tags).toEqual({ a: 'b' });
-      await ensureChannelNamespace(f.ctx, spec);
-      expect(f.sent('UpdateChannelNamespaceCommand')).toEqual([]);
-      await ensureChannelNamespace(f.ctx, { ...spec, subscribe: 'signed-in' });
-      expect(f.sent('UpdateChannelNamespaceCommand')[0]?.input.subscribeAuthModes).toEqual([
-        { authType: 'AWS_LAMBDA' },
-      ]);
-    });
+    it.effect('creates a namespace, then only updates it when the subscribe mode changes', () =>
+      Effect.gen(function* () {
+        const f = fakeRealtime();
+        const spec = { apiId: 'api1', name: 'draw--prod', subscribe: 'public' as const, tags: { a: 'b' } };
+        expect(yield* f.ctx.run(ensureChannelNamespace(spec))).toEqual({
+          name: 'draw--prod',
+          arn: 'arn:ns/draw--prod',
+        });
+        expect(f.sent('CreateChannelNamespaceCommand')[0]?.input.tags).toEqual({ a: 'b' });
+        yield* f.ctx.run(ensureChannelNamespace(spec));
+        expect(f.sent('UpdateChannelNamespaceCommand')).toEqual([]);
+        yield* f.ctx.run(ensureChannelNamespace({ ...spec, subscribe: 'signed-in' }));
+        expect(f.sent('UpdateChannelNamespaceCommand')[0]?.input.subscribeAuthModes).toEqual([
+          { authType: 'AWS_LAMBDA' },
+        ]);
+      }),
+    );
 
-    it('names the quota to raise when the API is full', async () => {
-      const f = fakeRealtime({ quota: true });
-      await expect(
-        ensureChannelNamespace(f.ctx, { apiId: 'api1', name: 'x--pr-9', subscribe: 'public', tags: {} }),
-      ).rejects.toThrow(/Channel namespaces per API.*default 50/s);
-    });
+    it.effect('names the quota to raise when the API is full', () =>
+      Effect.gen(function* () {
+        const f = fakeRealtime({ quota: true });
+        expect(
+          yield* rejection(
+            f.ctx.run(
+              ensureChannelNamespace({ apiId: 'api1', name: 'x--pr-9', subscribe: 'public', tags: {} }),
+            ),
+          ),
+        ).toThrow(/Channel namespaces per API.*default 50/s);
+      }),
+    );
   });
 
   describe('ensureRealtimePlatform', () => {
-    it('does nothing on a platform without realtime', async () => {
-      const f = fakeRealtime();
-      expect(await ensureRealtimePlatform(f.ctx, platform())).toBeUndefined();
-    });
+    it.effect('does nothing on a platform without realtime', () =>
+      Effect.gen(function* () {
+        const f = fakeRealtime();
+        expect(yield* f.ctx.run(ensureRealtimePlatform(platform()))).toBeUndefined();
+      }),
+    );
 
-    it('writes the router entry only when it changes', async () => {
-      const f = fakeRealtime({ keys: [publicKey(now + 1000 * day)] });
-      const p = platform({ realtime: rt, kvsArn: 'arn:kvs' });
-      const entry = await ensureRealtimePlatform(f.ctx, p);
-      expect(entry).toEqual({ v: 1, o: 'r.appsync.example', h: 'h.appsync.example', k: 'da2-live' });
-      expect(JSON.parse(f.state.kvs!)).toEqual(entry);
-      await ensureRealtimePlatform(f.ctx, p);
-      expect(f.sent('PutKeyCommand')).toHaveLength(1);
-      expect(f.sent('GetKeyCommand')[0]?.input.Key).toBe(REALTIME_KVS_KEY);
-    });
+    it.effect('writes the router entry only when it changes', () =>
+      Effect.gen(function* () {
+        const f = fakeRealtime({ keys: [publicKey(now + 1000 * day)] });
+        const p = platform({ realtime: rt, kvsArn: 'arn:kvs' });
+        const entry = yield* f.ctx.run(ensureRealtimePlatform(p));
+        expect(entry).toEqual({ v: 1, o: 'r.appsync.example', h: 'h.appsync.example', k: 'da2-live' });
+        expect(JSON.parse(f.state.kvs!)).toEqual(entry);
+        yield* f.ctx.run(ensureRealtimePlatform(p));
+        expect(f.sent('PutKeyCommand')).toHaveLength(1);
+        expect(f.sent('GetKeyCommand')[0]?.input.Key).toBe(REALTIME_KVS_KEY);
+      }),
+    );
 
-    it('only reports the entry where there is no route store (plat dev)', async () => {
-      const f = fakeRealtime({ keys: [publicKey(now + 1000 * day)] });
-      expect((await ensureRealtimePlatform(f.ctx, platform({ realtime: rt })))?.k).toBe('da2-live');
-      expect(f.sent('PutKeyCommand')).toEqual([]);
-    });
+    it.effect('only reports the entry where there is no route store (plat dev)', () =>
+      Effect.gen(function* () {
+        const f = fakeRealtime({ keys: [publicKey(now + 1000 * day)] });
+        expect((yield* f.ctx.run(ensureRealtimePlatform(platform({ realtime: rt }))))?.k).toBe('da2-live');
+        expect(f.sent('PutKeyCommand')).toEqual([]);
+      }),
+    );
   });
 
   describe('policies', () => {
@@ -813,17 +845,11 @@ describe('realtime', () => {
         }
         throw new Error(`stopped at ${name}`);
       };
-      const ctx = {
-        clients: new Proxy({}, { get: () => ({ send }) }),
-        region: 'us-east-1',
-        target: 'aws',
-        log: () => {},
-        accountId: async () => '1',
-      } as unknown as EngineContext;
+      const ctx = testAws((call) => send(asCommand(call)), { accountId: '1' });
       return { ctx, calls };
     };
-    const deploy = (ctx: EngineContext, storage: Record<string, { public?: boolean }>) =>
-      deployStage(ctx, {
+    const deploy = (storage: Record<string, { public?: boolean }>) =>
+      deployStage({
         manifest: parseManifestSync({ name: 'atlas', web: { static: 'dist' }, storage }),
         stage: 'prod',
         deploymentId: 'd2',
@@ -839,62 +865,73 @@ describe('realtime', () => {
       ...(p ? { p } : {}),
     });
 
-    it('is refused when it has private files, before anything changes', async () => {
-      const aws = fake(live(), ['atlas/prod/snapshots/a.json']);
-      await expect(deploy(aws.ctx, { snapshots: { public: true } })).rejects.toThrow(
-        /store "snapshots" has files from when it was private, and a store with files can't become public/,
-      );
-      expect(aws.calls.map(([name]) => name)).toEqual(['GetKeyCommand', 'ListObjectsV2Command']);
-      expect(aws.calls[1]?.[1]).toMatchObject({ Bucket: 'store', Prefix: 'atlas/prod/snapshots/' });
-    });
-
-    it('is refused when it has public files', async () => {
-      const aws = fake(live(['snapshots']), ['_public/atlas/prod/snapshots/a.json']);
-      await expect(deploy(aws.ctx, { snapshots: {} })).rejects.toThrow(/when it was public.*become private/);
-    });
-
-    it('goes ahead when the store has no files where it was', async () => {
-      // Files of another store, and a store whose visibility doesn't change, don't matter.
-      const aws = fake(live(['tiles']), ['atlas/prod/uploads/a.json', '_public/atlas/prod/tiles/t.png']);
-      await expect(
-        deploy(aws.ctx, { snapshots: { public: true }, tiles: { public: true }, uploads: {} }),
-      ).rejects.toThrow(/stopped at/);
-      expect(aws.calls.filter(([name]) => name === 'ListObjectsV2Command').map(([, i]) => i.Prefix)).toEqual([
-        'atlas/prod/snapshots/',
-      ]);
-    });
-
-    it('treats every store as private before the stage has a route', async () => {
-      const aws = fake(undefined, ['atlas/prod/snapshots/a.json']);
-      await expect(deploy(aws.ctx, { snapshots: { public: true } })).rejects.toThrow(/when it was private/);
-    });
-  });
-
-  it('refuses a realtime app on a platform that predates realtime, before creating anything', async () => {
-    const ctx = {
-      clients: new Proxy(
-        {},
-        { get: () => ({ send: () => Promise.reject(new Error('no AWS calls expected')) }) },
-      ),
-      region: 'us-east-1',
-      target: 'aws',
-      log: () => {},
-      accountId: async () => '1',
-    } as unknown as EngineContext;
-    await expect(
-      deployStage(ctx, {
-        manifest: parseManifestSync({
-          name: 'draw',
-          web: { static: 'dist' },
-          realtime: { channels: { board: {} } },
-        }),
-        stage: 'prod',
-        deploymentId: 'd1',
-        platform: platform(),
-        artifacts: {},
+    it.effect('is refused when it has private files, before anything changes', () =>
+      Effect.gen(function* () {
+        const aws = fake(live(), ['atlas/prod/snapshots/a.json']);
+        expect(yield* rejection(aws.ctx.run(deploy({ snapshots: { public: true } })))).toThrow(
+          /store "snapshots" has files from when it was private, and a store with files can't become public/,
+        );
+        expect(aws.calls.map(([name]) => name)).toEqual(['GetKeyCommand', 'ListObjectsV2Command']);
+        expect(aws.calls[1]?.[1]).toMatchObject({ Bucket: 'store', Prefix: 'atlas/prod/snapshots/' });
       }),
-    ).rejects.toThrow(/no realtime API yet/);
+    );
+
+    it.effect('is refused when it has public files', () =>
+      Effect.gen(function* () {
+        const aws = fake(live(['snapshots']), ['_public/atlas/prod/snapshots/a.json']);
+        expect(yield* rejection(aws.ctx.run(deploy({ snapshots: {} })))).toThrow(
+          /when it was public.*become private/,
+        );
+      }),
+    );
+
+    it.effect('goes ahead when the store has no files where it was', () =>
+      Effect.gen(function* () {
+        // Files of another store, and a store whose visibility doesn't change, don't matter.
+        const aws = fake(live(['tiles']), ['atlas/prod/uploads/a.json', '_public/atlas/prod/tiles/t.png']);
+        expect(
+          yield* rejection(
+            aws.ctx.run(deploy({ snapshots: { public: true }, tiles: { public: true }, uploads: {} })),
+          ),
+        ).toThrow(/stopped at/);
+        expect(
+          aws.calls.filter(([name]) => name === 'ListObjectsV2Command').map(([, i]) => i.Prefix),
+        ).toEqual(['atlas/prod/snapshots/']);
+      }),
+    );
+
+    it.effect('treats every store as private before the stage has a route', () =>
+      Effect.gen(function* () {
+        const aws = fake(undefined, ['atlas/prod/snapshots/a.json']);
+        expect(yield* rejection(aws.ctx.run(deploy({ snapshots: { public: true } })))).toThrow(
+          /when it was private/,
+        );
+      }),
+    );
   });
+
+  it.effect('refuses a realtime app on a platform that predates realtime, before creating anything', () =>
+    Effect.gen(function* () {
+      const ctx = testAws(() => Promise.reject(new Error('no AWS calls expected')), { accountId: '1' });
+      expect(
+        yield* rejection(
+          ctx.run(
+            deployStage({
+              manifest: parseManifestSync({
+                name: 'draw',
+                web: { static: 'dist' },
+                realtime: { channels: { board: {} } },
+              }),
+              stage: 'prod',
+              deploymentId: 'd1',
+              platform: platform(),
+              artifacts: {},
+            }),
+          ),
+        ),
+      ).toThrow(/no realtime API yet/);
+    }),
+  );
 });
 
 describe('email', () => {
@@ -1038,14 +1075,10 @@ describe('email', () => {
         throw notFound();
       },
     };
-    const log: EngineLog = (level, msg) => logs.push({ level, msg });
-    const ctx = {
-      clients: new Proxy({}, { get: () => client }),
-      region: 'us-east-1',
-      target: 'aws',
-      log,
-      accountId: async () => acct,
-    } as unknown as EngineContext;
+    const ctx = testAws((call) => client.send(asCommand(call)), {
+      accountId: acct,
+      onLog: (e) => logs.push({ level: e.level, msg: e.msg }),
+    });
     const sent = (name: string) => calls.filter((c) => c.name === name);
     const sesCalls = () => calls.filter((c) => c.name in handlers).map((c) => c.name);
     return { ctx, calls, sent, sesCalls, logs, configurationSets, tenants };
@@ -1190,91 +1223,103 @@ describe('email', () => {
   });
 
   describe('drivers', () => {
-    it('creates a configuration set with reputation metrics, then leaves it alone', async () => {
-      const f = fakeSes();
-      expect(await ensureConfigurationSet(f.ctx, { name: 'todo--prod', tags })).toEqual({
-        name: 'todo--prod',
-        arn: csArn('todo--prod'),
-      });
-      expect(f.sent('CreateConfigurationSetCommand')[0]?.input).toEqual({
-        ConfigurationSetName: 'todo--prod',
-        ReputationOptions: { ReputationMetricsEnabled: true },
-        Tags: tagList(tags),
-      });
-      await ensureConfigurationSet(f.ctx, { name: 'todo--prod', tags });
-      expect(f.sesCalls()).toEqual([
-        'GetConfigurationSetCommand',
-        'CreateConfigurationSetCommand',
-        'GetConfigurationSetCommand',
-      ]);
-    });
+    it.effect('creates a configuration set with reputation metrics, then leaves it alone', () =>
+      Effect.gen(function* () {
+        const f = fakeSes();
+        expect(yield* f.ctx.run(ensureConfigurationSet({ name: 'todo--prod', tags }))).toEqual({
+          name: 'todo--prod',
+          arn: csArn('todo--prod'),
+        });
+        expect(f.sent('CreateConfigurationSetCommand')[0]?.input).toEqual({
+          ConfigurationSetName: 'todo--prod',
+          ReputationOptions: { ReputationMetricsEnabled: true },
+          Tags: tagList(tags),
+        });
+        yield* f.ctx.run(ensureConfigurationSet({ name: 'todo--prod', tags }));
+        expect(f.sesCalls()).toEqual([
+          'GetConfigurationSetCommand',
+          'CreateConfigurationSetCommand',
+          'GetConfigurationSetCommand',
+        ]);
+      }),
+    );
 
-    it('turns metrics back on and restores missing tags on an existing set', async () => {
-      const f = fakeSes({
-        configurationSets: { 'todo--prod': { metrics: false, tags: [{ Key: 'x', Value: '1' }] } },
-      });
-      await ensureConfigurationSet(f.ctx, { name: 'todo--prod', tags });
-      expect(f.configurationSets.get('todo--prod')).toEqual({
-        metrics: true,
-        tags: [{ Key: 'x', Value: '1' }, ...tagList(tags)],
-      });
-      expect(f.sent('CreateConfigurationSetCommand')).toEqual([]);
-    });
+    it.effect('turns metrics back on and restores missing tags on an existing set', () =>
+      Effect.gen(function* () {
+        const f = fakeSes({
+          configurationSets: { 'todo--prod': { metrics: false, tags: [{ Key: 'x', Value: '1' }] } },
+        });
+        yield* f.ctx.run(ensureConfigurationSet({ name: 'todo--prod', tags }));
+        expect(f.configurationSets.get('todo--prod')).toEqual({
+          metrics: true,
+          tags: [{ Key: 'x', Value: '1' }, ...tagList(tags)],
+        });
+        expect(f.sent('CreateConfigurationSetCommand')).toEqual([]);
+      }),
+    );
 
-    it('creates a tenant on its own suppression list', async () => {
-      const f = fakeSes();
-      const t = await ensureTenant(f.ctx, { name: 'todo--prod', tags });
-      expect(t).toEqual({
-        name: 'todo--prod',
-        id: 'tn-1',
-        arn: `arn:aws:ses:us-east-1:${acct}:tenant/todo--prod/tn-1`,
-      });
-      expect(f.sent('CreateTenantCommand')[0]?.input).toEqual({
-        TenantName: 'todo--prod',
-        Tags: tagList(tags),
-        SuppressionAttributes: { SuppressedReasons: ['BOUNCE', 'COMPLAINT'], SuppressionScope: 'TENANT' },
-      });
-      await ensureTenant(f.ctx, { name: 'todo--prod', tags });
-      expect(f.sesCalls()).toEqual(['GetTenantCommand', 'CreateTenantCommand', 'GetTenantCommand']);
-    });
+    it.effect('creates a tenant on its own suppression list', () =>
+      Effect.gen(function* () {
+        const f = fakeSes();
+        const t = yield* f.ctx.run(ensureTenant({ name: 'todo--prod', tags }));
+        expect(t).toEqual({
+          name: 'todo--prod',
+          id: 'tn-1',
+          arn: `arn:aws:ses:us-east-1:${acct}:tenant/todo--prod/tn-1`,
+        });
+        expect(f.sent('CreateTenantCommand')[0]?.input).toEqual({
+          TenantName: 'todo--prod',
+          Tags: tagList(tags),
+          SuppressionAttributes: { SuppressedReasons: ['BOUNCE', 'COMPLAINT'], SuppressionScope: 'TENANT' },
+        });
+        yield* f.ctx.run(ensureTenant({ name: 'todo--prod', tags }));
+        expect(f.sesCalls()).toEqual(['GetTenantCommand', 'CreateTenantCommand', 'GetTenantCommand']);
+      }),
+    );
 
-    it('moves an existing tenant off the account list in place (same id, same history)', async () => {
-      const f = fakeSes({ tenants: { 'todo--prod': { tags: tagList(tags) } } });
-      const t = await ensureTenant(f.ctx, { name: 'todo--prod', tags });
-      expect(t.id).toBe('tn-1');
-      expect(f.tenants.get('todo--prod')).toMatchObject({
-        scope: 'TENANT',
-        reasons: ['BOUNCE', 'COMPLAINT'],
-      });
-      expect(f.sesCalls()).toEqual(['GetTenantCommand', 'PutTenantSuppressionAttributesCommand']);
-    });
+    it.effect('moves an existing tenant off the account list in place (same id, same history)', () =>
+      Effect.gen(function* () {
+        const f = fakeSes({ tenants: { 'todo--prod': { tags: tagList(tags) } } });
+        const t = yield* f.ctx.run(ensureTenant({ name: 'todo--prod', tags }));
+        expect(t.id).toBe('tn-1');
+        expect(f.tenants.get('todo--prod')).toMatchObject({
+          scope: 'TENANT',
+          reasons: ['BOUNCE', 'COMPLAINT'],
+        });
+        expect(f.sesCalls()).toEqual(['GetTenantCommand', 'PutTenantSuppressionAttributesCommand']);
+      }),
+    );
 
-    it('associates the domain and the configuration set once, and drops strays', async () => {
-      const stray = `arn:aws:ses:us-east-1:${acct}:identity/mail.old.example.com`;
-      const f = fakeSes({ tenants: { 'todo--prod': { resources: [stray] } } });
-      const wanted = [mail.identityArn, csArn('todo--prod')];
-      await ensureTenantResources(f.ctx, 'todo--prod', wanted);
-      expect(f.tenants.get('todo--prod')?.resources).toEqual(wanted);
-      await ensureTenantResources(f.ctx, 'todo--prod', wanted);
-      expect(f.sent('CreateTenantResourceAssociationCommand')).toHaveLength(2);
-      expect(f.sent('DeleteTenantResourceAssociationCommand').map((c) => c.input.ResourceArn)).toEqual([
-        stray,
-      ]);
-    });
+    it.effect('associates the domain and the configuration set once, and drops strays', () =>
+      Effect.gen(function* () {
+        const stray = `arn:aws:ses:us-east-1:${acct}:identity/mail.old.example.com`;
+        const f = fakeSes({ tenants: { 'todo--prod': { resources: [stray] } } });
+        const wanted = [mail.identityArn, csArn('todo--prod')];
+        yield* f.ctx.run(ensureTenantResources('todo--prod', wanted));
+        expect(f.tenants.get('todo--prod')?.resources).toEqual(wanted);
+        yield* f.ctx.run(ensureTenantResources('todo--prod', wanted));
+        expect(f.sent('CreateTenantResourceAssociationCommand')).toHaveLength(2);
+        expect(f.sent('DeleteTenantResourceAssociationCommand').map((c) => c.input.ResourceArn)).toEqual([
+          stray,
+        ]);
+      }),
+    );
 
-    it("removes a tenant's associations before the tenant, and tolerates a missing one", async () => {
-      const f = fakeSes({
-        tenants: { 'todo--prod': { resources: [mail.identityArn, csArn('todo--prod')] } },
-      });
-      expect(await deleteTenant(f.ctx, 'todo--prod')).toBe(true);
-      expect(f.sesCalls()).toEqual([
-        'ListTenantResourcesCommand',
-        'DeleteTenantResourceAssociationCommand',
-        'DeleteTenantResourceAssociationCommand',
-        'DeleteTenantCommand',
-      ]);
-      expect(await deleteTenant(f.ctx, 'todo--prod')).toBe(false);
-    });
+    it.effect("removes a tenant's associations before the tenant, and tolerates a missing one", () =>
+      Effect.gen(function* () {
+        const f = fakeSes({
+          tenants: { 'todo--prod': { resources: [mail.identityArn, csArn('todo--prod')] } },
+        });
+        expect(yield* f.ctx.run(deleteTenant('todo--prod'))).toBe(true);
+        expect(f.sesCalls()).toEqual([
+          'ListTenantResourcesCommand',
+          'DeleteTenantResourceAssociationCommand',
+          'DeleteTenantResourceAssociationCommand',
+          'DeleteTenantCommand',
+        ]);
+        expect(yield* f.ctx.run(deleteTenant('todo--prod'))).toBe(false);
+      }),
+    );
   });
 
   describe('stages', () => {
@@ -1289,117 +1334,137 @@ describe('email', () => {
         web: { server: 'src/server.ts' },
         ...(over.email === undefined ? { email: { name: 'Todo', dailyLimit: 500 } } : { email: over.email }),
       });
-      return reconcileStageEmail(f.ctx, {
-        app: 'todo',
-        stage,
-        manifest,
-        platform: over.platform ?? platform({ email: mail }),
-        tags,
-        resources,
-      }).then((bindings) => ({ bindings, resources }));
+      return f.ctx
+        .run(
+          reconcileStageEmail({
+            app: 'todo',
+            stage,
+            manifest,
+            platform: over.platform ?? platform({ email: mail }),
+            tags,
+            resources,
+          }),
+        )
+        .pipe(Effect.map((bindings) => ({ bindings, resources })));
     };
 
-    it('binds a prod stage to its tenant, address and declared limit', async () => {
-      const f = fakeSes();
-      const { bindings, resources } = await reconcile(f);
-      expect(bindings).toEqual({
-        mode: 'ses',
-        from: 'todo@mail.example.com',
-        name: 'Todo',
-        tenant: 'todo--prod',
-        dailyLimit: 500,
-        usageTable: 'platform-telemetry',
-      });
-      expect(f.tenants.get('todo--prod')).toMatchObject({
-        scope: 'TENANT',
-        resources: [mail.identityArn, csArn('todo--prod')],
-      });
-      expect(f.configurationSets.get('todo--prod')?.metrics).toBe(true);
-      expect(resources.map((r) => `${r.type}:${r.name}`)).toEqual([
-        'email-tenant:todo--prod',
-        'configuration-set:todo--prod',
-      ]);
-      // Tenant, then configuration set, each ready before the association that names it.
-      expect(f.sesCalls().indexOf('CreateTenantResourceAssociationCommand')).toBeGreaterThan(
-        f.sesCalls().indexOf('CreateTenantCommand'),
-      );
-    });
+    it.effect('binds a prod stage to its tenant, address and declared limit', () =>
+      Effect.gen(function* () {
+        const f = fakeSes();
+        const { bindings, resources } = yield* reconcile(f);
+        expect(bindings).toEqual({
+          mode: 'ses',
+          from: 'todo@mail.example.com',
+          name: 'Todo',
+          tenant: 'todo--prod',
+          dailyLimit: 500,
+          usageTable: 'platform-telemetry',
+        });
+        expect(f.tenants.get('todo--prod')).toMatchObject({
+          scope: 'TENANT',
+          resources: [mail.identityArn, csArn('todo--prod')],
+        });
+        expect(f.configurationSets.get('todo--prod')?.metrics).toBe(true);
+        expect(resources.map((r) => `${r.type}:${r.name}`)).toEqual([
+          'email-tenant:todo--prod',
+          'configuration-set:todo--prod',
+        ]);
+        // Tenant, then configuration set, each ready before the association that names it.
+        expect(f.sesCalls().indexOf('CreateTenantResourceAssociationCommand')).toBeGreaterThan(
+          f.sesCalls().indexOf('CreateTenantCommand'),
+        );
+      }),
+    );
 
-    it('caps previews, defaults the limit, and keeps mail local in the emulator', async () => {
-      const preview = await reconcile(fakeSes(), { stage: 'pr-3' });
-      expect(preview.bindings).toMatchObject({
-        from: 'todo--pr-3@mail.example.com',
-        tenant: 'todo--pr-3',
-        dailyLimit: 50,
-      });
-      const local = await reconcile(fakeSes(), {
-        stage: 'local',
-        email: true,
-        platform: platform({ target: 'emulator', email: { ...mail, domain: 'mail.localhost' } }),
-      });
-      expect(local.bindings).toEqual({
-        mode: 'local',
-        from: 'todo--local@mail.localhost',
-        tenant: 'todo--local',
-        dailyLimit: 50,
-        usageTable: 'platform-telemetry',
-      });
-      const prod = await reconcile(fakeSes(), { email: true });
-      expect(prod.bindings?.dailyLimit).toBe(200);
-      expect(prod.bindings).not.toHaveProperty('name');
-    });
+    it.effect('caps previews, defaults the limit, and keeps mail local in the emulator', () =>
+      Effect.gen(function* () {
+        const preview = yield* reconcile(fakeSes(), { stage: 'pr-3' });
+        expect(preview.bindings).toMatchObject({
+          from: 'todo--pr-3@mail.example.com',
+          tenant: 'todo--pr-3',
+          dailyLimit: 50,
+        });
+        const local = yield* reconcile(fakeSes(), {
+          stage: 'local',
+          email: true,
+          platform: platform({ target: 'emulator', email: { ...mail, domain: 'mail.localhost' } }),
+        });
+        expect(local.bindings).toEqual({
+          mode: 'local',
+          from: 'todo--local@mail.localhost',
+          tenant: 'todo--local',
+          dailyLimit: 50,
+          usageTable: 'platform-telemetry',
+        });
+        const prod = yield* reconcile(fakeSes(), { email: true });
+        expect(prod.bindings?.dailyLimit).toBe(200);
+        expect(prod.bindings).not.toHaveProperty('name');
+      }),
+    );
 
-    it('keeps the tenant and its configuration set when email leaves the config', async () => {
-      const f = fakeSes({
-        configurationSets: { 'todo--prod': { metrics: true, tags: [] } },
-        tenants: { 'todo--prod': { scope: 'TENANT', resources: [mail.identityArn, csArn('todo--prod')] } },
-      });
-      const { bindings, resources } = await reconcile(f, { email: false });
-      expect(bindings).toBeUndefined();
-      expect(resources).toEqual([]);
-      expect(f.sesCalls()).toEqual(['GetTenantCommand']);
-      expect(f.logs).toContainEqual({ level: 'warn', msg: expect.stringMatching(/keeping it/) as unknown });
-      // Nothing to warn about for an app that never sent.
-      const fresh = fakeSes();
-      await reconcile(fresh, { email: false });
-      expect(fresh.logs).toEqual([]);
-    });
+    it.effect('keeps the tenant and its configuration set when email leaves the config', () =>
+      Effect.gen(function* () {
+        const f = fakeSes({
+          configurationSets: { 'todo--prod': { metrics: true, tags: [] } },
+          tenants: { 'todo--prod': { scope: 'TENANT', resources: [mail.identityArn, csArn('todo--prod')] } },
+        });
+        const { bindings, resources } = yield* reconcile(f, { email: false });
+        expect(bindings).toBeUndefined();
+        expect(resources).toEqual([]);
+        expect(f.sesCalls()).toEqual(['GetTenantCommand']);
+        expect(f.logs).toContainEqual({ level: 'warn', msg: expect.stringMatching(/keeping it/) as unknown });
+        // Nothing to warn about for an app that never sent.
+        const fresh = fakeSes();
+        yield* reconcile(fresh, { email: false });
+        expect(fresh.logs).toEqual([]);
+      }),
+    );
 
-    it('leaves SES alone on a platform without a mail domain', async () => {
-      const f = fakeSes();
-      expect((await reconcile(f, { email: false, platform: platform() })).bindings).toBeUndefined();
-      expect(f.calls).toEqual([]);
-    });
+    it.effect('leaves SES alone on a platform without a mail domain', () =>
+      Effect.gen(function* () {
+        const f = fakeSes();
+        expect((yield* reconcile(f, { email: false, platform: platform() })).bindings).toBeUndefined();
+        expect(f.calls).toEqual([]);
+      }),
+    );
 
-    it('refuses an email app on a platform that predates email, before creating anything', async () => {
-      const f = fakeSes();
-      await expect(
-        deployStage(f.ctx, {
-          manifest: parseManifestSync({ name: 'todo', web: { static: 'dist' }, email: true }),
-          stage: 'prod',
-          deploymentId: 'd1',
-          platform: platform(),
-          artifacts: {},
-        }),
-      ).rejects.toThrow(/no mail domain yet.*deploy the platform's foundation first/);
-      expect(f.calls).toEqual([]);
-    });
+    it.effect('refuses an email app on a platform that predates email, before creating anything', () =>
+      Effect.gen(function* () {
+        const f = fakeSes();
+        expect(
+          yield* rejection(
+            f.ctx.run(
+              deployStage({
+                manifest: parseManifestSync({ name: 'todo', web: { static: 'dist' }, email: true }),
+                stage: 'prod',
+                deploymentId: 'd1',
+                platform: platform(),
+                artifacts: {},
+              }),
+            ),
+          ),
+        ).toThrow(/no mail domain yet.*deploy the platform's foundation first/);
+        expect(f.calls).toEqual([]);
+      }),
+    );
 
-    it('deletes the tenant (associations first) and the configuration set with the stage', async () => {
-      const f = fakeSes({
-        configurationSets: { 'todo--pr-3': { metrics: true, tags: [] } },
-        tenants: { 'todo--pr-3': { scope: 'TENANT', resources: [mail.identityArn, csArn('todo--pr-3')] } },
-      });
-      await destroyStage(f.ctx, { app: 'todo', stage: 'pr-3', platform: platform({ email: mail }) });
-      expect(f.tenants.size).toBe(0);
-      expect(f.configurationSets.size).toBe(0);
-      expect(f.sesCalls()).toEqual([
-        'ListTenantResourcesCommand',
-        'DeleteTenantResourceAssociationCommand',
-        'DeleteTenantResourceAssociationCommand',
-        'DeleteTenantCommand',
-        'DeleteConfigurationSetCommand',
-      ]);
-    });
+    it.effect('deletes the tenant (associations first) and the configuration set with the stage', () =>
+      Effect.gen(function* () {
+        const f = fakeSes({
+          configurationSets: { 'todo--pr-3': { metrics: true, tags: [] } },
+          tenants: { 'todo--pr-3': { scope: 'TENANT', resources: [mail.identityArn, csArn('todo--pr-3')] } },
+        });
+        yield* f.ctx.run(destroyStage({ app: 'todo', stage: 'pr-3', platform: platform({ email: mail }) }));
+        expect(f.tenants.size).toBe(0);
+        expect(f.configurationSets.size).toBe(0);
+        expect(f.sesCalls()).toEqual([
+          'ListTenantResourcesCommand',
+          'DeleteTenantResourceAssociationCommand',
+          'DeleteTenantResourceAssociationCommand',
+          'DeleteTenantCommand',
+          'DeleteConfigurationSetCommand',
+        ]);
+      }),
+    );
   });
 });
