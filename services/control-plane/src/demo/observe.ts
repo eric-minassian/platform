@@ -6,28 +6,21 @@ import {
   ALERT_LAG_MINUTES,
   type AlertRule,
   type AlertState,
-  bucketPercentile,
-  checkSeriesQuery,
   durationPercentile,
-  isSampled,
-  MIN_BUCKET_REQUESTS,
   nextAlertState,
-  sampledResolution,
-  widerSampledNote,
   type ErrorGroup,
   type LogFilters,
   type LogLine,
   QUERY_RESOLUTION_MS,
   type QueryResolution,
-  type SeriesLine,
   type SeriesQuery,
   type SeriesResponse,
-  seriesUnit,
   type StatusClass,
   type TelemetryEvent,
   type TraceFilters,
   type TraceSummary,
 } from '@ericminassian/platform-core';
+import type { RealtimeMeasure } from '../jobs/realtime.ts';
 import {
   APPS,
   bucketTraffic,
@@ -35,7 +28,6 @@ import {
   type DemoRoute,
   deploymentsOf,
   diurnal,
-  EDGE_PER_SERVER_REQUEST,
   INCIDENT,
   inIncident,
   jobBucket,
@@ -45,7 +37,6 @@ import {
   type MinuteRoute,
   noise,
   nowMinute,
-  PAGE_VIEW_SHARE,
   pct,
   routeMinute,
   stageScale,
@@ -72,231 +63,46 @@ export function buckets(w: Window, res: QueryResolution): number[] {
 
 const routeKey = (r: DemoRoute) => `${r.method} ${r.route}`;
 
-function scaled(m: MinuteRoute, k: number): MinuteRoute {
-  if (k === 1) return m;
-  const s = (n: number) => Math.round(n * k);
-  return {
-    req: s(m.req),
-    s2xx: s(m.s2xx),
-    s3xx: s(m.s3xx),
-    s4xx: s(m.s4xx),
-    s5xx: s(m.s5xx),
-    cold: s(m.cold),
-    hist: m.hist.map(s),
-  };
-}
-
 const statusCount = (m: MinuteRoute, classes: readonly StatusClass[]) =>
   classes.reduce((n, c) => n + m[`s${c}`], 0);
 
-/** The value a stat gives a bucket of requests. */
-function requestValue(q: SeriesQuery, m: MinuteRoute, stepMs: number): number | null {
-  const classes = q.filter?.status;
-  const matched = classes?.length ? statusCount(m, classes) : m.req;
-  if (q.stat === 'count') return q.metric === 'cold_starts' ? m.cold : matched;
-  if (q.stat === 'rate') return matched / (stepMs / 1000);
-  if (q.stat === 'percent') {
-    // A share of a handful of requests is noise, as the API answers it.
-    if (!m.req || (isSampled(q) && m.req < MIN_BUCKET_REQUESTS)) return null;
-    if (q.metric === 'cold_starts') return (100 * m.cold) / m.req;
-    return (100 * matched) / m.req;
-  }
-  if (q.stat === 'p50' || q.stat === 'p90' || q.stat === 'p95' || q.stat === 'p99')
-    return bucketPercentile(m.hist, Number(q.stat.slice(1)));
-  return null;
-}
-
-export function series(
+/**
+ * A stage's realtime `measure` in buckets of `res` over `w` (a CloudWatch
+ * metric on AWS): minute by minute, a fraction left over a whole one now and
+ * then, so any bucket size sums to the same day.
+ */
+export function realtimeSeries(
   app: DemoApp,
   stage: string,
-  q: SeriesQuery,
+  measure: RealtimeMeasure,
   w: Window,
-  asked: QueryResolution,
+  res: QueryResolution,
 ): SeriesResponse {
-  const problem = checkSeriesQuery(q);
-  if (problem) throw new Error(problem);
   const k = stageScale(stage);
-  const routes = q.filter?.routes?.length
-    ? app.routes.filter((r) => q.filter!.routes!.includes(routeKey(r)))
-    : app.routes;
-  // As the API answers it: a quiet app's percentiles and shares in buckets with the requests behind them.
-  const sampled = isSampled(q);
-  const res = sampled
-    ? sampledResolution(
-        asked,
-        (r) => buckets(w, r).map((t) => bucketTraffic(app, routes, t, QUERY_RESOLUTION_MS[r], stage).req),
-        MIN_BUCKET_REQUESTS,
-      )
-    : asked;
+  const per = { events: 90, publishes: 30, subscribes: 6, errors: 0.05 }[measure];
+  const salt = measure.length;
+  const minute = (t: number) => {
+    const x = per * diurnal(t) * (0.6 + 0.8 * noise(t, 11 + salt)) * k;
+    return Math.floor(x) + (noise(t, 12 + salt) < x - Math.floor(x) ? 1 : 0);
+  };
   const step = QUERY_RESOLUTION_MS[res];
-  // With each bucket's requests when sampled, like the API's.
-  const line = (key: string, traffic: readonly MinuteRoute[], query = q): SeriesLine => ({
-    key,
-    values: traffic.map((m) => requestValue(query, m, step)),
-    ...(sampled ? { samples: traffic.map((m) => m.req) } : {}),
-  });
   const ts = buckets(w, res);
-  const timestamps = ts.map((t) => new Date(t).toISOString());
-  const unit =
-    q.metric === 'custom'
-      ? (app.metrics.find((m) => q.filter?.names?.includes(m.name))?.unit ?? 'count')
-      : seriesUnit(q);
-  const lines: SeriesLine[] = [];
-  let histogram: number[][] | undefined;
-
-  if (q.metric === 'requests' || q.metric === 'latency' || q.metric === 'cold_starts') {
-    if (q.groupBy === 'route') {
-      for (const r of routes) {
-        lines.push(
-          line(
-            routeKey(r),
-            ts.map((t) => bucketTraffic(app, [r], t, step, stage)),
-          ),
-        );
-      }
-    } else {
-      const traffic = ts.map((t) => bucketTraffic(app, routes, t, step, stage));
-      if (q.stat === 'histogram') histogram = traffic.map((m) => m.hist);
-      else if (q.groupBy === 'status') {
-        for (const c of ['2xx', '3xx', '4xx', '5xx'] as const)
-          lines.push(line(c, traffic, { ...q, filter: { ...q.filter, status: [c] } }));
-      } else lines.push(line('all', traffic));
-    }
-  } else if (q.metric === 'page_views' || q.metric === 'edge_requests') {
-    const traffic = ts.map((t) =>
-      scaled(bucketTraffic(app, app.routes, t, step, stage), EDGE_PER_SERVER_REQUEST),
-    );
-    if (q.metric === 'page_views') {
-      const views = traffic.map((m) => Math.round(m.req * PAGE_VIEW_SHARE));
-      lines.push({ key: 'all', values: q.stat === 'rate' ? views.map((v) => v / (step / 1000)) : views });
-    } else if (q.groupBy === 'status') {
-      for (const c of ['2xx', '3xx', '4xx', '5xx'] as const) {
-        lines.push({
-          key: c,
-          values: traffic.map((m) => requestValue({ ...q, filter: { ...q.filter, status: [c] } }, m, step)),
-        });
-      }
-    } else lines.push({ key: 'all', values: traffic.map((m) => requestValue(q, m, step)) });
-  } else if (q.metric === 'jobs' || q.metric === 'job_duration') {
-    const jobs = q.filter?.jobs?.length
-      ? app.jobs.filter((j) => q.filter!.jobs!.includes(`${j.kind}:${j.name}`))
-      : app.jobs;
-    type Bucket = ReturnType<typeof jobBucket>;
-    const value = (b: Bucket) => {
-      const total = b.ok + b.error;
-      const matched = q.filter?.outcome === 'error' ? b.error : q.filter?.outcome === 'ok' ? b.ok : total;
-      if (q.stat === 'count') return matched;
-      if (q.stat === 'rate') return matched / (step / 1000);
-      if (q.stat === 'percent') return total ? (100 * matched) / total : null;
-      return durationPercentile(b.hist, Number(q.stat.slice(1)), b.dur);
-    };
-    const sum = (bs: Bucket[]): Bucket => ({
-      ok: bs.reduce((n, b) => n + b.ok, 0),
-      error: bs.reduce((n, b) => n + b.error, 0),
-      dur: bs.reduce((n, b) => n + b.dur, 0),
-      hist: bs[0]?.hist.map((_, i) => bs.reduce((n, b) => n + (b.hist[i] ?? 0), 0)) ?? [],
-    });
-    if (q.groupBy === 'job') {
-      for (const j of jobs)
-        lines.push({
-          key: `${j.kind}:${j.name}`,
-          values: ts.map((t) => value(jobBucket(j, t, step, stage))),
-        });
-    } else if (q.groupBy === 'outcome') {
-      for (const outcome of ['ok', 'error'] as const) {
-        lines.push({
-          key: outcome,
-          values: ts.map((t) => {
-            const b = sum(jobs.map((j) => jobBucket(j, t, step, stage)));
-            return outcome === 'ok' ? b.ok : b.error;
-          }),
-        });
-      }
-    } else {
-      const all = ts.map((t) => sum(jobs.map((j) => jobBucket(j, t, step, stage))));
-      if (q.stat === 'histogram') histogram = all.map((b) => b.hist);
-      else lines.push({ key: 'all', values: all.map(value) });
-    }
-  } else if (q.metric === 'custom') {
-    const metrics = q.filter?.names?.length
-      ? app.metrics.filter((m) => q.filter!.names!.includes(m.name))
-      : app.metrics;
-    for (const m of metrics) {
-      lines.push({
-        key: q.groupBy === 'name' ? m.name : 'all',
-        values: ts.map((t) => {
-          const count = Math.round(
-            m.perMinute * (step / MIN) * diurnal(t) * (0.7 + 0.6 * noise(t, m.name.length)) * k,
-          );
-          const each = m.value ?? 1;
-          if (q.stat === 'count') return count;
-          if (q.stat === 'sum') return count * each;
-          if (q.stat === 'avg') return count ? each * (0.8 + 0.4 * noise(t, 7)) : null;
-          return count ? each * 1.9 : null;
-        }),
-      });
-    }
-  } else if (q.metric === 'rate_limit') {
-    const limits = q.filter?.names?.length
-      ? app.limits.filter((l) => q.filter!.names!.includes(l))
-      : app.limits;
-    const bucket = (t: number, salt: number) => {
-      const allowed = Math.round(
-        app.peak * 0.3 * (step / MIN) * diurnal(t) * (0.7 + 0.6 * noise(t, salt)) * k,
-      );
-      const denied = Math.round(allowed * (inIncident(t) ? 0.08 : 0.005) * (noise(t, salt + 1) * 2));
-      return { allowed, denied };
-    };
-    const value = (b: { allowed: number; denied: number }, outcome = q.filter?.outcome) => {
-      const total = b.allowed + b.denied;
-      const matched = outcome === 'denied' ? b.denied : outcome === 'allowed' ? b.allowed : total;
-      return q.stat === 'percent' ? (total ? (100 * (outcome ? matched : b.denied)) / total : null) : matched;
-    };
-    if (q.groupBy === 'outcome') {
-      for (const outcome of ['allowed', 'denied'] as const) {
-        lines.push({ key: outcome, values: ts.map((t) => value(bucket(t, 3), outcome)) });
-      }
-    } else {
-      for (const [i, l] of limits.entries()) {
-        lines.push({ key: q.groupBy === 'name' ? l : 'all', values: ts.map((t) => value(bucket(t, 3 + i))) });
-      }
-    }
-  } else {
-    const measure = q.filter?.measure ?? 'events';
-    const per = { events: 90, publishes: 30, subscribes: 6, errors: 0.05 }[measure] ?? 1;
-    const salt = measure.length;
-    // Minute by minute, a fraction left over a whole one now and then, so any bucket size sums to the same day.
-    const minute = (t: number) => {
-      const x = per * diurnal(t) * (0.6 + 0.8 * noise(t, 11 + salt)) * k;
-      return Math.floor(x) + (noise(t, 12 + salt) < x - Math.floor(x) ? 1 : 0);
-    };
-    lines.push({
-      key: 'all',
-      values: app.realtime
-        ? ts.map((t) => {
-            let n = 0;
-            for (let m = t; m < Math.min(t + step, nowMinute() + MIN); m += MIN) n += minute(m);
-            return n;
-          })
-        : [],
-    });
-  }
-
-  const ranked = lines
-    .map((l) => ({ l, total: l.values.reduce<number>((n, v) => n + (v ?? 0), 0) }))
-    .toSorted((a, b) => b.total - a.total);
-  const cut = q.groupBy && ranked.length > 10;
-  const notes = [
-    ...(res !== asked ? [widerSampledNote(res)] : []),
-    ...(cut ? [`Showing the 10 largest of ${ranked.length} groups.`] : []),
-  ];
   return {
     res,
-    timestamps,
-    unit,
-    series: q.groupBy ? ranked.slice(0, 10).map((r) => r.l) : lines,
-    ...(histogram ? { histogram } : {}),
-    ...(notes.length ? { note: notes.join('; ') } : {}),
+    timestamps: ts.map((t) => new Date(t).toISOString()),
+    unit: 'count',
+    series: [
+      {
+        key: 'all',
+        values: app.realtime
+          ? ts.map((t) => {
+              let n = 0;
+              for (let m = t; m < Math.min(t + step, nowMinute() + MIN); m += MIN) n += minute(m);
+              return n;
+            })
+          : [],
+      },
+    ],
   };
 }
 

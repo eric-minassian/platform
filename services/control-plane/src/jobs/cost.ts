@@ -5,11 +5,11 @@
  * and the account total as `_total`. One Cost Explorer call ≈ $0.01.
  */
 import type { ResultByTime } from '@aws-sdk/client-cost-explorer';
-import { PutCommand } from '@aws-sdk/lib-dynamodb';
 import { TAGS } from '@ericminassian/platform-core';
-import { Clock, Context, Effect, Layer } from 'effect';
-import { Aws, sdk, tryAws, tryAwsWith } from '../aws.ts';
-import { Settings } from '../config.ts';
+import { Clock, Context, Effect, Layer, Stream } from 'effect';
+import { Aws } from '../aws/clients.ts';
+import { pagedItems } from '../aws/paginate.ts';
+import { TelemetryTable } from '../repos/telemetry.ts';
 import { costKey } from '../telemetry/query.ts';
 
 export const PLATFORM_COST_KEY = '_platform';
@@ -39,7 +39,6 @@ export function parseCostResults(results: readonly ResultByTime[]): Map<string, 
 }
 
 // Loaded on the job's first run: the API server imports this module for the cost keys above.
-const costExplorer = sdk(() => import('@aws-sdk/client-cost-explorer'));
 
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
@@ -50,32 +49,29 @@ export class CostCollector extends Context.Service<
     run(days?: number): Effect.Effect<{ readonly apps: number }>;
   }
 >()('@ericminassian/platform-control-plane/CostCollector') {
-  static readonly layer: Layer.Layer<CostCollector, never, Aws | Settings> = Layer.effect(
+  static readonly layer: Layer.Layer<CostCollector, never, Aws | TelemetryTable> = Layer.effect(
     CostCollector,
     Effect.gen(function* () {
       const aws = yield* Aws;
-      const settings = yield* Settings;
+      const telemetry = yield* TelemetryTable;
 
       const run = Effect.fn('CostCollector.run')(function* (days = 35) {
-        const { telemetryTable } = yield* settings.runtime;
         const now = yield* Clock.currentTimeMillis;
-        const results: ResultByTime[] = [];
-        let NextPageToken: string | undefined;
-        do {
-          const res = yield* tryAwsWith(costExplorer, (m) =>
-            aws.ce().send(
-              new m.GetCostAndUsageCommand({
-                TimePeriod: { Start: day(now - days * 86_400_000), End: day(now) },
-                Granularity: 'DAILY',
-                Metrics: ['UnblendedCost'],
-                GroupBy: [{ Type: 'TAG', Key: TAGS.app }],
-                NextPageToken,
-              }),
+        const results = yield* pagedItems(
+          (NextPageToken) =>
+            aws.ce.send(
+              (m) =>
+                new m.GetCostAndUsageCommand({
+                  TimePeriod: { Start: day(now - days * 86_400_000), End: day(now) },
+                  Granularity: 'DAILY',
+                  Metrics: ['UnblendedCost'],
+                  GroupBy: [{ Type: 'TAG', Key: TAGS.app }],
+                  NextPageToken,
+                }),
             ),
-          );
-          results.push(...(res.ResultsByTime ?? []));
-          NextPageToken = res.NextPageToken;
-        } while (NextPageToken);
+          (page) => page.NextPageToken,
+          (page) => page.ResultsByTime,
+        ).pipe(Stream.runCollect);
 
         const parsed = parseCostResults(results);
         const items = [...parsed].flatMap(([app, byDate]) =>
@@ -84,19 +80,14 @@ export class CostCollector extends Context.Service<
         yield* Effect.forEach(
           items,
           ({ app, date, usd }) =>
-            tryAws(() =>
-              aws.ddb().send(
-                new PutCommand({
-                  TableName: telemetryTable,
-                  Item: {
-                    pk: costKey(app),
-                    sk: date,
-                    usd: Math.round(usd * 10_000) / 10_000,
-                    ttl: Math.floor(Date.parse(date) / 1000) + 400 * 86_400,
-                  },
-                }),
-              ),
-            ),
+            telemetry.put({
+              Item: {
+                pk: costKey(app),
+                sk: date,
+                usd: Math.round(usd * 10_000) / 10_000,
+                ttl: Math.floor(Date.parse(date) / 1000) + 400 * 86_400,
+              },
+            }),
           { concurrency: 8, discard: true },
         );
         return { apps: parsed.size };

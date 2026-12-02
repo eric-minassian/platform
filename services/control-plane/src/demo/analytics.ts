@@ -21,10 +21,6 @@ import {
   type QueryResolution,
   REPLAY_SEQ_PER_PAGE,
   type RetentionPeriod,
-  type SeriesLine,
-  type SeriesQuery,
-  type SeriesResponse,
-  seriesUnit,
   type SessionFilters,
   type SessionSummary,
   type TelemetryEvent,
@@ -32,6 +28,7 @@ import {
   VITAL_SPECS,
   VITALS,
   type Vital,
+  vitalAttr,
   vitalShares,
 } from '@ericminassian/platform-core';
 import type { VariantCounts } from '../experiments.ts';
@@ -263,14 +260,14 @@ const ANALYTICS: Record<string, DemoAnalytics> = {
 
 export const analyticsOf = (app: string): DemoAnalytics | undefined => ANALYTICS[app];
 
-/** What a demo deployment's manifest says of analytics and flags. */
+/** What a demo app's `plat.config.ts` says of analytics and flags. */
 export function manifestAnalytics(app: string) {
   const a = ANALYTICS[app];
   if (!a) return { flags: {} };
   return {
     analytics: {
-      events: a.events.filter((e) => !e.name.startsWith('$')).map((e) => e.name),
-      replay: a.replay,
+      events: Object.fromEntries(a.events.filter((e) => !e.name.startsWith('$')).map((e) => [e.name, {}])),
+      replay: a.replay || false,
     },
     flags: Object.fromEntries(
       Object.entries(a.flags).map(([name, f]) => [name, f.variants ? { variants: [...f.variants] } : {}]),
@@ -1427,8 +1424,8 @@ const initialFlags = (): Array<readonly [string, DemoFlag]> =>
     flag('notes', 'cursor-trails', { enabled: false, rollout: 0, salt: '7b2f84c0e19ad653' }, T0 - 6 * DAY),
   ].map((f) => [`${f.app}/${f.stage}/${f.name}`, f] as const);
 
-/** Flags' rules, kept in memory: the demo's writes change them. */
-export const demoFlags = new Map<string, DemoFlag>(initialFlags());
+/** The demo's flag rules as it starts (its writes change them in its state table). */
+export const demoFlagsAtStart = (): DemoFlag[] => initialFlags().map(([, f]) => f);
 
 const EXPERIMENTS: ReadonlyArray<Experiment & { readonly app: string }> = [
   {
@@ -1462,18 +1459,8 @@ const EXPERIMENTS: ReadonlyArray<Experiment & { readonly app: string }> = [
   },
 ];
 
-/** Experiments, running and past, kept in memory: the demo's writes add and stop them. */
-export const demoExperiments = new Map<string, Experiment & { readonly app: string }>(
-  EXPERIMENTS.map((x) => [`${x.app}/${x.stage}/${x.id}`, x]),
-);
-
-/** Flags and experiments as the demo starts, undoing its writes. */
-export function resetFlags(): void {
-  demoFlags.clear();
-  for (const [key, f] of initialFlags()) demoFlags.set(key, f);
-  demoExperiments.clear();
-  for (const x of EXPERIMENTS) demoExperiments.set(`${x.app}/${x.stage}/${x.id}`, x);
-}
+/** The demo's experiments, running and past, as it starts (its writes add and stop them). */
+export const demoExperimentsAtStart = (): Array<Experiment & { readonly app: string }> => [...EXPERIMENTS];
 
 /** Exposures of a stage's flags over the last 24 hours, by variant. */
 export function flagExposures(
@@ -1505,20 +1492,24 @@ export function flagExposures(
   return Object.fromEntries(counts.filter(([, n]) => n > 0));
 }
 
-/** An experiment's counts per variant since it started: `cards` converts better. */
-export function experimentCounts(app: string, x: Experiment): Record<string, VariantCounts> {
+/**
+ * An experiment's counts per variant over `from`..`to`, split evenly as the
+ * demo's are: `cards` converts better.
+ */
+export function experimentCounts(
+  app: string,
+  stage: string,
+  variants: ReadonlyArray<string>,
+  from: number,
+  to: number,
+): Record<string, VariantCounts> {
   const a = ANALYTICS[app];
   if (!a) return {};
-  const from = Date.parse(x.startedAt);
-  const to = x.stoppedAt ? Date.parse(x.stoppedAt) : T0;
-  const units = Math.round(
-    (viewsIn(a, x.stage, from, to - from) / a.pagesPerSession) * (x.rollout / 100) * 0.8,
-  );
-  const total = Object.values(x.split).reduce((s, w) => s + w, 0) || 1;
+  const units = Math.round((viewsIn(a, stage, from, to - from) / a.pagesPerSession) * 0.8);
   const rates: Record<string, number> = { list: 0.081, cards: 0.093, false: 0.142, true: 0.171 };
   return Object.fromEntries(
-    x.variants.map((v, i) => {
-      const exposed = part(units, (x.split[v] ?? 0) / total, 260 + i, from);
+    variants.map((v, i) => {
+      const exposed = part(units, 1 / variants.length, 260 + i, from);
       return [v, { exposed, converted: Math.round(exposed * (rates[v] ?? 0.1)) }];
     }),
   );
@@ -1610,83 +1601,45 @@ export function browserErrorGroups(app: DemoApp, stage: string): ErrorGroup[] {
 /** Failed calls per page view: the incident's `/sources` calls failed in the browser too. */
 const failedCallRate = (ts: number) => (inIncident(ts) ? 0.02 : 0.0012);
 
-/** The metrics apps with `analytics` measure in browsers: the analytics demo answers their series. */
-export const BROWSER_METRICS: ReadonlySet<SeriesQuery['metric']> = new Set([
-  'visitors',
-  'sessions',
-  'browser_views',
-  'browser_errors',
-  'failed_calls',
-  'vitals',
-  'events',
-]);
-
 /**
- * A browser metric's series, from the same buckets the analytics pages read
- * (`totalsIn`, `vitalHistograms`, `eventCount`): Metrics agrees with
- * Analytics, Vitals and Events.
+ * A stage's browser rollup row (`b#`) of the bucket `from`..`from + step`,
+ * from the same functions the analytics pages read (`totalsIn`,
+ * `vitalHistograms`): Metrics agrees with Analytics and Vitals. None for a
+ * bucket without views, or an app without analytics.
  */
-export function browserSeries(
+export function browserRow(
   app: DemoApp,
   stage: string,
-  q: SeriesQuery,
-  w: Window,
-  res: QueryResolution,
-): SeriesResponse {
+  from: number,
+  step: number,
+): Readonly<Record<string, number>> | undefined {
   const a = ANALYTICS[app.record.name];
-  const step = QUERY_RESOLUTION_MS[res];
-  const starts = buckets(w, res);
-  const per = q.stat === 'rate' ? 1000 / step : 1;
-  const line = (key: string, value: (t: number) => number | null): SeriesLine => ({
-    key,
-    values: starts.map((t) => {
-      const v = value(t);
-      return v === null ? null : v * per;
-    }),
-  });
-  const lines = (): SeriesLine[] => {
-    if (!a) return [];
-    switch (q.metric) {
-      case 'visitors':
-        return [line('all', (t) => totalsIn(a, stage, t, step).visitors)];
-      case 'sessions':
-        return [line('all', (t) => totalsIn(a, stage, t, step).sessions)];
-      case 'browser_views':
-        return [line('all', (t) => totalsIn(a, stage, t, step).views)];
-      case 'browser_errors':
-        return [line('all', (t) => totalsIn(a, stage, t, step).errors)];
-      case 'failed_calls':
-        return [
-          line('all', (t) =>
-            Math.floor(viewsIn(a, stage, t, step) * failedCallRate(t + step / 2) + noise(t, 414)),
-          ),
-        ];
-      case 'vitals': {
-        const vital = q.filter?.vital ?? 'lcp';
-        const p = Number(q.stat.slice(1)) || 75;
-        return [line('all', (t) => vitalPct(vital, vitalHistograms(a, stage, t, step)[vital], p))];
-      }
-      case 'events': {
-        const names = q.filter?.names;
-        const list = a.events.filter((e) => !names?.length || names.includes(e.name));
-        if (q.groupBy === 'name')
-          return list.map((e) => line(e.name, (t) => eventCount(a, stage, e, t, step)));
-        return [line('all', (t) => list.reduce((n, e) => n + eventCount(a, stage, e, t, step), 0))];
-      }
-      // The server's metrics: `series` in observe.ts answers them.
-      case 'requests':
-      case 'page_views':
-      case 'edge_requests':
-      case 'latency':
-      case 'cold_starts':
-      case 'jobs':
-      case 'job_duration':
-      case 'custom':
-      case 'rate_limit':
-      case 'realtime':
-        break;
-    }
-    return [];
+  if (!a) return undefined;
+  const t = totalsIn(a, stage, from, step);
+  if (t.views === 0) return undefined;
+  const hists = vitalHistograms(a, stage, from, step);
+  return {
+    views: t.views,
+    sessions: t.sessions,
+    bounces: t.bounces,
+    visitors: t.visitors,
+    errors: t.errors,
+    visMs: t.visMs,
+    calls: Math.floor(viewsIn(a, stage, from, step) * failedCallRate(from + step / 2) + noise(from, 414)),
+    ...Object.fromEntries(VITALS.flatMap((v) => hists[v].map((n, i) => [vitalAttr(v, i), n] as const))),
   };
-  return { res, timestamps: starts.map(iso), unit: seriesUnit(q), series: lines() };
+}
+
+/** Each declared event's count in the bucket `from`..`from + step` (`be#`), as Events reads them. */
+export function eventRows(
+  app: DemoApp,
+  stage: string,
+  from: number,
+  step: number,
+): ReadonlyArray<{ readonly name: string; readonly count: number }> {
+  const a = ANALYTICS[app.record.name];
+  if (!a) return [];
+  return a.events
+    .map((e) => ({ name: e.name, count: eventCount(a, stage, e, from, step) }))
+    .filter((e) => e.count > 0);
 }

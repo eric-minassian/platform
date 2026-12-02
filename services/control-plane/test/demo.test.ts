@@ -1,4 +1,6 @@
 import {
+  AlertHistoryResponse,
+  AlertRule,
   AnalyticsResponse,
   BreakdownResponse,
   EventPropNamesResponse,
@@ -9,6 +11,8 @@ import {
   FlagsResponse,
   FlagSummary,
   FunnelResponse,
+  JobsResponse,
+  OrgRecord,
   ReplayResponse,
   RetentionResponse,
   SessionResponse,
@@ -18,8 +22,8 @@ import {
   VitalsResponse,
 } from '@ericminassian/platform-core';
 import { Schema } from 'effect';
-import { describe, expect, it } from 'vitest';
-import { demoFetch } from '../src/demo/fetch.ts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { demoFetch, resetDemo } from '../src/demo/fetch.ts';
 
 const call = async (path: string, init?: RequestInit) => {
   const res = await demoFetch(new Request(`http://console.test${path}`, init));
@@ -31,6 +35,80 @@ const call = async (path: string, init?: RequestInit) => {
 const decode = <S extends Schema.Top>(schema: S, body: unknown) =>
   Schema.decodeUnknownSync(schema as never)(body) as S['Type'];
 const f = (v: unknown) => encodeURIComponent(JSON.stringify(v));
+const json = (method: string, body?: unknown): RequestInit => ({
+  method,
+  headers: { 'content-type': 'application/json' },
+  ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+});
+
+beforeEach(resetDemo);
+afterEach(() => vi.useRealTimers());
+
+/** Moves the demo's clock (`Date`, which its telemetry and Effect's clock read) on by `ms`. */
+const later = (ms: number) => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.now() + ms);
+};
+
+describe('the demo API', () => {
+  it('refuses what would deploy, destroy or sign in, saying so', async () => {
+    const refused = [
+      ['POST', '/v1/auth/cli', 'sign in the CLI'],
+      ['POST', '/v1/apps', 'create apps'],
+      ['DELETE', '/v1/apps/atlas', 'remove apps'],
+      ['DELETE', '/v1/apps/atlas/stages/pr-41', 'destroy stages'],
+      ['POST', '/v1/apps/atlas/stages/prod/rollback', 'roll back stages'],
+      ['POST', '/v1/apps/atlas/deployments', 'deploy'],
+      ['POST', '/v1/deployments/d_1/start', 'deploy'],
+    ] as const;
+    for (const [method, path, what] of refused) {
+      const res = await call(path, json(method, {}));
+      expect([path, res.status, res.body]).toEqual([
+        path,
+        409,
+        { error: { code: 'demo', message: `The demo API doesn't ${what}.` } },
+      ]);
+    }
+    // The rest of the app's writes are the real API's, in memory.
+    const moved = await call('/v1/apps/atlas', json('PATCH', { description: 'Feeds, indexed' }));
+    expect(moved.status).toBe(200);
+    expect((await call('/v1/apps/atlas')).body).toMatchObject({ app: { description: 'Feeds, indexed' } });
+  });
+
+  it('puts every write back when reset', async () => {
+    expect((await call('/v1/orgs', json('POST', { name: 'acme' }))).status).toBe(201);
+    decode(OrgRecord, (await call('/v1/orgs/acme')).body);
+    resetDemo();
+    expect((await call('/v1/orgs/acme')).status).toBe(404);
+  });
+
+  it('checks its rules each minute as the evaluator does, keeping the states it started with', async () => {
+    const rules = async () =>
+      decode(Schema.Array(AlertRule), (await call('/v1/apps/atlas/alerts')).body).map((r) => [r.id, r.state]);
+    const before = await rules();
+    // Throttling keeps the refresh jobs' rule firing.
+    expect(before).toContainEqual(['a_jobs', 'alarm']);
+    const history = decode(AlertHistoryResponse, (await call('/v1/apps/atlas/alerts/history?range=7d')).body);
+    // The incident broke the 5xx rule's quiet, and it recovered.
+    expect(history.events.filter((e) => e.rule === 'a_5xx').map((e) => e.to)).toEqual(['ok', 'alarm']);
+    later(61_000);
+    expect(await rules()).toEqual(before);
+    const evaluated = decode(Schema.Array(AlertRule), (await call('/v1/apps/atlas/alerts')).body);
+    expect(evaluated.every((r) => Date.parse(r.evaluatedAt!) > Date.now() - 2 * 60_000)).toBe(true);
+  });
+
+  it('counts a cron run by hand once it finishes, a few seconds after it started', async () => {
+    const lastRun = async () =>
+      decode(JobsResponse, (await call('/v1/apps/atlas/jobs?range=24h')).body).jobs.find(
+        (j) => j.kind === 'cron' && j.name === 'digest',
+      )?.lastRun;
+    const before = await lastRun();
+    expect((await call('/v1/apps/atlas/crons/digest/run', json('POST'))).status).toBe(202);
+    expect(await lastRun()).toBe(before);
+    later(6_000);
+    expect(Date.parse((await lastRun())!)).toBeGreaterThan(Date.now() - 10_000);
+  });
+});
 
 describe('the demo’s analytics', () => {
   it('answers every Analytics endpoint in the contract’s shapes', async () => {

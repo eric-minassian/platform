@@ -6,7 +6,8 @@
  */
 import { BOOLEAN_VARIANTS, type ResolvedManifest, type TelemetryEvent } from '@ericminassian/platform-core';
 import { Cache, Context, Effect, Layer, Option } from 'effect';
-import { Store } from '../store.ts';
+import { Deployments } from '../repos/deployments.ts';
+import { Stages } from '../repos/stages.ts';
 import type { AnalyticsLookup, StageAnalytics } from './aggregate.ts';
 
 /** A manifest's analytics declarations (pure); undefined without `analytics`. */
@@ -35,10 +36,11 @@ export class DeclaredAnalytics extends Context.Service<
     lookup(events: ReadonlyArray<TelemetryEvent>): Effect.Effect<AnalyticsLookup>;
   }
 >()('@ericminassian/platform-control-plane/DeclaredAnalytics') {
-  static readonly layer: Layer.Layer<DeclaredAnalytics, never, Store> = Layer.effect(
+  static readonly layer: Layer.Layer<DeclaredAnalytics, never, Deployments | Stages> = Layer.effect(
     DeclaredAnalytics,
     Effect.gen(function* () {
-      const store = yield* Store;
+      const deploymentRepo = yield* Deployments;
+      const stageRepo = yield* Stages;
       const cache = yield* Cache.make({
         capacity: 2_000,
         timeToLive: '1 minute',
@@ -46,11 +48,11 @@ export class DeclaredAnalytics extends Context.Service<
           Effect.gen(function* () {
             const [app = '', stage = ''] = key.split('/');
             const current = Option.flatMapNullishOr(
-              yield* store.getStage(app, stage),
+              yield* stageRepo.get(app, stage),
               (s) => s.currentDeployment,
             );
             if (Option.isNone(current)) return undefined;
-            const deployment = yield* store.getAppDeployment(app, current.value);
+            const deployment = yield* deploymentRepo.getWithManifest(app, current.value);
             return stageAnalyticsOf(
               Option.getOrUndefined(Option.flatMapNullishOr(deployment, (d) => d.manifest)),
             );

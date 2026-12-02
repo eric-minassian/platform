@@ -18,7 +18,8 @@ import { type Duration, Effect, Layer, Option, Ref } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
-import { AwsError } from '../src/aws.ts';
+import { AlertsTopic } from '../src/alerts/topic.ts';
+import { AwsError } from '../src/aws/error.ts';
 import { cloudWatchRange } from '../src/cloudwatch.ts';
 import { DeployFailed, StageEngine } from '../src/deploy.ts';
 import { Dns, type Resolver } from '../src/dns.ts';
@@ -55,9 +56,19 @@ import {
   toFilterPattern,
   toLogLine,
 } from '../src/logs.ts';
-import { type DeploymentItem, type StageItem, Store } from '../src/store.ts';
+import type { DeploymentItem, StageItem } from '../src/records.ts';
+import { Stages } from '../src/repos/stages.ts';
+import { TelemetryTable, UptimeRow } from '../src/repos/telemetry.ts';
 import { TelemetryQuery, toUptimePoint } from '../src/telemetry/query.ts';
-import { awsLayer, dnsResolver, memoryStore, runtime, settingsLayer } from './support.ts';
+import {
+  awsLayer,
+  decodeRows,
+  dnsResolver,
+  memoryState,
+  runtime,
+  settingsLayer,
+  type StateRepos,
+} from './support.ts';
 
 /** Effect's HTTP client over a fake `fetch`. */
 const fetchLayer = (fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>) =>
@@ -413,7 +424,7 @@ describe('dns conflicts', () => {
           resolveCname: async () => Promise.reject(none),
           resolve4: async () => Promise.reject(none),
           ...over,
-        }),
+        }).pipe(Layer.provide(settingsLayer())),
       ),
       Effect.map(Option.getOrElse(() => '')),
     );
@@ -547,7 +558,12 @@ describe('logs', () => {
       } as unknown as CloudWatchLogsClient;
       const search = (options: { stream?: string; nextToken?: string }) =>
         Logs.use((l) => l.search({ app: 'shop', stage: 'prod', from: 0, to: 10_000, ...options })).pipe(
-          Effect.provide(Logs.layer.pipe(Layer.provide([awsLayer({ logs: () => logs }), settingsLayer()]))),
+          Effect.provide(
+            Logs.layer.pipe(
+              Layer.provide(Layer.fresh(TelemetryTable.layer)),
+              Layer.provide([awsLayer({ logs: () => logs }), settingsLayer()]),
+            ),
+          ),
         );
 
       const all = yield* search({});
@@ -697,19 +713,21 @@ describe('pinger', () => {
     fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>,
     options: {
       readonly aws?: Parameters<typeof awsLayer>[0];
-      readonly store?: Layer.Layer<Store>;
+      readonly store?: Layer.Layer<StateRepos>;
       readonly email?: Partial<AppEmail['Service']>;
       readonly telemetry?: Partial<TelemetryQuery['Service']>;
       readonly dns?: Partial<Resolver>;
     } = {},
   ) =>
     Pinger.layer.pipe(
+      // Uptime rows and alerts go to the test's clients.
+      Layer.provide([Layer.fresh(TelemetryTable.layer), Layer.fresh(AlertsTopic.layer)]),
       Layer.provideMerge(
         Layer.mergeAll(
           awsLayer(options.aws ?? {}),
-          Dns.layerWith(dnsResolver(options.dns)),
+          Dns.layerWith(dnsResolver(options.dns)).pipe(Layer.provide(settingsLayer())),
           settingsLayer({ runtime: Effect.succeed({ ...runtime, alertsTopicArn: 'arn:alerts' }) }),
-          options.store ?? memoryStore(),
+          options.store ?? memoryState(),
           Layer.mock(AppEmail, options.email ?? {}),
           // No traffic, and no earlier uptime rows, unless a test says otherwise.
           Layer.mock(TelemetryQuery, {
@@ -786,7 +804,7 @@ describe('pinger', () => {
     ...over,
   });
   const store = () =>
-    memoryStore({
+    memoryState({
       stages: [prod('shop'), prod('blog', { emailPaused: true })],
       deployments: [
         deployment('shop', 'shop-d1', manifest({ dailyLimit: 200 })),
@@ -832,16 +850,16 @@ describe('pinger', () => {
           const before = published.length;
           const result = yield* Pinger.use((p) => p.run);
           assert.deepStrictEqual(result, { checked: 2, down: [] });
-          const shop = yield* Store.use((s) => s.getStage('shop', 'prod'));
+          const shop = yield* Stages.use((s) => s.get('shop', 'prod'));
           out.push({
             paused: Option.getOrUndefined(shop)?.emailPaused,
             alerts: published.slice(before).map((p) => p.Subject),
           });
         }
-        const blog = Option.getOrUndefined(yield* Store.use((s) => s.getStage('blog', 'prod')));
+        const blog = Option.getOrUndefined(yield* Stages.use((s) => s.get('blog', 'prod')));
         // A stage without email has no pause to remember, and nothing to alert about.
         assert.strictEqual(blog?.emailPaused, undefined);
-        const shop = Option.getOrUndefined(yield* Store.use((s) => s.getStage('shop', 'prod')));
+        const shop = Option.getOrUndefined(yield* Stages.use((s) => s.get('shop', 'prod')));
         assert.isString(shop?.emailChangedAt);
         return out;
       }).pipe(Effect.provide(layer));
@@ -863,12 +881,14 @@ describe('pinger', () => {
     Effect.gen(function* () {
       const published: PublishCommandInput[] = [];
       const failures = [
-        Effect.fail(new AwsError({ code: 'AccessDeniedException', message: 'denied', cause: null })),
+        Effect.fail(
+          new AwsError({ code: 'AccessDeniedException', message: 'denied', retryable: false, cause: null }),
+        ),
         Effect.die(new Error('SES answered something unexpected')),
       ];
       const layer = pinger(async () => new Response(null, { status: 503 }), {
         aws: fakeAws(published),
-        store: memoryStore({
+        store: memoryState({
           stages: [prod('shop', { failures: 1 })],
           deployments: [deployment('shop', 'shop-d1', manifest({ dailyLimit: 200 }))],
         }),
@@ -878,7 +898,7 @@ describe('pinger', () => {
         return {
           first: yield* Pinger.use((p) => p.run),
           second: yield* Pinger.use((p) => p.run),
-          shop: Option.getOrUndefined(yield* Store.use((s) => s.getStage('shop', 'prod'))),
+          shop: Option.getOrUndefined(yield* Stages.use((s) => s.get('shop', 'prod'))),
         };
       }).pipe(Effect.provide(layer));
       // The second failed check takes it down and alerts, whatever SES said.
@@ -922,7 +942,9 @@ describe('pinger', () => {
           }),
         lastUptime: (app) =>
           Effect.sync(() =>
-            Option.map(Option.fromNullishOr(rows.findLast((r) => r.pk === `u#${app}#prod`)), toUptimePoint),
+            Option.map(Option.fromNullishOr(rows.findLast((r) => r.pk === `u#${app}#prod`)), (r) =>
+              toUptimePoint(decodeRows(UptimeRow, [r])[0]!),
+            ),
           ),
       }) satisfies Partial<TelemetryQuery['Service']>;
     const fetch = (status: number) => async (input: string | URL | Request) => {
@@ -972,7 +994,7 @@ describe('pinger', () => {
             return traffic.metrics(app, stage, range);
           },
         },
-        store: memoryStore({
+        store: memoryState({
           stages: [
             prod('shop'),
             prod('blog'),
@@ -1033,14 +1055,14 @@ describe('pinger', () => {
           resolveNs: async () => (moved ? [] : ['ns-1.awsdns-01.org']),
           resolveCname: async () => (moved ? ['edge.platform.example.com.'] : []),
         },
-        store: memoryStore({
+        store: memoryState({
           stages: [prod('orbit', { servedElsewhere: delegated })],
           deployments: [server('orbit')],
         }),
       });
       const { before, after } = yield* Effect.gen(function* () {
         const stage = Effect.map(
-          Store.use((s) => s.getStage('orbit', 'prod')),
+          Stages.use((s) => s.get('orbit', 'prod')),
           (o) => Option.getOrUndefined(o)?.servedElsewhere,
         );
         assert.deepStrictEqual(yield* Pinger.use((p) => p.run), { checked: 1, down: [] });
@@ -1066,7 +1088,7 @@ describe('pinger', () => {
       const layer = pinger(w.fetch(200), {
         aws: w.aws,
         telemetry: w.telemetry(() => ({ req: 40, s5xx: 31 })),
-        store: memoryStore({ stages: [prod('shop')], deployments: [server('shop')] }),
+        store: memoryState({ stages: [prod('shop')], deployments: [server('shop')] }),
       });
       const { first, second, shop } = yield* Effect.gen(function* () {
         const before = yield* Pinger.use((p) => p.run);
@@ -1074,7 +1096,7 @@ describe('pinger', () => {
         return {
           first: before,
           second: yield* Pinger.use((p) => p.run),
-          shop: Option.getOrUndefined(yield* Store.use((s) => s.getStage('shop', 'prod'))),
+          shop: Option.getOrUndefined(yield* Stages.use((s) => s.get('shop', 'prod'))),
         };
       }).pipe(Effect.provide(layer));
       assert.deepStrictEqual([first.down, second.down], [[], ['shop']]);
@@ -1101,7 +1123,7 @@ describe('pinger', () => {
       const layer = pinger(w.fetch(200), {
         aws: w.aws,
         telemetry: w.telemetry(() => undefined),
-        store: memoryStore({ stages: [prod('shop')], deployments: [server('shop')] }),
+        store: memoryState({ stages: [prod('shop')], deployments: [server('shop')] }),
       });
       const fetchedAfter = yield* Effect.gen(function* () {
         const counts: number[] = [];
@@ -1131,7 +1153,7 @@ describe('pinger', () => {
         const layer = pinger(w.fetch(503), {
           aws: w.aws,
           telemetry: w.telemetry(() => undefined),
-          store: memoryStore({ stages: [prod('shop')], deployments: [server('shop')] }),
+          store: memoryState({ stages: [prod('shop')], deployments: [server('shop')] }),
         });
         const downs = yield* Effect.gen(function* () {
           const first = yield* Pinger.use((p) => p.run);
@@ -1356,7 +1378,7 @@ describe('storage expiry', () => {
             StorageExpiry.layer.pipe(
               Layer.provide([
                 settingsLayer(),
-                memoryStore({
+                memoryState({
                   stages: [
                     stage('prod', 'active', 'd1'),
                     stage('pr-1', 'active', 'd2'),
@@ -1388,10 +1410,10 @@ describe('storage expiry', () => {
         );
 
       assert.deepStrictEqual(yield* run(), { deleted: { 'atlas/prod/snapshots': 4, 'atlas/pr-2/logs': 0 } });
-      // A stage without expiring stores isn't touched.
+      // A stage without expiring stores isn't touched; stages go in the state index's order.
       assert.deepStrictEqual(
         calls.map((c) => c.stage),
-        ['prod', 'pr-2'],
+        ['pr-2', 'prod'],
       );
       calls.length = 0;
       const failed = yield* Effect.flip(run('prod'));
@@ -1399,7 +1421,7 @@ describe('storage expiry', () => {
       // The other stages still ran.
       assert.deepStrictEqual(
         calls.map((c) => c.stage),
-        ['prod', 'pr-2'],
+        ['pr-2', 'prod'],
       );
     }),
   );

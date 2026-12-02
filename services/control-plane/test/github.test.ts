@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { assert, describe, it } from '@effect/vitest';
-import { Effect, Layer, Option } from 'effect';
+import { Effect, Layer, Option, Redacted } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import { GitHub } from '../src/github.ts';
 
@@ -9,7 +9,12 @@ const { privateKey } = generateKeyPairSync('rsa', {
   privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
   publicKeyEncoding: { type: 'spki', format: 'pem' },
 });
-const app = { clientId: 'Iv1.x', clientSecret: 's', appId: '123', privateKey };
+const app = {
+  clientId: 'Iv1.x',
+  clientSecret: Redacted.make('s'),
+  appId: '123',
+  privateKey: Redacted.make(privateKey),
+};
 
 /** GitHub over a `fetch` that answers with `respond`, recording `METHOD url` of each call. */
 const github = (respond: (url: string, init: RequestInit) => Response | Promise<Response>) => {
@@ -63,7 +68,7 @@ describe('GitHub', () => {
       assert.isTrue(
         Option.isNone(yield* use((gh) => gh.openIssue(app, 'eric/other', { title: 't', body: 'b' }))),
       );
-      const keyless = { clientId: 'c', clientSecret: 's' };
+      const keyless = { clientId: 'c', clientSecret: Redacted.make('s') };
       assert.isTrue(
         Option.isNone(yield* use((gh) => gh.openIssue(keyless, 'eric/shop', { title: 't', body: 'b' }))),
       );

@@ -2,7 +2,7 @@ import type { CloudWatchClient, GetMetricDataCommand } from '@aws-sdk/client-clo
 import type { SESv2Client } from '@aws-sdk/client-sesv2';
 import type { DynamoDBDocumentClient, GetCommand } from '@aws-sdk/lib-dynamodb';
 import { assert, describe, it } from '@effect/vitest';
-import { Effect, Layer, Option } from 'effect';
+import { Effect, Fiber, Layer, Option } from 'effect';
 import { TestClock } from 'effect/testing';
 import { expect } from 'vitest';
 import {
@@ -14,6 +14,7 @@ import {
   toEmailSending,
   toSuppressedAddress,
 } from '../src/email.ts';
+import { TelemetryTable } from '../src/repos/telemetry.ts';
 import { awsLayer, runtime, settingsLayer } from './support.ts';
 
 const hour = 3_600_000;
@@ -48,7 +49,10 @@ const enabledTenant = {
 };
 
 const service = (clients: Parameters<typeof awsLayer>[0], rt: typeof runtime = withEmail) =>
-  AppEmail.layer.pipe(Layer.provide([awsLayer(clients), settingsLayer({ runtime: Effect.succeed(rt) })]));
+  AppEmail.layer.pipe(
+    Layer.provide(Layer.fresh(TelemetryTable.layer)),
+    Layer.provide([awsLayer(clients), settingsLayer({ runtime: Effect.succeed(rt) })]),
+  );
 
 describe('email facts', () => {
   it('derives the sender, tenant and limit from the live manifest', () => {
@@ -287,8 +291,12 @@ describe('email stats', () => {
           throw awsError('TooManyRequestsException');
         },
       });
-      const failed = yield* Effect.flip(sending(throttled.client));
+      // Throttling is retried by the client (twice), then answered.
+      const fiber = yield* Effect.forkChild(Effect.flip(sending(throttled.client)));
+      yield* TestClock.adjust('1 minute');
+      const failed = yield* Fiber.join(fiber);
       assert.strictEqual(failed.code, 'TooManyRequestsException');
+      assert.strictEqual(throttled.sent.length, 3);
     }),
   );
 });

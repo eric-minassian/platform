@@ -11,19 +11,25 @@ import {
   decideAlert,
   RECORD_EVERY_MS,
 } from '../src/alerts/evaluator.ts';
-import { AlertRules, toAlertEvent } from '../src/alerts/rules.ts';
+import { AlertsTopic } from '../src/alerts/topic.ts';
 import { resetsState } from '../src/api/alerts.ts';
-import { type StageItem, Store } from '../src/store.ts';
+import { type MemoryDynamo, memoryDynamo } from '../src/aws/memory.ts';
+import type { StageItem } from '../src/records.ts';
+import { AlertEventRow, AlertRules, toAlertEvent } from '../src/repos/alert-rules.ts';
+import { Stages } from '../src/repos/stages.ts';
 import { TelemetryQuery } from '../src/telemetry/query.ts';
 import {
+  decodeRows,
+  type StateRepos,
   api,
   awsLayer,
-  memoryStore,
+  memoryState,
   runtime,
   settingsLayer,
   type TestServices,
   testServices,
-  wallClockAt,
+  apiTest,
+  refusal,
   type SeedApp,
 } from './support.ts';
 
@@ -171,18 +177,22 @@ describe('alert decisions', () => {
 
   it('reads history rows with their time from the sort key', () => {
     expect(
-      toAlertEvent({
-        pk: 'a#atlas#prod',
-        sk: '2026-11-16T14:05:30.000Z#a1',
-        rule: 'a1',
-        name: 'Errors',
-        stage: 'prod',
-        from: 'ok',
-        to: 'alarm',
-        value: null,
-        threshold: 2,
-        ttl: 1,
-      }),
+      toAlertEvent(
+        decodeRows(AlertEventRow, [
+          {
+            pk: 'a#atlas#prod',
+            sk: '2026-11-16T14:05:30.000Z#a1',
+            rule: 'a1',
+            name: 'Errors',
+            stage: 'prod',
+            from: 'ok',
+            to: 'alarm',
+            value: null,
+            threshold: 2,
+            ttl: 1,
+          },
+        ])[0]!,
+      ),
     ).toEqual({
       ts: '2026-11-16T14:05:30.000Z',
       rule: 'a1',
@@ -210,7 +220,7 @@ describe('alert evaluator', () => {
   });
 
   const evaluator = (options: {
-    readonly alerts: Layer.Layer<AlertRules>;
+    readonly alerts: Alerts;
     readonly stages?: ReadonlyArray<StageItem>;
     readonly values: (rule: {
       app: string;
@@ -224,7 +234,6 @@ describe('alert evaluator', () => {
     AlertEvaluator.layer.pipe(
       Layer.provideMerge(
         Layer.mergeAll(
-          options.alerts,
           awsLayer({
             sns: () => ({
               send: async (command: { input: PublishCommandInput }) => {
@@ -234,7 +243,20 @@ describe('alert evaluator', () => {
             }),
           }),
           settingsLayer({ runtime: Effect.succeed({ ...runtime, alertsTopicArn: 'arn:alerts' }) }),
-          memoryStore({ stages: options.stages ?? [] }),
+          memoryState({ stages: options.stages ?? [] }, options.alerts.db),
+          Layer.fresh(AlertsTopic.layer).pipe(
+            Layer.provide([
+              awsLayer({
+                sns: () => ({
+                  send: async (command: { input: PublishCommandInput }) => {
+                    options.published.push(command.input);
+                    return {};
+                  },
+                }),
+              }),
+              settingsLayer({ runtime: Effect.succeed({ ...runtime, alertsTopicArn: 'arn:alerts' }) }),
+            ]),
+          ),
           Layer.mock(TelemetryQuery, {
             seriesWindow: (app, stageName, query, from, to) =>
               Effect.sync(() => options.values({ app, stage: stageName, query, from, to })),
@@ -247,12 +269,12 @@ describe('alert evaluator', () => {
     Effect.gen(function* () {
       const layer = AlertEvaluator.layer.pipe(
         Layer.provide([
-          AlertRules.memory({ rules: [rule({ enabled: false })] }),
-          awsLayer({}),
+          withAlerts({ rules: [rule({ enabled: false })] }).layer,
+          Layer.fresh(AlertsTopic.layer).pipe(Layer.provide([awsLayer({}), settingsLayer()])),
           settingsLayer(),
           // Neither stages nor telemetry are read: these die when called.
           Layer.mock(TelemetryQuery, {}),
-          Layer.mock(Store, {}),
+          Layer.mock(Stages, {}),
         ]),
       );
       const result = yield* AlertEvaluator.use((e) => e.run).pipe(Effect.provide(layer));
@@ -264,7 +286,7 @@ describe('alert evaluator', () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);
       const published: PublishCommandInput[] = [];
-      const alerts = AlertRules.memory({
+      const alerts = withAlerts({
         rules: [
           rule({ id: 'a1' }),
           rule({ id: 'a2', app: 'atlas', stage: 'pr-3' }),
@@ -303,9 +325,9 @@ describe('alert evaluator', () => {
         published.map((p) => [p.TopicArn, p.Subject]),
         [['arn:alerts', '[ALARM] atlas/prod: 5xx rate above 2% over 5 min']],
       );
-      const after = yield* AlertRules.use((r) => r.listAll).pipe(Effect.provide(alerts));
+      const after = yield* AlertRules.use((r) => r.listAll).pipe(Effect.provide(alerts.layer));
       assert.deepStrictEqual(
-        after.map((r) => [r.id, r.state, r.value]),
+        after.map((r) => [r.id, r.state, r.value]).toSorted(([a], [b]) => String(a).localeCompare(String(b))),
         [
           ['a1', 'alarm', 4],
           ['a2', 'ok', 0.5],
@@ -314,7 +336,7 @@ describe('alert evaluator', () => {
         ],
       );
       const history = yield* AlertRules.use((r) => r.history('atlas', 'prod', 0, NOW)).pipe(
-        Effect.provide(alerts),
+        Effect.provide(alerts.layer),
       );
       assert.sameMembers(
         history.map((e: AlertEvent) => `${e.rule} ${e.from}→${e.to}`),
@@ -333,12 +355,14 @@ describe('alert evaluator', () => {
       yield* TestClock.setTime(NOW);
       const published: PublishCommandInput[] = [];
       const read = rule();
-      const alerts = AlertRules.memory({ rules: [read] });
+      const alerts = withAlerts({ rules: [read] });
       // What a run that read the rule before an overlapping one moved it would do.
-      yield* AlertRules.use((r) => r.record(read, { state: 'alarm', value: 9 })).pipe(Effect.provide(alerts));
+      yield* AlertRules.use((r) => r.record(read, { state: 'alarm', value: 9 })).pipe(
+        Effect.provide(alerts.layer),
+      );
       const layer = evaluator({ alerts, published, stages: [stage('atlas', 'prod')], values: () => 9 });
       const stale = yield* AlertRules.use((r) => r.record(read, { state: 'alarm', value: 9 })).pipe(
-        Effect.provide(alerts),
+        Effect.provide(alerts.layer),
       );
       assert.isFalse(stale);
       const result = yield* AlertEvaluator.use((e) => e.run).pipe(Effect.provide(layer));
@@ -360,15 +384,12 @@ const atlas: SeedApp = {
 
 const json = (res: Response) => Effect.promise(() => res.json());
 
+const services = (options: TestServices = {}) =>
+  testServices({ store: memoryState({ apps: [atlas] }), ...options });
+
+/** The API's handlers over `options`' services, and bob's client. */
 const setup = (options: TestServices = {}) =>
-  Effect.gen(function* () {
-    const request = yield* api(testServices({ store: memoryStore({ apps: [atlas] }), ...options }));
-    const signIn = Effect.fnUntraced(function* (github: string) {
-      const res = yield* request('/v1/auth/cli', { method: 'POST', json: { githubToken: github } });
-      return { authorization: `Bearer ${((yield* json(res)) as { token: string }).token}` };
-    });
-    return { request, bob: yield* signIn('bob'), signIn };
-  });
+  Effect.map(apiTest(services(options)), ({ as }) => ({ as, bob: as('bob') }));
 
 const input = (over: Partial<AlertRuleInput> = {}): AlertRuleInput => ({
   name: 'Errors',
@@ -381,34 +402,39 @@ const input = (over: Partial<AlertRuleInput> = {}): AlertRuleInput => ({
   ...over,
 });
 
+/** Alert rules and history in memory, with atlas: every use of `layer` reads the same tables (`db`). */
+interface Alerts {
+  readonly layer: Layer.Layer<StateRepos>;
+  readonly db: MemoryDynamo;
+}
+const withAlerts = (
+  seed: {
+    readonly rules?: ReadonlyArray<AlertRule>;
+    readonly events?: ReadonlyArray<AlertEvent & { readonly app: string }>;
+  } = {},
+): Alerts => {
+  const db = memoryDynamo();
+  return {
+    db,
+    layer: memoryState({ apps: [atlas], alertRules: seed.rules ?? [], alertEvents: seed.events ?? [] }, db),
+  };
+};
+
 describe('alerts API', () => {
   effect.effect('creates, lists, updates and removes rules', () =>
     Effect.gen(function* () {
-      const alerts = AlertRules.memory();
-      const { request, bob } = yield* setup({ alerts });
-      const created = yield* request('/v1/apps/atlas/alerts', {
-        method: 'POST',
-        headers: bob,
-        json: input(),
-      });
-      assert.strictEqual(created.status, 201);
-      const made = (yield* json(created)) as AlertRule;
+      const alerts = withAlerts();
+      const { bob } = yield* setup({ store: alerts.layer });
+      const params = { app: 'atlas' };
+      const made = yield* bob.alerts.create({ params, payload: input() });
       assert.match(made.id, /^a[0-9a-z]{26}$/);
       assert.deepStrictEqual(
         [made.app, made.state, made.createdBy, made.stateSince === made.createdAt],
         ['atlas', 'no_data', 'bob', true],
       );
-      yield* request('/v1/apps/atlas/alerts', {
-        method: 'POST',
-        headers: bob,
-        json: input({ stage: 'dev', name: 'Dev' }),
-      });
+      yield* bob.alerts.create({ params, payload: input({ stage: 'dev', name: 'Dev' }) });
 
-      const list = (s?: string) =>
-        Effect.flatMap(
-          request(`/v1/apps/atlas/alerts${s ? `?stage=${s}` : ''}`, { headers: bob }),
-          (res) => json(res) as Effect.Effect<AlertRule[]>,
-        );
+      const list = (stage?: string) => bob.alerts.list({ params, query: stage ? { stage } : {} });
       assert.deepStrictEqual(
         (yield* list()).map((r) => r.name),
         ['Errors', 'Dev'],
@@ -420,13 +446,10 @@ describe('alerts API', () => {
 
       // The evaluator moved it; a rename keeps that, a new threshold starts it over.
       yield* AlertRules.use((r) => r.record(made, { state: 'alarm', value: 5, evaluatedAt: 'x' })).pipe(
-        Effect.provide(alerts),
+        Effect.provide(alerts.layer),
       );
-      const put = (body: AlertRuleInput) =>
-        Effect.flatMap(
-          request(`/v1/apps/atlas/alerts/${made.id}`, { method: 'PUT', headers: bob, json: body }),
-          (res) => json(res) as Effect.Effect<AlertRule>,
-        );
+      const put = (payload: AlertRuleInput) =>
+        bob.alerts.update({ params: { ...params, id: made.id }, payload });
       const renamed = yield* put(input({ name: 'Server errors' }));
       assert.deepStrictEqual([renamed.name, renamed.state, renamed.value], ['Server errors', 'alarm', 5]);
       const retuned = yield* put(
@@ -437,10 +460,11 @@ describe('alerts API', () => {
         ['no_data', undefined, undefined, 5],
       );
 
-      const removed = yield* request(`/v1/apps/atlas/alerts/${made.id}`, { method: 'DELETE', headers: bob });
-      assert.strictEqual(removed.status, 204);
-      const again = yield* request(`/v1/apps/atlas/alerts/${made.id}`, { method: 'DELETE', headers: bob });
-      assert.strictEqual(again.status, 404);
+      yield* bob.alerts.remove({ params: { ...params, id: made.id } });
+      assert.deepStrictEqual(yield* refusal(bob.alerts.remove({ params: { ...params, id: made.id } })), [
+        'NotFound',
+        'not_found',
+      ]);
       assert.deepStrictEqual(
         (yield* list()).map((r) => r.name),
         ['Dev'],
@@ -448,58 +472,66 @@ describe('alerts API', () => {
     }),
   );
 
-  effect.effect('refuses what a rule can’t watch, a bad stage, too many rules, and other members', () =>
+  effect.effect('refuses what a rule can’t watch, too many rules, and other members', () =>
     Effect.gen(function* () {
       const full = Array.from({ length: 25 }, (_, i) => ({
         ...rule({ id: `a${String(i).padStart(2, '0')}` }),
       }));
       const blog: SeedApp = { ...atlas, name: 'blog', repo: 'ada/blog', owners: ['ada'], createdBy: 'ada' };
-      const { request, bob, signIn } = yield* setup({ store: memoryStore({ apps: [atlas, blog] }) });
-      const post = (body: unknown, headers = bob, app = 'atlas') =>
-        request(`/v1/apps/${app}/alerts`, { method: 'POST', headers, json: body });
-      const message = (res: Response) =>
-        Effect.map(json(res), (b) => (b as { error: { message: string } }).error.message);
+      const { as, bob } = yield* setup({ store: memoryState({ apps: [atlas, blog] }) });
+      const create = (payload: AlertRuleInput, client = bob, app = 'atlas') =>
+        client.alerts.create({ params: { app }, payload });
+      const message = <A, E extends { readonly message: string }>(call: Effect.Effect<A, E>) =>
+        Effect.map(Effect.flip(call), (e) => e.message);
 
-      const histogram = yield* post(input({ query: { metric: 'latency', stat: 'histogram' } }));
-      assert.strictEqual(histogram.status, 400);
-      assert.match(yield* message(histogram), /histogram/);
-      const realtime = yield* post(
-        input({ query: { metric: 'realtime', stat: 'sum', filter: { measure: 'events' } } }),
+      assert.match(
+        yield* message(create(input({ query: { metric: 'latency', stat: 'histogram' } }))),
+        /histogram/,
       );
-      assert.match(yield* message(realtime), /can't watch realtime/);
-      const badStage = yield* post(input({ stage: 'Prod!' }));
-      assert.strictEqual(badStage.status, 400);
-      const window = yield* post({ ...input(), condition: { op: 'above', threshold: 1, minutes: 7 } });
-      assert.strictEqual(window.status, 400);
+      assert.match(
+        yield* message(
+          create(input({ query: { metric: 'realtime', stat: 'sum', filter: { measure: 'events' } } })),
+        ),
+        /can't watch realtime/,
+      );
 
       // Another member's app is one bob can't see; admins see every app.
-      const other = yield* post(input(), bob, 'blog');
-      assert.strictEqual(other.status, 404);
-      const ada = yield* signIn('ada');
-      assert.strictEqual((yield* request('/v1/apps/atlas/alerts', { headers: ada })).status, 200);
+      assert.deepStrictEqual(yield* refusal(create(input(), bob, 'blog')), ['NotFound', 'not_found']);
+      yield* as('ada').alerts.list({ params: { app: 'atlas' }, query: {} });
 
       const crowded = yield* setup({
-        alerts: AlertRules.memory({ rules: full.map((r) => ({ ...r, app: 'atlas' })) }),
+        store: withAlerts({ rules: full.map((r) => ({ ...r, app: 'atlas' })) }).layer,
       });
-      const limited = yield* crowded.request('/v1/apps/atlas/alerts', {
-        method: 'POST',
-        headers: crowded.bob,
-        json: input(),
-      });
-      assert.strictEqual(limited.status, 429);
-      assert.strictEqual(yield* message(limited), 'an app has at most 25 alert rules');
-      const missing = yield* request('/v1/apps/atlas/alerts/nope', {
-        method: 'PUT',
-        headers: bob,
-        json: input(),
-      });
-      assert.strictEqual(missing.status, 404);
+      const limited = yield* Effect.flip(create(input(), crowded.bob));
+      assert.deepStrictEqual(
+        [limited._tag, limited.message],
+        ['LimitReached', 'an app has at most 25 alert rules'],
+      );
+      assert.deepStrictEqual(
+        yield* refusal(bob.alerts.update({ params: { app: 'atlas', id: 'nope' }, payload: input() })),
+        ['NotFound', 'not_found'],
+      );
+    }),
+  );
+
+  effect.effect('refuses a rule its schema doesn’t allow, saying why', () =>
+    Effect.gen(function* () {
+      const request = yield* api(services());
+      const res = yield* request('/v1/auth/cli', { method: 'POST', json: { githubToken: 'bob' } });
+      const bob = { authorization: `Bearer ${((yield* json(res)) as { token: string }).token}` };
+      const post = (body: unknown) =>
+        request('/v1/apps/atlas/alerts', { method: 'POST', headers: bob, json: body });
+      assert.strictEqual((yield* post(input({ stage: 'Prod!' }))).status, 400);
+      assert.strictEqual(
+        (yield* post({ ...input(), condition: { op: 'above', threshold: 1, minutes: 7 } })).status,
+        400,
+      );
     }),
   );
 
   effect.effect('lists state changes newest first, of one stage or all of them', () =>
     Effect.gen(function* () {
-      yield* wallClockAt(NOW);
+      yield* TestClock.setTime(NOW);
       const event = (ts: string, stage: string, id: string): AlertEvent & { app: string } => ({
         app: 'atlas',
         ts,
@@ -511,18 +543,16 @@ describe('alerts API', () => {
         value: 3,
         threshold: 2,
       });
-      const { request, bob } = yield* setup({
-        alerts: AlertRules.memory({
+      const { bob } = yield* setup({
+        store: memoryState({
+          apps: [atlas],
           // A rule on dev, a stage the store doesn't have (yet).
-          rules: [rule({ id: 'a2', app: 'atlas', stage: 'dev' })],
-          events: [
+          alertRules: [rule({ id: 'a2', app: 'atlas', stage: 'dev' })],
+          alertEvents: [
             event('2026-11-16T12:00:00.000Z', 'prod', 'a1'),
             event('2026-11-16T13:00:00.000Z', 'dev', 'a2'),
             event('2026-11-01T00:00:00.000Z', 'prod', 'a1'),
           ],
-        }),
-        store: memoryStore({
-          apps: [atlas],
           stages: [
             {
               app: 'atlas',
@@ -537,17 +567,14 @@ describe('alerts API', () => {
           ],
         }),
       });
-      const history = (query: string) =>
-        Effect.flatMap(
-          request(`/v1/apps/atlas/alerts/history${query}`, { headers: bob }),
-          (res) => json(res) as Effect.Effect<{ events: AlertEvent[] }>,
-        );
+      const history = (query: { readonly stage?: string; readonly range?: string }) =>
+        bob.alerts.history({ params: { app: 'atlas' }, query });
       assert.deepStrictEqual(
-        (yield* history('')).events.map((e) => `${e.stage} ${e.ts}`),
+        (yield* history({})).events.map((e) => `${e.stage} ${e.ts}`),
         ['dev 2026-11-16T13:00:00.000Z', 'prod 2026-11-16T12:00:00.000Z'],
       );
       assert.deepStrictEqual(
-        (yield* history('?stage=prod&range=30d')).events.map((e) => e.ts),
+        (yield* history({ stage: 'prod', range: '30d' })).events.map((e) => e.ts),
         ['2026-11-16T12:00:00.000Z', '2026-11-01T00:00:00.000Z'],
       );
     }),

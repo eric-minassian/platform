@@ -1,11 +1,8 @@
 import { assert, it as effect } from '@effect/vitest';
 import {
   type Experiment,
-  type ExperimentResults,
   type FlagState,
-  type FlagSummary,
   FlagsDocument,
-  type ListedExperiment,
   type ResolvedManifest,
 } from '@ericminassian/platform-core';
 import { BadRequest } from '@ericminassian/platform-core/platform-api';
@@ -23,7 +20,7 @@ import {
   withVariants,
 } from '../src/flags.ts';
 import type { DeploymentItem, ExperimentItem, FlagItem } from '../src/records.ts';
-import { api, memoryStore, type TestServices, testServices, type SeedApp } from './support.ts';
+import { apiTest, memoryState, refusal, type TestServices, testServices, type SeedApp } from './support.ts';
 
 const NOW = Date.parse('2026-11-28T12:00:00.000Z');
 
@@ -301,7 +298,6 @@ const shop: SeedApp = {
   createdBy: 'bob',
   createdAt: '2026-11-01T00:00:00Z',
 };
-const json = <A = Record<string, unknown>>(res: Response) => Effect.promise(() => res.json() as Promise<A>);
 
 const live: DeploymentItem = {
   id: 'd1',
@@ -336,7 +332,7 @@ const setup = (
 ) =>
   Effect.gen(function* () {
     const writes: Array<Record<string, unknown>> = [];
-    const store = memoryStore({
+    const store = memoryState({
       apps: [shop, { ...shop, name: 'other', owners: ['ada'] }],
       stages: [
         {
@@ -355,39 +351,39 @@ const setup = (
       flags: seed.flags ?? [],
       experiments: seed.experiments ?? [],
     });
-    const request = yield* api(testServices({ store, telemetryWrites: writes, ...options }));
-    const signIn = Effect.fnUntraced(function* (github: string) {
-      const res = yield* request('/v1/auth/cli', { method: 'POST', json: { githubToken: github } });
-      return { authorization: `Bearer ${(yield* json<{ token: string }>(res)).token}` };
-    });
-    const flags = () =>
-      Effect.flatMap(request('/v1/apps/shop/flags', { headers: bob }), (res) =>
-        Effect.map(json<{ flags: FlagSummary[] }>(res), (r) => r.flags),
-      );
+    const { as } = yield* apiTest(testServices({ store, telemetryWrites: writes, ...options }));
+    const bob = as('bob');
+    const flags = () => Effect.map(bob.flags.list({ params: { app: 'shop' }, query: {} }), (r) => r.flags);
     const document = () => {
       const doc = writes.findLast((w) => w.pk === 'flags#shop#prod')?.doc;
       return typeof doc === 'string' ? Schema.decodeUnknownSync(FlagsDocument)(JSON.parse(doc)) : undefined;
     };
-    const bob = yield* signIn('bob');
-    return { request, bob, flags, document };
+    return { bob, flags, document };
   });
+
+const shopFlag = (flag: string) => ({ params: { app: 'shop', flag }, query: {} });
+const shopExperiment = (id: string) => ({ params: { app: 'shop', id }, query: {} });
 
 describe('flags API', () => {
   effect.effect(
     'lists declared flags (with their defaults until someone sets them) and kept rules, with exposures',
     () =>
       Effect.gen(function* () {
-        const { request, bob } = yield* setup(
+        const { flags } = yield* setup(
           { flags: [item('retired', { enabled: true, rollout: 10 })] },
           {
             analytics: { exposures: () => Effect.succeed(new Map([['pricing', { control: 4, cheap: 3 }]])) },
           },
         );
-        const res = yield* json<{ stage: string; flags: FlagSummary[] }>(
-          yield* request('/v1/apps/shop/flags', { headers: bob }),
-        );
         assert.deepStrictEqual(
-          res.flags.map((f) => [f.name, f.declared, f.variants, f.state.enabled, f.exposures, f.updatedBy]),
+          (yield* flags()).map((f) => [
+            f.name,
+            f.declared,
+            f.variants,
+            f.state.enabled,
+            f.exposures,
+            f.updatedBy,
+          ]),
           [
             ['new-board', true, undefined, false, {}, undefined],
             ['pricing', true, ['control', 'cheap'], false, { control: 4, cheap: 3 }, undefined],
@@ -399,14 +395,11 @@ describe('flags API', () => {
 
   effect.effect('changes a flag’s rules, records who did, and writes the stage’s document', () =>
     Effect.gen(function* () {
-      const { request, bob, flags, document } = yield* setup({ flags: [item('retired', { enabled: true })] });
-      const res = yield* request('/v1/apps/shop/flags/pricing', {
-        method: 'PATCH',
-        headers: bob,
-        json: { enabled: true, rollout: 20, serve: 'cheap' },
+      const { bob, flags, document } = yield* setup({ flags: [item('retired', { enabled: true })] });
+      const summary = yield* bob.flags.update({
+        ...shopFlag('pricing'),
+        payload: { enabled: true, rollout: 20, serve: 'cheap' },
       });
-      assert.strictEqual(res.status, 200);
-      const summary = yield* json<FlagSummary>(res);
       assert.deepStrictEqual(
         [summary.state.rollout, summary.state.serve, summary.updatedBy],
         [20, 'cheap', 'bob'],
@@ -417,43 +410,38 @@ describe('flags API', () => {
       // The document has the declared flags with rules; the undeclared one isn't served.
       assert.deepStrictEqual(Object.keys(document()?.flags ?? {}), ['pricing']);
 
-      const bad = yield* request('/v1/apps/shop/flags/pricing', {
-        method: 'PATCH',
-        headers: bob,
-        json: { serve: 'free' },
-      });
-      assert.strictEqual(bad.status, 400);
-      const unknown = yield* request('/v1/apps/shop/flags/nope', {
-        method: 'PATCH',
-        headers: bob,
-        json: { enabled: true },
-      });
-      assert.strictEqual(unknown.status, 404);
-      const other = yield* request('/v1/apps/other/flags/x', {
-        method: 'PATCH',
-        headers: bob,
-        json: { enabled: true },
-      });
-      assert.strictEqual(other.status, 404);
+      assert.deepStrictEqual(
+        yield* refusal(bob.flags.update({ ...shopFlag('pricing'), payload: { serve: 'free' } })),
+        ['BadRequest', 'bad_request'],
+      );
+      assert.deepStrictEqual(
+        yield* refusal(bob.flags.update({ ...shopFlag('nope'), payload: { enabled: true } })),
+        ['NotFound', 'not_found'],
+      );
+      assert.deepStrictEqual(
+        yield* refusal(
+          bob.flags.update({ params: { app: 'other', flag: 'x' }, query: {}, payload: { enabled: true } }),
+        ),
+        ['NotFound', 'not_found'],
+      );
     }),
   );
 
   effect.effect('deletes the rules of a flag the deployment no longer declares, never a declared one', () =>
     Effect.gen(function* () {
-      const { request, bob, flags } = yield* setup({
+      const { bob, flags } = yield* setup({
         flags: [item('retired'), item('pricing', { variants: ['control', 'cheap'] })],
       });
-      const declared = yield* request('/v1/apps/shop/flags/pricing', { method: 'DELETE', headers: bob });
-      assert.strictEqual(declared.status, 409);
-      assert.isTrue((yield* request('/v1/apps/shop/flags/retired', { method: 'DELETE', headers: bob })).ok);
+      assert.deepStrictEqual(yield* refusal(bob.flags.remove(shopFlag('pricing'))), ['Conflict', 'declared']);
+      yield* bob.flags.remove(shopFlag('retired'));
       assert.deepStrictEqual(
         (yield* flags()).map((f) => f.name),
         ['new-board', 'pricing'],
       );
-      assert.strictEqual(
-        (yield* request('/v1/apps/shop/flags/retired', { method: 'DELETE', headers: bob })).status,
-        404,
-      );
+      assert.deepStrictEqual(yield* refusal(bob.flags.remove(shopFlag('retired'))), [
+        'NotFound',
+        'not_found',
+      ]);
     }),
   );
 
@@ -462,7 +450,7 @@ describe('flags API', () => {
     () =>
       Effect.gen(function* () {
         const counted: unknown[] = [];
-        const { request, bob, document } = yield* setup(
+        const { bob, document } = yield* setup(
           {},
           {
             analytics: {
@@ -474,35 +462,31 @@ describe('flags API', () => {
             },
           },
         );
-        const started = yield* request('/v1/apps/shop/flags/pricing/experiment', {
-          method: 'POST',
-          headers: bob,
-          json: { goal: { kind: 'event', name: 'signup' } },
+        const x = yield* bob.flags.startExperiment({
+          ...shopFlag('pricing'),
+          payload: { goal: { kind: 'event', name: 'signup' } },
         });
-        assert.strictEqual(started.status, 200);
-        const x = yield* json<Experiment>(started);
         assert.deepStrictEqual(
           [x.status, x.split, x.startedBy],
           ['running', { control: 50, cheap: 50 }, 'bob'],
         );
         assert.deepStrictEqual(document()?.flags.pricing?.experiment?.id, x.id);
 
-        const owned = yield* request('/v1/apps/shop/flags/pricing', {
-          method: 'PATCH',
-          headers: bob,
-          json: { rollout: 10 },
-        });
-        assert.strictEqual(owned.status, 409);
-        const again = yield* request('/v1/apps/shop/flags/pricing/experiment', {
-          method: 'POST',
-          headers: bob,
-          json: { goal: { kind: 'page', route: '/' } },
-        });
-        assert.strictEqual(again.status, 409);
-
-        const results = yield* json<ExperimentResults>(
-          yield* request(`/v1/apps/shop/experiments/${x.id}`, { headers: bob }),
+        assert.deepStrictEqual(
+          yield* refusal(bob.flags.update({ ...shopFlag('pricing'), payload: { rollout: 10 } })),
+          ['Conflict', 'experiment_running'],
         );
+        assert.deepStrictEqual(
+          yield* refusal(
+            bob.flags.startExperiment({
+              ...shopFlag('pricing'),
+              payload: { goal: { kind: 'page', route: '/' } },
+            }),
+          ),
+          ['Conflict', 'experiment_running'],
+        );
+
+        const results = yield* bob.flags.experiment(shopExperiment(x.id));
         assert.deepStrictEqual(
           results.variants.map((v) => [v.variant, v.rate]),
           [
@@ -512,60 +496,44 @@ describe('flags API', () => {
         );
         assert.deepStrictEqual(counted, [['pricing', ['control', 'cheap'], Date.parse(x.startedAt)]]);
         // While it runs, its results come with the list.
-        const running = yield* json<{ experiments: ListedExperiment[] }>(
-          yield* request('/v1/apps/shop/experiments', { headers: bob }),
-        );
+        const running = yield* bob.flags.experiments({ params: { app: 'shop' }, query: {} });
         assert.deepStrictEqual(
           running.experiments.map((e) => [e.id, e.results?.control, e.results?.variants.map((v) => v.rate)]),
           [[x.id, 'control', [0.1, 0.16]]],
         );
 
-        const stopped = yield* request(`/v1/apps/shop/experiments/${x.id}/stop`, {
-          method: 'POST',
-          headers: bob,
-          json: { ship: 'cheap' },
+        const stopped = yield* bob.flags.stopExperiment({
+          ...shopExperiment(x.id),
+          payload: { ship: 'cheap' },
         });
-        assert.strictEqual(stopped.status, 200);
         assert.deepStrictEqual(
-          [
-            (yield* json<Experiment>(stopped)).shipped,
-            document()?.flags.pricing?.serve,
-            document()?.flags.pricing?.rollout,
-          ],
+          [stopped.shipped, document()?.flags.pricing?.serve, document()?.flags.pricing?.rollout],
           ['cheap', 'cheap', 100],
         );
-        const list = yield* json<{ experiments: ListedExperiment[] }>(
-          yield* request('/v1/apps/shop/experiments', { headers: bob }),
-        );
+        const list = yield* bob.flags.experiments({ params: { app: 'shop' }, query: {} });
         // A stopped one's results are read when it's opened.
         assert.deepStrictEqual(
           list.experiments.map((e) => [e.id, e.status, 'results' in e]),
           [[x.id, 'stopped', false]],
         );
-        const twice = yield* request(`/v1/apps/shop/experiments/${x.id}/stop`, {
-          method: 'POST',
-          headers: bob,
-          json: {},
-        });
-        assert.strictEqual(twice.status, 409);
+        assert.deepStrictEqual(
+          yield* refusal(bob.flags.stopExperiment({ ...shopExperiment(x.id), payload: {} })),
+          ['Conflict', 'stopped'],
+        );
       }),
   );
 
   effect.effect('lists a running experiment whose results fail without them', () =>
     Effect.gen(function* () {
-      const { request, bob } = yield* setup(
+      const { bob } = yield* setup(
         {},
         { analytics: { experimentCounts: () => Effect.fail(BadRequest.of('the query took too long')) } },
       );
-      const started = yield* request('/v1/apps/shop/flags/pricing/experiment', {
-        method: 'POST',
-        headers: bob,
-        json: { goal: { kind: 'event', name: 'signup' } },
+      const x = yield* bob.flags.startExperiment({
+        ...shopFlag('pricing'),
+        payload: { goal: { kind: 'event', name: 'signup' } },
       });
-      const x = yield* json<Experiment>(started);
-      const res = yield* request('/v1/apps/shop/experiments', { headers: bob });
-      assert.strictEqual(res.status, 200);
-      const list = yield* json<{ experiments: ListedExperiment[] }>(res);
+      const list = yield* bob.flags.experiments({ params: { app: 'shop' }, query: {} });
       assert.deepStrictEqual(
         list.experiments.map((e) => [e.id, e.status, 'results' in e]),
         [[x.id, 'running', false]],
@@ -575,13 +543,16 @@ describe('flags API', () => {
 
   effect.effect('refuses an experiment on a flag the live deployment doesn’t declare', () =>
     Effect.gen(function* () {
-      const { request, bob } = yield* setup({ flags: [item('retired')] });
-      const res = yield* request('/v1/apps/shop/flags/retired/experiment', {
-        method: 'POST',
-        headers: bob,
-        json: { goal: { kind: 'page', route: '/' } },
-      });
-      assert.strictEqual(res.status, 409);
+      const { bob } = yield* setup({ flags: [item('retired')] });
+      assert.deepStrictEqual(
+        yield* refusal(
+          bob.flags.startExperiment({
+            ...shopFlag('retired'),
+            payload: { goal: { kind: 'page', route: '/' } },
+          }),
+        ),
+        ['Conflict', 'undeclared'],
+      );
     }),
   );
 });

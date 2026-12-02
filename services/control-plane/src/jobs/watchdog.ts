@@ -9,7 +9,9 @@
  */
 import type { DeploymentStatus } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Layer } from 'effect';
-import { type DeploymentSummary, type StageItem, Store } from '../store.ts';
+import type { DeploymentSummary, StageItem } from '../records.ts';
+import { Deployments } from '../repos/deployments.ts';
+import { Stages } from '../repos/stages.ts';
 
 /** Worker timeout (15 min) plus slack for queueing and clock skew. */
 export const STUCK_AFTER_MS = 20 * 60_000;
@@ -43,23 +45,24 @@ export class Watchdog extends Context.Service<
     readonly run: Effect.Effect<{ readonly failed: ReadonlyArray<string> }>;
   }
 >()('@ericminassian/platform-control-plane/Watchdog') {
-  static readonly layer: Layer.Layer<Watchdog, never, Store> = Layer.effect(
+  static readonly layer: Layer.Layer<Watchdog, never, Deployments | Stages> = Layer.effect(
     Watchdog,
     Effect.gen(function* () {
-      const store = yield* Store;
+      const deploymentRepo = yield* Deployments;
+      const stageRepo = yield* Stages;
 
       const run = Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         const failed: string[] = [];
-        for (const stage of suspectStages(yield* store.listAllStages, now)) {
-          const deployments = yield* store.listDeployments(stage.app, 50, stage.stage);
+        for (const stage of suspectStages(yield* stageRepo.listAll, now)) {
+          const deployments = yield* deploymentRepo.list(stage.app, 50, stage.stage);
           // A newer deployment that is still within its time budget owns the stage.
           const fresh = deployments.some(
             (d) => d.stage === stage.stage && IN_FLIGHT.has(d.status) && startedAt(d) >= now - STUCK_AFTER_MS,
           );
           if (fresh) continue;
           for (const d of stuckDeployments(deployments, stage.stage, now)) {
-            const marked = yield* store.updateDeployment(
+            const marked = yield* deploymentRepo.update(
               d.app,
               d.id,
               {
@@ -72,7 +75,7 @@ export class Watchdog extends Context.Service<
             );
             if (marked) failed.push(`${d.app}/${d.stage}/${d.id}`);
           }
-          yield* store.updateStage(stage.app, stage.stage, {
+          yield* stageRepo.update(stage.app, stage.stage, {
             status: stage.currentDeployment ? 'active' : 'failed',
           });
           yield* Effect.logWarning('recovered a stuck stage').pipe(

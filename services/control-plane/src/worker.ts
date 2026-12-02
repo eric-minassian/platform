@@ -3,21 +3,15 @@
  * (each buffer of the log subscriptions' Firehose stream). Deploys and destroys
  * are the `stages` queue's, which runs in a function of its own (plat.config.ts).
  */
-import { defineWorker, Platform, Queues } from '@ericminassian/platform';
+import { defineWorker } from '@ericminassian/platform';
 import { EDGE_FLOOR_JOB, TELEMETRY_BATCH_JOB } from '@ericminassian/platform-core';
-import { Effect, Exit, Layer, Schema } from 'effect';
+import { Effect, Exit, Schema } from 'effect';
 import controlPlane from '../plat.config.ts';
 import { StageAccess } from './access.ts';
 import { AlertEvaluator } from './alerts/evaluator.ts';
-import { AlertRules } from './alerts/rules.ts';
-import { Artifacts } from './artifacts.ts';
 import { Deployer } from './deploy.ts';
-import { Dns } from './dns.ts';
 import { EdgeFloor } from './edge-floor.ts';
-import { AppEmail } from './email.ts';
-import { Flags } from './flags.ts';
-import { GitHub } from './github.ts';
-import { WorkerJobs } from './jobs/call.ts';
+import { Rollback } from './jobs/call.ts';
 import { ComputeChooser } from './jobs/compute.ts';
 import { CostCollector } from './jobs/cost.ts';
 import { Pinger } from './jobs/pinger.ts';
@@ -26,61 +20,16 @@ import { Reaper } from './jobs/reaper.ts';
 import { AnalyticsSalt } from './jobs/salt.ts';
 import { StorageExpiry } from './jobs/storage.ts';
 import { Watchdog } from './jobs/watchdog.ts';
-import { BaseLive } from './layers.ts';
-import { StageEngine } from './stage-engine.ts';
-import { Store } from './store.ts';
+import { WorkerServices } from './layers.ts';
+import { Deployments } from './repos/deployments.ts';
 import { TelemetryProcessor } from './telemetry/batch.ts';
-import { DeclaredAnalytics } from './telemetry/declared.ts';
-import { BatchLedger } from './telemetry/ledger.ts';
-import { TelemetryQuery } from './telemetry/query.ts';
-import { TelemetryWriter } from './telemetry/write.ts';
-
-const WorkerLive = Layer.mergeAll(
-  AlertEvaluator.layer,
-  AnalyticsSalt.layer,
-  ComputeChooser.layer,
-  CostCollector.layer,
-  Deployer.layer,
-  EdgeFloor.layer,
-  Pinger.layer,
-  RealtimeKey.layer,
-  Reaper.layer,
-  StorageExpiry.layer,
-  TelemetryProcessor.layer.pipe(
-    Layer.provide([BatchLedger.layer, DeclaredAnalytics.layer, TelemetryWriter.layer]),
-  ),
-  Watchdog.layer,
-).pipe(
-  // The watchdog converges access too (StageAccess), beside the jobs that take these.
-  Layer.provideMerge(
-    Layer.mergeAll(
-      AlertRules.layer,
-      AppEmail.layer,
-      Artifacts.layer,
-      Dns.layer,
-      Flags.layer,
-      GitHub.layer,
-      StageAccess.layer.pipe(Layer.provideMerge(StageEngine.layer)),
-      TelemetryQuery.layer,
-      WorkerJobs.layer.pipe(Layer.provide(Queues.layer), Layer.provide(Platform.infrastructure)),
-    ),
-  ),
-  Layer.provideMerge(BaseLive),
-);
-
-/** What the API sends for a rollback (see jobs/call.ts). */
-const RollbackJob = Schema.Struct({
-  app: Schema.String,
-  stage: Schema.String,
-  deploymentId: Schema.optional(Schema.String),
-});
 
 /** What the telemetry bucket's rule sends for each buffer Firehose writes (foundation/src/stack.ts). */
 const TelemetryBatchJob = Schema.Struct({ bucket: Schema.String, key: Schema.String });
 
 export default defineWorker({
   app: controlPlane,
-  layer: WorkerLive,
+  layer: WorkerServices,
   queues: {
     // Decoded with `StageJob` (plat.config.ts) before it runs.
     stages: ({ body: job }) =>
@@ -90,8 +39,8 @@ export default defineWorker({
   },
   invoke: {
     // Called synchronously by the API (see jobs/call.ts for why it runs here).
-    rollback: (payload) =>
-      Effect.flatMap(Schema.decodeUnknownEffect(RollbackJob)(payload), ({ app, stage, deploymentId }) =>
+    [Rollback.name]: (payload) =>
+      Effect.flatMap(Schema.decodeUnknownEffect(Rollback.payload)(payload), ({ app, stage, deploymentId }) =>
         Deployer.use((d) => d.rollback(app, stage, deploymentId)),
       ),
     // The edge floor's alarm went off (an EventBridge rule in the foundation stack).
@@ -127,7 +76,7 @@ export default defineWorker({
           ),
         );
         const layout = yield* Effect.exit(
-          Store.use((s) => s.migrateDeployments).pipe(
+          Deployments.use((d) => d.migrate).pipe(
             Effect.tap((r) =>
               r.moved || r.waiting
                 ? Effect.logInfo('moved deployments to their own layout').pipe(Effect.annotateLogs(r))

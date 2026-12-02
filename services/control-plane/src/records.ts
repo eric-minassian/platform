@@ -11,7 +11,7 @@
  *   DEP#<id>        MANIFEST          -                     -                its manifest, and its app
  *   DEP#<id>        LOG#<ts>#<n>      -                     -                a batch of its event log
  *   DEP#<id>        LOG               -                     -                how many entries the log holds
- *   APP#<name>      ALERT#<id>        ALERTS                <name>#<id>      AlertRule (alerts/rules.ts)
+ *   APP#<name>      ALERT#<id>        ALERTS                <name>#<id>      AlertRule (repos/alert-rules.ts)
  *   APP#<name>      FLAG#<stage>#<f>  -                     -                FlagItem (a flag's rules on a stage)
  *   APP#<name>      EXP#<stage>#<id>  -                     -                ExperimentItem
  *   PLATFORM        EDGE_FLOOR        -                     -                EdgeFloorItem

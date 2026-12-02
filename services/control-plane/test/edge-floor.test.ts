@@ -33,8 +33,9 @@ import {
   onReason,
   toEdgeAlarm,
 } from '../src/edge-floor.ts';
-import { type EdgeFloorItem, Store } from '../src/store.ts';
-import { awsLayer, memoryStore, platform, runtime, settingsLayer } from './support.ts';
+import type { EdgeFloorItem } from '../src/records.ts';
+import { EdgeFloorSwitch } from '../src/repos/edge-floor.ts';
+import { awsLayer, memoryState, platform, runtime, settingsLayer } from './support.ts';
 
 const minute = 60_000;
 const hour = 3_600_000;
@@ -204,14 +205,14 @@ const setup = (
           platform: { ...platform, limits },
           runtime: Effect.succeed(options.runtime ?? withFloor),
         }),
-        memoryStore(options.stored ? { edgeFloor: options.stored } : {}),
+        memoryState(options.stored ? { edgeFloor: options.stored } : {}),
       ),
     ),
   );
 };
 
 const reconcile = (options?: { alarming?: boolean }) => EdgeFloor.use((f) => f.reconcile(options));
-const stored = Store.use((s) => s.getEdgeFloor).pipe(Effect.map(Option.getOrUndefined));
+const stored = EdgeFloorSwitch.use((s) => s.get).pipe(Effect.map(Option.getOrUndefined));
 
 const onSince = (since: number): EdgeFloorItem => ({
   on: true,

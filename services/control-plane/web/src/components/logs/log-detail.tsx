@@ -6,8 +6,10 @@
  */
 import { useAtomValue } from '@effect/atom-react';
 import type { LogFilters, LogLine, StatusClass } from '@ericminassian/platform-core';
+import { StageStream } from '@ericminassian/platform-core/platform-api';
 import { Link } from '@tanstack/react-router';
 import { useShortcut } from '@ui-sdk/react/shortcuts';
+import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { ChartGantt, ChevronDown, ChevronUp, Copy, Filter, ScrollText, X } from 'lucide-react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
@@ -52,7 +54,10 @@ function filterFor(key: string, value: unknown, line: LogLine): Partial<LogFilte
   return undefined;
 }
 
-const contextAtom = family((k: { app: string; stage: string; stream: string; ts: number }) =>
+/** Lines of a stage's own streams have context (a line's stream is any string on the wire). */
+const isStageStream = Schema.is(StageStream);
+
+const contextAtom = family((k: { app: string; stage: string; stream: StageStream; ts: number }) =>
   fresh(
     ApiClient.query('observe', 'logContext', {
       params: { app: k.app },
@@ -63,8 +68,20 @@ const contextAtom = family((k: { app: string; stage: string; stream: string; ts:
   ),
 );
 
-function Context({ app, stage, line, utc }: { app: string; stage: string; line: LogLine; utc: boolean }) {
-  const result = useAtomValue(contextAtom({ app, stage, stream: line.stream, ts: Date.parse(line.ts) }));
+function Context({
+  app,
+  stage,
+  stream,
+  line,
+  utc,
+}: {
+  app: string;
+  stage: string;
+  stream: StageStream;
+  line: LogLine;
+  utc: boolean;
+}) {
+  const result = useAtomValue(contextAtom({ app, stage, stream, ts: Date.parse(line.ts) }));
   return AsyncResult.match(result, {
     onInitial: () => <Loading rows={8} />,
     onFailure: ({ cause }) => <ErrorNotice error={cause} className="m-5" />,
@@ -361,7 +378,9 @@ export function LogDetail({
             </DrawerDescription>
           </DrawerHeader>
           <DrawerBody className="flex flex-col p-0">
-            {context && <Context app={app} stage={stage} line={line} utc={utc} />}
+            {context && isStageStream(line.stream) && (
+              <Context app={app} stage={stage} stream={line.stream} line={line} utc={utc} />
+            )}
           </DrawerBody>
         </DrawerContent>
       </Drawer>

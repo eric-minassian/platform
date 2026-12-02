@@ -14,10 +14,11 @@ import {
   TELEMETRY_BATCH_PREFIX,
   type TelemetryEvent,
 } from '@ericminassian/platform-core';
-import { Cause, Clock, Context, Data, Effect, Exit, Fiber, Layer } from 'effect';
-import { Aws, AwsError, sdk, tryAwsWith } from '../aws.ts';
+import { Clock, Context, Data, Effect, Exit, Fiber, Layer } from 'effect';
+import { Aws } from '../aws/clients.ts';
+import { AwsError, tryAws } from '../aws/error.ts';
 import { Settings } from '../config.ts';
-import { Store } from '../store.ts';
+import { Stages } from '../repos/stages.ts';
 import {
   type Accumulator,
   type Aggregation,
@@ -178,8 +179,8 @@ const SKIPPED = (skipped: BatchSummary['skipped']): BatchSummary => ({
 });
 
 /** Whether the platform serves a stage (it hasn't been destroyed): the hosts the router's access log counts. */
-const servedStages = (store: Store['Service']) =>
-  Effect.map(store.listAllStages, (stages) => {
+const servedStages = (stageRepo: Stages['Service']) =>
+  Effect.map(stageRepo.listAll, (stages) => {
     const served = new Set(
       stages.filter((s) => s.status !== 'destroyed').map((s) => names.base(s.app, s.stage)),
     );
@@ -204,13 +205,13 @@ export class TelemetryProcessor extends Context.Service<
   static readonly layer: Layer.Layer<
     TelemetryProcessor,
     never,
-    Aws | Settings | Store | DeclaredAnalytics | TelemetryWriter | BatchLedger
+    Aws | Settings | Stages | DeclaredAnalytics | TelemetryWriter | BatchLedger
   > = Layer.effect(
     TelemetryProcessor,
     Effect.gen(function* () {
       const aws = yield* Aws;
       const settings = yield* Settings;
-      const store = yield* Store;
+      const stageRepo = yield* Stages;
       const declared = yield* DeclaredAnalytics;
       const writer = yield* TelemetryWriter;
       const ledger = yield* BatchLedger;
@@ -224,7 +225,7 @@ export class TelemetryProcessor extends Context.Service<
         for (const payload of payloads) {
           // The router's access log has a subscription of its own (foundation/src/deploy.ts).
           if (payload.logGroup === platformNames.edgeLogGroup) {
-            serves ??= yield* servedStages(store);
+            serves ??= yield* servedStages(stageRepo);
             addEdgeLines(
               acc,
               payload.logEvents.map((e) => e.message),
@@ -366,16 +367,13 @@ export class TelemetryProcessor extends Context.Service<
           Effect.ensuring(Fiber.interrupt(heartbeat)),
           Effect.onError((cause) =>
             ledger.release(id, owner, progress).pipe(
+              // Logged with both causes: why the release failed, and why the batch did.
               Effect.catchCause((c) =>
                 Effect.logError(
                   'a failed batch’s progress was not recorded: its retry writes those rows again',
-                ).pipe(
-                  Effect.annotateLogs({
-                    batch: id,
-                    cause: String(Cause.squash(c)),
-                    failure: String(Cause.squash(cause)),
-                  }),
-                ),
+                  c,
+                  cause,
+                ).pipe(Effect.annotateLogs({ batch: id })),
               ),
             ),
           ),
@@ -413,35 +411,32 @@ export class TelemetryProcessor extends Context.Service<
           );
           return SKIPPED('not-a-buffer');
         }
-        const load = tryAwsWith(
-          sdk(() => import('@aws-sdk/client-s3')),
-          async (m, signal) => {
-            const res = await aws.s3().send(new m.GetObjectCommand({ Bucket: ref.bucket, Key: key }), {
-              abortSignal: signal,
-            });
-            return res.Body ? await res.Body.transformToByteArray() : new Uint8Array();
-          },
-        ).pipe(
-          // Expired (`TELEMETRY_BATCH_RETENTION_DAYS`): a dead letter redriven too late.
-          Effect.catchIf(AwsError.is('NoSuchKey'), () =>
-            Effect.as(
-              Effect.logWarning('telemetry buffer is gone').pipe(Effect.annotateLogs({ key })),
-              undefined,
+        const load = aws.s3
+          .send((m) => new m.GetObjectCommand({ Bucket: ref.bucket, Key: key }))
+          .pipe(
+            Effect.flatMap((res) =>
+              tryAws(async () => (res.Body ? await res.Body.transformToByteArray() : new Uint8Array())),
             ),
-          ),
-          Effect.flatMap((body) =>
-            body === undefined
-              ? Effect.undefined
-              : Effect.try({
-                  try: () => deliveredPayloads(body),
-                  catch: (e) =>
-                    new TelemetryBatchError({
-                      batch: key,
-                      message: `the buffer doesn't decompress: ${String(e)}`,
-                    }),
-                }),
-          ),
-        );
+            // Expired (`TELEMETRY_BATCH_RETENTION_DAYS`): a dead letter redriven too late.
+            Effect.catchIf(AwsError.is('NoSuchKey'), () =>
+              Effect.as(
+                Effect.logWarning('telemetry buffer is gone').pipe(Effect.annotateLogs({ key })),
+                undefined,
+              ),
+            ),
+            Effect.flatMap((body) =>
+              body === undefined
+                ? Effect.undefined
+                : Effect.try({
+                    try: () => deliveredPayloads(body),
+                    catch: (e) =>
+                      new TelemetryBatchError({
+                        batch: key,
+                        message: `the buffer doesn't decompress: ${String(e)}`,
+                      }),
+                  }),
+            ),
+          );
         return yield* process(key, load, run);
       });
 

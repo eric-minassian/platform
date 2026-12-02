@@ -3,6 +3,7 @@
  * from a Lambda delivery or many in a buffer Firehose wrote to the telemetry bucket.
  */
 import { gunzipSync } from 'node:zlib';
+import { Option, Predicate, Schema } from 'effect';
 
 /** A subscription payload's data (`DATA_MESSAGE`): one log stream's events. */
 export interface LogsPayload {
@@ -48,26 +49,34 @@ export function* jsonObjects(bytes: Uint8Array): Generator<readonly [start: numb
   }
 }
 
-const isEvent = (e: unknown): e is LogsPayloadEvent =>
-  typeof e === 'object' &&
-  e !== null &&
-  typeof (e as LogsPayloadEvent).id === 'string' &&
-  typeof (e as LogsPayloadEvent).timestamp === 'number' &&
-  typeof (e as LogsPayloadEvent).message === 'string';
+const LogEvent = Schema.Struct({ id: Schema.String, timestamp: Schema.Finite, message: Schema.String });
+
+/**
+ * A subscription's data message, as far as the processor reads it. An event that isn't one is
+ * dropped rather than the payload: the rest of its lines still count.
+ */
+const DataMessage = Schema.Struct({
+  messageType: Schema.Literal('DATA_MESSAGE'),
+  logGroup: Schema.String,
+  logStream: Schema.optional(Schema.Unknown),
+  logEvents: Schema.optional(Schema.Array(Schema.Unknown)),
+});
+const decodeDataMessage = Schema.decodeUnknownOption(DataMessage);
+const decodeDataMessageJson = Schema.decodeUnknownOption(Schema.fromJsonString(DataMessage));
+const isEvent = Schema.is(LogEvent);
+
+const toPayload = (m: typeof DataMessage.Type): LogsPayload => ({
+  logGroup: m.logGroup,
+  logStream: Predicate.isString(m.logStream) ? m.logStream : '',
+  logEvents: (m.logEvents ?? []).filter(isEvent),
+});
 
 /**
  * A decoded subscription payload as `LogsPayload`; undefined for a control message (CloudWatch
  * Logs checks a destination with one) and anything that isn't a payload.
  */
 export function logsPayload(value: unknown): LogsPayload | undefined {
-  if (typeof value !== 'object' || value === null) return undefined;
-  const v = value as Record<string, unknown>;
-  if (v.messageType !== 'DATA_MESSAGE' || typeof v.logGroup !== 'string') return undefined;
-  return {
-    logGroup: v.logGroup,
-    logStream: typeof v.logStream === 'string' ? v.logStream : '',
-    logEvents: Array.isArray(v.logEvents) ? v.logEvents.filter(isEvent) : [],
-  };
+  return Option.getOrUndefined(Option.map(decodeDataMessage(value), toPayload));
 }
 
 /**
@@ -86,14 +95,8 @@ export function deliveredPayloads(body: Uint8Array): Iterable<LogsPayload> {
       : Buffer.from(body.buffer, body.byteOffset, body.byteLength);
   return (function* () {
     for (const [start, end] of jsonObjects(bytes)) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(bytes.toString('utf8', start, end));
-      } catch {
-        continue;
-      }
-      const payload = logsPayload(parsed);
-      if (payload) yield payload;
+      const message = decodeDataMessageJson(bytes.toString('utf8', start, end));
+      if (Option.isSome(message)) yield toPayload(message.value);
     }
   })();
 }

@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { ProvisionedThroughputExceededException } from '@aws-sdk/client-dynamodb';
 import { assert, describe, it } from '@effect/vitest';
 import {
   type ArtifactFile,
@@ -9,20 +10,26 @@ import {
 } from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import type { DeployStageInput, DeployStageResult, RollbackStageInput } from '@ericminassian/platform-engine';
-import { Effect, Exit, Fiber, Layer, Option } from 'effect';
+import { Context, Effect, Exit, Fiber, Layer, Option } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import { TestClock } from 'effect/testing';
 import { StageAccess } from '../src/access.ts';
 import { Artifacts } from '../src/artifacts.ts';
+import type { FakeSend } from '../src/aws/clients.ts';
+import { memoryDynamo } from '../src/aws/memory.ts';
 import { Deployer, DeployFailed, StageEngine } from '../src/deploy.ts';
 import { Dns, type Resolver } from '../src/dns.ts';
 import { Flags } from '../src/flags.ts';
-import { type DeploymentItem, type FlagItem, type StageItem, Store } from '../src/store.ts';
+import type { DeploymentItem, FlagItem, StageItem } from '../src/records.ts';
+import { Deployments } from '../src/repos/deployments.ts';
+import { StageFlags } from '../src/repos/stage-flags.ts';
+import { Stages } from '../src/repos/stages.ts';
 import {
   awsLayer,
   dnsResolver,
-  memoryStore,
+  memoryState,
   settingsLayer,
+  type StateRepos,
   telemetryTable,
   type SeedApp,
   withAccessKey,
@@ -72,7 +79,7 @@ const deployed: DeployStageResult = {
   resources: [],
 };
 
-/** The deployer on an in-memory store, a scripted engine, and an edge that serves `served`. */
+/** The deployer on the state in memory, a scripted engine, and an edge that serves `served`. */
 const deployer = (options: {
   readonly deployments: ReadonlyArray<DeploymentItem>;
   readonly stages?: ReadonlyArray<StageItem>;
@@ -85,8 +92,14 @@ const deployer = (options: {
   readonly served?: string | (() => string);
   /** Called on each request to the edge. */
   readonly onFetch?: () => void;
-  /** Wraps the in-memory store, e.g. to make some writes fail. */
-  readonly store?: (store: Store['Service']) => Store['Service'];
+  /** Wraps the in-memory state's repositories, e.g. to make some writes fail. */
+  readonly repos?: {
+    readonly deployments?: (r: Deployments['Service']) => Deployments['Service'];
+    readonly stages?: (r: Stages['Service']) => Stages['Service'];
+    readonly flags?: (r: StageFlags['Service']) => StageFlags['Service'];
+  };
+  /** Wraps the in-memory DynamoDB's `send`, e.g. to throttle some calls. */
+  readonly ddb?: (send: FakeSend) => FakeSend;
   /** The account's Lambda concurrency limit (default 1,000). */
   readonly accountConcurrency?: number;
   readonly flags?: ReadonlyArray<FlagItem>;
@@ -99,7 +112,7 @@ const deployer = (options: {
 }) =>
   Deployer.layer.pipe(
     Layer.provide([
-      Dns.layerWith(dnsResolver(options.dns)),
+      Dns.layerWith(dnsResolver(options.dns)).pipe(Layer.provide(settingsLayer())),
       Flags.layer.pipe(Layer.provide([telemetryTable(options.telemetryWrites), settingsLayer()])),
       awsLayer({
         lambda: () => ({
@@ -156,32 +169,47 @@ const deployer = (options: {
       settingsLayer(),
     ]),
     Layer.provideMerge(
-      Layer.effect(
-        Store,
-        Effect.gen(function* () {
-          const store = yield* Store;
-          return options.store ? options.store(store) : store;
-        }),
-      ).pipe(
-        Layer.provide(
-          memoryStore({
+      wrapRepos(
+        options.repos ?? {},
+        memoryState(
+          {
             apps: [options.app ?? shop],
             deployments: options.deployments,
             stages: options.stages ?? [],
             flags: options.flags ?? [],
-          }),
+          },
+          memoryDynamo(),
+          options.ddb,
         ),
       ),
     ),
   );
 
+/** `state` with some of its repositories wrapped. */
+const wrapRepos = (
+  wraps: NonNullable<Parameters<typeof deployer>[0]['repos']>,
+  state: Layer.Layer<StateRepos>,
+) =>
+  Layer.effectContext(
+    Effect.map(Effect.context<StateRepos>(), (repos) => {
+      let wrapped = repos;
+      if (wraps.deployments)
+        wrapped = Context.add(wrapped, Deployments, wraps.deployments(Context.get(repos, Deployments)));
+      if (wraps.stages) wrapped = Context.add(wrapped, Stages, wraps.stages(Context.get(repos, Stages)));
+      if (wraps.flags)
+        wrapped = Context.add(wrapped, StageFlags, wraps.flags(Context.get(repos, StageFlags)));
+      return wrapped;
+    }),
+  ).pipe(Layer.provide(state));
+
 const supersededBy = (id: string) =>
   `superseded by ${id}, a newer deployment of the stage; this one changed nothing`;
 
 const read = Effect.gen(function* () {
-  const store = yield* Store;
-  const dep = Option.getOrThrow(yield* store.getDeployment('d1'));
-  const stage = Option.getOrThrow(yield* store.getStage('shop', 'prod'));
+  const deploymentRepo = yield* Deployments;
+  const stageRepo = yield* Stages;
+  const dep = Option.getOrThrow(yield* deploymentRepo.get('d1'));
+  const stage = Option.getOrThrow(yield* stageRepo.get('shop', 'prod'));
   return { dep, stage, messages: dep.events.map((e) => e.msg) };
 });
 
@@ -280,7 +308,7 @@ describe('Deployer.run', () => {
           url: 'https://shop.example.com',
           servedElsewhere: delegated,
         });
-        const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'prod'));
+        const stage = Option.getOrThrow(yield* (yield* Stages).get('shop', 'prod'));
         assert.strictEqual(stage.servedElsewhere, delegated);
       }).pipe(
         Effect.provide(
@@ -319,19 +347,14 @@ describe('Deployer.run', () => {
         deployer({
           deployments: [deployment('d1')],
           stages: [liveStage],
-          store: (store) =>
-            Store.of({
-              ...store,
-              // Decided per attempt, as a real write is sent again on each retry.
-              updateDeployment: (app, id, patch, ifStatus) =>
-                Effect.suspend(() =>
-                  patch.status === 'succeeded' && throttled < 2
-                    ? Effect.sync(() => throttled++).pipe(
-                        Effect.andThen(Effect.die(new Error('ThrottlingException: rate exceeded'))),
-                      )
-                    : store.updateDeployment(app, id, patch, ifStatus),
-                ),
-            }),
+          // DynamoDB throttles the write that records success: the client's retry rides it out.
+          ddb: (send) => (command, options) => {
+            if (JSON.stringify(command.input).includes('"succeeded"') && throttled < 2) {
+              throttled++;
+              throw new ProvisionedThroughputExceededException({ message: 'rate exceeded', $metadata: {} });
+            }
+            return send(command, options);
+          },
         }),
       ),
     );
@@ -690,15 +713,16 @@ describe('Deployer.run', () => {
           deployments: [deployment('d1')],
           stages: [liveStage],
           onFetch: () => seen.push('edge asked'),
-          store: (store) =>
-            Store.of({
-              ...store,
-              updateDeployment: (app, id, patch, ifStatus) =>
+          repos: {
+            deployments: (r) => ({
+              ...r,
+              update: (app, id, patch, ifStatus) =>
                 Effect.suspend(() => {
                   if (patch.url && !patch.status) seen.push(`url ${patch.url}`);
-                  return store.updateDeployment(app, id, patch, ifStatus);
+                  return r.update(app, id, patch, ifStatus);
                 }),
             }),
+          },
           deploy: (input, log) =>
             Effect.gen(function* () {
               if (input.onRouteWritten) yield* input.onRouteWritten(deployed);
@@ -747,23 +771,24 @@ describe('Deployer.run', () => {
     it.effect('waits while an earlier one runs, then deploys from what that one left', () => {
       const calls: string[] = [];
       return Effect.gen(function* () {
-        const store = yield* Store;
+        const deploymentRepo = yield* Deployments;
+        const stageRepo = yield* Stages;
         const run = yield* Deployer.use((d) => d.run('d2')).pipe(Effect.forkChild);
         yield* TestClock.adjust('5 seconds');
         assert.deepStrictEqual(calls, []);
         // The earlier deployment finishes, and leaves the stage on d1.
-        yield* store.updateDeployment('shop', 'd1', { status: 'succeeded' });
-        yield* store.updateStage('shop', 'prod', { currentDeployment: 'd1', route: route('d1') });
+        yield* deploymentRepo.update('shop', 'd1', { status: 'succeeded' });
+        yield* stageRepo.update('shop', 'prod', { currentDeployment: 'd1', route: route('d1') });
         yield* TestClock.adjust('2 seconds');
         yield* Fiber.join(run);
         assert.deepStrictEqual(calls, ['d2']);
-        const dep = Option.getOrThrow(yield* store.getDeployment('d2'));
+        const dep = Option.getOrThrow(yield* deploymentRepo.get('d2'));
         assert.strictEqual(dep.status, 'succeeded');
         assert.include(
           dep.events.map((e) => e.msg),
           'waiting for d1, an earlier deployment of prod, to finish',
         );
-        const stage = Option.getOrThrow(yield* store.getStage('shop', 'prod'));
+        const stage = Option.getOrThrow(yield* stageRepo.get('shop', 'prod'));
         assert.deepStrictEqual([stage.previousDeployment, stage.previousRoute?.d], ['d1', 'd1']);
       }).pipe(
         Effect.provide(
@@ -779,11 +804,11 @@ describe('Deployer.run', () => {
 
     it.effect('gives up on an earlier one that runs for longer than a deploy takes', () =>
       Effect.gen(function* () {
-        const store = yield* Store;
+        const deploymentRepo = yield* Deployments;
         const run = yield* Deployer.use((d) => d.run('d2')).pipe(Effect.forkChild);
         yield* TestClock.adjust('6 minutes');
         yield* Fiber.join(run);
-        const dep = Option.getOrThrow(yield* store.getDeployment('d2'));
+        const dep = Option.getOrThrow(yield* deploymentRepo.get('d2'));
         assert.deepStrictEqual(
           [dep.status, dep.error],
           ['failed', 'd1, an earlier deployment of prod, is still running; deploy again once it finishes'],
@@ -809,12 +834,12 @@ describe('Deployer.run', () => {
     it.effect('waits for an earlier deployment that still reads queued', () => {
       const calls: string[] = [];
       return Effect.gen(function* () {
-        const store = yield* Store;
+        const deploymentRepo = yield* Deployments;
         const run = yield* Deployer.use((d) => d.run('d2')).pipe(Effect.forkChild);
         yield* TestClock.adjust('5 seconds');
         assert.deepStrictEqual(calls, []);
         // d1 ran meanwhile, saw d2, and gave way.
-        yield* store.updateDeployment('shop', 'd1', { status: 'failed' });
+        yield* deploymentRepo.update('shop', 'd1', { status: 'failed' });
         yield* TestClock.adjust('2 seconds');
         yield* Fiber.join(run);
         assert.deepStrictEqual(calls, ['d2']);
@@ -833,14 +858,14 @@ describe('Deployer.run', () => {
     it.effect('runs one of two deployments started together, the newer, and never both', () => {
       const calls: string[] = [];
       return Effect.gen(function* () {
-        const store = yield* Store;
+        const deploymentRepo = yield* Deployments;
         const runs = yield* Effect.forEach(['d1', 'd2'], (id) =>
           Deployer.use((d) => d.run(id)).pipe(Effect.forkChild),
         );
         for (let i = 0; i < 5; i++) yield* TestClock.adjust('2 seconds');
         yield* Fiber.joinAll(runs);
         assert.deepStrictEqual(calls, ['d2']);
-        const d1 = Option.getOrThrow(yield* store.getDeployment('d1'));
+        const d1 = Option.getOrThrow(yield* deploymentRepo.get('d1'));
         assert.deepStrictEqual([d1.status, d1.error], ['failed', supersededBy('d2')]);
       }).pipe(
         Effect.provide(
@@ -870,8 +895,8 @@ describe('Deployer.run', () => {
 });
 
 describe('recording what the edge serves', () => {
-  const routeOf = (store: Store['Service']) =>
-    Effect.map(store.getStage('shop', 'prod'), (s) => {
+  const routeOf = (stageRepo: Stages['Service']) =>
+    Effect.map(stageRepo.get('shop', 'prod'), (s) => {
       const stage = Option.getOrThrow(s);
       return [stage.routePending, stage.route?.d] as const;
     });
@@ -879,7 +904,7 @@ describe('recording what the edge serves', () => {
   it.effect(
     'marks the stage before the route can change, and records the route the moment it is written',
     () => {
-      let store: Store['Service'] | undefined;
+      let stageRepo: Stages['Service'] | undefined;
       const seen: Array<readonly [string | undefined, string | undefined]> = [];
       return Effect.gen(function* () {
         yield* Deployer.use((d) => d.run('d1'));
@@ -887,21 +912,21 @@ describe('recording what the edge serves', () => {
           ['d1', 'd0'],
           [undefined, 'd1'],
         ]);
-        const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'prod'));
+        const stage = Option.getOrThrow(yield* (yield* Stages).get('shop', 'prod'));
         assert.deepStrictEqual([stage.routePending, stage.currentDeployment], [undefined, 'd1']);
       }).pipe(
         Effect.provide(
           deployer({
             deployments: [deployment('d1')],
             stages: [liveStage],
-            store: (s) => (store = s),
+            repos: { stages: (r) => (stageRepo = r) },
             deploy: (input) =>
               Effect.gen(function* () {
-                seen.push(yield* routeOf(store!));
+                seen.push(yield* routeOf(stageRepo!));
                 if (input.onRouteWritten) yield* input.onRouteWritten(deployed);
                 // The record lands while the engine still cleans up.
                 for (let i = 0; i < 100 && seen.length < 2; i++) {
-                  const now = yield* routeOf(store!);
+                  const now = yield* routeOf(stageRepo!);
                   if (now[0] === undefined) seen.push(now);
                   else yield* Effect.yieldNow;
                 }
@@ -916,28 +941,29 @@ describe('recording what the edge serves', () => {
   it.effect('reads the route store after a job that died between writing the route and recording it', () => {
     const inputs: DeployStageInput[] = [];
     return Effect.gen(function* () {
-      const store = yield* Store;
+      const deploymentRepo = yield* Deployments;
       // d1 writes the route, then its job dies before the stage records it.
       yield* Deployer.use((d) => d.run('d1'));
-      assert.deepStrictEqual(yield* routeOf(store), ['d1', 'd0']);
+      assert.deepStrictEqual(yield* routeOf(yield* Stages), ['d1', 'd0']);
       // The next deployment can't go by the record: the engine reads what the edge serves.
-      yield* store.updateDeployment('shop', 'd2', { status: 'queued' });
+      yield* deploymentRepo.update('shop', 'd2', { status: 'queued' });
       yield* Deployer.use((d) => d.run('d2'));
       assert.isFalse('liveRoute' in inputs[1]!);
-      assert.deepStrictEqual(yield* routeOf(store), [undefined, 'd2']);
+      assert.deepStrictEqual(yield* routeOf(yield* Stages), [undefined, 'd2']);
     }).pipe(
       Effect.provide(
         deployer({
           deployments: [deployment('d1'), deployment('d2', { status: 'awaiting_upload' })],
           stages: [liveStage],
           served: 'd2',
-          store: (s) =>
-            Store.of({
-              ...s,
+          repos: {
+            stages: (r) => ({
+              ...r,
               // The record of d1's route never lands: its job is gone first.
-              updateStage: (app, stage, patch) =>
-                patch.currentDeployment === 'd1' ? Effect.never : s.updateStage(app, stage, patch),
+              update: (app, stage, patch) =>
+                patch.currentDeployment === 'd1' ? Effect.never : r.update(app, stage, patch),
             }),
+          },
           deploy: (input) =>
             Effect.gen(function* () {
               inputs.push(input);
@@ -958,7 +984,7 @@ describe('recording what the edge serves', () => {
       return Effect.gen(function* () {
         yield* Deployer.use((d) => d.rollback('shop', 'prod'));
         assert.isFalse('liveRoute' in inputs[0]!);
-        const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'prod'));
+        const stage = Option.getOrThrow(yield* (yield* Stages).get('shop', 'prod'));
         assert.deepStrictEqual([stage.routePending, stage.route?.d], [undefined, 'd0']);
       }).pipe(
         Effect.provide(
@@ -1007,11 +1033,11 @@ describe('pinned deployments', () => {
   it.effect('calls a deployment that changed only its build done before the edge serves it', () => {
     let edge = 'd0';
     return Effect.gen(function* () {
-      const store = yield* Store;
+      const deploymentRepo = yield* Deployments;
       const run = yield* Deployer.use((d) => d.run('d1')).pipe(Effect.forkChild);
       // Signing the pin is real work (Web Crypto), which the test clock doesn't move: wait for it.
       for (let i = 0; i < 2_000; i++) {
-        const dep = Option.getOrThrow(yield* store.getDeployment('d1'));
+        const dep = Option.getOrThrow(yield* deploymentRepo.get('d1'));
         if (dep.status === 'succeeded') break;
         yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1)));
       }
@@ -1077,15 +1103,16 @@ describe('pinned deployments', () => {
           deployments: [deployment('d1')],
           stages: [pinnedStage],
           deploy: engineWrites(next),
-          store: (store) =>
-            Store.of({
-              ...store,
-              updateDeployment: (app, id, patch, ifStatus) =>
+          repos: {
+            deployments: (r) => ({
+              ...r,
+              update: (app, id, patch, ifStatus) =>
                 Effect.suspend(() => {
                   if (patch.url && !patch.status) urls.push({ url: patch.url, pin: patch.pin });
-                  return store.updateDeployment(app, id, patch, ifStatus);
+                  return r.update(app, id, patch, ifStatus);
                 }),
             }),
+          },
         }),
       ),
     );
@@ -1158,16 +1185,16 @@ describe('pinned deployments', () => {
   it.effect('makes the next deployment wait until the edge serves a pinned one', () => {
     const calls: string[] = [];
     return Effect.gen(function* () {
-      const store = yield* Store;
+      const deploymentRepo = yield* Deployments;
       const run = yield* Deployer.use((d) => d.run('d2')).pipe(Effect.forkChild);
       yield* TestClock.adjust('10 seconds');
       // d1's route may not be at every edge yet: d2's server would replace the one they serve.
       assert.deepStrictEqual(calls, []);
-      yield* store.updateDeployment('shop', 'd1', { servedAt: '1970-01-01T00:00:10.000Z' });
+      yield* deploymentRepo.update('shop', 'd1', { servedAt: '1970-01-01T00:00:10.000Z' });
       yield* TestClock.adjust('2 seconds');
       yield* Fiber.join(run);
       assert.deepStrictEqual(calls, ['d2']);
-      const dep = Option.getOrThrow(yield* store.getDeployment('d2'));
+      const dep = Option.getOrThrow(yield* deploymentRepo.get('d2'));
       assert.include(
         dep.events.map((e) => e.msg),
         'waiting for the edge to serve d1, an earlier deployment of prod',
@@ -1237,8 +1264,9 @@ describe('Deployer.rollback', () => {
     Effect.gen(function* () {
       const live = yield* Deployer.use((d) => d.rollback('shop', 'prod'));
       assert.deepStrictEqual(live, { currentDeployment: 'd0', url: 'https://shop.example.com' });
-      const store = yield* Store;
-      const stage = Option.getOrThrow(yield* store.getStage('shop', 'prod'));
+      const deploymentRepo = yield* Deployments;
+      const stageRepo = yield* Stages;
+      const stage = Option.getOrThrow(yield* stageRepo.get('shop', 'prod'));
       assert.deepStrictEqual(
         [
           stage.currentDeployment,
@@ -1249,7 +1277,7 @@ describe('Deployer.rollback', () => {
         ],
         ['d0', 'd1', 'rev0', 'd0', 'fn-rolled.example'],
       );
-      const rolledBack = Option.getOrThrow(yield* store.getDeployment('d1'));
+      const rolledBack = Option.getOrThrow(yield* deploymentRepo.get('d1'));
       assert.strictEqual(rolledBack.status, 'rolled_back' satisfies DeploymentRecord['status']);
     }).pipe(
       Effect.provide(
@@ -1274,10 +1302,11 @@ describe('Deployer.rollback', () => {
     const headers = { 'permissions-policy': 'camera=()' };
     return Effect.gen(function* () {
       yield* Deployer.use((d) => d.run('d1'));
-      const store = yield* Store;
-      assert.deepStrictEqual(Option.getOrThrow(yield* store.getDeployment('d1')).responseHeaders, headers);
+      const deploymentRepo = yield* Deployments;
+      const stageRepo = yield* Stages;
+      assert.deepStrictEqual(Option.getOrThrow(yield* deploymentRepo.get('d1')).responseHeaders, headers);
       // A later deployment without any goes live; rolling back brings d1's back.
-      yield* store.updateStage('shop', 'prod', { currentDeployment: 'd9', previousDeployment: 'd1' });
+      yield* stageRepo.update('shop', 'prod', { currentDeployment: 'd9', previousDeployment: 'd1' });
       yield* Deployer.use((d) => d.rollback('shop', 'prod'));
       assert.deepStrictEqual(inputs[0]?.responseHeaders, headers);
     }).pipe(
@@ -1303,7 +1332,7 @@ describe('Deployer.rollback', () => {
       );
       // What the stage serves now, as recorded: the engine needn't read the route store.
       assert.deepStrictEqual(inputs[0]?.liveRoute, route('d0'));
-      const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'prod'));
+      const stage = Option.getOrThrow(yield* (yield* Stages).get('shop', 'prod'));
       assert.deepStrictEqual(
         [stage.compute, stage.currentRevision, stage.computeStreak],
         ['request', '4', undefined],
@@ -1479,7 +1508,7 @@ describe('flags across deploys', () => {
           stages: [liveStage],
           manifest,
           deploy: () => Effect.sync(() => (engineCalls++, deployed)),
-          store: (store) => Store.of({ ...store, listFlags: () => Effect.die(new Error('throttled')) }),
+          repos: { flags: (r) => ({ ...r, list: () => Effect.die(new Error('throttled')) }) },
         }),
       ),
     );
@@ -1514,7 +1543,7 @@ describe('flags across deploys', () => {
         const { dep, messages } = yield* read;
         assert.strictEqual(dep.status, 'succeeded');
         assert.include(messages, "new flags, off until they're turned on: new-board");
-        const rules = yield* (yield* Store).listFlags('shop', 'prod');
+        const rules = yield* (yield* StageFlags).list('shop', 'prod');
         const byName = Object.fromEntries(rules.map((r) => [r.name, r]));
         // A new flag is off, with a salt of its own; one the deployment dropped keeps its rules.
         assert.deepStrictEqual(
@@ -1562,12 +1591,12 @@ describe('flags across deploys', () => {
           stages: [liveStage],
           manifest,
           deploy: () => Effect.sync(() => ((flipped = true), deployed)),
-          store: (store) =>
-            Store.of({
-              ...store,
-              listFlags: (app, stage) =>
-                flipped ? Effect.die(new Error('throttled')) : store.listFlags(app, stage),
+          repos: {
+            flags: (r) => ({
+              ...r,
+              list: (app, stage) => (flipped ? Effect.die(new Error('throttled')) : r.list(app, stage)),
             }),
+          },
         }),
       ),
     );
@@ -1581,7 +1610,7 @@ describe('flags across deploys', () => {
       // Both deployments' flags while the route moves, then the one brought back's.
       assert.deepStrictEqual(atRouteWrite, ['new-board', 'old-board']);
       assert.deepStrictEqual(flagsIn(writes), ['old-board']);
-      const rules = yield* (yield* Store).listFlags('shop', 'prod');
+      const rules = yield* (yield* StageFlags).list('shop', 'prod');
       assert.deepStrictEqual(rules.map((r) => r.name).toSorted(), ['new-board', 'old-board']);
     }).pipe(
       Effect.provide(
@@ -1616,7 +1645,7 @@ describe('flags across deploys', () => {
       return Effect.gen(function* () {
         yield* Deployer.use((d) => d.rollback('shop', 'prod'));
         assert.strictEqual(routeWrites, 1);
-        const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'prod'));
+        const stage = Option.getOrThrow(yield* (yield* Stages).get('shop', 'prod'));
         assert.strictEqual(stage.currentDeployment, 'd0');
       }).pipe(
         Effect.provide(
@@ -1633,7 +1662,7 @@ describe('flags across deploys', () => {
             rollback: () => {
               routeWrites++;
             },
-            store: (store) => Store.of({ ...store, listFlags: () => Effect.die(new Error('throttled')) }),
+            repos: { flags: (r) => ({ ...r, list: () => Effect.die(new Error('throttled')) }) },
           }),
         ),
       );
@@ -1643,7 +1672,7 @@ describe('flags across deploys', () => {
   it.effect('still marks a preview destroyed when its flags can’t be deleted', () =>
     Effect.gen(function* () {
       yield* Deployer.use((d) => d.destroy('shop', 'pr-7'));
-      const stage = Option.getOrThrow(yield* (yield* Store).getStage('shop', 'pr-7'));
+      const stage = Option.getOrThrow(yield* (yield* Stages).get('shop', 'pr-7'));
       assert.strictEqual(stage.status, 'destroyed');
     }).pipe(
       Effect.provide(
@@ -1651,7 +1680,7 @@ describe('flags across deploys', () => {
           deployments: [],
           stages: [{ ...liveStage, stage: 'pr-7', preview: true }],
           flags: [{ ...rule('new-board'), stage: 'pr-7' }],
-          store: (store) => Store.of({ ...store, listFlags: () => Effect.die(new Error('throttled')) }),
+          repos: { flags: (r) => ({ ...r, list: () => Effect.die(new Error('throttled')) }) },
         }),
       ),
     ),
@@ -1662,9 +1691,9 @@ describe('flags across deploys', () => {
     return Effect.gen(function* () {
       yield* Deployer.use((d) => d.destroy('shop', 'pr-7'));
       yield* Deployer.use((d) => d.destroy('shop', 'prod'));
-      const store = yield* Store;
-      assert.deepStrictEqual(yield* store.listFlags('shop', 'pr-7'), []);
-      assert.strictEqual((yield* store.listFlags('shop', 'prod')).length, 1);
+      const flagRepo = yield* StageFlags;
+      assert.deepStrictEqual(yield* flagRepo.list('shop', 'pr-7'), []);
+      assert.strictEqual((yield* flagRepo.list('shop', 'prod')).length, 1);
       assert.deepStrictEqual(writes, [{ deleted: { pk: 'flags#shop#pr-7', sk: 'rules' } }]);
     }).pipe(
       Effect.provide(

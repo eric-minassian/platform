@@ -24,10 +24,13 @@ import {
 } from '@ericminassian/platform-core';
 import { Clock, type Config, Context, Effect, Layer, Option } from 'effect';
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
-import { CONSOLE_COOKIE, Tokens } from '../auth.ts';
-import { canOpenStage, memberFor } from '../authz.ts';
+import { CONSOLE_COOKIE, ConsoleSession } from '../auth.ts';
+import { canOpenStage } from '../authz.ts';
 import { Settings } from '../config.ts';
-import { Store } from '../store.ts';
+import { Apps } from '../repos/apps.ts';
+import { Orgs } from '../repos/orgs.ts';
+import { Stages } from '../repos/stages.ts';
+import { queryParam } from './request.ts';
 
 /** Someone signed in to the shared user pool on the console's host, by their verified address. */
 export class EndUsers extends Context.Service<
@@ -95,29 +98,18 @@ const html = (body: string, status = 200) =>
     headers: { 'cache-control': 'no-store' },
   });
 
-/** The query parameter `name` (the first, if repeated). */
-const queryParam = (name: string) =>
-  Effect.map(HttpServerRequest.ParsedSearchParams, (params) => {
-    const value = params[name];
-    return Array.isArray(value) ? value[0] : value;
-  });
-
 export const GateLive = HttpRouter.use(
   Effect.fnUntraced(function* (router) {
     const settings = yield* Settings;
-    const store = yield* Store;
-    const tokens = yield* Tokens;
+    const appRepo = yield* Apps;
+    const orgRepo = yield* Orgs;
+    const stageRepo = yield* Stages;
+    const session = yield* ConsoleSession;
     const endUsers = yield* EndUsers;
     const { platform } = settings;
 
     /** The platform member signed in to the console, if any (still a member). */
-    const member = Effect.gen(function* () {
-      const request = yield* HttpServerRequest.HttpServerRequest;
-      const cookie = request.cookies[CONSOLE_COOKIE];
-      if (!cookie) return undefined;
-      const login = yield* tokens.verify(cookie, 'console').pipe(Effect.option);
-      return Option.isSome(login) ? (memberFor(platform, login.value) ?? undefined) : undefined;
-    });
+    const member = Effect.map(session.member, Option.getOrUndefined);
 
     const notServed = html(
       gatePage('Not found', `<h1>Nothing to open</h1><p>That address isn't one this platform serves.</p>`),
@@ -133,7 +125,7 @@ export const GateLive = HttpRouter.use(
         if (Option.isNone(target)) return notServed;
         const { url, app: name, stage } = target.value;
         const host = url.hostname;
-        const [app, live] = yield* Effect.all([store.getApp(name), store.getStage(name, stage)], {
+        const [app, live] = yield* Effect.all([appRepo.get(name), stageRepo.get(name, stage)], {
           concurrency: 'unbounded',
         });
         if (Option.isNone(app)) return notServed;
@@ -142,7 +134,7 @@ export const GateLive = HttpRouter.use(
         if (!key || !stageProtected(app.value.access?.protect, stage))
           return HttpServerResponse.redirect(url.toString(), { headers: { 'cache-control': 'no-store' } });
 
-        const [who, email, org] = yield* Effect.all([member, endUsers.email, store.getOrg(app.value.org)], {
+        const [who, email, org] = yield* Effect.all([member, endUsers.email, orgRepo.get(app.value.org)], {
           concurrency: 'unbounded',
         });
         const identity = { member: who, email: Option.getOrUndefined(email) };

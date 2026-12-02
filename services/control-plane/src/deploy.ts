@@ -41,16 +41,25 @@ import { HttpClient } from 'effect/http';
 import { StageAccess } from './access.ts';
 import { type ArtifactRef, Artifacts } from './artifacts.ts';
 import { canDeclareAccountRoutes } from './authz.ts';
-import { Aws, accountConcurrency } from './aws.ts';
+import { Aws } from './aws/clients.ts';
 import { analyticsRetentionDays, logRetentionDays, Settings } from './config.ts';
-import { Dns, servedElsewhere } from './dns.ts';
+import { Dns } from './dns.ts';
 import { EDGE_TIMEOUT_SECONDS, waitForEdge } from './edge.ts';
 import { type DeclaredFlags, Flags, flagsDuring } from './flags.ts';
 import { stageCompute } from './records.ts';
+import type { DeploymentItem, DeploymentSummary, StageItem } from './records.ts';
+import { Apps } from './repos/apps.ts';
+import { Deployments } from './repos/deployments.ts';
+import { Orgs } from './repos/orgs.ts';
+import { Stages } from './repos/stages.ts';
+import type { Patch } from './repos/state.ts';
 import { DeployFailed, StageEngine } from './stage-engine.ts';
-import { type DeploymentItem, type DeploymentSummary, type Patch, type StageItem, Store } from './store.ts';
 
 export { DeployFailed, StageEngine } from './stage-engine.ts';
+
+const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+/** `plat build` writes `{ manifest, resolved, build }`; a bare manifest reads too. */
+const decodeBuild = Schema.decodeUnknownOption(Schema.Struct({ manifest: Schema.Unknown }));
 
 /** The stage can't be rolled back as asked; the API answers 409 with `message`. */
 export class RollbackRefused extends Schema.TaggedError<RollbackRefused, { readonly brand: unique symbol }>()(
@@ -144,7 +153,18 @@ export class Deployer extends Context.Service<
   static readonly layer: Layer.Layer<
     Deployer,
     never,
-    Artifacts | Aws | Dns | Flags | HttpClient.HttpClient | Settings | StageAccess | StageEngine | Store
+    | Artifacts
+    | Aws
+    | Dns
+    | Flags
+    | HttpClient.HttpClient
+    | Settings
+    | StageAccess
+    | StageEngine
+    | Apps
+    | Deployments
+    | Orgs
+    | Stages
   > = Layer.effect(
     Deployer,
     Effect.gen(function* () {
@@ -156,12 +176,15 @@ export class Deployer extends Context.Service<
       const settings = yield* Settings;
       const engine = yield* StageEngine;
       const stageAccess = yield* StageAccess;
-      const store = yield* Store;
+      const appRepo = yield* Apps;
+      const deploymentRepo = yield* Deployments;
+      const orgRepo = yield* Orgs;
+      const stageRepo = yield* Stages;
 
       /** The access key the app's record calls for on `stage`, for the route the engine writes. */
       const accessKeyOf = (app: string, stage: string) =>
         Effect.flatMap(
-          store.getApp(app),
+          appRepo.get(app),
           Option.match({
             onNone: () => Effect.succeed({}),
             onSome: (record) => Effect.map(stageAccess.keyFor(record, stage), (accessKey) => ({ accessKey })),
@@ -174,7 +197,7 @@ export class Deployer extends Context.Service<
        * would catch it too, five minutes later.
        */
       const convergeAccess = (app: string) =>
-        Effect.flatMap(store.getApp(app), (record) =>
+        Effect.flatMap(appRepo.get(app), (record) =>
           Option.isSome(record) ? Effect.asVoid(stageAccess.converge(record.value)) : Effect.void,
         ).pipe(
           Effect.catchCause((cause) =>
@@ -203,8 +226,8 @@ export class Deployer extends Context.Service<
           Stream.groupedWithin(20, '0.5 seconds'),
           Stream.runForEach((batch) =>
             deployment
-              ? store
-                  .appendDeploymentEvents(deployment.app, deployment.id, batch)
+              ? deploymentRepo
+                  .appendEvents(deployment.app, deployment.id, batch)
                   .pipe(
                     Effect.catchCause((cause) =>
                       Effect.logWarning('failed to record deployment events', cause),
@@ -249,7 +272,7 @@ export class Deployer extends Context.Service<
       /** What the deployment now live on a stage declares (nothing without one). */
       const liveFlags = Effect.fnUntraced(function* (deploymentId: string | undefined) {
         if (!deploymentId) return {};
-        return Option.getOrUndefined(yield* store.getDeployment(deploymentId))?.manifest?.flags ?? {};
+        return Option.getOrUndefined(yield* deploymentRepo.get(deploymentId))?.manifest?.flags ?? {};
       });
 
       /**
@@ -297,8 +320,8 @@ export class Deployer extends Context.Service<
        * records about its route is what the next deploy or rollback goes by.
        */
       const recordStage = (app: string, stage: string, patch: Patch<StageItem>) =>
-        store
-          .updateStage(app, stage, patch)
+        stageRepo
+          .update(app, stage, patch)
           .pipe(
             Effect.catchDefect(Effect.fail),
             Effect.retry({ schedule: Schedule.exponential('200 millis'), times: 6 }),
@@ -313,14 +336,9 @@ export class Deployer extends Context.Service<
       const elsewhereFor = (app: string, stage: string) =>
         Effect.gen(function* () {
           if (stage !== PROD_STAGE) return undefined;
-          const record = Option.getOrUndefined(yield* store.getApp(app));
+          const record = Option.getOrUndefined(yield* appRepo.get(app));
           const url = `https://${stageHost(app, stage, settings.platform.domain)}`;
-          return Option.getOrUndefined(
-            yield* servedElsewhere(record, stage, url).pipe(
-              Effect.provideService(Dns, dns),
-              Effect.provideService(Settings, settings),
-            ),
-          );
+          return Option.getOrUndefined(yield* dns.servedElsewhere(record, stage, url));
         });
 
       /**
@@ -342,10 +360,17 @@ export class Deployer extends Context.Service<
         const raw = yield* artifacts.readText(ref, 'manifest.json');
         const manifest = yield* Effect.try({
           // `plat build` writes { manifest, resolved, build }; accept a bare manifest too.
-          try: () => JSON.parse(raw) as { manifest?: unknown },
+          try: () => decodeJson(raw),
           catch: (e) => new DeployFailed({ message: e instanceof Error ? e.message : String(e) }),
         }).pipe(
-          Effect.flatMap((doc) => parseManifest(doc.manifest ?? doc)),
+          Effect.flatMap((doc) =>
+            parseManifest(
+              Option.getOrElse(
+                Option.map(decodeBuild(doc), (b) => b.manifest),
+                () => doc,
+              ),
+            ),
+          ),
           Effect.mapError((e) =>
             e._tag === 'InvalidManifest' ? new DeployFailed({ message: e.message }) : e,
           ),
@@ -356,8 +381,8 @@ export class Deployer extends Context.Service<
           });
         // What's deployed is the uploaded manifest.json, which the deployment's creation never saw.
         if (manifest.auth.account) {
-          const record = yield* store.getApp(app);
-          const org = Option.isSome(record) ? yield* store.getOrg(record.value.org) : Option.none();
+          const record = yield* appRepo.get(app);
+          const org = Option.isSome(record) ? yield* orgRepo.get(record.value.org) : Option.none();
           const decision = Option.isSome(record)
             ? canDeclareAccountRoutes(record.value, Option.getOrUndefined(org), settings.platform)
             : { ok: false as const, reason: `app ${app} is not registered` };
@@ -385,7 +410,7 @@ export class Deployer extends Context.Service<
                 stage,
                 current: previousCompute,
                 sdk: dep.sdk,
-                accountConcurrency: yield* Effect.provideService(accountConcurrency, Aws, aws),
+                accountConcurrency: yield* aws.accountConcurrency,
               });
         if ('error' in choice) return yield* new DeployFailed({ message: choice.error });
         if (manifest.web?.server) {
@@ -481,8 +506,8 @@ export class Deployer extends Context.Service<
                   // The pin, or why the host is answered elsewhere, goes with the URL: `plat
                   // deploy` starts its check from that record, and none on an edge that isn't the
                   // one answering it.
-                  yield* store
-                    .updateDeployment(app, id, {
+                  yield* deploymentRepo
+                    .update(app, id, {
                       url: r.url,
                       ...(pinned ? { pin: pinned } : {}),
                       ...(elsewhere ? { servedElsewhere: elsewhere } : {}),
@@ -565,9 +590,7 @@ export class Deployer extends Context.Service<
         let waitingFor: string | undefined;
         for (;;) {
           const now = yield* Clock.currentTimeMillis;
-          const others = (yield* store.listDeployments(dep.app, 20, dep.stage)).filter(
-            (d) => d.id !== dep.id,
-          );
+          const others = (yield* deploymentRepo.list(dep.app, 20, dep.stage)).filter((d) => d.id !== dep.id);
           const running = (d: DeploymentSummary) => d.status === 'queued' || d.status === 'running';
           // Deployment ids sort by creation time.
           const newer = others.find((d) => d.id > dep.id && running(d));
@@ -597,14 +620,14 @@ export class Deployer extends Context.Service<
 
       const run = Effect.fn('Deployer.run')(
         function* (id: string) {
-          const found = yield* store.getDeployment(id);
+          const found = yield* deploymentRepo.get(id);
           if (Option.isNone(found)) {
             yield* Effect.logWarning('deploy job for unknown deployment');
             return;
           }
           const { app, stage, status } = found.value;
           // Idempotent under Lambda async retries: only one run moves it out of `queued`.
-          const claimed = yield* store.updateDeployment(
+          const claimed = yield* deploymentRepo.update(
             app,
             id,
             { status: 'running', startedAt: yield* nowIso },
@@ -626,7 +649,7 @@ export class Deployer extends Context.Service<
                   const newer = yield* awaitTurn(found.value, push);
                   if (newer) return { superseded: newer };
                   // Read once its turn came: an earlier deployment may have just changed it.
-                  return yield* deployStage(found.value, yield* store.getStage(app, stage), push, observing);
+                  return yield* deployStage(found.value, yield* stageRepo.get(app, stage), push, observing);
                 }),
               );
               if (Exit.isFailure(exit)) push({ level: 'error', msg: failureMessage(exit.cause) });
@@ -640,7 +663,7 @@ export class Deployer extends Context.Service<
             const done = outcome.value;
             if ('superseded' in done) {
               // The newer deployment owns the stage now; this one changed nothing.
-              yield* store.updateDeployment(app, id, {
+              yield* deploymentRepo.update(app, id, {
                 status: 'failed',
                 finishedAt: yield* nowIso,
                 error: supersededMessage(done.superseded),
@@ -651,8 +674,8 @@ export class Deployer extends Context.Service<
             // The stage already serves this deployment. If this write failed, the job's
             // retry would find it `running` and stop, leaving a live deployment that
             // never succeeds; so ride out throttling here.
-            yield* store
-              .updateDeployment(app, id, {
+            yield* deploymentRepo
+              .update(app, id, {
                 status: 'succeeded',
                 finishedAt: yield* nowIso,
                 url: result.url,
@@ -677,10 +700,8 @@ export class Deployer extends Context.Service<
                 const ts = yield* Clock.currentTimeMillis;
                 yield* Effect.all(
                   [
-                    seen.servedAt
-                      ? store.updateDeployment(app, id, { servedAt: seen.servedAt })
-                      : Effect.void,
-                    store.appendDeploymentEvents(app, id, [{ ts, ...edgeServed(seen) }]),
+                    seen.servedAt ? deploymentRepo.update(app, id, { servedAt: seen.servedAt }) : Effect.void,
+                    deploymentRepo.appendEvents(app, id, [{ ts, ...edgeServed(seen) }]),
                   ],
                   { discard: true },
                 ).pipe(
@@ -693,15 +714,15 @@ export class Deployer extends Context.Service<
             return;
           }
           yield* Effect.logError('deployment failed', outcome.cause);
-          yield* store.updateDeployment(app, id, {
+          yield* deploymentRepo.update(app, id, {
             status: 'failed',
             finishedAt: yield* nowIso,
             error: failureMessage(outcome.cause),
           });
           // The previous deployment (if any) is still live: failures never flip the route.
-          const now = yield* store.getStage(app, stage);
+          const now = yield* stageRepo.get(app, stage);
           const live = Option.isSome(now) && now.value.currentDeployment !== undefined;
-          yield* store.updateStage(app, stage, { status: live ? 'active' : 'failed' });
+          yield* stageRepo.update(app, stage, { status: live ? 'active' : 'failed' });
         },
         (effect, id) => Effect.annotateLogs(Effect.scoped(effect), { deployment: id }),
       );
@@ -713,7 +734,7 @@ export class Deployer extends Context.Service<
             Effect.gen(function* () {
               const push = yield* progress();
               // Its route as recorded names the response header pieces the destroy deletes with it.
-              const live = Option.getOrUndefined(yield* store.getStage(app, stage));
+              const live = Option.getOrUndefined(yield* stageRepo.get(app, stage));
               return yield* Effect.exit(
                 engine.destroy(
                   { app, stage, platform, keepData: stage === 'prod', ...liveRouteOf(live) },
@@ -724,7 +745,7 @@ export class Deployer extends Context.Service<
           );
           if (Exit.isFailure(destroyed)) {
             yield* Effect.logError('destroy failed', destroyed.cause);
-            yield* store.updateStage(app, stage, { status: 'failed' });
+            yield* stageRepo.update(app, stage, { status: 'failed' });
             return yield* Effect.failCause(destroyed.cause);
           }
           // Prod keeps its data through a destroy, its flags' rules and experiments too. The
@@ -738,8 +759,8 @@ export class Deployer extends Context.Service<
                   Effect.logWarning("could not delete a destroyed stage's flags", cause),
                 ),
               );
-          return yield* store
-            .updateStage(app, stage, { status: 'destroyed', route: undefined, previousRoute: undefined })
+          return yield* stageRepo
+            .update(app, stage, { status: 'destroyed', route: undefined, previousRoute: undefined })
             .pipe(Effect.asVoid);
         },
         (effect, app, stage) => Effect.annotateLogs(effect, { app, stage }),
@@ -752,12 +773,12 @@ export class Deployer extends Context.Service<
         stage: string,
         toDeployment?: string,
       ) {
-        const current = Option.getOrUndefined(yield* store.getStage(app, stage));
+        const current = Option.getOrUndefined(yield* stageRepo.get(app, stage));
         if (!current?.currentDeployment) return yield* refuse(`${app}/${stage} has no live deployment`);
         const targetId = toDeployment ?? current.previousDeployment;
         if (!targetId) return yield* refuse(`${app}/${stage} has no previous deployment to roll back to`);
         if (targetId === current.currentDeployment) return yield* refuse(`${targetId} is already live`);
-        const target = Option.getOrUndefined(yield* store.getDeployment(targetId));
+        const target = Option.getOrUndefined(yield* deploymentRepo.get(targetId));
         if (!target || target.app !== app || target.stage !== stage)
           return yield* refuse(`deployment ${targetId} is not part of ${app}/${stage}`);
         if (!target.route)
@@ -816,7 +837,7 @@ export class Deployer extends Context.Service<
           ...(target.url ? { url: target.url } : {}),
         });
         yield* convergeAccess(app);
-        yield* store.updateDeployment(app, current.currentDeployment, { status: 'rolled_back' });
+        yield* deploymentRepo.update(app, current.currentDeployment, { status: 'rolled_back' });
         // The flags document follows the deployment now live: the flags it declares.
         if (target.manifest)
           yield* flags

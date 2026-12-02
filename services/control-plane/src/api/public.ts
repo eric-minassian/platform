@@ -21,7 +21,9 @@ import { HttpEffect, HttpServerResponse } from 'effect/http';
 import { HttpApiBuilder } from 'effect/http-api';
 import { Settings } from '../config.ts';
 import type { AppItem, DeploymentWithManifest, StageItem } from '../records.ts';
-import { Store } from '../store.ts';
+import { Apps } from '../repos/apps.ts';
+import { Deployments } from '../repos/deployments.ts';
+import { Stages } from '../repos/stages.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
 
 const DAY_MS = RESOLUTION_MS['1d'];
@@ -75,16 +77,18 @@ export const PublicLive = HttpApiBuilder.group(
   PlatformApi,
   'public',
   Effect.fn(function* (handlers) {
-    const store = yield* Store;
+    const appRepo = yield* Apps;
+    const deploymentRepo = yield* Deployments;
+    const stageRepo = yield* Stages;
     const telemetry = yield* TelemetryQuery;
     const settings = yield* Settings;
 
     const entry = Effect.fn('directoryEntry')(function* (app: AppItem, prod: StageItem, days: number[]) {
-      const live = yield* store.getAppDeployment(app.name, prod.currentDeployment!);
+      const live = yield* deploymentRepo.getWithManifest(app.name, prod.currentDeployment!);
       if (Option.isNone(live) || live.value.manifest?.listed === false) return Option.none<PublicApp>();
       const built = live.value.computeSwitchOf
         ? Option.getOrElse(
-            yield* store.getAppDeployment(app.name, live.value.computeSwitchOf),
+            yield* deploymentRepo.getWithManifest(app.name, live.value.computeSwitchOf),
             () => live.value,
           )
         : live.value;
@@ -105,7 +109,7 @@ export const PublicLive = HttpApiBuilder.group(
         const now = yield* Clock.currentTimeMillis;
         const days = directoryDays(now);
         const [apps, stages, countingSince] = yield* Effect.all(
-          [store.listApps, store.listAllStages, telemetry.edgeCountingSince],
+          [appRepo.list, stageRepo.listAll, telemetry.edgeCountingSince],
           { concurrency: 'unbounded' },
         );
         const prodOf = new Map(stages.filter(servesProd).map((s) => [s.app, s]));

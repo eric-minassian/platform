@@ -31,7 +31,7 @@ import {
 } from '../analytics/queries.ts';
 import { Analytics } from '../analytics/service.ts';
 import { parseRange, parseSeriesRange, type SeriesRange, storedHorizonMs } from '../telemetry/query.ts';
-import { Access, stageParam } from './access.ts';
+import { Access, stageIn, stageOf } from './access.ts';
 
 interface RangeQuery {
   readonly from?: string | undefined;
@@ -84,7 +84,7 @@ export const AnalyticsLive = HttpApiBuilder.group(
     /** The app and validated stage an endpoint reads. */
     const scope = Effect.fnUntraced(function* (app: string, stage: string | undefined) {
       const found = yield* access.memberApp(app);
-      return { app: found.app.name, stage: yield* stageParam(stage) };
+      return { app: found.app.name, stage: stageOf(stage) };
     });
 
     /** `?range=`/`?from=&to=` and `?res=` as the explorer reads them (minute buckets for the last 3 days). */
@@ -119,135 +119,116 @@ export const AnalyticsLive = HttpApiBuilder.group(
     };
 
     return handlers.handleAll({
-      summary: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const filters = yield* checked(query.f);
-          return yield* analytics.summary(app, stage, yield* seriesRangeOf(query), filters);
-        }),
+      summary: Effect.fn('analytics.summary')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const filters = yield* checked(query.f);
+        return yield* analytics.summary(app, stage, yield* seriesRangeOf(query), filters);
+      }),
 
-      breakdown: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const filters = yield* checked(query.f);
-          const limit = yield* limitOf(query.limit, 50, 500);
-          return yield* analytics.breakdown(
-            app,
-            stage,
-            yield* seriesRangeOf(query),
-            query.by,
-            filters,
-            limit,
+      breakdown: Effect.fn('analytics.breakdown')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const filters = yield* checked(query.f);
+        const limit = yield* limitOf(query.limit, 50, 500);
+        return yield* analytics.breakdown(app, stage, yield* seriesRangeOf(query), query.by, filters, limit);
+      }),
+
+      vitals: Effect.fn('analytics.vitals')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        // `leave` lines (LCP, INP, CLS) say where and on what, not how the session arrived.
+        const filters = yield* checked(query.f, VITAL_DIMENSIONS);
+        return yield* analytics.vitals(app, stage, yield* seriesRangeOf(query), filters);
+      }),
+
+      vitalElements: Effect.fn('analytics.vitalElements')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const { from, to } = yield* windowOf(query, '24h');
+        const limit = yield* limitOf(query.limit, 20, 100);
+        return yield* analytics.vitalElements(app, stage, { vital: query.vital, from, to, limit });
+      }),
+
+      events: Effect.fn('analytics.events')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const manifest = Option.getOrUndefined(yield* access.liveManifest(app, stage));
+        return yield* analytics.events(
+          app,
+          stage,
+          yield* seriesRangeOf(query),
+          manifest?.analytics?.events ?? [],
+        );
+      }),
+
+      eventPropNames: Effect.fn('analytics.eventPropNames')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        if (!isEventName(params.name))
+          return yield* BadRequest.of(`${JSON.stringify(params.name)} isn't an event name`);
+        const { from, to } = yield* windowOf(query, '7d');
+        return yield* analytics.eventPropNames(app, stage, { name: params.name, from, to });
+      }),
+
+      eventProps: Effect.fn('analytics.eventProps')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        if (!isEventName(params.name))
+          return yield* BadRequest.of(`${JSON.stringify(params.name)} isn't an event name`);
+        if (!PROP_PATTERN.test(query.prop))
+          return yield* BadRequest.of(
+            'prop must be 1-64 letters, digits and underscores, starting with a letter',
           );
-        }),
+        const { from, to } = yield* windowOf(query, '7d');
+        const limit = yield* limitOf(query.limit, 20, 100);
+        return yield* analytics.eventProps(app, stage, {
+          name: params.name,
+          prop: query.prop,
+          from,
+          to,
+          limit,
+        });
+      }),
 
-      vitals: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          // `leave` lines (LCP, INP, CLS) say where and on what, not how the session arrived.
-          const filters = yield* checked(query.f, VITAL_DIMENSIONS);
-          return yield* analytics.vitals(app, stage, yield* seriesRangeOf(query), filters);
-        }),
-
-      vitalElements: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const { from, to } = yield* windowOf(query, '24h');
-          const limit = yield* limitOf(query.limit, 20, 100);
-          return yield* analytics.vitalElements(app, stage, { vital: query.vital, from, to, limit });
-        }),
-
-      events: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const manifest = Option.getOrUndefined(yield* access.liveManifest(app, stage));
-          return yield* analytics.events(
-            app,
-            stage,
-            yield* seriesRangeOf(query),
-            manifest?.analytics?.events ?? [],
+      funnel: Effect.fn('analytics.funnel')(function* ({ params, payload }) {
+        const { app, stage } = yield* scope(params.app, yield* stageIn(payload.stage));
+        const { from, to } = yield* windowOf(payload, '7d');
+        // Without steps, the stage's first funnel; none to make (no declared events) answers no steps.
+        const steps =
+          payload.steps ??
+          defaultFunnelSteps(
+            Option.getOrUndefined(yield* access.liveManifest(app, stage))?.analytics?.events ?? [],
           );
-        }),
+        if (!steps) return { unit: payload.within === 'session' ? 'session' : 'user', steps: [] } as const;
+        yield* Effect.forEach(steps, step, { discard: true });
+        return yield* analytics.funnel(app, stage, { steps, within: payload.within, from, to });
+      }),
 
-      eventPropNames: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          if (!isEventName(params.name))
-            return yield* BadRequest.of(`${JSON.stringify(params.name)} isn't an event name`);
-          const { from, to } = yield* windowOf(query, '7d');
-          return yield* analytics.eventPropNames(app, stage, { name: params.name, from, to });
-        }),
+      retention: Effect.fn('analytics.retention')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const period = query.period ?? 'week';
+        const start = yield* step(query.start);
+        const back = yield* step(query.return);
+        const { from, to } = yield* windowOf(query, RETENTION_RANGE[period]);
+        return yield* analytics.retention(app, stage, { period, start, return: back, from, to });
+      }),
 
-      eventProps: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          if (!isEventName(params.name))
-            return yield* BadRequest.of(`${JSON.stringify(params.name)} isn't an event name`);
-          if (!PROP_PATTERN.test(query.prop))
-            return yield* BadRequest.of(
-              'prop must be 1-64 letters, digits and underscores, starting with a letter',
-            );
-          const { from, to } = yield* windowOf(query, '7d');
-          const limit = yield* limitOf(query.limit, 20, 100);
-          return yield* analytics.eventProps(app, stage, {
-            name: params.name,
-            prop: query.prop,
-            from,
-            to,
-            limit,
-          });
-        }),
+      sessions: Effect.fn('analytics.sessions')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const problem = checkSessionFilters(query.f);
+        if (problem) return yield* BadRequest.of(problem);
+        const { from, to } = yield* windowOf(query, '24h');
+        const limit = yield* limitOf(query.limit, 50, MAX_SESSIONS);
+        return yield* analytics.sessions(app, stage, { filters: query.f, from, to, limit });
+      }),
 
-      funnel: ({ params, payload }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, payload.stage);
-          const { from, to } = yield* windowOf(payload, '7d');
-          // Without steps, the stage's first funnel; none to make (no declared events) answers no steps.
-          const steps =
-            payload.steps ??
-            defaultFunnelSteps(
-              Option.getOrUndefined(yield* access.liveManifest(app, stage))?.analytics?.events ?? [],
-            );
-          if (!steps) return { unit: payload.within === 'session' ? 'session' : 'user', steps: [] } as const;
-          yield* Effect.forEach(steps, step, { discard: true });
-          return yield* analytics.funnel(app, stage, { steps, within: payload.within, from, to });
-        }),
+      session: Effect.fn('analytics.session')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        if (!SID_PATTERN.test(params.sid)) return yield* BadRequest.of('invalid session id');
+        const { from, to } = yield* windowOf(query, '24h');
+        return yield* analytics.session(app, stage, { sid: params.sid, from, to });
+      }),
 
-      retention: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const period = query.period ?? 'week';
-          const start = yield* step(query.start);
-          const back = yield* step(query.return);
-          const { from, to } = yield* windowOf(query, RETENTION_RANGE[period]);
-          return yield* analytics.retention(app, stage, { period, start, return: back, from, to });
-        }),
-
-      sessions: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          const problem = checkSessionFilters(query.f);
-          if (problem) return yield* BadRequest.of(problem);
-          const { from, to } = yield* windowOf(query, '24h');
-          const limit = yield* limitOf(query.limit, 50, MAX_SESSIONS);
-          return yield* analytics.sessions(app, stage, { filters: query.f, from, to, limit });
-        }),
-
-      session: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          if (!SID_PATTERN.test(params.sid)) return yield* BadRequest.of('invalid session id');
-          const { from, to } = yield* windowOf(query, '24h');
-          return yield* analytics.session(app, stage, { sid: params.sid, from, to });
-        }),
-
-      replay: ({ params, query }) =>
-        Effect.gen(function* () {
-          const { app, stage } = yield* scope(params.app, query.stage);
-          if (!SID_PATTERN.test(params.sid)) return yield* BadRequest.of('invalid session id');
-          const { from, to } = yield* windowOf(query, '24h');
-          return yield* analytics.replay(app, stage, { sid: params.sid, from, to });
-        }),
+      replay: Effect.fn('analytics.replay')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        if (!SID_PATTERN.test(params.sid)) return yield* BadRequest.of('invalid session id');
+        const { from, to } = yield* windowOf(query, '24h');
+        return yield* analytics.replay(app, stage, { sid: params.sid, from, to });
+      }),
     });
   }),
 );

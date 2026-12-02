@@ -25,7 +25,6 @@
  * email it also reads SES's sending status, and alerts when SES pauses or
  * resumes it.
  */
-import { PutCommand } from '@aws-sdk/lib-dynamodb';
 import {
   bucketStart,
   type EmailSending,
@@ -39,11 +38,14 @@ import {
 } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Layer, Option } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
-import { Aws, sdk, tryAws, tryAwsWith } from '../aws.ts';
+import { AlertsTopic } from '../alerts/topic.ts';
 import { Settings } from '../config.ts';
 import { Dns } from '../dns.ts';
 import { AppEmail } from '../email.ts';
-import { type DeploymentWithManifest, type StageItem, Store } from '../store.ts';
+import type { DeploymentWithManifest, StageItem } from '../records.ts';
+import { Deployments } from '../repos/deployments.ts';
+import { Stages } from '../repos/stages.ts';
+import { TelemetryTable } from '../repos/telemetry.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
 
 const UPTIME_TTL_DAYS = 35;
@@ -164,15 +166,25 @@ export class Pinger extends Context.Service<
   static readonly layer: Layer.Layer<
     Pinger,
     never,
-    Aws | AppEmail | Dns | Settings | Store | TelemetryQuery | HttpClient.HttpClient
+    | AlertsTopic
+    | AppEmail
+    | Deployments
+    | Dns
+    | HttpClient.HttpClient
+    | Settings
+    | Stages
+    | TelemetryQuery
+    | TelemetryTable
   > = Layer.effect(
     Pinger,
     Effect.gen(function* () {
-      const aws = yield* Aws;
+      const alerts = yield* AlertsTopic;
+      const telemetryTable = yield* TelemetryTable;
       const dns = yield* Dns;
       const email = yield* AppEmail;
       const settings = yield* Settings;
-      const store = yield* Store;
+      const deploymentRepo = yield* Deployments;
+      const stageRepo = yield* Stages;
       const telemetry = yield* TelemetryQuery;
       const http = yield* HttpClient.HttpClient;
 
@@ -190,18 +202,7 @@ export class Pinger extends Context.Service<
         return { ok: status >= 200 && status < 300, status, ms } satisfies CheckResult;
       });
 
-      const alert = (subject: string, message: string) =>
-        Effect.gen(function* () {
-          const { alertsTopicArn } = yield* settings.runtime;
-          if (!alertsTopicArn) return;
-          yield* tryAwsWith(
-            sdk(() => import('@aws-sdk/client-sns')),
-            (m) =>
-              aws
-                .sns()
-                .send(new m.PublishCommand({ TopicArn: alertsTopicArn, Subject: subject, Message: message })),
-          );
-        });
+      const alert = (subject: string, message: string) => alerts.publish(subject, message);
 
       /** Records SES's sending status for a prod stage that sends email, and alerts when it changes. */
       const checkEmail = Effect.fnUntraced(function* (
@@ -211,7 +212,7 @@ export class Pinger extends Context.Service<
         if (live?.manifest?.email === undefined) {
           // A stage that stopped sending email has no pause to remember.
           if (s.emailPaused !== undefined)
-            yield* store.updateStage(s.app, s.stage, { emailPaused: undefined, emailChangedAt: undefined });
+            yield* stageRepo.update(s.app, s.stage, { emailPaused: undefined, emailChangedAt: undefined });
           return;
         }
         // None while the stage's tenant doesn't exist yet.
@@ -225,7 +226,7 @@ export class Pinger extends Context.Service<
         }
         if (next.paused !== s.emailPaused) {
           const ts = yield* Clock.currentTimeMillis;
-          yield* store.updateStage(s.app, s.stage, {
+          yield* stageRepo.update(s.app, s.stage, {
             emailPaused: next.paused,
             ...(next.transition ? { emailChangedAt: new Date(ts).toISOString() } : {}),
           });
@@ -258,14 +259,13 @@ export class Pinger extends Context.Service<
         const now = yield* dns.hostConflict(new URL(s.url).hostname, settings.platform.edgeHost);
         const reason = Option.getOrUndefined(now);
         if (reason !== s.servedElsewhere)
-          yield* store.updateStage(s.app, s.stage, { servedElsewhere: reason });
+          yield* stageRepo.update(s.app, s.stage, { servedElsewhere: reason });
         return reason !== undefined;
       });
 
       const checkStage = Effect.fnUntraced(function* (s: StageItem) {
-        const { telemetryTable } = yield* settings.runtime;
         const live = s.currentDeployment
-          ? Option.getOrUndefined(yield* store.getAppDeployment(s.app, s.currentDeployment))
+          ? Option.getOrUndefined(yield* deploymentRepo.getWithManifest(s.app, s.currentDeployment))
           : undefined;
         // The route names a Web Function endpoint only when there's a server: the answer when the
         // live deployment can't be read.
@@ -279,22 +279,17 @@ export class Pinger extends Context.Service<
         if (Option.isSome(result)) {
           const r = result.value;
           const ts = yield* Clock.currentTimeMillis;
-          yield* tryAws(() =>
-            aws.ddb().send(
-              new PutCommand({
-                TableName: telemetryTable,
-                Item: {
-                  pk: telemetryKeys.uptime(s.app, s.stage),
-                  sk: telemetryKeys.time(ts),
-                  ...r,
-                  ttl: Math.floor(ts / 1000) + UPTIME_TTL_DAYS * 86_400,
-                },
-              }),
-            ),
-          );
+          yield* telemetryTable.put({
+            Item: {
+              pk: telemetryKeys.uptime(s.app, s.stage),
+              sk: telemetryKeys.time(ts),
+              ...r,
+              ttl: Math.floor(ts / 1000) + UPTIME_TTL_DAYS * 86_400,
+            },
+          });
           const next = nextUptimeState(s, r.ok);
           if (next.up !== s.up || next.failures !== (s.failures ?? 0)) {
-            yield* store.updateStage(s.app, s.stage, {
+            yield* stageRepo.update(s.app, s.stage, {
               up: next.up,
               failures: next.failures,
               ...(next.transition ? { upChangedAt: new Date(ts).toISOString() } : {}),
@@ -321,7 +316,7 @@ export class Pinger extends Context.Service<
       });
 
       const run = Effect.gen(function* () {
-        const stages = (yield* store.listAllStages).filter(
+        const stages = (yield* stageRepo.listAll).filter(
           (s) => s.stage === PROD_STAGE && s.status === 'active',
         );
         const up = yield* Effect.forEach(stages, checkStage, { concurrency: 8 });

@@ -1,10 +1,12 @@
 /** Orgs: who manages which apps, and the platform members who can be put in one. */
 import { findMember, type OrgMember } from '@ericminassian/platform-core';
 import {
-  type ApiError,
+  type BadRequest,
   Conflict,
+  CurrentMember,
   Forbidden,
   type MemberPrincipal,
+  type NotFound,
   PlatformApi,
 } from '@ericminassian/platform-core/platform-api';
 import { DateTime, Effect, Option } from 'effect';
@@ -20,7 +22,9 @@ import {
   check,
 } from '../authz.ts';
 import { Settings } from '../config.ts';
-import { type OrgItem, type OrgPatch, Store } from '../store.ts';
+import type { OrgItem } from '../records.ts';
+import type { OrgPatch } from '../repos/orgs.ts';
+import { Orgs } from '../repos/orgs.ts';
 import { Access, publicOrg } from './access.ts';
 
 /** A new org with `by` as its owner (pure). */
@@ -43,7 +47,7 @@ export const OrgsLive = HttpApiBuilder.group(
   Effect.fn(function* (handlers) {
     const access = yield* Access;
     const settings = yield* Settings;
-    const store = yield* Store;
+    const orgRepo = yield* Orgs;
     const stageAccess = yield* StageAccess;
     const now = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -54,12 +58,15 @@ export const OrgsLive = HttpApiBuilder.group(
      */
     const change = Effect.fnUntraced(function* (
       name: string,
-      decide: (org: OrgItem, me: MemberPrincipal) => Effect.Effect<OrgPatch, ApiError>,
+      decide: (
+        org: OrgItem,
+        me: MemberPrincipal,
+      ) => Effect.Effect<OrgPatch, BadRequest | NotFound | Conflict | Forbidden>,
     ) {
       for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
         const { org, member } = yield* access.memberOrg(name, true);
         const patch = yield* decide(org, member);
-        const next = yield* store.updateOrg(name, org.version, patch);
+        const next = yield* orgRepo.update(name, org.version, patch);
         if (Option.isSome(next)) return next.value;
       }
       return yield* new Conflict({ code: 'changed', message: `${name} kept changing; try again` });
@@ -67,105 +74,99 @@ export const OrgsLive = HttpApiBuilder.group(
 
     return handlers.handleAll({
       members: () =>
-        Effect.as(
-          access.member,
-          settings.platform.members.map(({ github, role }) => ({ github, role })),
+        Effect.succeed(settings.platform.members.map(({ github, role }) => ({ github, role }))).pipe(
+          Effect.withSpan('orgs.members'),
         ),
 
-      list: () =>
-        Effect.gen(function* () {
-          const [me, orgs] = yield* Effect.all([access.member, store.listOrgs], { concurrency: 'unbounded' });
-          return orgs
-            .filter((o) => canSeeOrg(me, o))
-            .map(publicOrg)
-            .toSorted((a, b) => a.name.localeCompare(b.name));
-        }),
+      list: Effect.fn('orgs.list')(function* () {
+        const me = yield* CurrentMember;
+        const orgs = yield* orgRepo.list;
+        return orgs
+          .filter((o) => canSeeOrg(me, o))
+          .map(publicOrg)
+          .toSorted((a, b) => a.name.localeCompare(b.name));
+      }),
 
-      create: ({ payload }) =>
-        Effect.gen(function* () {
-          const me = yield* access.member;
-          const name = payload.name;
-          yield* check(canCreateOrg(me, name, settings.platform));
-          const org = newOrg(name, me.github, yield* now, payload.description?.trim());
-          yield* store
-            .createOrg(org)
-            .pipe(
-              Effect.catchTag('AlreadyExists', () =>
-                Effect.fail(new Conflict({ code: 'exists', message: `org ${name} already exists` })),
+      create: Effect.fn('orgs.create')(function* ({ payload }) {
+        const me = yield* CurrentMember;
+        const name = payload.name;
+        yield* check(canCreateOrg(me, name, settings.platform));
+        const org = newOrg(name, me.github, yield* now, payload.description?.trim());
+        yield* orgRepo
+          .create(org)
+          .pipe(
+            Effect.catchTag('AlreadyExists', () =>
+              Effect.fail(new Conflict({ code: 'exists', message: `org ${name} already exists` })),
+            ),
+          );
+        return publicOrg(org);
+      }),
+
+      get: Effect.fn('orgs.get')(function* ({ params }) {
+        return publicOrg((yield* access.memberOrg(params.org)).org);
+      }),
+
+      update: Effect.fn('orgs.update')(function* ({ params, payload }) {
+        const changed = yield* change(params.org, (org, me) =>
+          canManageOrg(me, org)
+            ? Effect.succeed({
+                ...(payload.description !== undefined
+                  ? { description: payload.description.trim() || undefined }
+                  : {}),
+                ...(payload.github !== undefined ? { github: payload.github ?? undefined } : {}),
+              })
+            : Effect.fail(
+                new Forbidden({ code: 'owners_only', message: `only owners of ${org.name} can change it` }),
               ),
-            );
-          return publicOrg(org);
-        }),
+        );
+        return publicOrg(changed);
+      }),
 
-      get: ({ params }) => Effect.map(access.memberOrg(params.org), ({ org }) => publicOrg(org)),
+      remove: Effect.fn('orgs.remove')(function* ({ params }) {
+        for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+          const { org, member } = yield* access.memberOrg(params.org, true);
+          yield* check(canDeleteOrg(member, org));
+          // Refused when it changed or gained an app since the read: read again and decide again.
+          if (yield* orgRepo.delete(org.name, org.version)) return yield* Effect.void;
+        }
+        return yield* new Conflict({ code: 'changed', message: `${params.org} kept changing; try again` });
+      }),
 
-      update: ({ params, payload }) =>
-        Effect.map(
-          change(params.org, (org, me) =>
-            canManageOrg(me, org)
-              ? Effect.succeed({
-                  ...(payload.description !== undefined
-                    ? { description: payload.description.trim() || undefined }
-                    : {}),
-                  ...(payload.github !== undefined ? { github: payload.github ?? undefined } : {}),
-                })
-              : Effect.fail(
-                  new Forbidden({ code: 'owners_only', message: `only owners of ${org.name} can change it` }),
-                ),
-          ),
-          publicOrg,
-        ),
+      setMember: Effect.fn('orgs.setMember')(function* ({ params, payload }) {
+        const changed = yield* change(params.org, (org, me) =>
+          Effect.gen(function* () {
+            yield* check(canSetOrgMember(me, org, params.github, payload.role, settings.platform));
+            const existing = org.members.find((m) => m.github.toLowerCase() === params.github.toLowerCase());
+            const member: OrgMember = existing
+              ? { ...existing, role: payload.role }
+              : {
+                  // As platform.config.ts spells it.
+                  github: findMember(settings.platform, params.github)?.github ?? params.github,
+                  role: payload.role,
+                  addedAt: yield* now,
+                  addedBy: me.github,
+                };
+            return {
+              members: existing
+                ? org.members.map((m) => (m === existing ? member : m))
+                : [...org.members, member],
+            };
+          }),
+        );
+        return publicOrg(changed);
+      }),
 
-      remove: ({ params }) =>
-        Effect.gen(function* () {
-          for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-            const { org, member } = yield* access.memberOrg(params.org, true);
-            yield* check(canDeleteOrg(member, org));
-            // Refused when it changed or gained an app since the read: read again and decide again.
-            if (yield* store.deleteOrg(org.name, org.version)) return yield* Effect.void;
-          }
-          return yield* new Conflict({ code: 'changed', message: `${params.org} kept changing; try again` });
-        }),
-
-      setMember: ({ params, payload }) =>
-        Effect.map(
-          change(params.org, (org, me) =>
-            Effect.gen(function* () {
-              yield* check(canSetOrgMember(me, org, params.github, payload.role, settings.platform));
-              const existing = org.members.find(
-                (m) => m.github.toLowerCase() === params.github.toLowerCase(),
-              );
-              const member: OrgMember = existing
-                ? { ...existing, role: payload.role }
-                : {
-                    // As platform.config.ts spells it.
-                    github: findMember(settings.platform, params.github)?.github ?? params.github,
-                    role: payload.role,
-                    addedAt: yield* now,
-                    addedBy: me.github,
-                  };
-              return {
-                members: existing
-                  ? org.members.map((m) => (m === existing ? member : m))
-                  : [...org.members, member],
-              };
-            }),
-          ),
-          publicOrg,
-        ),
-
-      removeMember: ({ params }) =>
-        Effect.gen(function* () {
-          const left = yield* change(params.org, (org, me) =>
-            Effect.as(check(canRemoveOrgMember(me, org, params.github)), {
-              members: org.members.filter((m) => m.github.toLowerCase() !== params.github.toLowerCase()),
-            }),
-          );
-          // They may hold cookies for its apps' protected stages: new keys end them.
-          yield* Effect.forEach(left.apps, (app) => stageAccess.renew(app), { discard: true }).pipe(
-            Effect.orDie,
-          );
-        }),
+      removeMember: Effect.fn('orgs.removeMember')(function* ({ params }) {
+        const left = yield* change(params.org, (org, me) =>
+          Effect.as(check(canRemoveOrgMember(me, org, params.github)), {
+            members: org.members.filter((m) => m.github.toLowerCase() !== params.github.toLowerCase()),
+          }),
+        );
+        // They may hold cookies for its apps' protected stages: new keys end them.
+        yield* Effect.forEach(left.apps, (app) => stageAccess.renew(app), { discard: true }).pipe(
+          Effect.orDie,
+        );
+      }),
     });
   }),
 );

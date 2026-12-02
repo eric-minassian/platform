@@ -615,7 +615,7 @@ export function addEdgeLines(
  * row has none, and the update returns the row: `maxFollowUps` then raises
  * those the batch beat, which after a bucket's first few batches is rare.
  */
-export function rollupUpdateInput(table: string, u: RollupUpdate) {
+export function rollupUpdateInput(u: RollupUpdate) {
   const names: Record<string, string> = { '#ttl': 'ttl' };
   const values: Record<string, unknown> = { ':ttl': u.ttl };
   const adds: string[] = [];
@@ -637,7 +637,6 @@ export function rollupUpdateInput(table: string, u: RollupUpdate) {
     sets.push(`#x${i} = if_not_exists(#x${i}, :x${i})`);
   });
   return {
-    TableName: table,
     Key: { pk: u.pk, sk: u.sk },
     UpdateExpression: `SET ${sets.join(', ')}${adds.length ? ` ADD ${adds.join(', ')}` : ''}`,
     ExpressionAttributeNames: names,
@@ -651,14 +650,13 @@ export function rollupUpdateInput(table: string, u: RollupUpdate) {
  * the row `rollupUpdateInput` returned. Each applies only while the stored
  * value is still lower, so concurrent batches keep the largest.
  */
-export function maxFollowUps(table: string, u: RollupUpdate, row: Record<string, unknown> | undefined) {
+export function maxFollowUps(u: RollupUpdate, row: Readonly<Record<string, unknown>> | undefined) {
   return Object.entries(u.max ?? {})
     .filter(([k, v]) => {
       const stored = row?.[k];
       return typeof stored === 'number' && stored < v;
     })
     .map(([k, v]) => ({
-      TableName: table,
       Key: { pk: u.pk, sk: u.sk },
       UpdateExpression: 'SET #m = :m',
       ConditionExpression: '#m < :m',

@@ -5,7 +5,12 @@
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { safeRedirect } from '@ericminassian/platform-core/auth';
-import { Forbidden, PlatformApi, Unauthenticated } from '@ericminassian/platform-core/platform-api';
+import {
+  CurrentMember,
+  Forbidden,
+  PlatformApi,
+  Unauthenticated,
+} from '@ericminassian/platform-core/platform-api';
 import { Duration, Effect, Option } from 'effect';
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
 import { HttpApiBuilder } from 'effect/http-api';
@@ -13,7 +18,7 @@ import { CONSOLE_COOKIE, TOKEN_TTL_SECONDS, Tokens } from '../auth.ts';
 import { memberFor } from '../authz.ts';
 import { Settings } from '../config.ts';
 import { authorizeUrl, GitHub } from '../github.ts';
-import { Access } from './access.ts';
+import { queryParam } from './request.ts';
 
 const OAUTH_COOKIE = '__plat_oauth';
 
@@ -21,40 +26,34 @@ export const SessionLive = HttpApiBuilder.group(
   PlatformApi,
   'session',
   Effect.fn(function* (handlers) {
-    const access = yield* Access;
     const github = yield* GitHub;
     const settings = yield* Settings;
     const tokens = yield* Tokens;
 
     return handlers.handleAll({
-      cliLogin: ({ payload }) =>
-        Effect.gen(function* () {
-          const login = yield* github
-            .login(payload.githubToken)
-            .pipe(Effect.mapError((e) => Unauthenticated.of(e.message)));
-          const member = memberFor(settings.platform, login);
-          if (!member) {
-            return yield* new Forbidden({
-              code: 'not_a_member',
-              message: `${login} is not invited. Ask an admin to add you to platform.config.ts.`,
-            });
-          }
-          const { token, expiresAt } = yield* tokens.issue(member.github, 'cli');
-          return { token, github: member.github, role: member.role, expiresAt };
-        }),
-      me: () => Effect.map(access.member, (me) => ({ github: me.github, role: me.role })),
+      cliLogin: Effect.fn('session.cliLogin')(function* ({ payload }) {
+        const login = yield* github
+          .login(payload.githubToken)
+          .pipe(Effect.mapError((e) => Unauthenticated.of(e.message)));
+        const member = memberFor(settings.platform, login);
+        if (!member) {
+          return yield* new Forbidden({
+            code: 'not_a_member',
+            message: `${login} is not invited. Ask an admin to add you to platform.config.ts.`,
+          });
+        }
+        const { token, expiresAt } = yield* tokens.issue(member.github, 'cli');
+        return { token, github: member.github, role: member.role, expiresAt };
+      }),
+      me: Effect.fn('session.me')(function* () {
+        const me = yield* CurrentMember;
+        return { github: me.github, role: me.role };
+      }),
     });
   }),
 );
 
 const text = (body: string, status: number) => HttpServerResponse.text(body, { status });
-
-/** One query parameter (the first, if repeated). */
-const queryParam = (name: string) =>
-  Effect.map(HttpServerRequest.ParsedSearchParams, (params) => {
-    const value = params[name];
-    return Array.isArray(value) ? value[0] : value;
-  });
 
 /** Constant-time comparison of the state GitHub returned with the one the login set. */
 const sameState = (expected: string, actual: string) =>

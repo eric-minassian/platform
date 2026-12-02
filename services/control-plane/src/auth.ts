@@ -6,17 +6,21 @@
  */
 import { PLATFORM_DEFAULTS } from '@ericminassian/platform-core';
 import {
+  AdminOnly,
   Authenticated,
   CSRF_HEADER,
+  CurrentMember,
   CurrentPrincipal,
   Forbidden,
+  MemberOnly,
+  type MemberPrincipal,
   type Principal,
   Unauthenticated,
 } from '@ericminassian/platform-core/platform-api';
-import { Clock, Context, Effect, Layer, Option, Schema } from 'effect';
+import { Clock, Context, Effect, Layer, Option, Redacted, Schema } from 'effect';
 import { HttpServerRequest } from 'effect/http';
 import { createRemoteJWKSet, decodeJwt, jwtVerify, SignJWT } from 'jose';
-import { ciPrincipalFromClaims, type GithubOidcClaims, memberFor } from './authz.ts';
+import { ciPrincipalFromClaims, GithubOidcClaims, memberFor } from './authz.ts';
 import { Settings } from './config.ts';
 
 export const CONSOLE_COOKIE = '__plat_console';
@@ -53,6 +57,7 @@ export class Tokens extends Context.Service<
     Tokens,
     Effect.gen(function* () {
       const settings = yield* Settings;
+      const decodeClaims = Schema.decodeUnknownEffect(GithubOidcClaims);
       // jose caches the key set and refetches it when GitHub rotates keys.
       const githubJwks = createRemoteJWKSet(new URL(`${GITHUB_OIDC_ISSUER}/.well-known/jwks`));
 
@@ -67,7 +72,7 @@ export class Tokens extends Context.Service<
             .setSubject(github)
             .setIssuedAt()
             .setExpirationTime(exp)
-            .sign(key),
+            .sign(Redacted.value(key)),
         );
         return { token, expiresAt: new Date(exp * 1000).toISOString() };
       });
@@ -76,7 +81,11 @@ export class Tokens extends Context.Service<
         const key = yield* settings.sessionKey;
         const { payload } = yield* Effect.tryPromise({
           try: () =>
-            jwtVerify(token, key, { issuer: ISSUER, audience: `platform-${use}`, algorithms: ['HS256'] }),
+            jwtVerify(token, Redacted.value(key), {
+              issuer: ISSUER,
+              audience: `platform-${use}`,
+              algorithms: ['HS256'],
+            }),
           catch: invalid,
         });
         if (!payload.sub) return yield* new InvalidToken({ message: 'token has no subject' });
@@ -93,7 +102,10 @@ export class Tokens extends Context.Service<
             }),
           catch: invalid,
         });
-        return payload as GithubOidcClaims;
+        // Signed by GitHub, so a claim of another shape is a token this code can't read: refused.
+        return yield* decodeClaims(payload).pipe(
+          Effect.mapError((e) => new InvalidToken({ message: `unexpected claims: ${e.message}` })),
+        );
       });
 
       return Tokens.of({ issue, verify, verifyGithubOidc });
@@ -113,6 +125,38 @@ export const DevUser = Context.Reference<Option.Option<string>>(
   },
 );
 
+/** Who is signed in to the console, from its session cookie. */
+export class ConsoleSession extends Context.Service<
+  ConsoleSession,
+  {
+    /**
+     * The member the request's console cookie was issued to, while they're
+     * still a member; none without a cookie, or with one that doesn't verify.
+     */
+    readonly member: Effect.Effect<
+      Option.Option<MemberPrincipal>,
+      never,
+      HttpServerRequest.HttpServerRequest
+    >;
+  }
+>()('@ericminassian/platform-control-plane/ConsoleSession') {
+  static readonly layer: Layer.Layer<ConsoleSession, never, Settings | Tokens> = Layer.effect(
+    ConsoleSession,
+    Effect.gen(function* () {
+      const settings = yield* Settings;
+      const tokens = yield* Tokens;
+      const member = Effect.gen(function* () {
+        const cookie = (yield* HttpServerRequest.HttpServerRequest).cookies[CONSOLE_COOKIE];
+        if (!cookie) return Option.none<MemberPrincipal>();
+        // A cookie that doesn't verify, or of someone no longer a member, counts as signed out.
+        const login = yield* tokens.verify(cookie, 'console').pipe(Effect.option);
+        return Option.flatMap(login, (github) => Option.fromNullishOr(memberFor(settings.platform, github)));
+      }).pipe(Effect.withSpan('ConsoleSession.member'));
+      return ConsoleSession.of({ member });
+    }),
+  );
+}
+
 /** Methods a cross-site form can't send with a body, so the CSRF header isn't needed. */
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
@@ -120,65 +164,85 @@ const notAMember = (github: string) =>
   new Forbidden({ code: 'not_a_member', message: `${github} is not a platform member` });
 
 /** `Authenticated`: who is calling, from a bearer token or the console cookie. */
-export const AuthenticatedLive: Layer.Layer<Authenticated, never, Settings | Tokens> = Layer.effect(
-  Authenticated,
-  Effect.gen(function* () {
-    const settings = yield* Settings;
-    const tokens = yield* Tokens;
-    const devUser = yield* DevUser;
-    const member = (github: string) => Option.fromNullishOr(memberFor(settings.platform, github));
+export const AuthenticatedLive: Layer.Layer<Authenticated, never, ConsoleSession | Settings | Tokens> =
+  Layer.effect(
+    Authenticated,
+    Effect.gen(function* () {
+      const settings = yield* Settings;
+      const tokens = yield* Tokens;
+      const session = yield* ConsoleSession;
+      const devUser = yield* DevUser;
+      const member = (github: string) => Option.fromNullishOr(memberFor(settings.platform, github));
 
-    const fromBearer = Effect.fnUntraced(function* (token: string) {
-      const iss = yield* Effect.try({
-        try: () => decodeJwt(token).iss,
-        catch: () => Unauthenticated.of('malformed bearer token'),
-      });
-      if (iss === GITHUB_OIDC_ISSUER) {
-        const claims = yield* tokens
-          .verifyGithubOidc(token)
-          .pipe(Effect.mapError((e) => Unauthenticated.of(`invalid GitHub OIDC token: ${e.message}`)));
-        const ci = ciPrincipalFromClaims(claims);
-        if (!ci) return yield* Unauthenticated.of('GitHub OIDC token is missing repository claims');
-        return ci;
-      }
-      const github = yield* tokens
-        .verify(token, 'cli')
-        .pipe(
-          Effect.mapError(() => Unauthenticated.of('invalid or expired platform token; run `plat login`')),
-        );
-      return yield* Effect.fromOption(member(github)).pipe(Effect.mapError(() => notAMember(github)));
-    });
-
-    /** A cookie that doesn't verify, or of someone no longer a member, counts as signed out. */
-    const fromCookie = (token: string) =>
-      tokens.verify(token, 'console').pipe(
-        Effect.map(member),
-        Effect.orElseSucceed(() => Option.none()),
-      );
-
-    return Authenticated.of((httpEffect) =>
-      Effect.gen(function* () {
-        const request = yield* HttpServerRequest.HttpServerRequest;
-        const bearer = request.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
-        const cookie = request.cookies[CONSOLE_COOKIE];
-        const principal: Option.Option<Principal> = Option.isSome(devUser)
-          ? member(devUser.value)
-          : bearer
-            ? Option.some(yield* fromBearer(bearer))
-            : cookie
-              ? yield* fromCookie(cookie)
-              : Option.none();
-        if (Option.isNone(principal))
-          return yield* Unauthenticated.of('sign in at the console or run `plat login`');
-        const viaCookie = Option.isNone(devUser) && !bearer;
-        if (viaCookie && !SAFE_METHODS.has(request.method) && request.headers[CSRF_HEADER] !== '1') {
-          return yield* new Forbidden({
-            code: 'csrf',
-            message: `cookie-authenticated writes need the ${CSRF_HEADER} header`,
-          });
+      const fromBearer = Effect.fnUntraced(function* (token: string) {
+        const iss = yield* Effect.try({
+          try: () => decodeJwt(token).iss,
+          catch: () => Unauthenticated.of('malformed bearer token'),
+        });
+        if (iss === GITHUB_OIDC_ISSUER) {
+          const claims = yield* tokens
+            .verifyGithubOidc(token)
+            .pipe(Effect.mapError((e) => Unauthenticated.of(`invalid GitHub OIDC token: ${e.message}`)));
+          const ci = ciPrincipalFromClaims(claims);
+          if (!ci) return yield* Unauthenticated.of('GitHub OIDC token is missing repository claims');
+          return ci;
         }
-        return yield* Effect.provideService(httpEffect, CurrentPrincipal, principal.value);
-      }),
-    );
-  }),
+        const github = yield* tokens
+          .verify(token, 'cli')
+          .pipe(
+            Effect.mapError(() => Unauthenticated.of('invalid or expired platform token; run `plat login`')),
+          );
+        return yield* Effect.fromOption(member(github)).pipe(Effect.mapError(() => notAMember(github)));
+      });
+
+      return Authenticated.of((httpEffect) =>
+        Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          const bearer = request.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
+          const principal: Option.Option<Principal> = Option.isSome(devUser)
+            ? member(devUser.value)
+            : bearer
+              ? Option.some(yield* fromBearer(bearer))
+              : yield* session.member;
+          if (Option.isNone(principal))
+            return yield* Unauthenticated.of('sign in at the console or run `plat login`');
+          const viaCookie = Option.isNone(devUser) && !bearer;
+          if (viaCookie && !SAFE_METHODS.has(request.method) && request.headers[CSRF_HEADER] !== '1') {
+            return yield* new Forbidden({
+              code: 'csrf',
+              message: `cookie-authenticated writes need the ${CSRF_HEADER} header`,
+            });
+          }
+          return yield* Effect.provideService(httpEffect, CurrentPrincipal, principal.value);
+        }),
+      );
+    }),
+  );
+
+const membersOnly = new Forbidden({ code: 'members_only', message: 'this endpoint needs a member token' });
+const adminsOnly = new Forbidden({ code: 'admins_only', message: 'this endpoint is for platform admins' });
+
+/** `MemberOnly`: a CI run's token is refused; a member is the endpoint's `CurrentMember`. */
+export const MemberOnlyLive: Layer.Layer<MemberOnly> = Layer.succeed(
+  MemberOnly,
+  MemberOnly.of((httpEffect) =>
+    Effect.gen(function* () {
+      const p = yield* CurrentPrincipal;
+      if (p.kind !== 'member') return yield* membersOnly;
+      return yield* Effect.provideService(httpEffect, CurrentMember, p);
+    }),
+  ),
+);
+
+/** `AdminOnly`: platform admins alone. */
+export const AdminOnlyLive: Layer.Layer<AdminOnly> = Layer.succeed(
+  AdminOnly,
+  AdminOnly.of((httpEffect) =>
+    Effect.gen(function* () {
+      const p = yield* CurrentPrincipal;
+      if (p.kind !== 'member') return yield* membersOnly;
+      if (p.role !== 'admin') return yield* adminsOnly;
+      return yield* Effect.provideService(httpEffect, CurrentMember, p);
+    }),
+  ),
 );

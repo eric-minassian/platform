@@ -117,15 +117,17 @@ import {
   AlertRule,
   AlertRuleInput,
   LogFilters,
+  QUERY_RESOLUTION_MS,
+  QueryResolution,
   SeriesQuery,
   TraceFilters,
 } from './explore.ts';
+import { APP_NAME_PATTERN, validateAppName, validateStageName } from './naming.ts';
 
 // ---------------------------------------------------------------------------
 // Errors: one class per status, each encoded as `{ error: { code, message } }`
 // ---------------------------------------------------------------------------
 
-const errorFields = { code: Schema.String, message: Schema.String };
 type ErrorFields = { readonly code: string; readonly message: string };
 
 /** The wire schema for an error class: its `code`/`message` nested under `error`, answered with `status`. */
@@ -139,19 +141,20 @@ const onTheWire = <
 ) =>
   ApiErrorBody.pipe(
     Schema.decodeTo(error, {
+      // The class decodes the code: one it doesn't name is a body this API never answers.
       decode: SchemaGetter.transform((body) => ({ _tag: tag, ...body.error })),
       encode: SchemaGetter.transform(({ code, message }) => ({ error: { code, message } })),
     }),
     HttpApiSchema.status(status),
   );
 
-/**
- * 400 `bad_request` (also every request that fails its schema), or for orgs
- * `invalid_name`, `not_a_platform_member` and `not_an_org_member`.
- */
+/** 400: `bad_request` (also every request that fails its schema), and for orgs `invalid_name` and `not_a_platform_member`. */
 export class BadRequest extends Schema.TaggedError<BadRequest, { readonly brand: unique symbol }>()(
   'BadRequest',
-  errorFields,
+  {
+    code: Schema.Literals(['bad_request', 'invalid_name', 'not_a_platform_member', 'payload_too_large']),
+    message: Schema.String,
+  },
 ) {
   static readonly of = (message: string) => new BadRequest({ code: 'bad_request', message });
 }
@@ -159,42 +162,74 @@ export class BadRequest extends Schema.TaggedError<BadRequest, { readonly brand:
 /** 401 `unauthenticated`: no or invalid credentials. */
 export class Unauthenticated extends Schema.TaggedError<Unauthenticated, { readonly brand: unique symbol }>()(
   'Unauthenticated',
-  errorFields,
+  { code: Schema.Literal('unauthenticated'), message: Schema.String },
 ) {
   static readonly of = (message: string) => new Unauthenticated({ code: 'unauthenticated', message });
 }
 
 /**
- * 403: `forbidden`, `members_only`, `admins_only`, `not_a_member`, `csrf`, and for orgs
- * `owners_only`, `reserved` (another member's personal org name) and `not_in_org`.
+ * 403: `forbidden`, `members_only`, `admins_only`, `not_a_member`, `csrf`, `admin_owner_required`,
+ * `console` (the console's own access), and for orgs `owners_only`, `reserved` (another member's
+ * personal org name) and `not_in_org`.
  */
 export class Forbidden extends Schema.TaggedError<Forbidden, { readonly brand: unique symbol }>()(
   'Forbidden',
-  errorFields,
+  {
+    code: Schema.Literals([
+      'forbidden',
+      'members_only',
+      'admins_only',
+      'not_a_member',
+      'csrf',
+      'admin_owner_required',
+      'console',
+      'owners_only',
+      'reserved',
+      'not_in_org',
+    ]),
+    message: Schema.String,
+  },
 ) {}
 
-/** 404 `not_found`. */
-export class NotFound extends Schema.TaggedError<NotFound, { readonly brand: unique symbol }>()(
-  'NotFound',
-  errorFields,
-) {
+/** 404 `not_found`, and for orgs `not_an_org_member`. */
+export class NotFound extends Schema.TaggedError<NotFound, { readonly brand: unique symbol }>()('NotFound', {
+  code: Schema.Literals(['not_found', 'not_an_org_member']),
+  message: Schema.String,
+}) {
   static readonly of = (what: string) => new NotFound({ code: 'not_found', message: `${what} not found` });
 }
 
 /**
- * 409: `exists`, `dns_conflict`, `has_stages`, `has_apps`, `last_owner`, `changed`, `already_started`, `rollback_failed`,
- * `redrive_failed`, `discard_failed`, `paused_by_aws`, and for flags `changed`,
- * `declared`, `undeclared`, `experiment_running`, `stopped`.
+ * 409: `exists`, `dns_conflict`, `has_stages`, `has_apps`, `last_owner`, `changed`, `already_started`,
+ * `rollback_failed`, `redrive_failed`, `discard_failed`, `paused_by_aws`, for flags `declared`,
+ * `undeclared`, `experiment_running` and `stopped`, and `demo` (what the demo API doesn't do).
  */
-export class Conflict extends Schema.TaggedError<Conflict, { readonly brand: unique symbol }>()(
-  'Conflict',
-  errorFields,
-) {}
+export class Conflict extends Schema.TaggedError<Conflict, { readonly brand: unique symbol }>()('Conflict', {
+  code: Schema.Literals([
+    'exists',
+    'dns_conflict',
+    'has_stages',
+    'has_apps',
+    'last_owner',
+    'changed',
+    'already_started',
+    'rollback_failed',
+    'redrive_failed',
+    'discard_failed',
+    'paused_by_aws',
+    'declared',
+    'undeclared',
+    'experiment_running',
+    'stopped',
+    'demo',
+  ]),
+  message: Schema.String,
+}) {}
 
 /** 422 `invalid_manifest`: the deployment's `plat.config.ts` doesn't validate. */
 export class InvalidManifest extends Schema.TaggedError<InvalidManifest, { readonly brand: unique symbol }>()(
   'InvalidManifest',
-  errorFields,
+  { code: Schema.Literal('invalid_manifest'), message: Schema.String },
 ) {
   static readonly of = (message: string) => new InvalidManifest({ code: 'invalid_manifest', message });
 }
@@ -202,7 +237,7 @@ export class InvalidManifest extends Schema.TaggedError<InvalidManifest, { reado
 /** 429 `limit`: an app or stage limit from `platform.config.ts`. */
 export class LimitReached extends Schema.TaggedError<LimitReached, { readonly brand: unique symbol }>()(
   'LimitReached',
-  errorFields,
+  { code: Schema.Literal('limit'), message: Schema.String },
 ) {
   static readonly of = (message: string) => new LimitReached({ code: 'limit', message });
 }
@@ -224,17 +259,6 @@ export type ApiError =
   | Conflict
   | InvalidManifest
   | LimitReached;
-
-/** Errors any endpoint may answer with. */
-const errors = [
-  BadRequestError,
-  UnauthenticatedError,
-  ForbiddenError,
-  NotFoundError,
-  ConflictError,
-  InvalidManifestError,
-  LimitReachedError,
-] as const;
 
 // ---------------------------------------------------------------------------
 // Who is calling
@@ -270,12 +294,33 @@ export class CurrentPrincipal extends Context.Service<CurrentPrincipal, Principa
 /**
  * Requires a platform token, a GitHub Actions OIDC token or the console
  * cookie (with the CSRF header on writes), and provides `CurrentPrincipal`.
- * Endpoints narrow to members or admins themselves.
+ * Groups and endpoints for members or admins add `MemberOnly` or `AdminOnly`.
  */
 export class Authenticated extends HttpApiMiddleware.Service<Authenticated, { provides: CurrentPrincipal }>()(
   '@ericminassian/platform-core/Authenticated',
   { error: [UnauthenticatedError, ForbiddenError] },
 ) {}
+
+/** The caller of an endpoint behind `MemberOnly` or `AdminOnly`: a platform member, not a CI run. */
+export class CurrentMember extends Context.Service<CurrentMember, MemberPrincipal>()(
+  '@ericminassian/platform-core/CurrentMember',
+) {}
+
+/**
+ * Refuses CI runs (403 `members_only`), and provides `CurrentMember`. Added
+ * before `Authenticated`: middleware added later runs first, and that one
+ * provides the principal this reads.
+ */
+export class MemberOnly extends HttpApiMiddleware.Service<
+  MemberOnly,
+  { requires: CurrentPrincipal; provides: CurrentMember }
+>()('@ericminassian/platform-core/MemberOnly', { error: ForbiddenError }) {}
+
+/** Refuses anyone but platform admins (403 `members_only` or `admins_only`), and provides `CurrentMember`. */
+export class AdminOnly extends HttpApiMiddleware.Service<
+  AdminOnly,
+  { requires: CurrentPrincipal; provides: CurrentMember }
+>()('@ericminassian/platform-core/AdminOnly', { error: ForbiddenError }) {}
 
 /** Header the console sends on every request; cross-site forms can't set it (CSRF guard). */
 export const CSRF_HEADER = 'x-platform-csrf';
@@ -294,16 +339,52 @@ export class RequestValidation extends HttpApiMiddleware.Service<RequestValidati
 // Endpoints
 // ---------------------------------------------------------------------------
 
-const app = { app: Schema.String };
-const appStage = { app: Schema.String, stage: Schema.String };
-/** `?stage=` defaults to prod; the server validates the name. */
-const stageQuery = { stage: Schema.optional(Schema.String) };
-/** `?range=<n>m|<n>h|<n>d` (default 24h) or `?from=&to=` (epoch ms or ISO), and `?res=1m|1h|1d`. */
+/**
+ * An app's name in a path (`naming.ts`); a malformed one is a 400 that says
+ * why. Reserved names pass: the platform's own app has one, and only creating
+ * an app refuses them. Not branded: clients pass plain strings, and the
+ * server's check is this one.
+ */
+export const AppName = Schema.String.check(
+  Schema.makeFilter((s: string) =>
+    APP_NAME_PATTERN.test(s) ? undefined : (validateAppName(s) ?? undefined),
+  ),
+);
+
+/** A stage's name in a path or `?stage=` (`naming.ts`); a malformed one is a 400 that says why. */
+export const StageName = Schema.String.check(
+  Schema.makeFilter((s: string) => validateStageName(s) ?? undefined),
+);
+
+/** A stage's log streams: its server's, its worker's, and its browsers'. */
+export const STAGE_STREAMS = ['web', 'worker', 'browser'] as const;
+export const StageStream = Schema.Literals(STAGE_STREAMS);
+export type StageStream = typeof StageStream.Type;
+
+/** `?stream=`: one of `STAGE_STREAMS`. */
+const StreamParam = Schema.String.pipe(
+  Schema.refine(Schema.is(StageStream), {
+    message: `stream must be ${STAGE_STREAMS.slice(0, -1).join(', ')} or ${STAGE_STREAMS.at(-1)}`,
+  }),
+);
+
+/** `?res=`: one of the explorer's resolutions (`QUERY_RESOLUTION_MS`). */
+const ResParam = Schema.String.pipe(
+  Schema.refine(Schema.is(QueryResolution), {
+    message: `res is one of ${Object.keys(QUERY_RESOLUTION_MS).join(', ')}`,
+  }),
+);
+
+const app = { app: AppName };
+const appStage = { app: AppName, stage: StageName };
+/** `?stage=` defaults to prod. */
+const stageQuery = { stage: Schema.optional(StageName) };
+/** `?range=<n>m|<n>h|<n>d` (default 24h) or `?from=&to=` (epoch ms or ISO), and `?res=` (`ResParam`). */
 const timeQuery = {
   from: Schema.optional(Schema.String),
   to: Schema.optional(Schema.String),
   range: Schema.optional(Schema.String),
-  res: Schema.optional(Schema.String),
+  res: Schema.optional(ResParam),
 };
 const rangeQuery = { ...stageQuery, ...timeQuery };
 const limit = Schema.optional(Schema.Int);
@@ -313,9 +394,9 @@ export class SessionApi extends HttpApiGroup.make('session').add(
   HttpApiEndpoint.post('cliLogin', '/auth/cli', {
     payload: CliLoginRequest,
     success: CliLoginResponse,
-    error: errors,
+    error: [UnauthenticatedError, ForbiddenError],
   }),
-  HttpApiEndpoint.get('me', '/me', { success: MeResponse, error: errors }).middleware(Authenticated),
+  HttpApiEndpoint.get('me', '/me', { success: MeResponse }).middleware(MemberOnly).middleware(Authenticated),
 ) {}
 
 /**
@@ -325,7 +406,7 @@ export class SessionApi extends HttpApiGroup.make('session').add(
  * (`PUBLIC_CACHE_CONTROL`), so readers rarely wake the control plane.
  */
 export class PublicApi extends HttpApiGroup.make('public').add(
-  HttpApiEndpoint.get('apps', '/public/apps', { success: PublicAppsResponse, error: errors }),
+  HttpApiEndpoint.get('apps', '/public/apps', { success: PublicAppsResponse }),
 ) {}
 
 /**
@@ -343,18 +424,18 @@ export const PUBLIC_CACHE_CONTROL =
 
 export class AppsApi extends HttpApiGroup.make('apps')
   .add(
-    HttpApiEndpoint.get('list', '/apps', { success: Schema.Array(AppSummary), error: errors }),
+    HttpApiEndpoint.get('list', '/apps', { success: Schema.Array(AppSummary) }),
     HttpApiEndpoint.post('create', '/apps', {
       payload: CreateAppRequest,
       success: AppRecord.pipe(HttpApiSchema.status(201)),
-      error: errors,
+      error: [NotFoundError, ConflictError, LimitReachedError],
     }),
-    HttpApiEndpoint.get('get', '/apps/:app', { params: app, success: AppSummary, error: errors }),
+    HttpApiEndpoint.get('get', '/apps/:app', { params: app, success: AppSummary, error: NotFoundError }),
     HttpApiEndpoint.patch('update', '/apps/:app', {
       params: app,
       payload: UpdateAppRequest,
       success: AppRecord,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
     /**
      * Who may open the app's stages (`AppAccess`). A change takes effect at the edge in seconds,
@@ -364,15 +445,16 @@ export class AppsApi extends HttpApiGroup.make('apps')
       params: app,
       payload: SetAppAccessRequest,
       success: AppAccess,
-      error: errors,
+      error: NotFoundError,
     }),
     /** Refused (409 `has_stages`) while any stage exists. */
     HttpApiEndpoint.delete('remove', '/apps/:app', {
       params: app,
       success: HttpApiSchema.NoContent,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
   )
+  .middleware(MemberOnly)
   .middleware(Authenticated) {}
 
 const org = { org: Schema.String };
@@ -385,41 +467,42 @@ const orgMember = { org: Schema.String, github: Schema.String };
 export class OrgsApi extends HttpApiGroup.make('orgs')
   .add(
     /** The platform's members (`platform.config.ts`): who can be added to an org. */
-    HttpApiEndpoint.get('members', '/members', { success: Schema.Array(PlatformMember), error: errors }),
-    HttpApiEndpoint.get('list', '/orgs', { success: Schema.Array(OrgRecord), error: errors }),
+    HttpApiEndpoint.get('members', '/members', { success: Schema.Array(PlatformMember) }),
+    HttpApiEndpoint.get('list', '/orgs', { success: Schema.Array(OrgRecord) }),
     /** The caller becomes its owner. */
     HttpApiEndpoint.post('create', '/orgs', {
       payload: CreateOrgRequest,
       success: OrgRecord.pipe(HttpApiSchema.status(201)),
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
-    HttpApiEndpoint.get('get', '/orgs/:org', { params: org, success: OrgRecord, error: errors }),
+    HttpApiEndpoint.get('get', '/orgs/:org', { params: org, success: OrgRecord, error: NotFoundError }),
     HttpApiEndpoint.patch('update', '/orgs/:org', {
       params: org,
       payload: UpdateOrgRequest,
       success: OrgRecord,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
     /** Refused (409 `has_apps`) while any app belongs to it. */
     HttpApiEndpoint.delete('remove', '/orgs/:org', {
       params: org,
       success: HttpApiSchema.NoContent,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
     /** Adds a platform member, or changes a member's role; 409 `last_owner` would leave no owner. */
     HttpApiEndpoint.put('setMember', '/orgs/:org/members/:github', {
       params: orgMember,
       payload: SetOrgMemberRequest,
       success: OrgRecord,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
     /** An owner removes a member, or a member leaves; 409 `last_owner` would leave no owner. */
     HttpApiEndpoint.delete('removeMember', '/orgs/:org/members/:github', {
       params: orgMember,
       success: HttpApiSchema.NoContent,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
   )
+  .middleware(MemberOnly)
   .middleware(Authenticated) {}
 
 export class StagesApi extends HttpApiGroup.make('stages')
@@ -427,8 +510,8 @@ export class StagesApi extends HttpApiGroup.make('stages')
     HttpApiEndpoint.get('list', '/apps/:app/stages', {
       params: app,
       success: Schema.Array(StageRecord),
-      error: errors,
-    }),
+      error: NotFoundError,
+    }).middleware(MemberOnly),
     /** 202 while destroying; 200 when there was nothing left. Prod needs `?confirm=<app>`. */
     HttpApiEndpoint.delete('destroy', '/apps/:app/stages/:stage', {
       params: appStage,
@@ -437,15 +520,15 @@ export class StagesApi extends HttpApiGroup.make('stages')
         StageDestroying.pipe(HttpApiSchema.status(202)),
         StageDestroyed.pipe(HttpApiSchema.status(200)),
       ],
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.post('rollback', '/apps/:app/stages/:stage/rollback', {
       params: appStage,
       /** No body rolls back to the previous deployment. */
       payload: [RollbackRequest, Schema.Null],
       success: RollbackResponse,
-      error: errors,
-    }),
+      error: [NotFoundError, ConflictError],
+    }).middleware(MemberOnly),
   )
   .middleware(Authenticated) {}
 
@@ -454,26 +537,26 @@ export class DeploymentsApi extends HttpApiGroup.make('deployments')
     /** Newest first, without event logs or manifests. */
     HttpApiEndpoint.get('list', '/apps/:app/deployments', {
       params: app,
-      query: { stage: Schema.optional(Schema.String), limit },
+      query: { stage: Schema.optional(StageName), limit },
       success: Schema.Array(DeploymentRecord),
-      error: errors,
-    }),
+      error: NotFoundError,
+    }).middleware(MemberOnly),
     /** Records the deployment and returns presigned upload forms; `start` runs it. */
     HttpApiEndpoint.post('create', '/apps/:app/deployments', {
       params: app,
       payload: CreateDeploymentRequest,
       success: CreateDeploymentResponse.pipe(HttpApiSchema.status(201)),
-      error: errors,
+      error: [NotFoundError, InvalidManifestError, LimitReachedError],
     }),
     HttpApiEndpoint.get('get', '/deployments/:id', {
       params: { id: Schema.String },
       success: DeploymentRecord,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.post('start', '/deployments/:id/start', {
       params: { id: Schema.String },
       success: DeploymentRecord.pipe(HttpApiSchema.status(202)),
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
   )
   .middleware(Authenticated) {}
@@ -490,85 +573,85 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       params: app,
       query: rangeQuery,
       success: MetricsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('routes', '/apps/:app/routes', {
       params: app,
       query: rangeQuery,
       success: Schema.Array(RouteStats),
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('jobs', '/apps/:app/jobs', {
       params: app,
       query: rangeQuery,
       success: JobsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('queues', '/apps/:app/queues', {
       params: app,
       query: stageQuery,
       success: Schema.Array(QueueStats),
-      error: errors,
+      error: NotFoundError,
     }),
     /** The stage's dead-letter queue: every job that failed its last attempt. */
     HttpApiEndpoint.get('deadLetters', '/apps/:app/dead-letters', {
       params: app,
       query: stageQuery,
       success: DeadLettersResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** AppSync Events activity of the stage's channel namespace, from CloudWatch. */
     HttpApiEndpoint.get('realtime', '/apps/:app/realtime', {
       params: app,
       query: rangeQuery,
       success: RealtimeStatsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** The stage's sender, SES sending status, today's usage, and SES counts for its tenant. */
     HttpApiEndpoint.get('email', '/apps/:app/email', {
       params: app,
       query: rangeQuery,
       success: EmailStatsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** `Metrics.count`/`value` series per name, at 1h or 1d. */
     HttpApiEndpoint.get('customMetrics', '/apps/:app/custom-metrics', {
       params: app,
       query: rangeQuery,
       success: CustomMetricsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** `RateLimits` checks per limit: allowed and denied, at 1h or 1d. */
     HttpApiEndpoint.get('limits', '/apps/:app/limits', {
       params: app,
       query: rangeQuery,
       success: LimitsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('errors', '/apps/:app/errors', {
       params: app,
       query: { ...stageQuery, status: Schema.optional(ErrorStatus) },
       success: Schema.Array(ErrorGroup),
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.patch('updateError', '/apps/:app/errors/:fingerprint', {
       params: { ...app, fingerprint: Schema.String },
       query: stageQuery,
       payload: UpdateErrorRequest,
       success: UpdateErrorRequest,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('uptime', '/apps/:app/uptime', {
       params: app,
       query: rangeQuery,
       success: Schema.Array(UptimePoint),
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('cost', '/apps/:app/cost', {
       params: app,
       query: { days: Schema.optional(Schema.Int) },
       success: CostResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** Logs Insights search; `next` pages on. */
     HttpApiEndpoint.get('logs', '/apps/:app/logs', {
@@ -576,15 +659,14 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       query: {
         ...rangeQuery,
         q: Schema.optional(Schema.String),
-        /** `web` or `worker`. */
-        stream: Schema.optional(Schema.String),
+        stream: Schema.optional(StreamParam),
         /** Structured filters as JSON (`LogFilters`); any of them runs the search on Logs Insights. */
         f: Schema.optional(Schema.fromJsonString(LogFilters)),
         limit,
         next: Schema.optional(Schema.String),
       },
       success: LogsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /**
      * Server-sent events: `line` (a `LogLine` as JSON) as logs arrive, `error` if
@@ -596,19 +678,18 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       query: {
         ...stageQuery,
         q: Schema.optional(Schema.String),
-        /** `web` or `worker`. */
-        stream: Schema.optional(Schema.String),
+        stream: Schema.optional(StreamParam),
         /** Structured filters as JSON (`LogFilters`), applied to the live lines. */
         f: Schema.optional(Schema.fromJsonString(LogFilters)),
       },
       success: HttpApiSchema.StreamSse({ events: TailEvent, keepAlive: '20 seconds' }),
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('trace', '/apps/:app/traces/:trace', {
       params: { ...app, trace: Schema.String },
       query: rangeQuery,
       success: TraceResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /**
      * The explorer's query (`SeriesQuery`, as JSON in `q`) over the range. `res`
@@ -619,14 +700,14 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       params: app,
       query: { ...rangeQuery, q: Schema.fromJsonString(SeriesQuery) },
       success: SeriesResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** Requests and jobs that started traces, newest first (Logs Insights over their root lines). */
     HttpApiEndpoint.get('traces', '/apps/:app/traces', {
       params: app,
       query: { ...rangeQuery, f: Schema.optional(Schema.fromJsonString(TraceFilters)), limit },
       success: TracesResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /**
      * Lines per bucket by level and the commonest field values, for the same search as `logs` (Logs
@@ -637,40 +718,41 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       query: {
         ...rangeQuery,
         q: Schema.optional(Schema.String),
-        stream: Schema.optional(Schema.String),
+        stream: Schema.optional(StreamParam),
         f: Schema.optional(Schema.fromJsonString(LogFilters)),
       },
       success: LogStatsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** The lines just before and after one line (`ts`, epoch ms) of one stream. */
     HttpApiEndpoint.get('logContext', '/apps/:app/logs/context', {
       params: app,
       query: {
         ...stageQuery,
-        stream: Schema.String,
+        stream: StreamParam,
         ts: Schema.String,
         before: limit,
         after: limit,
       },
       success: LogContextResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** Runs a Logs Insights query on the stage's log groups and waits for it (up to 25 s). */
     HttpApiEndpoint.post('insights', '/apps/:app/insights', {
       params: app,
       payload: InsightsRequest,
       success: InsightsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** An error group's events over the range (Logs Insights). */
     HttpApiEndpoint.get('errorOccurrences', '/apps/:app/errors/:fingerprint/occurrences', {
       params: { ...app, fingerprint: Schema.String },
       query: rangeQuery,
       success: ErrorOccurrencesResponse,
-      error: errors,
+      error: NotFoundError,
     }),
   )
+  .middleware(MemberOnly)
   .middleware(Authenticated) {}
 
 /** Alert rules on an app's stages, evaluated every minute by the control plane. */
@@ -679,36 +761,37 @@ export class AlertsApi extends HttpApiGroup.make('alerts')
     /** Every stage's rules, or `?stage=`'s. */
     HttpApiEndpoint.get('list', '/apps/:app/alerts', {
       params: app,
-      query: { stage: Schema.optional(Schema.String) },
+      query: { stage: Schema.optional(StageName) },
       success: Schema.Array(AlertRule),
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.post('create', '/apps/:app/alerts', {
       params: app,
       payload: AlertRuleInput,
       success: AlertRule.pipe(HttpApiSchema.status(201)),
-      error: errors,
+      error: [NotFoundError, LimitReachedError],
     }),
     /** Replaces the rule's settings; a changed query or condition starts it over in `no_data`. */
     HttpApiEndpoint.put('update', '/apps/:app/alerts/:id', {
       params: { ...app, id: Schema.String },
       payload: AlertRuleInput,
       success: AlertRule,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.delete('remove', '/apps/:app/alerts/:id', {
       params: { ...app, id: Schema.String },
       success: HttpApiSchema.NoContent,
-      error: errors,
+      error: NotFoundError,
     }),
     /** State changes of the app's rules (or `?stage=`'s) in the range, newest first. */
     HttpApiEndpoint.get('history', '/apps/:app/alerts/history', {
       params: app,
-      query: { stage: Schema.optional(Schema.String), ...timeQuery },
+      query: { stage: Schema.optional(StageName), ...timeQuery },
       success: AlertHistoryResponse,
-      error: errors,
+      error: NotFoundError,
     }),
   )
+  .middleware(MemberOnly)
   .middleware(Authenticated) {}
 
 /** `?scope=shared` targets the app-wide secret; otherwise the stage (`?stage=`, default prod). */
@@ -720,7 +803,7 @@ export class ManageApi extends HttpApiGroup.make('manage')
       params: app,
       query: stageQuery,
       success: DataCollections,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('items', '/apps/:app/data/items', {
       params: app,
@@ -732,7 +815,7 @@ export class ManageApi extends HttpApiGroup.make('manage')
         limit,
       },
       success: DataPage,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('storage', '/apps/:app/storage', {
       params: app,
@@ -743,38 +826,38 @@ export class ManageApi extends HttpApiGroup.make('manage')
         cursor: Schema.optional(Schema.String),
       },
       success: StorageResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('storageUrl', '/apps/:app/storage/url', {
       params: app,
       query: { ...stageQuery, store: Schema.String, key: Schema.String },
       success: UrlResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('secrets', '/apps/:app/secrets', {
       params: app,
       query: stageQuery,
       success: SecretsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.put('putSecret', '/apps/:app/secrets/:name', {
       params: { ...app, name: Schema.String },
       query: secretQuery,
       payload: PutSecretRequest,
       success: HttpApiSchema.NoContent,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.delete('deleteSecret', '/apps/:app/secrets/:name', {
       params: { ...app, name: Schema.String },
       query: secretQuery,
       success: HttpApiSchema.NoContent,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.post('runCron', '/apps/:app/crons/:name/run', {
       params: { ...app, name: Schema.String },
       query: stageQuery,
       success: CronRunResponse.pipe(HttpApiSchema.status(202)),
-      error: errors,
+      error: NotFoundError,
     }),
     /**
      * Runs the worker's `invoke[name]` handler with `payload`, asynchronously,
@@ -787,28 +870,28 @@ export class ManageApi extends HttpApiGroup.make('manage')
       query: stageQuery,
       payload: InvokeJobRequest,
       success: InvokeJobResponse.pipe(HttpApiSchema.status(202)),
-      error: errors,
+      error: NotFoundError,
     }),
     /** The stage's suppression list (its SES tenant's), in SES's order; `next` pages on. */
     HttpApiEndpoint.get('suppressed', '/apps/:app/email/suppressed', {
       params: app,
       query: { ...stageQuery, next: Schema.optional(Schema.String) },
       success: SuppressedResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** Lets SES send to `address` from this stage again. */
     HttpApiEndpoint.delete('unsuppress', '/apps/:app/email/suppressed/:address', {
       params: { ...app, address: Schema.String },
       query: stageQuery,
       success: HttpApiSchema.NoContent,
-      error: errors,
+      error: NotFoundError,
     }),
     /** Resumes sending after a pause by the reputation policy or by hand (not one by AWS). */
     HttpApiEndpoint.post('resumeEmail', '/apps/:app/email/resume', {
       params: app,
       query: stageQuery,
       success: EmailSending,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
     /** Runs dead letters again from their first attempt, on the function their handler runs in now. */
     HttpApiEndpoint.post('redrive', '/apps/:app/dead-letters/redrive', {
@@ -816,16 +899,17 @@ export class ManageApi extends HttpApiGroup.make('manage')
       query: stageQuery,
       payload: DeadLetterAction,
       success: DeadLetterActionResponse,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
     HttpApiEndpoint.post('discard', '/apps/:app/dead-letters/discard', {
       params: app,
       query: stageQuery,
       payload: DeadLetterAction,
       success: DeadLetterActionResponse,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
   )
+  .middleware(MemberOnly)
   .middleware(Authenticated) {}
 
 /**
@@ -838,7 +922,7 @@ export class AnalyticsApi extends HttpApiGroup.make('analytics')
       params: app,
       query: { ...rangeQuery, f: Schema.optional(Schema.fromJsonString(AnalyticsFilters)) },
       success: AnalyticsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('breakdown', '/apps/:app/analytics/breakdown', {
       params: app,
@@ -849,46 +933,46 @@ export class AnalyticsApi extends HttpApiGroup.make('analytics')
         limit,
       },
       success: BreakdownResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('vitals', '/apps/:app/vitals', {
       params: app,
       query: { ...rangeQuery, f: Schema.optional(Schema.fromJsonString(AnalyticsFilters)) },
       success: VitalsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** The elements and interactions behind poor values of `vital` (`lcp`, `inp` or `cls`). */
     HttpApiEndpoint.get('vitalElements', '/apps/:app/vitals/elements', {
       params: app,
       query: { ...rangeQuery, vital: Schema.Literals(['lcp', 'inp', 'cls']), limit },
       success: VitalElementsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('events', '/apps/:app/events', {
       params: app,
       query: rangeQuery,
       success: EventsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** The props one event's latest lines carry, with how many carried each (Logs Insights). */
     HttpApiEndpoint.get('eventPropNames', '/apps/:app/events/:name/prop-names', {
       params: { ...app, name: Schema.String },
       query: rangeQuery,
       success: EventPropNamesResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** One event's counts by the values of one of its props (Logs Insights). */
     HttpApiEndpoint.get('eventProps', '/apps/:app/events/:name/props', {
       params: { ...app, name: Schema.String },
       query: { ...rangeQuery, prop: Schema.String, limit },
       success: EventPropsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.post('funnel', '/apps/:app/funnel', {
       params: app,
       payload: FunnelRequest,
       success: FunnelResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** Signed-in users' cohorts by when they first did `start` (default: any page view), returning to do `return`. */
     HttpApiEndpoint.get('retention', '/apps/:app/retention', {
@@ -900,29 +984,30 @@ export class AnalyticsApi extends HttpApiGroup.make('analytics')
         return: Schema.optional(Schema.fromJsonString(AnalyticsStep)),
       },
       success: RetentionResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.get('sessions', '/apps/:app/sessions', {
       params: app,
       query: { ...rangeQuery, f: Schema.optional(Schema.fromJsonString(SessionFilters)), limit },
       success: SessionsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** A session's timeline; the range must cover it. */
     HttpApiEndpoint.get('session', '/apps/:app/sessions/:sid', {
       params: { ...app, sid: Schema.String },
       query: rangeQuery,
       success: SessionResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     /** A recorded session's replay chunks; the range must cover its start. */
     HttpApiEndpoint.get('replay', '/apps/:app/sessions/:sid/replay', {
       params: { ...app, sid: Schema.String },
       query: rangeQuery,
       success: ReplayResponse,
-      error: errors,
+      error: NotFoundError,
     }),
   )
+  .middleware(MemberOnly)
   .middleware(Authenticated) {}
 
 /** Feature flags' rules per stage, and experiments on them. Changes apply within `FLAGS_CACHE_MS`, no deploy. */
@@ -932,62 +1017,63 @@ export class FlagsApi extends HttpApiGroup.make('flags')
       params: app,
       query: stageQuery,
       success: FlagsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.patch('update', '/apps/:app/flags/:flag', {
       params: { ...app, flag: Schema.String },
       query: stageQuery,
       payload: UpdateFlagRequest,
       success: FlagSummary,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
     /** Deletes the rules of a flag the live deployment no longer declares. */
     HttpApiEndpoint.delete('remove', '/apps/:app/flags/:flag', {
       params: { ...app, flag: Schema.String },
       query: stageQuery,
       success: Schema.Void,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
     HttpApiEndpoint.get('experiments', '/apps/:app/experiments', {
       params: app,
       query: stageQuery,
       success: ExperimentsResponse,
-      error: errors,
+      error: NotFoundError,
     }),
     HttpApiEndpoint.post('startExperiment', '/apps/:app/flags/:flag/experiment', {
       params: { ...app, flag: Schema.String },
       query: stageQuery,
       payload: StartExperimentRequest,
       success: Experiment,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
     HttpApiEndpoint.post('stopExperiment', '/apps/:app/experiments/:id/stop', {
       params: { ...app, id: Schema.String },
       query: stageQuery,
       payload: StopExperimentRequest,
       success: Experiment,
-      error: errors,
+      error: [NotFoundError, ConflictError],
     }),
     /** Exposures and conversions per variant since it started (Logs Insights). */
     HttpApiEndpoint.get('experiment', '/apps/:app/experiments/:id', {
       params: { ...app, id: Schema.String },
       query: stageQuery,
       success: ExperimentResults,
-      error: errors,
+      error: NotFoundError,
     }),
   )
+  .middleware(MemberOnly)
   .middleware(Authenticated) {}
 
 export class AdminApi extends HttpApiGroup.make('admin')
-  .add(HttpApiEndpoint.get('overview', '/admin/overview', { success: AdminOverview, error: errors }))
+  .add(HttpApiEndpoint.get('overview', '/admin/overview', { success: AdminOverview }))
   /** The edge's per-client request floor: on or off, blocked and allowed requests, recently blocked ones. */
   .add(
     HttpApiEndpoint.get('edge', '/admin/edge', {
       query: timeQuery,
       success: EdgeFloorResponse,
-      error: errors,
     }),
   )
+  .middleware(AdminOnly)
   .middleware(Authenticated) {}
 
 export class PlatformApi extends HttpApi.make('platform')

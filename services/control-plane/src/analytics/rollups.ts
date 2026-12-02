@@ -18,6 +18,7 @@ import {
   vitalShares,
   type VitalSummary,
 } from '@ericminassian/platform-core';
+import type { AnalyticsRow } from '../repos/telemetry.ts';
 import {
   addVitalHist,
   type SeriesRange,
@@ -28,20 +29,18 @@ import {
   vitalPct,
 } from '../telemetry/query.ts';
 
-type Item = Record<string, unknown>;
-const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
-const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+type Item = AnalyticsRow;
 
 /** A row's bucket start, epoch ms, from its sort key (`<iso>` or `<iso>#…`). */
 export function rowTime(item: Item): number {
-  const sk = String(item.sk);
+  const sk = item.sk;
   const at = sk.indexOf('#');
   return Date.parse(at === -1 ? sk : sk.slice(0, at));
 }
 
 /** A row's key after its time: the page, `<dim>#<value>`, the event or `<flag>#<variant>`. */
 const rowKey = (item: Item) => {
-  const sk = String(item.sk);
+  const sk = item.sk;
   return sk.slice(sk.indexOf('#') + 1);
 };
 
@@ -65,12 +64,12 @@ export function analyticsTotals(items: ReadonlyArray<Item>): AnalyticsTotals {
   const t = emptyTotals();
   let bounces = 0;
   for (const i of items) {
-    t.visitors += num(i.visitors);
-    t.views += num(i.views);
-    t.sessions += num(i.sessions);
-    bounces += num(i.bounces);
-    t.visMs += num(i.visMs);
-    t.errors += num(i.errors);
+    t.visitors += i.visitors ?? 0;
+    t.views += i.views ?? 0;
+    t.sessions += i.sessions ?? 0;
+    bounces += i.bounces ?? 0;
+    t.visMs += i.visMs ?? 0;
+    t.errors += i.errors ?? 0;
   }
   return { ...t, bounces: Math.min(Math.max(0, bounces), t.sessions) };
 }
@@ -83,9 +82,9 @@ export function analyticsSeries(items: ReadonlyArray<Item>, range: SeriesRange):
     const at = slot.get(Math.floor(rowTime(i) / step) * step);
     if (at === undefined) continue;
     const p = points[at]!;
-    p.visitors += num(i.visitors);
-    p.views += num(i.views);
-    p.sessions += num(i.sessions);
+    p.visitors += i.visitors ?? 0;
+    p.views += i.views ?? 0;
+    p.sessions += i.sessions ?? 0;
   }
   return points;
 }
@@ -137,17 +136,17 @@ export function toBreakdown(
   };
   for (const i of items) {
     if (by === 'page') {
-      add(str(i.route) || rowKey(i), { views: num(i.views), visMs: num(i.visMs) });
+      add((i.route ?? '') || rowKey(i), { views: i.views ?? 0, visMs: i.visMs ?? 0 });
     } else if (by === 'entry') {
-      if (num(i.entries) > 0 || num(i.bounces) !== 0)
-        add(str(i.route) || rowKey(i), { sessions: num(i.entries), bounces: num(i.bounces) });
+      if ((i.entries ?? 0) > 0 || (i.bounces ?? 0) !== 0)
+        add((i.route ?? '') || rowKey(i), { sessions: i.entries ?? 0, bounces: i.bounces ?? 0 });
     } else {
-      if (str(i.dim) !== by) continue;
-      add(str(i.value), {
-        sessions: num(i.sessions),
-        visitors: num(i.visitors),
-        ...(i.views !== undefined ? { views: num(i.views) } : {}),
-        ...(i.bounces !== undefined ? { bounces: num(i.bounces) } : {}),
+      if ((i.dim ?? '') !== by) continue;
+      add(i.value ?? '', {
+        sessions: i.sessions ?? 0,
+        visitors: i.visitors ?? 0,
+        ...(i.views !== undefined ? { views: i.views ?? 0 } : {}),
+        ...(i.bounces !== undefined ? { bounces: i.bounces ?? 0 } : {}),
       });
     }
   }
@@ -220,9 +219,9 @@ export function vitalSeries(items: ReadonlyArray<Item>, range: SeriesRange) {
 export function vitalPages(items: ReadonlyArray<Item>, limit: number) {
   const pages = new Map<string, { views: number; rows: Item[] }>();
   for (const i of items) {
-    const route = str(i.route) || rowKey(i);
+    const route = (i.route ?? '') || rowKey(i);
     const p = pages.get(route) ?? { views: 0, rows: [] };
-    p.views += num(i.views);
+    p.views += i.views ?? 0;
     p.rows.push(i);
     pages.set(route, p);
   }
@@ -237,11 +236,11 @@ export function vitalPages(items: ReadonlyArray<Item>, limit: number) {
 export function vitalDevices(items: ReadonlyArray<Item>) {
   const devices = new Map<string, { views: number; rows: Item[] }>();
   for (const i of items) {
-    if (str(i.dim) !== 'device') continue;
-    const d = devices.get(str(i.value)) ?? { views: 0, rows: [] };
-    d.views += num(i.views);
+    if ((i.dim ?? '') !== 'device') continue;
+    const d = devices.get(i.value ?? '') ?? { views: 0, rows: [] };
+    d.views += i.views ?? 0;
     d.rows.push(i);
-    devices.set(str(i.value), d);
+    devices.set(i.value ?? '', d);
   }
   return [...devices]
     .map(([device, d]) => ({ device, views: d.views, ...p75s(vitalHistograms(d.rows)) }))
@@ -263,7 +262,7 @@ export function toEvents(
   declared: ReadonlyArray<string>,
   range: SeriesRange,
 ): { events: EventSummary[]; series: Array<{ t: string; counts: Record<string, number> }> } {
-  const nameOf = (i: Item) => str(i.name) || rowKey(i);
+  const nameOf = (i: Item) => (i.name ?? '') || rowKey(i);
   const known = new Set<string>([...declared, ...SYSTEM_EVENTS]);
   const counts = new Map<string, { count: number; previous: number }>();
   const entry = (name: string) => {
@@ -272,15 +271,15 @@ export function toEvents(
     return e;
   };
   for (const name of declared) entry(name);
-  for (const i of current) entry(nameOf(i)).count += num(i.count);
-  for (const i of previous) entry(nameOf(i)).previous += num(i.count);
+  for (const i of current) entry(nameOf(i)).count += i.count ?? 0;
+  for (const i of previous) entry(nameOf(i)).previous += i.count ?? 0;
   const { step, times, slot } = seriesBuckets(range);
   const series = times.map((t) => ({ t: telemetryKeys.time(t), counts: {} as Record<string, number> }));
   for (const i of current) {
     const at = slot.get(Math.floor(rowTime(i) / step) * step);
     if (at === undefined) continue;
     const c = series[at]!.counts;
-    c[nameOf(i)] = (c[nameOf(i)] ?? 0) + num(i.count);
+    c[nameOf(i)] = (c[nameOf(i)] ?? 0) + (i.count ?? 0);
   }
   return {
     events: [...counts]
@@ -295,11 +294,11 @@ export function toEvents(
 export function exposuresByFlag(items: ReadonlyArray<Item>): Map<string, Record<string, number>> {
   const out = new Map<string, Record<string, number>>();
   for (const i of items) {
-    const flag = str(i.flag);
-    const variant = str(i.variant);
+    const flag = i.flag ?? '';
+    const variant = i.variant ?? '';
     if (!flag || !variant) continue;
     const byVariant = out.get(flag) ?? {};
-    byVariant[variant] = (byVariant[variant] ?? 0) + num(i.count);
+    byVariant[variant] = (byVariant[variant] ?? 0) + (i.count ?? 0);
     out.set(flag, byVariant);
   }
   return out;

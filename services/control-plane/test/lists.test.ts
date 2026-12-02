@@ -30,11 +30,13 @@ import {
 } from '@ericminassian/platform-engine/analytics';
 import { Effect, Fiber, Layer, Option } from 'effect';
 import { TestClock } from 'effect/testing';
+import { AlertsTopic } from '../src/alerts/topic.ts';
 import { sessionsOf } from '../src/analytics/queries.ts';
 import { Analytics } from '../src/analytics/service.ts';
 import { GitHub } from '../src/github.ts';
 import type { Row } from '../src/insights.ts';
 import { Logs } from '../src/logs.ts';
+import { TelemetryTable } from '../src/repos/telemetry.ts';
 import {
   LIST_BUDGET,
   type ListReader,
@@ -52,7 +54,7 @@ import {
   traceRootOfItem,
 } from '../src/telemetry/lists.ts';
 import { TelemetryWriter } from '../src/telemetry/write.ts';
-import { awsLayer, memoryStore, platform, runtime, settingsLayer } from './support.ts';
+import { awsLayer, memoryState, platform, runtime, settingsLayer } from './support.ts';
 
 type Item = Record<string, unknown>;
 type Put = { readonly PutRequest: { readonly Item: Item } };
@@ -609,7 +611,8 @@ describe('the processor’s trace list writes', () => {
       send: async (command: Command) => (sent.push(command), send(command)),
     } as unknown as DynamoDBDocumentClient;
     const layer = TelemetryWriter.layer.pipe(
-      Layer.provide([awsLayer({ ddb: () => ddb }), settingsLayer(), memoryStore(), Layer.mock(GitHub, {})]),
+      Layer.provide([Layer.fresh(TelemetryTable.layer), Layer.fresh(AlertsTopic.layer)]),
+      Layer.provide([awsLayer({ ddb: () => ddb }), settingsLayer(), memoryState(), Layer.mock(GitHub, {})]),
     );
     return {
       sent,
@@ -718,14 +721,15 @@ describe('the processor’s trace list writes', () => {
       const failing = writer((command) =>
         command.constructor.name === 'BatchWriteCommand' ? throttled() : { Item: { since: 1 } },
       );
-      assert.strictEqual((yield* Effect.exit(failing.use((t) => t.list(rows))))._tag, 'Success');
+      // Throttled past the client's retries (`settle` moves the clock through them).
+      assert.strictEqual((yield* settle(Effect.exit(failing.use((t) => t.list(rows)))))._tag, 'Success');
       assert.sameMembers(
         gapsOf(failing.sent).map((g) => g.sk),
         days,
       );
       // The gaps' writes fail too; the start can't be read: the batch still goes on.
       const down = writer(throttled);
-      assert.strictEqual((yield* Effect.exit(down.use((t) => t.list(rows))))._tag, 'Success');
+      assert.strictEqual((yield* settle(Effect.exit(down.use((t) => t.list(rows)))))._tag, 'Success');
       assert.isTrue(down.sent.some((c) => c.constructor.name === 'PutCommand'));
     }),
   );
@@ -750,20 +754,29 @@ describe('the processor’s trace list writes', () => {
       const w = writer((command) => {
         if (command.constructor.name !== 'GetCommand') return {};
         gets++;
-        if (gets === 1)
+        // Throttled through the first read's every attempt (the client tries 8 times).
+        if (gets <= 8)
           throw Object.assign(new Error('throttled'), { name: 'ProvisionedThroughputExceededException' });
         return { Item: { since: 1 } };
       });
-      yield* w.use((t) =>
-        Effect.gen(function* () {
-          yield* t.list(rows.slice(0, 1));
-          yield* t.list(rows.slice(0, 1));
-          yield* t.list(rows.slice(0, 1));
-        }),
+      yield* settle(
+        w.use((t) =>
+          Effect.gen(function* () {
+            yield* t.list(rows.slice(0, 1));
+            yield* t.list(rows.slice(0, 1));
+            yield* t.list(rows.slice(0, 1));
+          }),
+        ),
       );
       assert.deepStrictEqual(
         w.sent.map((c) => c.constructor.name),
-        ['GetCommand', 'BatchWriteCommand', 'GetCommand', 'BatchWriteCommand', 'BatchWriteCommand'],
+        [
+          ...Array.from({ length: 8 }, () => 'GetCommand'),
+          'BatchWriteCommand',
+          'GetCommand',
+          'BatchWriteCommand',
+          'BatchWriteCommand',
+        ],
       );
       assert.deepStrictEqual(gapsOf(w.sent), []);
       assert.deepStrictEqual(traceListGaps([]), []);
@@ -787,6 +800,7 @@ describe('the trace list', () => {
     const t = table(o.rows ?? rows, { since: o.since === undefined ? {} : { traces: o.since } });
     const cwl = logsClient((query) => insightsTraces(query, o.logged ?? asLogged));
     const layer = Logs.layer.pipe(
+      Layer.provide(Layer.fresh(TelemetryTable.layer)),
       Layer.provide([awsLayer({ ddb: () => t.client, logs: () => cwl.client }), settingsLayer()]),
     );
     return {
@@ -1702,6 +1716,7 @@ describe('the session list', () => {
         const t = table(rows, { since: since === undefined ? {} : { sessions: since } });
         const queries: string[] = [];
         const layer = Analytics.layer.pipe(
+          Layer.provide(Layer.fresh(TelemetryTable.layer)),
           Layer.provide([
             awsLayer({ ddb: () => t.client }),
             Layer.mock(Logs, { rows: (q) => Effect.sync(() => (queries.push(q.query), [])) }),
@@ -1727,7 +1742,8 @@ describe('the session list', () => {
       // A failed read, too.
       const failing = service(0);
       failing.t.state.fail = true;
-      yield* failing.sessions();
+      // Throttled past the client's retries and the list's wait (`settle` moves the clock).
+      yield* settle(failing.sessions());
       assert.strictEqual(failing.queries.length, 1);
     }),
   );

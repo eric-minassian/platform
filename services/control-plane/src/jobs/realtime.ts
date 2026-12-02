@@ -15,7 +15,7 @@ import {
 } from '@ericminassian/platform-core';
 import type { EngineLogEntry } from '@ericminassian/platform-engine';
 import { Clock, Context, Effect, Layer, Option } from 'effect';
-import { Aws } from '../aws.ts';
+import { Aws } from '../aws/clients.ts';
 import {
   cloudWatchRange,
   cloudWatchSeriesRes,

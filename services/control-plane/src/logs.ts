@@ -27,11 +27,17 @@ import {
   type TraceFilters,
   type TracesResponse,
 } from '@ericminassian/platform-core';
-import { BadRequest, NotFound } from '@ericminassian/platform-core/platform-api';
+import {
+  BadRequest,
+  NotFound,
+  STAGE_STREAMS,
+  type StageStream,
+} from '@ericminassian/platform-core/platform-api';
 import { absurd, Cache, Clock, Context, Effect, Exit, Layer, Option, Schedule, Schema, Stream } from 'effect';
-import { Aws, AwsError, sdk, toAwsError, tryAws, tryAwsWith } from './aws.ts';
+import { Aws } from './aws/clients.ts';
+import { AwsError, toAwsError } from './aws/error.ts';
+import { pagedItems, pages as tokenPages } from './aws/paginate.ts';
 
-const cwl = sdk(() => import('@aws-sdk/client-cloudwatch-logs'));
 import { Settings } from './config.ts';
 import {
   checkLogFilters,
@@ -62,12 +68,13 @@ import {
   traceSummary,
   tracesQuery,
 } from './insights.ts';
+import { TelemetryTable } from './repos/telemetry.ts';
 import { parseLogMessage } from './telemetry/aggregate.ts';
 import { listTraces, orInsights, tableListReader } from './telemetry/lists.ts';
 
 /** A stage's streams, each a log group. */
-export const STREAMS = ['web', 'worker', 'browser'] as const;
-export type StageStream = (typeof STREAMS)[number];
+export const STREAMS = STAGE_STREAMS;
+export type { StageStream };
 
 const isStream = (name: string): name is StageStream => (STREAMS as ReadonlyArray<string>).includes(name);
 
@@ -99,6 +106,21 @@ export function selectedStreams(
 /** Live Tail follows at most 10 log groups per session. */
 const LIVE_TAIL_MAX_GROUPS = 10;
 
+/** A Lambda runtime record as far as `runtimeRecord` reads it. */
+const RuntimeRecord = Schema.fromJsonString(
+  Schema.Struct({
+    type: Schema.String,
+    record: Schema.optional(
+      Schema.Struct({
+        status: Schema.optional(Schema.Unknown),
+        metrics: Schema.optional(Schema.Record(Schema.String, Schema.Finite)),
+      }),
+    ),
+    _p: Schema.optional(Schema.Unknown),
+  }),
+);
+const decodeRuntimeRecord = Schema.decodeUnknownOption(RuntimeRecord);
+
 /**
  * The Lambda runtime writes its own JSON records (`platform.initReport`,
  * `platform.invokeSummary` every minute for Web Functions, `platform.report`
@@ -108,16 +130,12 @@ const LIVE_TAIL_MAX_GROUPS = 10;
  */
 export function runtimeRecord(message: string): string | undefined {
   if (!message.includes('"platform.')) return undefined;
-  let rec: { type?: unknown; record?: Record<string, unknown>; _p?: unknown };
-  try {
-    rec = JSON.parse(message) as typeof rec;
-  } catch {
-    return undefined;
-  }
-  if (typeof rec.type !== 'string' || !rec.type.startsWith('platform.') || rec._p !== undefined)
-    return undefined;
+  const decoded = decodeRuntimeRecord(message);
+  if (Option.isNone(decoded)) return undefined;
+  const rec = decoded.value;
+  if (!rec.type.startsWith('platform.') || rec._p !== undefined) return undefined;
   const r = rec.record ?? {};
-  const m = (r.metrics ?? {}) as Record<string, number | undefined>;
+  const m = r.metrics ?? {};
   const mb = m.maxMemoryUsageMb ?? m.maxMemoryUsedMB;
   const mem = mb !== undefined ? `, ${mb} MB` : '';
   switch (rec.type) {
@@ -308,11 +326,7 @@ const NEXT_POLLS = Schedule.min([Schedule.exponential('150 millis', 1.5), Schedu
  * search's five facet queries polling at once can go over: a throttled poll
  * waits and asks again.
  */
-const THROTTLED_POLL = {
-  while: AwsError.is('ThrottlingException'),
-  schedule: Schedule.exponential('200 millis').pipe(Schedule.jittered),
-  times: 6,
-};
+const THROTTLED_POLL_RETRIES = 6;
 /**
  * The part of `from`..`to` an error group's occurrences can be in: from a
  * little before its first to a little after its last, which the processor
@@ -436,15 +450,12 @@ export class Logs extends Context.Service<
     }): Effect.Effect<ReadonlyArray<Row>, BadRequest>;
   }
 >()('@ericminassian/platform-control-plane/Logs') {
-  static readonly layer: Layer.Layer<Logs, never, Aws | Settings> = Layer.effect(
+  static readonly layer: Layer.Layer<Logs, never, Aws | Settings | TelemetryTable> = Layer.effect(
     Logs,
     Effect.gen(function* () {
       const aws = yield* Aws;
       const settings = yield* Settings;
-      const lists = yield* tableListReader(
-        aws,
-        Effect.map(settings.runtime, (r) => r.telemetryTable),
-      );
+      const lists = yield* tableListReader(yield* TelemetryTable);
 
       /**
        * Every stream of the stage with its log group: web, worker and browser
@@ -454,18 +465,17 @@ export class Logs extends Context.Service<
       const describeStreams = Effect.fnUntraced(function* (key: string) {
         const [app = '', stage = ''] = key.split('/');
         const prefix = names.logGroupPrefix(app, stage);
+        const groups = yield* pagedItems(
+          (nextToken) =>
+            aws.logs.send((m) => new m.DescribeLogGroupsCommand({ logGroupNamePrefix: prefix, nextToken })),
+          (page) => page.nextToken,
+          (page) => page.logGroups,
+        ).pipe(Stream.runCollect);
         const streams: Array<{ stream: LogStream; group: string }> = [];
-        let nextToken: string | undefined;
-        do {
-          const res = yield* tryAwsWith(cwl, (m) =>
-            aws.logs().send(new m.DescribeLogGroupsCommand({ logGroupNamePrefix: prefix, nextToken })),
-          );
-          for (const { logGroupName: group } of res.logGroups ?? []) {
-            const stream = group?.slice(prefix.length);
-            if (group && stream && isStream(stream)) streams.push({ stream, group });
-          }
-          nextToken = res.nextToken;
-        } while (nextToken);
+        for (const { logGroupName: group } of groups) {
+          const stream = group?.slice(prefix.length);
+          if (group && stream && isStream(stream)) streams.push({ stream, group });
+        }
         return streams.toSorted((a, b) => a.stream.localeCompare(b.stream));
       });
       // Every search, facet and context read asks for them; a failed read isn't kept.
@@ -511,27 +521,25 @@ export class Logs extends Context.Service<
       }) {
         const empty: GetQueryResultsCommandOutput = { $metadata: {}, results: [], status: 'Complete' };
         if (o.groups.length === 0) return empty;
-        const { GetQueryResultsCommand, StartQueryCommand, StopQueryCommand } = yield* cwl;
-        const { queryId } = yield* tryAws(() =>
-          aws.logs().send(
-            new StartQueryCommand({
+        const { queryId } = yield* aws.logs.send(
+          (m) =>
+            new m.StartQueryCommand({
               queryLanguage: 'CWLI',
               logGroupNames: [...o.groups],
               startTime: Math.floor(o.from / 1000),
               endTime: Math.ceil(o.to / 1000),
               queryString: o.query,
             }),
-          ),
         );
         if (!queryId) return empty;
-        const poll = tryAws(() => aws.logs().send(new GetQueryResultsCommand({ queryId }))).pipe(
-          Effect.retry(THROTTLED_POLL),
-        );
+        const poll = aws.logs.send((m) => new m.GetQueryResultsCommand({ queryId }), {
+          retries: THROTTLED_POLL_RETRIES,
+        });
         const done = yield* Effect.sleep(FIRST_POLL).pipe(
           Effect.andThen(poll),
           Effect.repeat({ until: (res) => FINISHED.has(res.status ?? ''), schedule: NEXT_POLLS }),
           Effect.onInterrupt(() =>
-            tryAws(() => aws.logs().send(new StopQueryCommand({ queryId }))).pipe(Effect.ignore),
+            aws.logs.send((m) => new m.StopQueryCommand({ queryId })).pipe(Effect.ignore),
           ),
         );
         if (done.status !== 'Complete')
@@ -628,24 +636,25 @@ export class Logs extends Context.Service<
           const pages = yield* Effect.forEach(
             targets,
             ({ stream, group }) =>
-              tryAwsWith(cwl, (m) =>
-                aws.logs().send(
-                  new m.FilterLogEventsCommand({
-                    logGroupName: group,
-                    startTime: options.from,
-                    endTime: options.to,
-                    limit,
-                    ...(pattern ? { filterPattern: pattern } : {}),
-                    ...(cursor[stream] ? { nextToken: cursor[stream] } : {}),
-                  }),
+              aws.logs
+                .send(
+                  (m) =>
+                    new m.FilterLogEventsCommand({
+                      logGroupName: group,
+                      startTime: options.from,
+                      endTime: options.to,
+                      limit,
+                      ...(pattern ? { filterPattern: pattern } : {}),
+                      ...(cursor[stream] ? { nextToken: cursor[stream] } : {}),
+                    }),
+                )
+                .pipe(
+                  // A stage that never logged on this stream has no log group (yet, or any more).
+                  Effect.catchIf(AwsError.is('ResourceNotFoundException'), () =>
+                    Effect.succeed({ events: [], nextToken: undefined }),
+                  ),
+                  Effect.map((res) => ({ stream, res })),
                 ),
-              ).pipe(
-                // A stage that never logged on this stream has no log group (yet, or any more).
-                Effect.catchIf(AwsError.is('ResourceNotFoundException'), () =>
-                  Effect.succeed({ events: [], nextToken: undefined }),
-                ),
-                Effect.map((res) => ({ stream, res })),
-              ),
             { concurrency: 'unbounded' },
           );
           const next: Record<LogStream, string> = {};
@@ -743,33 +752,43 @@ export class Logs extends Context.Service<
           const read: WindowReader<AwsError> = (start, end, cap) =>
             Effect.gen(function* () {
               const events: TimedEvent[] = [];
-              let nextToken: string | undefined;
+              let more = false;
               // FilterLogEvents can answer a page with no events and a token; a busy window stops at `cap`.
-              for (let page = 0; page < 50; page++) {
-                const res = yield* tryAwsWith(cwl, (m) =>
-                  aws.logs().send(
-                    new m.FilterLogEventsCommand({
-                      logGroupName: group,
-                      startTime: Math.max(0, start),
-                      // Inclusive: [start, end) ends a millisecond before `end`.
-                      endTime: end - 1,
-                      limit: Math.min(Math.max(cap - events.length, 1), 10_000),
-                      ...(nextToken ? { nextToken } : {}),
-                    }),
-                  ),
-                ).pipe(
-                  Effect.catchIf(AwsError.is('ResourceNotFoundException'), () =>
-                    Effect.succeed({ events: [] as FilteredLogEvent[], nextToken: undefined }),
-                  ),
-                );
-                for (const e of res.events ?? [])
-                  events.push({ timestamp: e.timestamp ?? 0, message: e.message ?? '' });
-                nextToken = res.nextToken;
-                if (!nextToken || events.length >= cap) break;
-              }
+              yield* tokenPages(
+                (nextToken) =>
+                  aws.logs
+                    .send(
+                      (m) =>
+                        new m.FilterLogEventsCommand({
+                          logGroupName: group,
+                          startTime: Math.max(0, start),
+                          // Inclusive: [start, end) ends a millisecond before `end`.
+                          endTime: end - 1,
+                          limit: Math.min(Math.max(cap - events.length, 1), 10_000),
+                          ...(nextToken ? { nextToken } : {}),
+                        }),
+                    )
+                    .pipe(
+                      Effect.catchIf(AwsError.is('ResourceNotFoundException'), () =>
+                        Effect.succeed({ events: [] as FilteredLogEvent[], nextToken: undefined }),
+                      ),
+                    ),
+                (res) => res.nextToken,
+              ).pipe(
+                Stream.take(50),
+                Stream.tap((res) =>
+                  Effect.sync(() => {
+                    for (const e of res.events ?? [])
+                      events.push({ timestamp: e.timestamp ?? 0, message: e.message ?? '' });
+                    more = res.nextToken !== undefined;
+                  }),
+                ),
+                Stream.takeUntil(() => events.length >= cap),
+                Stream.runDrain,
+              );
               return {
                 events: events.toSorted((a, b) => a.timestamp - b.timestamp).slice(0, cap),
-                complete: !nextToken && events.length <= cap,
+                complete: !more && events.length <= cap,
               };
             });
           // One more line on each side, in case the anchor is the last line before `ts`.
@@ -819,14 +838,14 @@ export class Logs extends Context.Service<
               Effect.sync(() => new AbortController()),
               (controller) => Effect.sync(() => controller.abort()),
             );
-            const res = yield* tryAwsWith(cwl, (m) =>
-              aws.logs().send(
+            const res = yield* aws.logs.send(
+              (m) =>
                 new m.StartLiveTailCommand({
                   logGroupIdentifiers: groups.slice(0, LIVE_TAIL_MAX_GROUPS).map(({ group }) => arn(group)),
                   ...(pattern ? { logEventFilterPattern: pattern } : {}),
                 }),
-                { abortSignal: session.signal },
-              ),
+              // Its events stream on after `send` returns: the session's end aborts them.
+              { abortSignal: session.signal },
             );
             if (!res.responseStream) return Stream.empty;
             return Stream.fromAsyncIterable(res.responseStream, toAwsError).pipe(
