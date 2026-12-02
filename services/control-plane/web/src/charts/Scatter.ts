@@ -145,8 +145,7 @@ export const DrawScatter = Mount.makeStream(
               {
                 onZoom: (from, to) => Queue.offerUnsafe(queue, { _tag: 'Zoomed', from, to }),
                 onSelect: (datum) => {
-                  const p = datum as Datum;
-                  Queue.offerUnsafe(queue, { _tag: 'Picked', id: p.id, at: p.at.getTime() });
+                  Queue.offerUnsafe(queue, { _tag: 'Picked', id: datum.id, at: datum.at.getTime() });
                 },
               },
             );

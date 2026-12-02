@@ -6,6 +6,7 @@
  * drag's selection over the plot, and reports a drag across it (a window to
  * zoom to) and a picked point.
  */
+import type { ChartHostOptions, ChartValue, DomChartDefinition } from '@tanstack/charts';
 import { mountChart } from '@tanstack/charts/dom';
 import { Effect } from 'effect';
 import { timeFormat } from '#domain/time';
@@ -13,6 +14,7 @@ import type { ChartFramesService } from './ChartFrames.ts';
 import {
   type ChartMarker,
   clusterMarkers,
+  geometryOf,
   MARKER_STRIP_PX,
   markersWithin,
   type PlotGeometry,
@@ -28,31 +30,9 @@ export interface PlotOverlay {
   readonly zoomable: boolean;
 }
 
-/** What a chart's render reports: its plot and scales. */
-interface RenderContext {
-  readonly scene: {
-    readonly chart: {
-      readonly x: number;
-      readonly y: number;
-      readonly width: number;
-      readonly height: number;
-    };
-    readonly scales: Readonly<
-      Record<
-        string,
-        {
-          readonly domain: ReadonlyArray<unknown>;
-          readonly map: (v: never) => number;
-          readonly invert?: (px: number) => unknown;
-        }
-      >
-    >;
-  };
-}
-
 /** The options `mountChart` takes, built for the width the chart has. */
-export interface PlotOptions {
-  readonly definition: unknown;
+export interface PlotOptions<TDatum, TXValue extends ChartValue, TYValue extends ChartValue> {
+  readonly definition: DomChartDefinition<TDatum, TXValue, TYValue>;
   readonly height: number;
   readonly ariaLabel: string;
 }
@@ -107,14 +87,19 @@ function paintOverlay(
  * for its args and width; `redraw` (returned) draws new args in place. A drag across the plot calls
  * `onZoom` with the window it covered, and a picked point calls `onSelect` with its datum.
  */
-export const hostPlot = Effect.fnUntraced(function* <A extends PlotOverlay>(
+export const hostPlot = Effect.fnUntraced(function* <
+  A extends PlotOverlay,
+  TDatum,
+  TXValue extends ChartValue,
+  TYValue extends ChartValue,
+>(
   frames: ChartFramesService,
   node: HTMLElement,
   initial: A,
-  options: (args: A, width: number) => PlotOptions,
+  options: (args: A, width: number) => PlotOptions<TDatum, TXValue, TYValue>,
   handlers: {
     readonly onZoom: (from: number, to: number) => void;
-    readonly onSelect?: ((datum: unknown) => void) | undefined;
+    readonly onSelect?: ((datum: TDatum) => void) | undefined;
   },
 ) {
   // The page's first frame paints before the plots, one a frame.
@@ -132,33 +117,24 @@ export const hostPlot = Effect.fnUntraced(function* <A extends PlotOverlay>(
   const repaint = () => {
     if (geometry !== undefined) paintOverlay(overlay, args, geometry, selection);
   };
-  const onRender = ({ scene }: RenderContext) => {
-    const x = scene.scales['x'];
-    const y = scene.scales['y'];
-    if (x === undefined || y === undefined) return;
-    const { chart } = scene;
-    geometry = {
-      plot: { x: chart.x, y: chart.y, width: chart.width, height: chart.height },
-      domain: [Number(x.domain[0]), Number(x.domain.at(-1))],
-      yDomain: [Number(y.domain[0]), Number(y.domain.at(-1))],
-      map: (ms) => (x.map as (v: Date) => number)(new Date(ms)),
-      invert: (px) => Number(x.invert?.(px) ?? Number.NaN),
-      mapY: (value) => (y.map as (v: number) => number)(value),
-    };
-    repaint();
-  };
-  const hostOptions = () => {
+  const hostOptions = (): ChartHostOptions<TDatum, TXValue, TYValue> => {
     const built = options(args, width);
+    const { onSelect } = handlers;
     return {
-      definition: built.definition as never,
+      definition: built.definition,
       height: built.height,
       ariaLabel: built.ariaLabel,
-      onRender: onRender as never,
-      ...(handlers.onSelect === undefined
+      onRender: ({ scene }) => {
+        const next = geometryOf(scene);
+        if (next === undefined) return;
+        geometry = next;
+        repaint();
+      },
+      ...(onSelect === undefined
         ? {}
         : {
-            onSelect: (point: { readonly datum: unknown } | null) => {
-              if (point !== null) handlers.onSelect?.(point.datum);
+            onSelect: (point) => {
+              if (point !== null) onSelect(point.datum);
             },
           }),
     };

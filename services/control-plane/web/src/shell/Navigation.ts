@@ -5,7 +5,13 @@
  * the stage's live deployment declares it, and the pages a stage had when
  * this browser last saw it show at once, so they don't pop in late.
  */
-import { type AppSummary, type MeResponse, stageFeatures } from '@ericminassian/platform-core';
+import {
+  type AppSummary,
+  type DeploymentRecord,
+  type MeResponse,
+  type StageFeature,
+  stageFeatures,
+} from '@ericminassian/platform-core';
 import type { StageName } from '@ericminassian/platform-core/platform-api';
 import { Effect, Option, Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
@@ -91,10 +97,10 @@ export const NavigationEvents = UiSchema.TaggedEnum({
 const knownPages = (
   summary: AppSummary | undefined,
   listed: AppSummary | undefined,
-  manifestFeatures: ReadonlyArray<string> | undefined,
+  manifestFeatures: ReadonlyArray<StageFeature> | undefined,
   stage: string,
 ): ReadonlyArray<AppNavTag> | undefined => {
-  if (manifestFeatures !== undefined) return pagesOf(manifestFeatures as never);
+  if (manifestFeatures !== undefined) return pagesOf(manifestFeatures);
   const features = summary?.features?.[stage] ?? listed?.features?.[stage];
   return features === undefined ? undefined : pagesOf(features);
 };
@@ -146,7 +152,7 @@ const pagesFor = (
   queries: {
     readonly summary: AsyncResult.AsyncResult<AppSummary, unknown>;
     readonly apps: AsyncResult.AsyncResult<ReadonlyArray<AppSummary>, unknown>;
-    readonly live: AsyncResult.AsyncResult<{ readonly manifest?: unknown }, unknown>;
+    readonly live: AsyncResult.AsyncResult<DeploymentRecord, unknown>;
   },
   remembered: Readonly<Record<string, ReadonlyArray<AppNavTag>>>,
 ): {
@@ -163,7 +169,7 @@ const pagesFor = (
     ? queries.apps.value.find((a) => a.app.name === app)
     : undefined;
   const live = AsyncResult.isSuccess(queries.live) ? queries.live.value : undefined;
-  const manifest = live?.manifest as Parameters<typeof stageFeatures>[0] | undefined;
+  const manifest = live?.manifest;
   const known = knownPages(
     summary,
     listed,

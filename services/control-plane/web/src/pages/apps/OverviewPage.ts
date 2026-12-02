@@ -28,7 +28,7 @@ import { Command, Head, Router, Subscription, UiSchema, type View } from 'effect
 import { Html } from 'effect/ui/html';
 import { ToastProvider } from 'effect/ui/kit';
 import { fmtVital, RATING_TONE, ratingOf, VITAL_LABELS } from '#domain/analytics';
-import { failureMessage, failureOf } from '#domain/errors';
+import { ApiFailure, failureMessage, failureOf } from '#domain/errors';
 import { fmtMs, fmtNum, fmtPct, fmtUsd, pctDigits, relTime, shortId, type Tone } from '#domain/format';
 import { formatterFor } from '#domain/series';
 import { isProtected, statusTone } from '#domain/status';
@@ -753,7 +753,8 @@ const Figures = Html.component({
   },
 });
 
-const fallback = { kind: 'invalid', message: "These figures couldn't be read." } as never;
+/** What a failed read says when it failed without an `ApiFailure` (a defect). */
+const fallback = new ApiFailure({ kind: 'invalid', message: "These figures couldn't be read." });
 
 // ---------------------------------------------------------------------------
 // What browsers measured

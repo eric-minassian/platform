@@ -182,12 +182,7 @@ export const DrawHeatmap = Mount.makeStream(
           Effect.fnUntraced(function* (queue) {
             const slot = Option.getOrUndefined(group)?.cursor;
             const cursor =
-              slot === undefined
-                ? undefined
-                : ((slot.current ??= createChartCursor<Date, number>()) as ChartCursorController<
-                    Date,
-                    number
-                  >);
+              slot === undefined ? undefined : (slot.current ??= createChartCursor<Date, number>());
             const plot = yield* hostPlot(
               frames,
               node,

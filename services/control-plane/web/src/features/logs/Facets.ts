@@ -27,7 +27,7 @@ import { GetLogStats } from '../../queries/logs.ts';
 import { WindowArgs } from '../../queries/window.ts';
 import { ConsoleKey } from '../../shell/ConsoleKey.ts';
 import { Button, Skeleton } from '../../ui/parts.ts';
-import { LEVEL_COLORS, LEVELS } from './levels.ts';
+import { LEVEL_COLORS, LEVELS, levelRank } from './levels.ts';
 
 type FacetKey = 'levels' | 'streams' | 'routes' | 'status' | 'revs';
 
@@ -227,9 +227,7 @@ export const Facets = Html.component({
             ];
             const ordered =
               facet.key === 'levels'
-                ? values.toSorted(
-                    (a, b) => LEVELS.indexOf(a.value as never) - LEVELS.indexOf(b.value as never),
-                  )
+                ? values.toSorted((a, b) => levelRank(a.value) - levelRank(b.value))
                 : values;
             // Without counts (a filter pattern search) only picked values are listed.
             if (ordered.length === 0 && (facet.key !== 'levels' || stats === undefined)) return null;
