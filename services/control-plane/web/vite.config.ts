@@ -59,7 +59,7 @@ function colorSchemeScript(): Plugin {
 
 /** The UI fonts' latin faces: what nearly every page's text needs first. */
 const FONTS = [
-  '@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',
+  '@fontsource-variable/geist/files/geist-latin-wght-normal.woff2',
   '@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2',
 ];
 

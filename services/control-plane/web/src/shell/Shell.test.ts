@@ -8,47 +8,103 @@ const nav = HtmlLocator.role('navigation', { name: 'Navigation' });
 const search = HtmlLocator.role('combobox', { name: 'Search pages, apps, traces and sessions' });
 
 describe('shell', () => {
-  it.live("an app's navigation names every page it has, and only those", () =>
+  it.live("an app's navigation gathers its pages into sections, and lists only the parts the stage has", () =>
     withConsole('/apps/atlas/settings', (play) =>
       Effect.gen(function* () {
         yield* play.expect(HtmlLocator.role('heading', { level: 1, name: 'Settings' })).toExist();
-        const pages = [
+        const inNav = (role: string, name?: string) =>
+          HtmlLocator.role(role, name === undefined ? {} : { name }).pipe(Locator.inside(nav));
+        const names = (role: string) =>
+          Locator.all(play.root.container, inNav(role)).map((node) =>
+            HtmlLocator.nameOf(play.root.container, node).replace(/\s+/g, ' '),
+          );
+        // Flags joins with the live deployment's manifest, the alert badge with the rules.
+        yield* play.expect(inNav('link', 'Flags')).toExist();
+        yield* play
+          .expect(inNav('button', 'Observability, 1 firing'))
+          .toHaveAttribute('aria-expanded', 'false');
+        // The section of the page on screen is open; the others open in place.
+        yield* play.expect(inNav('button', 'Settings')).toHaveAttribute('aria-expanded', 'true');
+        for (const section of ['Observability, 1 firing', 'Analytics', 'Resources']) {
+          yield* play.click(inNav('button', section));
+        }
+        expect(names('link')).toEqual([
           'Overview',
           'Deployments',
           'Logs',
           'Traces',
           'Metrics',
           'Errors',
-          'Vitals',
           'Alerts, 1 firing',
-          'Analytics',
+          'Traffic',
+          'Speed',
           'Events',
           'Sessions',
           'Flags',
-          'Jobs',
+          // atlas declares no email or realtime.
           'Database',
           'Storage',
+          'Jobs',
+          'General',
+          'Access',
           'Secrets',
           'Cost',
-          'Settings',
-        ];
-        // Pages that depend on the live deployment join the list with its manifest; the alert badge with the rules.
-        const links = Locator.all(play.root.container, HtmlLocator.role('link').pipe(Locator.inside(nav)))
-          .map((link) => HtmlLocator.nameOf(play.root.container, link).replace(/\s+/g, ''))
-          .filter((name) => !name.startsWith('Platform'));
-        expect(links).toEqual(pages.map((p) => p.replace(/\s+/g, '')));
-        // atlas declares no email or realtime; it has analytics and flags.
-        yield* play
-          .expect(
-            HtmlLocator.role('link', { name: 'Settings' }).pipe(
-              Locator.inside(HtmlLocator.role('navigation', { name: 'Navigation' })),
-            ),
-          )
-          .toHaveAttribute('aria-current', 'page');
-        yield* play
-          .expect(HtmlLocator.role('link', { name: 'Overview' }).pipe(Locator.inside(nav)))
-          .toHaveAttribute('aria-current', false);
+          'All apps',
+          'Orgs',
+          'Platform',
+        ]);
+        yield* play.expect(inNav('link', 'General')).toHaveAttribute('aria-current', 'page');
+        yield* play.expect(inNav('link', 'Overview')).toHaveAttribute('aria-current', false);
         expect(unnamedControls(play.root.container)).toEqual([]);
+      }),
+    ),
+  );
+
+  it.live('Settings lists its Access tab as a page of its own', () =>
+    withConsole('/apps/atlas/settings?tab=access', (play) =>
+      Effect.gen(function* () {
+        const link = (name: string) => HtmlLocator.role('link', { name }).pipe(Locator.inside(nav));
+        yield* play.expect(link('Access')).toHaveAttribute('aria-current', 'page');
+        yield* play.expect(link('General')).toHaveAttribute('aria-current', false);
+        yield* play.expect(link('General')).toHaveAttribute('href', '/apps/atlas/settings');
+        yield* play.expect(link('Access')).toHaveAttribute('href', '/apps/atlas/settings?tab=access');
+      }),
+    ),
+  );
+
+  it.live('folded, the navigation is a rail whose sections open beside it', () =>
+    withConsole(
+      '/apps/atlas/logs',
+      (play) =>
+        Effect.gen(function* () {
+          const observability = HtmlLocator.role('button', { name: 'Observability, 1 firing' }).pipe(
+            Locator.inside(nav),
+          );
+          yield* play.click(observability);
+          for (const [name, path] of [
+            ['Traces', 'traces'],
+            ['Metrics', 'metrics'],
+            ['Errors', 'errors'],
+            ['Alerts', 'alerts'],
+          ] as const) {
+            yield* play
+              .expect(HtmlLocator.role('menuitem', { name }))
+              .toHaveAttribute('href', `/apps/atlas/${path}`);
+          }
+        }),
+      { prefs: { nav: 'folded' } },
+    ),
+  );
+
+  it.live("the navigation's edge resizes it from the keyboard, within its bounds", () =>
+    withConsole('/apps/atlas', (play) =>
+      Effect.gen(function* () {
+        const edge = HtmlLocator.role('separator', { name: 'Resize the navigation' });
+        yield* play.expect(edge).toHaveAttribute('aria-valuenow', '232');
+        yield* play.keydown(edge, 'ArrowRight');
+        yield* play.expect(edge).toHaveAttribute('aria-valuenow', '248');
+        for (let i = 0; i < 12; i++) yield* play.keydown(edge, 'ArrowLeft');
+        yield* play.expect(edge).toHaveAttribute('aria-valuenow', '200');
       }),
     ),
   );
@@ -56,7 +112,7 @@ describe('shell', () => {
   it.live('search opens from the toolbar, and jumps to a page', () =>
     withConsole('/apps/atlas/settings', (play) =>
       Effect.gen(function* () {
-        yield* play.click(HtmlLocator.role('button', { name: 'Search' }));
+        yield* play.click(HtmlLocator.role('button', { name: 'Search' }).pipe(Locator.inside(nav)));
         yield* play.type(search, 'Logs');
         yield* play.keydown(search, 'Enter');
         expect((yield* currentRoute)._tag).toBe('Logs');
@@ -94,17 +150,31 @@ describe('shell', () => {
     ),
   );
 
-  it.live('the app picker groups apps by org once there are several, and keeps the page', () =>
+  it.live('the scope switcher lists apps by org and the stages of each, and keeps the page', () =>
     withConsole('/apps/atlas/settings', (play) =>
       Effect.gen(function* () {
-        yield* play.click(HtmlLocator.role('button', { name: 'App: atlas. Switch app' }));
-        for (const name of ['atlas', 'inbox', 'shortlinks', 'notes', 'All apps']) {
-          yield* play.expect(HtmlLocator.role('menuitem', { name })).toExist();
+        yield* play.click(
+          HtmlLocator.role('button', { name: 'Switch app and stage: atlas, prod' }).pipe(Locator.inside(nav)),
+        );
+        const dialog = HtmlLocator.role('dialog', { name: 'Switch app and stage' });
+        const inDialog = (role: string, name: string | RegExp) =>
+          HtmlLocator.role(role, { name }).pipe(Locator.inside(dialog));
+        for (const org of ['demo', 'kestrel']) yield* play.expect(inDialog('group', org)).toExist();
+        for (const app of ['atlas', 'inbox', 'shortlinks', 'notes', 'All apps']) {
+          yield* play.expect(inDialog('link', new RegExp(`^${app}`))).toExist();
         }
-        yield* play.expect(Locator.text('kestrel', { exact: true })).toExist();
+        yield* play.expect(inDialog('link', /^notes/)).toHaveAttribute('href', '/apps/notes/settings');
+        // Another stage of this app keeps the page; a preview is one of them.
         yield* play
-          .expect(HtmlLocator.role('menuitem', { name: 'notes' }))
-          .toHaveAttribute('href', '/apps/notes/settings');
+          .expect(inDialog('link', /^pr-41, preview/))
+          .toHaveAttribute('href', '/apps/atlas/settings?stage=pr-41');
+        // Enter follows the first app the filter finds.
+        const filter = inDialog('textbox', 'Find an app');
+        yield* play.type(filter, 'note');
+        yield* play.keydown(filter, 'Enter');
+        const route = yield* currentRoute;
+        expect(route._tag).toBe('Settings');
+        expect(route.params).toMatchObject({ app: 'notes' });
       }),
     ),
   );
@@ -115,7 +185,7 @@ describe('shell', () => {
         yield* play.expect(HtmlLocator.role('link', { name: 'atlas' })).toExist();
         const orgReads = () => requested.filter((url) => url.includes('/v1/orgs'));
         expect(orgReads()).toHaveLength(0);
-        yield* play.click(HtmlLocator.role('button', { name: 'Search' }));
+        yield* play.click(HtmlLocator.role('button', { name: 'Search' }).pipe(Locator.inside(nav)));
         yield* play.expect(HtmlLocator.role('option', { name: /kestrel/ })).toExist();
         expect(orgReads()).toHaveLength(1);
         yield* play.type(search, 'kestrel');

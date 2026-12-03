@@ -51,7 +51,7 @@ const PAGES: Record<string, string> = {
   settings: '/apps/atlas/settings',
   // Every stage protected, other members and addresses let in.
   access: '/apps/notes/settings',
-  // atlas protects its previews: pr-41 is marked in the stage switcher.
+  // atlas protects its previews: pr-41 is marked in the scope switcher.
   switcher: '/apps/atlas/deployments',
   orgs: '/orgs',
   // A shared org: members of both roles, a linked GitHub account.
@@ -98,8 +98,14 @@ const LOOKUPS: Record<string, (api: string) => Promise<string>> = {
 /** What to do on a page once it has loaded, before its picture: open a popup, say. */
 const STEPS: Record<string, (page: import('playwright').Page) => Promise<void>> = {
   switcher: async (page) => {
-    await page.getByRole('button', { name: /Switch stage$/ }).click();
-    await page.getByRole('menuitem', { name: /pr-41/ }).waitFor();
+    await page
+      .getByRole('navigation', { name: 'Navigation' })
+      .getByRole('button', { name: /^Switch app and stage/ })
+      .click();
+    await page
+      .getByRole('dialog', { name: 'Switch app and stage' })
+      .getByRole('link', { name: /^pr-41/ })
+      .waitFor();
   },
   'logs-line': async (page) => {
     await page.getByRole('listbox', { name: 'Log lines' }).getByRole('option').nth(2).click();
@@ -132,7 +138,7 @@ const STEPS: Record<string, (page: import('playwright').Page) => Promise<void>> 
     await page.getByRole('complementary', { name: 'Help' }).waitFor();
   },
   'phone-nav': async (page) => {
-    await page.getByRole('button', { name: 'Navigation' }).click();
+    await page.getByRole('navigation', { name: 'Sections' }).getByRole('button', { name: 'More' }).click();
     await page.waitForTimeout(400);
   },
 };

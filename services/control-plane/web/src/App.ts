@@ -50,7 +50,7 @@ import { QueriesLive } from './queries/index.ts';
 import { AppRoute, type AppPageRoute, isAppPage, type ShellRoute } from './routes.ts';
 import { AppShell } from './shell/AppShell.ts';
 import { ConsoleProvider } from './shell/ConsoleProvider.ts';
-import { Remembered } from './shell/Navigation.ts';
+import { Remembered } from './shell/stagePages.ts';
 import { Toasts } from './shell/Toasts.ts';
 import { PageLoading } from './ui/PageLoading.ts';
 

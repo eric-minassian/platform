@@ -10,7 +10,7 @@ import { AsyncResult } from 'effect/reactivity';
 import { Component, Head } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { failureMessage, failureOf } from '#domain/errors';
-import { navItemOf } from '#domain/nav';
+import { FEATURE_NOUN, navItemOf } from '#domain/nav';
 import { ChartGroupLive } from '../../charts/ChartGroup.ts';
 import { hereOf, pageHref, stageOf } from '../../links.ts';
 import { GetAppSummary } from '../../queries/apps.ts';
@@ -97,7 +97,7 @@ const AppLayoutNoDeps = Html.component({
                   EmptyState(h, {
                     icon: item.icon,
                     title: live
-                      ? `${app} has no ${item.label.toLowerCase()} on ${stage}`
+                      ? `${app} has no ${FEATURE_NOUN[item.feature]} on ${stage}`
                       : `Nothing is live on ${stage}`,
                     children: live ? WithCode(h, item.absent ?? '') : ['Deploy the app to see this page.'],
                   }),

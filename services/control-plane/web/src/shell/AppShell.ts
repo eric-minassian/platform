@@ -1,31 +1,69 @@
 /**
- * The signed-in console, a toolbar workspace: the navigation on the canvas,
- * the toolbar over the page, and a drawer for alerts and help. The frame and
+ * The signed-in console, a workspace: the sidebar on the canvas (resizable by
+ * its edge, foldable to a rail), the page on a panel inset beside it with the
+ * top bar over it, and a drawer for alerts and help. On a phone the sidebar is
+ * a sheet and a bar at the bottom holds the main destinations. The frame and
  * the page render while the session is still being read, so they load side by
  * side; the API answers 401 for anyone signed out, and the client sends them
  * to sign in. If the session can't be read at all, nothing else would load
  * either, so the console says it can't reach the platform, with Retry.
  */
-import { Effect, Schema, Stream } from 'effect';
+import { Effect, Queue, Schema, Stream } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Subscription, UiSchema } from 'effect/ui';
+import { Mount, Subscription, UiSchema } from 'effect/ui';
 import { Html, HtmlSubscription } from 'effect/ui/html';
 import { failureMessage, failureOf } from '#domain/errors';
+import { navTagOf, sectionOf } from '#domain/nav';
+import { NAV_WIDTH } from '#domain/prefs';
 import { ApiActivity, ApiStatus, IDLE_STATUS } from '../api/ApiActivity.ts';
+import { appsHref, hereOf, orgsHref, pageHref, platformHref } from '../links.ts';
 import { RetryReads } from '../queries/refresh.ts';
 import { GetMe } from '../queries/session.ts';
-import { AppRoute, isTimed } from '../routes.ts';
-import { Icon } from '../ui/Icon.ts';
+import { AppRoute, isAppPage, isTimed } from '../routes.ts';
+import { Icon, type IconName } from '../ui/Icon.ts';
 import { Button } from '../ui/parts.ts';
 import { pageChrome } from './chrome.ts';
 import { CommandPalette } from './CommandPalette.ts';
 import { ConsoleKey, ConsoleMessage } from './ConsoleKey.ts';
 import { AlertsDrawer, HelpDrawer } from './Drawers.ts';
-import { Navigation, Remembered } from './Navigation.ts';
+import { Navigation } from './Navigation.ts';
+import { Remembered } from './stagePages.ts';
 import { Drawer, Toolbar } from './Toolbar.ts';
+
+/** Follows a drag of the sidebar's edge: the width it asks for, and whether the drag is over. */
+const DragNavEdge = Mount.makeStream('DragNavEdge', { args: {} }, (handle: HTMLElement) =>
+  Stream.callback<{ readonly width: number; readonly done: boolean }>((queue) =>
+    Effect.gen(function* () {
+      const onDown = (down: PointerEvent) => {
+        const nav = handle.previousElementSibling;
+        if (!(nav instanceof HTMLElement) || down.button !== 0) return;
+        down.preventDefault();
+        handle.setPointerCapture(down.pointerId);
+        const start = down.clientX;
+        const width = nav.offsetWidth;
+        const at = (x: number) =>
+          Math.round(Math.min(NAV_WIDTH.max, Math.max(NAV_WIDTH.min, width + x - start)));
+        const onMove = (move: PointerEvent) =>
+          Queue.offerUnsafe(queue, { width: at(move.clientX), done: false });
+        const onUp = (up: PointerEvent) => {
+          handle.removeEventListener('pointermove', onMove);
+          handle.removeEventListener('pointerup', onUp);
+          Queue.offerUnsafe(queue, { width: at(up.clientX), done: true });
+        };
+        handle.addEventListener('pointermove', onMove);
+        handle.addEventListener('pointerup', onUp);
+      };
+      handle.addEventListener('pointerdown', onDown);
+      yield* Effect.addFinalizer(() => Effect.sync(() => handle.removeEventListener('pointerdown', onDown)));
+    }),
+  ),
+);
 
 const AppShellMessage = UiSchema.TaggedEnum({
   ChangedApiStatus: { status: ApiStatus },
+  DraggedNavEdge: { width: Schema.Finite, done: Schema.Boolean },
+  PressedNavEdgeKey: { key: Schema.String },
+  ClickedMore: {},
   ChangedNarrow: { narrow: Schema.Boolean },
   ChangedPhone: { phone: Schema.Boolean },
   PressedFoldNav: {},
@@ -55,12 +93,14 @@ const AppShellDef = Html.component({
     sheet: Schema.Boolean,
     drawer: Schema.NullOr(Drawer),
     palette: Schema.Boolean,
+    /** The sidebar's width while its edge is dragged; saved when the drag ends. */
+    dragWidth: Schema.NullOr(Schema.Finite),
   }),
   message: AppShellMessage,
   slots: ['page'],
   reads: { prefs: ConsoleKey },
   queries: { me: { query: GetMe, args: () => ({}) } },
-  restore: (model) => ({ ...model, status: IDLE_STATUS, sheet: false, palette: false }),
+  restore: (model) => ({ ...model, status: IDLE_STATUS, sheet: false, palette: false, dragWidth: null }),
 });
 
 /** ⌘B and the toolbar's toggle: on a phone the sheet opens; elsewhere the navigation folds or unfolds. */
@@ -82,9 +122,25 @@ export const AppShell = AppShellDef.make({
     sheet: false,
     drawer: null,
     palette: false,
+    dragWidth: null,
   }),
   update: {
     ChangedApiStatus: ($, { status }) => $.evolve({ status }),
+    DraggedNavEdge: ($, { width, done }) =>
+      done
+        ? $.evolve({ dragWidth: null }).send(
+            ConsoleKey,
+            ConsoleMessage.ChangedPrefs({ prefs: { ...$.reads.prefs, navWidth: width } }),
+          )
+        : $.evolve({ dragWidth: width }),
+    PressedNavEdgeKey: ($, { key }) => {
+      const step = key === 'ArrowRight' ? 16 : key === 'ArrowLeft' ? -16 : 0;
+      const navWidth = Math.min(NAV_WIDTH.max, Math.max(NAV_WIDTH.min, $.reads.prefs.navWidth + step));
+      return step === 0
+        ? $.model
+        : $.send(ConsoleKey, ConsoleMessage.ChangedPrefs({ prefs: { ...$.reads.prefs, navWidth } }));
+    },
+    ClickedMore: ($) => $.evolve({ sheet: (open) => !open }),
     ChangedNarrow: ($, { narrow }) => $.evolve({ narrow }),
     ChangedPhone: ($, { phone }) => $.evolve({ phone, sheet: false }),
     PressedFoldNav: toggleNav,
@@ -129,9 +185,15 @@ export const AppShell = AppShellDef.make({
     // On a phone the navigation is a sheet, always at full width.
     const folded = !model.phone && (prefs.nav === 'auto' ? model.narrow : prefs.nav === 'folded');
     const chrome = pageChrome(route);
+    const width = model.dragWidth ?? prefs.navWidth;
     return h.div
       .class('shell')
-      .attrs({ 'data-nav': folded ? 'folded' : 'open', 'data-sheet': model.sheet ? 'nav' : undefined })
+      .attrs({
+        'data-nav': folded ? 'folded' : 'open',
+        'data-sheet': model.sheet ? 'nav' : undefined,
+        'data-resizing': model.dragWidth === null ? undefined : '',
+      })
+      .style({ '--nav-open-width': `${width}px` })
       .children(
         h.a
           .class('sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 btn')
@@ -142,8 +204,32 @@ export const AppShell = AppShellDef.make({
           props: { route, folded, initialPages: h.props.pages },
           onEmit: {
             Navigated: () => AppShellMessage.NavigatedFromNav(),
+            RequestedSearch: () => AppShellMessage.PressedSearch(),
           },
         }),
+        folded || model.phone
+          ? null
+          : h.div
+              .key('nav-edge')
+              .class('nav-edge')
+              .attrs({
+                role: 'separator',
+                tabindex: '0',
+                'aria-orientation': 'vertical',
+                'aria-label': 'Resize the navigation',
+                'aria-valuemin': String(NAV_WIDTH.min),
+                'aria-valuemax': String(NAV_WIDTH.max),
+                'aria-valuenow': String(width),
+              })
+              .on(
+                'keydown',
+                ({ key }) =>
+                  key === 'ArrowLeft' || key === 'ArrowRight'
+                    ? AppShellMessage.PressedNavEdgeKey({ key })
+                    : undefined,
+                { preventDefault: true },
+              )
+              .onMount(DragNavEdge().pipe(Mount.map((drag) => AppShellMessage.DraggedNavEdge(drag)))),
         h.div.class('nav-sheet-backdrop').on('click', AppShellMessage.ClickedSheetBackdrop()),
         h.div.class('main').children(
           Toolbar(h, {
@@ -175,6 +261,9 @@ export const AppShell = AppShellDef.make({
                 onEmit: { RequestedClose: () => AppShellMessage.RequestedCloseDrawer() },
               })
             : null,
+        model.phone
+          ? bottomBar(h, route, model.sheet, AsyncResult.isSuccess(me) && me.value.role === 'admin')
+          : null,
         CommandPalette(h, {
           key: 'palette',
           props: { open: model.palette, route },
@@ -183,6 +272,57 @@ export const AppShell = AppShellDef.make({
       );
   },
 });
+
+/** A phone's bar of destinations: the app's busiest, and More for the rest (the sidebar, as a sheet). */
+const bottomBar = (
+  h: Html.H<typeof AppShellMessage.Type>,
+  route: AppRoute,
+  sheet: boolean,
+  admin: boolean,
+) => {
+  const here = hereOf(route);
+  const item = (key: string, label: string, icon: IconName, href: string, current: boolean) =>
+    h.a
+      .key(key)
+      .class('bottom-item')
+      .attrs({ href, 'aria-current': current && !sheet ? 'page' : undefined })
+      .on('click', AppShellMessage.NavigatedFromNav())
+      .children(Icon(h, icon), h.span.children(label));
+  const more = (label: string, icon: IconName, message: typeof AppShellMessage.Type, expanded?: boolean) =>
+    h.button
+      .key(label)
+      .class('bottom-item')
+      .attrs({
+        type: 'button',
+        'aria-expanded': expanded === undefined ? undefined : expanded ? 'true' : 'false',
+      })
+      .on('click', message)
+      .children(Icon(h, icon), h.span.children(label));
+  if (isAppPage(route)) {
+    const app = route.params.app;
+    const tag = navTagOf(route._tag);
+    const section = sectionOf(route._tag)?.id;
+    return h.nav
+      .class('bottom-bar')
+      .attr('aria-label', 'Sections')
+      .children(
+        item('overview', 'Overview', 'grid-view', pageHref(app, 'Overview', here), tag === 'Overview'),
+        item('deployments', 'Deploys', 'layers', pageHref(app, 'Deployments', here), tag === 'Deployments'),
+        item('logs', 'Logs', 'logs', pageHref(app, 'Logs', here), tag === 'Logs'),
+        item('observe', 'Observe', 'activity', pageHref(app, 'Traces', here), section === 'observability'),
+        more('More', 'menu', AppShellMessage.ClickedMore(), sheet),
+      );
+  }
+  return h.nav
+    .class('bottom-bar')
+    .attr('aria-label', 'Sections')
+    .children(
+      item('apps', 'Apps', 'grid-view', appsHref(here), route._tag === 'Apps'),
+      item('orgs', 'Orgs', 'group', orgsHref(here), route._tag === 'Orgs' || route._tag === 'Org'),
+      admin ? item('platform', 'Platform', 'security', platformHref(here), route._tag === 'Platform') : null,
+      more('Search', 'search', AppShellMessage.PressedSearch()),
+    );
+};
 
 /** The session couldn't be read: nothing else would load either. */
 const bootError = (h: Html.H<typeof AppShellMessage.Type>, message: string) =>

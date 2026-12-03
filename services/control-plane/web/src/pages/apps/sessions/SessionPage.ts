@@ -478,9 +478,9 @@ const lookOf = (item: Item): Look => {
   const e = item.event;
   switch (e.t) {
     case 'view':
-      return { icon: 'view-vertical', tone: 'info', title: `Viewed ${e.path}`, mark: true };
+      return { icon: 'eye', tone: 'info', title: `Viewed ${e.path}`, mark: true };
     case 'leave':
-      return { icon: 'exit-full-screen', tone: 'muted', title: `Left ${e.path}`, mark: false };
+      return { icon: 'sign-out', tone: 'muted', title: `Left ${e.path}`, mark: false };
     case 'track':
       return { icon: 'pointer', tone: 'muted', title: e.name, mark: true };
     case 'err':

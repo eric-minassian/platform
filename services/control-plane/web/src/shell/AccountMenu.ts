@@ -1,6 +1,7 @@
 /**
- * The account menu: who's signed in, the colour scheme (System, Light,
- * Dark), the platform's own pages, and signing out.
+ * The account, at the sidebar's foot: who's signed in, and a menu for the
+ * colour scheme (System, Light, Dark) and signing out. Folded, the avatar
+ * alone.
  */
 import { MeResponse } from '@ericminassian/platform-core';
 import { Effect, Schema } from 'effect';
@@ -39,7 +40,7 @@ const SCHEMES: ReadonlyArray<{ readonly value: ColorScheme; readonly label: stri
 
 export const AccountMenuNoDeps = Html.component({
   name: 'AccountMenu',
-  props: Schema.Struct({ me: MeResponse }),
+  props: Schema.Struct({ me: MeResponse, compact: Schema.optional(Schema.Boolean) }),
   model: Schema.Struct({ open: Schema.Boolean }),
   message: AccountMenuMessage,
   reads: { prefs: ConsoleKey },
@@ -64,12 +65,11 @@ export const AccountMenuNoDeps = Html.component({
     const admin = me.role === 'admin';
     const items = [
       ...SCHEMES.map((s) => ({ value: `scheme:${s.value}`, label: s.label, checked: s.value === scheme })),
-      { value: 'orgs', label: 'Orgs' },
-      ...(admin ? [{ value: 'platform', label: 'Platform' }] : []),
       { value: 'sign-out', label: 'Sign out' },
     ];
+    const role = admin ? 'Admin' : 'Member';
     return Menu(h, {
-      props: { open: model.open, items, align: 'end', side: 'bottom', sideOffset: 4 },
+      props: { open: model.open, items, align: 'start', side: 'top', sideOffset: 6 },
       onEmit: {
         RequestedOpen: () => AccountMenuMessage.RequestedOpenMenu(),
         RequestedClose: () => AccountMenuMessage.RequestedCloseMenu(),
@@ -82,61 +82,60 @@ export const AccountMenuNoDeps = Html.component({
         h.div.class('contents').children(
           menu
             .trigger({
-              element: h.button
-                .class('avatar-btn')
-                .attrs({ type: 'button', 'aria-label': `Account: ${me.github}` }),
+              element: h.button.class('nav-account').attrs({
+                type: 'button',
+                'aria-label': `Account: ${me.github}`,
+                title: h.props.compact ? me.github : undefined,
+              }),
             })
             .children(
               h.span
                 .class('avatar')
                 .attr('aria-hidden', 'true')
                 .children(me.github.slice(0, 2).toUpperCase()),
-            ),
-          menu.positioner(h.div.class('menu-positioner')).children(
-            menu.popup(h.div.class('pop min-w-56')).children(
-              h.div
-                .class('grid gap-0.5 px-2 pb-2 pt-1.5')
+              h.span
+                .class('nav-account-who')
+                .attr('aria-hidden', 'true')
                 .children(
-                  h.span.class('font-medium text-[var(--heading)]').children(me.github),
-                  h.span.class('t-small t-secondary').children(admin ? 'Admin' : 'Member'),
+                  h.span.class('nav-account-name').children(me.github),
+                  h.span.class('t-small t-secondary').children(role),
                 ),
-              menu.separator(h.div.class('menu-sep')),
-              h.div.class('menu-label').children('Theme'),
+              h.span.class('nav-caret').children(Icon(h, 'chevrons-up-down', 's')),
+            ),
+          menu
+            .positioner(h.div.class('menu-positioner'))
+            .children(
               menu
-                .radioGroup(h.div)
+                .popup(h.div.class('pop min-w-56'))
                 .children(
-                  SCHEMES.map((s) =>
-                    menu
-                      .radioItem({ element: h.div.class('menu-item'), value: `scheme:${s.value}` })
-                      .children(
-                        h.span.class('flex-1').children(s.label),
+                  h.div
+                    .class('grid gap-0.5 px-2 pb-2 pt-1.5')
+                    .children(
+                      h.span.class('font-medium text-[var(--heading)]').children(me.github),
+                      h.span.class('t-small t-secondary').children(role),
+                    ),
+                  menu.separator(h.div.class('menu-sep')),
+                  h.div.class('menu-label').children('Theme'),
+                  menu
+                    .radioGroup(h.div)
+                    .children(
+                      SCHEMES.map((s) =>
                         menu
-                          .radioItemIndicator({ element: h.span, value: `scheme:${s.value}` })
-                          ?.children(Icon(h, 'check', 's')),
+                          .radioItem({ element: h.div.class('menu-item'), value: `scheme:${s.value}` })
+                          .children(
+                            h.span.class('flex-1').children(s.label),
+                            menu
+                              .radioItemIndicator({ element: h.span, value: `scheme:${s.value}` })
+                              ?.children(Icon(h, 'check', 's')),
+                          ),
                       ),
-                  ),
+                    ),
+                  menu.separator(h.div.class('menu-sep')),
+                  menu
+                    .item({ element: h.div.class('menu-item'), value: 'sign-out' })
+                    .children(Icon(h, 'sign-out'), 'Sign out'),
                 ),
-              menu.separator(h.div.class('menu-sep')),
-              menu
-                .linkItem({
-                  element: h.a.class('menu-item').attr('href', AppRoute.Orgs.href()),
-                  value: 'orgs',
-                })
-                .children(Icon(h, 'group'), 'Orgs'),
-              admin
-                ? menu
-                    .linkItem({
-                      element: h.a.class('menu-item').attr('href', AppRoute.Platform.href()),
-                      value: 'platform',
-                    })
-                    .children(Icon(h, 'security'), 'Platform')
-                : null,
-              menu.separator(h.div.class('menu-sep')),
-              menu
-                .item({ element: h.div.class('menu-item'), value: 'sign-out' })
-                .children(Icon(h, 'sign-out'), 'Sign out'),
             ),
-          ),
         ),
     });
   },

@@ -42,7 +42,13 @@ describe('not found', () => {
     withConsole('/apps/atlas/nowhere', (play) =>
       Effect.gen(function* () {
         yield* play.expect(HtmlLocator.role('heading', { name: 'Page not found' })).toExist();
-        yield* play.expect(HtmlLocator.role('button', { name: 'App: atlas. Switch app' })).toExist();
+        yield* play
+          .expect(
+            HtmlLocator.role('button', { name: 'Switch app and stage: atlas, prod' }).pipe(
+              Locator.inside(HtmlLocator.role('navigation', { name: 'Navigation' })),
+            ),
+          )
+          .toExist();
       }),
     ),
   );
