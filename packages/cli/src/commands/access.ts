@@ -1,7 +1,9 @@
 import {
   ACCESS_EMAIL_PATTERN,
   ACCESS_PROTECT,
+  ACCESS_TOKEN_MAX_SECONDS,
   type AccessProtect,
+  AccessToken,
   AppAccess,
   type AppSummary,
   emailAllowed,
@@ -15,9 +17,10 @@ import type { Command } from 'commander';
 import { Effect } from 'effect';
 import pc from 'picocolors';
 import { Api } from '../api.ts';
-import { targetApp } from '../runtime/project.ts';
+import { targetApp, targetStage } from '../runtime/project.ts';
 import { CliError, EXIT, Output } from '../util/output.ts';
-import { action, oneOf, usage, withApp } from './common.ts';
+import { parseDuration } from '../util/time.ts';
+import { action, oneOf, usage, withApp, withHints, withTarget } from './common.ts';
 
 /** What each `protect` closes, in words. */
 const PROTECTS: Record<AccessProtect, string> = {
@@ -191,6 +194,74 @@ export function registerAccess(program: Command): void {
           `${pc.green('✓')} ${app.name} no longer admits ${entries.map(describeEntry).join(', ')}`,
           ...stillIn,
         ]);
+      }),
+    ),
+  );
+
+  withTarget(
+    access
+      .command('token')
+      .description(
+        "a protected stage's access cookie, for a script that can't sign in: send it as the Cookie header",
+      )
+      .option('--for <duration>', 'how long it lasts, from 1m to 30d', '1h'),
+  ).action(
+    action(
+      Effect.fn('access.token')(function* (opts: { for: string }) {
+        const seconds = Math.round((yield* parseDuration(opts.for)) / 1000);
+        if (seconds < 60 || seconds > ACCESS_TOKEN_MAX_SECONDS)
+          return yield* usage(`a token lasts from 1m to 30d, not ${opts.for}`);
+        const app = yield* targetApp;
+        const stage = yield* targetStage;
+        const token = yield* (yield* Api).apps
+          .createAccessToken({ params: { app }, query: { stage }, payload: { seconds } })
+          .pipe(
+            withHints({
+              codes: {
+                not_protected: 'anyone can open it without a cookie; plat access protect closes it',
+                changed: 'its access changed a moment ago; the edge has the new key within a minute',
+              },
+            }),
+          );
+        const out = yield* Output;
+        // The cookie alone on stdout, so `curl -b "$(plat access token)"` works.
+        yield* out.encoded(AccessToken, token, (t) => t.cookie);
+        return yield* out.success(
+          `opens ${token.url} until ${token.expiresAt}; anyone holding it gets in until then, or until plat access rotate`,
+        );
+      }),
+    ),
+  );
+
+  withApp(
+    access
+      .command('rotate')
+      .description(
+        "end everyone's access to the app's protected stages, tokens included: everyone signs in again",
+      ),
+  ).action(
+    action(
+      Effect.fn('access.rotate')(function* () {
+        const api = yield* Api;
+        const app = yield* targetApp;
+        const summary = yield* api.apps.get({ params: { app } });
+        const { protect } = accessOf(summary);
+        const out = yield* Output;
+        if (protect === 'none') {
+          yield* out.result(
+            { app: summary.app.name, rotated: false },
+            (v) => `${v.app}: ${PROTECTS.none}, so there's no access to end`,
+          );
+          return;
+        }
+        yield* api.apps.rotateAccess({ params: { app } });
+        const stages = protectedStages(summary, protect);
+        yield* out.result({ app: summary.app.name, rotated: true, stages }, (v) =>
+          [
+            `${pc.green('✓')} ${v.app}: every cookie and token for ${v.stages.length ? v.stages.join(', ') : 'its protected stages'} has ended`,
+            `  ${SIGN_IN}`,
+          ].join('\n'),
+        );
       }),
     ),
   );

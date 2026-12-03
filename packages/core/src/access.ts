@@ -49,6 +49,13 @@ export const ACCESS_COOKIE = '__Host-plat-access';
 export const ACCESS_GRANT_SECONDS = 120;
 /** How long the cookie lasts. A new key ends it sooner. */
 export const ACCESS_COOKIE_SECONDS = 7 * 24 * 3600;
+/**
+ * How long an access token lasts by default and at most (`plat access token`): the cookie, minted
+ * for a script that can't sign in at the console. The router honors any unexpired cookie; a new
+ * key (`plat access rotate`, a changed policy) ends tokens with every other cookie.
+ */
+export const ACCESS_TOKEN_SECONDS = 3600;
+export const ACCESS_TOKEN_MAX_SECONDS = 30 * 24 * 3600;
 /** The console's page that signs a viewer in and grants access: `?to=<the URL they asked for>`. */
 export const CONSOLE_ACCESS_PATH = '/access';
 
@@ -82,7 +89,8 @@ export async function signAccessGrant(key: string, host: string, expires: number
 
 /**
  * The cookie the router sets: `<expires>.<signature>` of `c.<expires>` under
- * the stage's key. Signed by the router; here for tests and `plat dev`.
+ * the stage's key. Signed by the router for browsers, and by the control
+ * plane for access tokens.
  */
 export async function signAccessCookie(key: string, expires: number): Promise<string> {
   const exp = Math.floor(expires);

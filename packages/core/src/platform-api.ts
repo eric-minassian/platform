@@ -46,6 +46,7 @@ import {
   VitalsResponse,
 } from './analytics-api.ts';
 import {
+  AccessToken,
   AdminOverview,
   ApiErrorBody,
   AppAccess,
@@ -54,6 +55,7 @@ import {
   CliLoginRequest,
   CliLoginResponse,
   CostResponse,
+  CreateAccessTokenRequest,
   CreateAppRequest,
   CreateDeploymentRequest,
   CreateOrgRequest,
@@ -201,8 +203,9 @@ export class NotFound extends Schema.TaggedError<NotFound, { readonly brand: uni
 
 /**
  * 409: `exists`, `dns_conflict`, `has_stages`, `has_apps`, `last_owner`, `changed`, `already_started`,
- * `rollback_failed`, `redrive_failed`, `discard_failed`, `paused_by_aws`, for flags `declared`,
- * `undeclared`, `experiment_running` and `stopped`, and `demo` (what the demo API doesn't do).
+ * `rollback_failed`, `redrive_failed`, `discard_failed`, `paused_by_aws`, `not_protected` (an
+ * access token for an open stage), for flags `declared`, `undeclared`, `experiment_running` and
+ * `stopped`, and `demo` (what the demo API doesn't do).
  */
 export class Conflict extends Schema.TaggedError<Conflict, { readonly brand: unique symbol }>()('Conflict', {
   code: Schema.Literals([
@@ -217,6 +220,7 @@ export class Conflict extends Schema.TaggedError<Conflict, { readonly brand: uni
     'redrive_failed',
     'discard_failed',
     'paused_by_aws',
+    'not_protected',
     'declared',
     'undeclared',
     'experiment_running',
@@ -447,6 +451,24 @@ export class AppsApi extends HttpApiGroup.make('apps')
       params: app,
       payload: SetAppAccessRequest,
       success: AppAccess,
+      error: NotFoundError,
+    }),
+    /**
+     * A protected stage's access cookie, for a script that can't sign in at the console
+     * (`AccessToken`). 409 `not_protected` for a stage open to anyone, and `changed` while the
+     * stage is taking a new key.
+     */
+    HttpApiEndpoint.post('createAccessToken', '/apps/:app/access/tokens', {
+      params: app,
+      query: stageQuery,
+      payload: CreateAccessTokenRequest,
+      success: AccessToken.pipe(HttpApiSchema.status(201)),
+      error: [NotFoundError, ConflictError],
+    }),
+    /** Gives the app's protected stages new keys, which ends every cookie and token; its policy stays. */
+    HttpApiEndpoint.post('rotateAccess', '/apps/:app/access/rotate', {
+      params: app,
+      success: HttpApiSchema.NoContent,
       error: NotFoundError,
     }),
     /** Refused (409 `has_stages`) while any stage exists. */

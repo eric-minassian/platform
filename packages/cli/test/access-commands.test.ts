@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from '@effect/vitest';
 import type {
+  AccessToken,
   AppAccess,
   AppRecord,
   AppSummary,
@@ -27,6 +28,15 @@ const stage = (name: string): StageRecord => ({
   createdAt: AT,
   updatedAt: AT,
 });
+
+const TOKEN: AccessToken = {
+  app: 'shop',
+  stage: 'prod',
+  url: 'https://shop--prod.example.com',
+  cookie: '__Host-plat-access=1764590400.c2lnbmF0dXJl',
+  value: '1764590400.c2lnbmF0dXJl',
+  expiresAt: '2025-12-01T12:00:00.000Z',
+};
 
 const appRecord = (access?: AppAccess): AppRecord => ({
   name: 'shop',
@@ -60,6 +70,8 @@ describe('plat access', () => {
       access = body as unknown as AppAccess;
       return Response.json(access);
     }
+    if (route === 'POST /apps/shop/access/tokens') return Response.json(TOKEN, { status: 201 });
+    if (route === 'POST /apps/shop/access/rotate') return new Response(null, { status: 204 });
     return Response.json({ error: { code: 'not_found', message: `no route ${route}` } }, { status: 404 });
   }
 
@@ -289,6 +301,57 @@ describe('plat access', () => {
     await run('access', 'protect', 'all');
     expect(plat.exitCode).toBe(1);
     expect(lines(err())[0]).toBe("✗ the console's access can't be changed");
+  });
+
+  it("mints a protected stage's cookie for scripts, for an hour unless told otherwise", async () => {
+    access = { protect: 'all', members: [], emails: [] };
+    const asked = () => sent().map((s) => [`${s.method} ${s.url.pathname}${s.url.search}`, s.body]);
+    await run('access', 'token');
+    expect(asked()).toEqual([['POST /v1/apps/shop/access/tokens?stage=prod', { seconds: 3600 }]]);
+    // The cookie alone on stdout, for `curl -b "$(plat access token)"`.
+    expect(out()).toBe(`${TOKEN.cookie}\n`);
+    expect(lines(err())).toEqual([
+      `✓ opens ${TOKEN.url} until ${TOKEN.expiresAt}; anyone holding it gets in until then, or until plat access rotate`,
+    ]);
+
+    await run('access', 'token', '--stage', 'pr-3', '--for', '7d', '--json');
+    expect(asked()).toEqual([['POST /v1/apps/shop/access/tokens?stage=pr-3', { seconds: 604_800 }]]);
+    expect(JSON.parse(out())).toEqual(TOKEN);
+
+    for (const length of ['31d', '30s', 'soon']) {
+      await run('access', 'token', '--for', length);
+      expect(plat.exitCode, length).toBe(2);
+      expect(sent(), length).toEqual([]);
+    }
+    expect(lines(err())[0]).toBe('✗ invalid duration "soon"');
+
+    refusals['POST /v1/apps/shop/access/tokens'] = {
+      status: 409,
+      code: 'not_protected',
+      message: "shop's prod is open to anyone: it needs no token",
+    };
+    await run('access', 'token');
+    expect(plat.exitCode).toBe(1);
+    expect(lines(err())).toEqual([
+      "✗ shop's prod is open to anyone: it needs no token",
+      '  anyone can open it without a cookie; plat access protect closes it',
+    ]);
+  });
+
+  it("rotates the keys of an app's protected stages, ending every cookie and token", async () => {
+    await run('access', 'rotate');
+    expect(calls()).toEqual(['GET /v1/apps/shop']);
+    expect(lines(out())).toEqual(["shop: every stage is open to anyone, so there's no access to end"]);
+
+    access = { protect: 'previews', members: [], emails: ['@example.com'] };
+    await run('access', 'rotate');
+    expect(calls()).toEqual(['GET /v1/apps/shop', 'POST /v1/apps/shop/access/rotate']);
+    expect(lines(out())).toEqual([
+      '✓ shop: every cookie and token for pr-3, pr-7 has ended',
+      '  visitors sign in at the console: platform members with GitHub, anyone else with email',
+    ]);
+    await run('access', 'rotate', '--json');
+    expect(JSON.parse(out())).toEqual({ app: 'shop', rotated: true, stages: ['pr-3', 'pr-7'] });
   });
 
   it('says on plat apps show when an app is not open to anyone', async () => {

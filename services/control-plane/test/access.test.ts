@@ -1,9 +1,9 @@
 import { createHmac } from 'node:crypto';
 import { assert, describe, it } from '@effect/vitest';
 import { type AppAccess, type RouteRecord, signAccessGrant } from '@ericminassian/platform-core';
-import { AppName } from '@ericminassian/platform-core/platform-api';
+import { AppName, type CiPrincipal, StageName } from '@ericminassian/platform-core/platform-api';
 import type { SetStageAccessInput } from '@ericminassian/platform-engine';
-import { Effect } from 'effect';
+import { Clock, Effect } from 'effect';
 import { accessKeyFor, membersFingerprint } from '../src/access.ts';
 import { canOpenStage } from '../src/authz.ts';
 import type { StageItem } from '../src/records.ts';
@@ -221,6 +221,128 @@ describe('access', () => {
       );
     }),
   );
+
+  describe('access tokens', () => {
+    const shopApp = { params: { app: AppName.make('shop') } };
+    const tokenFor = (stage: string, seconds?: number) => ({
+      ...shopApp,
+      query: { stage: StageName.make(stage) },
+      payload: seconds === undefined ? {} : { seconds },
+    });
+    /** What the router checks a cookie against (cloudfront-function.ts `signed`). */
+    const cookieOf = (key: string | null | undefined, exp: number) =>
+      `${exp}.${createHmac('sha256', key ?? '')
+        .update(`c.${exp}`)
+        .digest('base64url')}`;
+
+    it.effect('signs the cookie the router checks, with the key the stage’s route carries', () =>
+      Effect.gen(function* () {
+        const writes: SetStageAccessInput[] = [];
+        const store = memoryState({ apps: [shop], stages: [stageOf('prod'), stageOf('pr-1')] });
+        const bob = (yield* handlers({ store, routeWrites: writes }))('bob');
+        assert.deepStrictEqual(yield* refusal(bob.apps.createAccessToken(tokenFor('prod'))), [
+          'Conflict',
+          'not_protected',
+        ]);
+
+        yield* bob.apps.setAccess(shopAccess({ protect: 'previews', members: [], emails: [] }));
+        const key = writes.find((w) => w.stage === 'pr-1')?.accessKey;
+        const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+        const token = yield* bob.apps.createAccessToken(tokenFor('pr-1', 600));
+        assert.deepStrictEqual(token, {
+          app: 'shop',
+          stage: 'pr-1',
+          url: 'https://shop--pr-1.example.com',
+          cookie: `__Host-plat-access=${cookieOf(key, now + 600)}`,
+          value: cookieOf(key, now + 600),
+          expiresAt: new Date((now + 600) * 1000).toISOString(),
+        });
+        // An hour unless asked; prod is still open.
+        const hour = yield* bob.apps.createAccessToken(tokenFor('pr-1'));
+        assert.strictEqual(hour.value, cookieOf(key, now + 3600));
+        assert.deepStrictEqual(yield* refusal(bob.apps.createAccessToken(tokenFor('prod'))), [
+          'Conflict',
+          'not_protected',
+        ]);
+        assert.deepStrictEqual(yield* refusal(bob.apps.createAccessToken(tokenFor('pr-9'))), [
+          'NotFound',
+          'not_found',
+        ]);
+      }),
+    );
+
+    it.effect('mints for the app’s members alone, never CI, and only while the route has its key', () =>
+      Effect.gen(function* () {
+        const store = memoryState({
+          apps: [{ ...shop, access: { protect: 'all', members: [], emails: [] } }],
+          // prod's route carries the key; pr-1's deploy hasn't written it yet.
+          stages: [stageOf('prod'), stageOf('pr-1', { routePending: 'd-next' })],
+        });
+        const as = yield* handlers({
+          store,
+          settings: {
+            platform: {
+              ...platform,
+              members: [...platform.members, { github: 'cy', role: 'member' as const }],
+            },
+          },
+        });
+        yield* as('bob').apps.rotateAccess(shopApp);
+        // An admin manages every app.
+        yield* as('ada').apps.createAccessToken(tokenFor('prod'));
+        assert.deepStrictEqual(yield* refusal(as('cy').apps.createAccessToken(tokenFor('prod'))), [
+          'NotFound',
+          'not_found',
+        ]);
+        const ci: CiPrincipal = {
+          kind: 'ci',
+          repository: 'bob/shop',
+          repositoryOwner: 'bob',
+          ref: 'refs/heads/main',
+          eventName: 'push',
+        };
+        assert.deepStrictEqual(yield* refusal(as(ci).apps.createAccessToken(tokenFor('prod'))), [
+          'Forbidden',
+          'members_only',
+        ]);
+        assert.deepStrictEqual(yield* refusal(as('bob').apps.createAccessToken(tokenFor('pr-1'))), [
+          'Conflict',
+          'changed',
+        ]);
+      }),
+    );
+
+    it.effect('rotating gives every protected stage a new key, which ends the tokens signed before', () =>
+      Effect.gen(function* () {
+        const writes: SetStageAccessInput[] = [];
+        const store = memoryState({ apps: [shop], stages: [stageOf('prod'), stageOf('pr-1')] });
+        const bob = (yield* handlers({ store, routeWrites: writes }))('bob');
+        // Nothing to rotate while every stage is open.
+        yield* bob.apps.rotateAccess(shopApp);
+        assert.strictEqual(writes.length, 0);
+
+        yield* bob.apps.setAccess(shopAccess({ protect: 'all', members: [], emails: [] }));
+        const before = yield* bob.apps.createAccessToken(tokenFor('prod'));
+        yield* bob.apps.rotateAccess(shopApp);
+        assert.deepStrictEqual(
+          writes
+            .slice(2)
+            .map((w) => w.stage)
+            .toSorted(),
+          ['pr-1', 'prod'],
+        );
+        const key = writes.findLast((w) => w.stage === 'prod')?.accessKey;
+        assert.notStrictEqual(key, writes.find((w) => w.stage === 'prod')?.accessKey);
+        const exp = Number(before.value.split('.')[0]);
+        assert.notStrictEqual(before.value, cookieOf(key, exp));
+        const after = yield* bob.apps.createAccessToken(tokenFor('prod'));
+        assert.strictEqual(after.value, cookieOf(key, exp));
+        // The policy is as it was.
+        const summary = yield* bob.apps.get(shopApp);
+        assert.deepStrictEqual(summary.app.access, { protect: 'all', members: [], emails: [] });
+      }),
+    );
+  });
 
   describe('signing in at the console', () => {
     const key = 'stage-key';
