@@ -2,6 +2,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { assert, describe, expect, it } from '@effect/vitest';
 import {
+  ACCESS_COOKIE,
   DEPLOYMENT_HEADER,
   type DeploymentRecord,
   type DeploymentStatus,
@@ -17,6 +18,7 @@ import {
   uploadPresignedPost,
   waitForDeployment,
 } from '../src/deploy.ts';
+import { EDGE_CONFIRMATIONS } from '../src/edge.ts';
 import { createProgram } from '../src/main.ts';
 import type { TestIo } from '../src/runtime/stdio.ts';
 import { CliError, EXIT, Output } from '../src/util/output.ts';
@@ -55,13 +57,15 @@ const record = (d: Partial<DeploymentRecord> & { status: DeploymentStatus }): De
 
 /**
  * The API at https://api.test answering the deployment's polls with
- * `responses` in turn (repeating the last), and `edge` for every other host.
+ * `responses` in turn (repeating the last), and access token requests with
+ * `token`; `edge` for every other host.
  */
-function network(responses: Array<DeploymentRecord | (() => Response)>, edge?: Answer) {
+function network(responses: Array<DeploymentRecord | (() => Response)>, edge?: Answer, token?: Answer) {
   let i = 0;
   const sent: Sent[] = [];
   const answer: Answer = (request) => {
     if (request.url.host !== 'api.test') return edge ? edge(request) : new Response(null, { status: 404 });
+    if (token && request.url.pathname.endsWith('/access/tokens')) return token(request);
     const next = responses[Math.min(i++, responses.length - 1)]!;
     return typeof next === 'function' ? next() : Response.json(next);
   };
@@ -242,7 +246,10 @@ describe('followDeployment', () => {
       const e = edge(3);
       const r = yield* follow(records(true), false, e);
       assert.isUndefined(r.pin);
-      assert.deepStrictEqual(e.asked, [null, null, null]);
+      assert.deepStrictEqual(
+        e.asked,
+        Array.from({ length: 2 + EDGE_CONFIRMATIONS }, () => null),
+      );
     }),
   );
 
@@ -251,7 +258,57 @@ describe('followDeployment', () => {
       const e = edge(2);
       const r = yield* follow(records(false), true, e);
       assert.isUndefined(r.pin);
-      assert.deepStrictEqual(e.asked, [null, null]);
+      assert.deepStrictEqual(
+        e.asked,
+        Array.from({ length: 1 + EDGE_CONFIRMATIONS }, () => null),
+      );
+    }),
+  );
+
+  it.live("opens a protected stage's pages with a token it mints for the deployment's app and stage", () =>
+    Effect.gen(function* () {
+      const index = '<!doctype html><title>shop</title>';
+      const cookie = `${ACCESS_COOKIE}=1767225600.sig`;
+      const minted: Sent[] = [];
+      const net = network(
+        records(false),
+        ({ url: asked, headers }) => {
+          if (asked.pathname === '/__platform/health') {
+            return Response.json({ ok: true, app: 'shop', stage: 'prod', revision: 'd-new' });
+          }
+          return headers.get('cookie') === cookie
+            ? new Response(index, { headers: { 'content-type': 'text/html' } })
+            : new Response('Sign in to open shop.example.com.', { status: 401 });
+        },
+        (request) => {
+          minted.push(request);
+          return Response.json(
+            {
+              app: 'shop',
+              stage: 'prod',
+              url,
+              cookie,
+              value: '1767225600.sig',
+              expiresAt: '2026-01-01T00:00:00.000Z',
+            },
+            { status: 201 },
+          );
+        },
+      );
+      const r = yield* followDeployment('d-new', {
+        stage: 'prod',
+        checks: { health: true, indexHtml: Buffer.from(index) },
+        sendsPin: false,
+        timeoutMs: 5_000,
+        pollMs: 1,
+        edgeTimeoutMs: 2_000,
+        edgeIntervalMs: 1,
+      }).pipe(Effect.provide(net.layer));
+      assert.strictEqual(r.deployment.status, 'succeeded');
+      assert.deepStrictEqual(
+        minted.map((m) => [`${m.method} ${m.url.pathname}${m.url.search}`, m.body]),
+        [['POST /v1/apps/shop/access/tokens?stage=prod', { seconds: 900 }]],
+      );
     }),
   );
 

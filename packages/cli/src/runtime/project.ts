@@ -15,7 +15,7 @@ export const appName = (name: string): Effect.Effect<AppName, CliError> =>
   Effect.mapError(Schema.decodeEffect(AppName)(name), malformed);
 
 /** A stage's name as the API takes it, from the command line. */
-const stageName = (name: string): Effect.Effect<StageName, CliError> =>
+export const stageName = (name: string): Effect.Effect<StageName, CliError> =>
   Effect.mapError(Schema.decodeEffect(StageName)(name), malformed);
 
 export interface ProjectService {

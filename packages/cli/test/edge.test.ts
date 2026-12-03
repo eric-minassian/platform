@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { assert, describe, expect, it } from '@effect/vitest';
 import {
+  ACCESS_COOKIE,
   type AppConfig,
   agentPath,
   DEPLOYMENT_HEADER,
@@ -10,11 +11,13 @@ import {
   injectAgentTag,
 } from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
+import { Conflict } from '@ericminassian/platform-core/platform-api';
 import { Clock, Effect, Layer } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import {
   browserTestsIgnorePin,
   confirmServedHere,
+  EDGE_CONFIRMATIONS,
   edgeChecksFor,
   hasEdgeChecks,
   servesBuild,
@@ -124,35 +127,115 @@ describe('waitForEdge', () => {
       );
       assert.isTrue(r.ok);
       assert.deepStrictEqual(r.pending, []);
-      // A check that passed is not repeated.
+      // Each check stops once it has seen the deployment EDGE_CONFIRMATIONS times in a row.
       assert.lengthOf(
         calls.filter((c) => c === '/__platform/health'),
-        3,
+        2 + EDGE_CONFIRMATIONS,
       );
       assert.lengthOf(
         calls.filter((c) => c === '/index.html'),
-        4,
+        3 + EDGE_CONFIRMATIONS,
       );
     }),
   );
 
-  it.live("confirms a protected stage by its open health, as its pages answer the gate's 401", () =>
+  it.live('starts counting again when a server of the edge still serves the previous deployment', () =>
     Effect.gen(function* () {
-      const fetch = edge({
-        '/__platform/health': [health('d-old'), health('d-new')],
-        '/index.html': [page('Sign in to open shop.example.com.', 401)],
-      });
-      const r = yield* waitForEdge('https://shop.example.com', 'd-new', checks, { intervalMs: 1 }).pipe(
-        Effect.provide(onEdge(fetch)),
+      const calls: string[] = [];
+      const fetch = edge(
+        { '/__platform/health': [health('d-new'), health('d-new'), health('d-old'), health('d-new')] },
+        calls,
       );
-      assert.isTrue(r.ok);
-      // Without a health check to confirm it, the 401 is what it saw.
-      const gated = yield* waitForEdge(
+      const r = yield* waitForEdge(
         'https://shop.example.com',
         'd-new',
-        { health: false, indexHtml: Buffer.from(INDEX) },
-        { timeoutMs: 20, intervalMs: 5 },
+        { health: true },
+        { intervalMs: 1 },
       ).pipe(Effect.provide(onEdge(fetch)));
+      assert.isTrue(r.ok);
+      assert.lengthOf(calls, 3 + EDGE_CONFIRMATIONS);
+      // What a check that ran out of time was still counting.
+      const short = yield* waitForEdge(
+        'https://shop.example.com',
+        'd-new',
+        { health: true },
+        // Two rounds (at 0 and 100 ms) before the deadline, the third after it.
+        { timeoutMs: 150, intervalMs: 100 },
+      ).pipe(Effect.provide(onEdge(edge({ '/__platform/health': [health('d-new')] }))));
+      assert.deepStrictEqual(short.pending, [
+        `/__platform/health → this deployment, 2 of ${EDGE_CONFIRMATIONS} times in a row`,
+      ]);
+    }),
+  );
+
+  it.live('asks each time on a new connection', () =>
+    Effect.gen(function* () {
+      const sent: Array<string | null> = [];
+      const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        sent.push(new Headers(init?.headers).get('connection'));
+        return health('d-new')();
+      }) as typeof globalThis.fetch;
+      yield* waitForEdge('https://shop.example.com', 'd-new', { health: true }, { intervalMs: 1 }).pipe(
+        Effect.provide(onEdge(fetch)),
+      );
+      assert.deepStrictEqual(
+        sent,
+        Array.from({ length: EDGE_CONFIRMATIONS }, () => 'close'),
+      );
+    }),
+  );
+
+  it.live("opens a protected stage's pages with the access cookie, asked for when its gate answers", () =>
+    Effect.gen(function* () {
+      const cookie = `${ACCESS_COOKIE}=1767225600.sig`;
+      const sent: Array<[string, string | null]> = [];
+      const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const path = new URL(input instanceof Request ? input.url : input).pathname;
+        const sentCookie = new Headers(init?.headers).get('cookie');
+        sent.push([path, sentCookie]);
+        if (path === '/__platform/health') return health('d-new')();
+        return sentCookie === cookie ? page(INDEX)() : page('Sign in to open shop.example.com.', 401)();
+      }) as typeof globalThis.fetch;
+      let minted = 0;
+      const access = Effect.sync(() => {
+        minted += 1;
+        return cookie;
+      });
+      const r = yield* waitForEdge('https://shop.example.com', 'd-new', checks, {
+        intervalMs: 1,
+        access,
+      }).pipe(Effect.provide(onEdge(fetch)));
+      assert.isTrue(r.ok);
+      assert.strictEqual(minted, 1);
+      assert.deepStrictEqual(
+        sent.filter(([path]) => path === '/index.html').map(([, sentCookie]) => sentCookie),
+        [null, ...Array.from({ length: EDGE_CONFIRMATIONS }, () => cookie)],
+      );
+    }),
+  );
+
+  it.live('says why it has no access token, and that the gate is all it saw without one', () =>
+    Effect.gen(function* () {
+      const fetch = edge({ '/index.html': [page('Sign in to open shop.example.com.', 401)] });
+      const index = { health: false, indexHtml: Buffer.from(INDEX) };
+      const refused = Effect.fail(
+        new Conflict({
+          code: 'changed',
+          message: "shop's prod is taking a new access key; try again in a minute",
+        }),
+      );
+      const r = yield* waitForEdge('https://shop.example.com', 'd-new', index, {
+        timeoutMs: 20,
+        intervalMs: 5,
+        access: refused,
+      }).pipe(Effect.provide(onEdge(fetch)));
+      assert.deepStrictEqual(r.pending, [
+        "/index.html → HTTP 401, and no access token: shop's prod is taking a new access key; try again in a minute",
+      ]);
+      const gated = yield* waitForEdge('https://shop.example.com', 'd-new', index, {
+        timeoutMs: 20,
+        intervalMs: 5,
+      }).pipe(Effect.provide(onEdge(fetch)));
       assert.deepStrictEqual(gated.pending, ['/index.html → HTTP 401']);
     }),
   );
@@ -269,10 +352,13 @@ describe('startEdgeCheck', () => {
           { intervalMs: 1 },
         );
         // The platform reports the deployment live later; this machine was served it meanwhile.
-        yield* Effect.sleep(20);
-        assert.deepStrictEqual(calls, ['/__platform/health', '/__platform/health']);
+        yield* Effect.sleep(50);
+        assert.deepStrictEqual(
+          calls,
+          Array.from({ length: 1 + EDGE_CONFIRMATIONS }, () => '/__platform/health'),
+        );
         yield* check.confirm(5);
-        assert.lengthOf(calls, 2);
+        assert.lengthOf(calls, 1 + EDGE_CONFIRMATIONS);
       }).pipe(Effect.scoped, Effect.provide(onEdge(fetch, io)));
       assert.strictEqual(
         stripVTControlCharacters(io.err).split('\n')[0],
