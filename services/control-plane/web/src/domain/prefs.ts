@@ -1,7 +1,7 @@
 /**
  * What each viewer chooses for themselves, kept in this browser: the colour
  * scheme, whether times read in UTC, how often pages that move with now
- * refresh, and whether the navigation shows labels or only icons.
+ * refresh, and whether the navigation shows labels or only icons, and how wide.
  */
 import { Schema } from 'effect';
 
@@ -26,15 +26,18 @@ export const RefreshMs = Schema.Literals(REFRESH_INTERVALS.map((r) => r.value));
 export const NavPref = Schema.Literals(['auto', 'folded', 'open']);
 export type NavPref = typeof NavPref.Type;
 
-/** Where a page's split panel sits: under the list, or pinned beside it. */
-export const SplitPref = Schema.Literals(['bottom', 'side']);
+/** How wide the open navigation is, in pixels, dragged by its edge. */
+export const NAV_WIDTH = { min: 200, max: 360, initial: 232 } as const;
+export const NavWidth = Schema.Finite.check(
+  Schema.isBetween({ minimum: NAV_WIDTH.min, maximum: NAV_WIDTH.max }),
+);
 
 export const Prefs = Schema.Struct({
   scheme: ColorScheme,
   utc: Schema.Boolean,
   refreshMs: RefreshMs,
   nav: NavPref,
-  split: SplitPref,
+  navWidth: NavWidth,
 });
 export type Prefs = typeof Prefs.Type;
 
@@ -43,21 +46,14 @@ export const DEFAULT_PREFS: Prefs = {
   utc: false,
   refreshMs: 30_000,
   nav: 'auto',
-  split: 'bottom',
+  navWidth: NAV_WIDTH.initial,
 };
 
-/** What `PREFS_KEY` holds: the preferences besides the scheme, each read leniently. */
-export const SavedPrefs = Schema.Struct({
-  utc: Schema.optional(Schema.Boolean),
-  refreshMs: Schema.optional(RefreshMs),
-  nav: Schema.optional(NavPref),
-  split: Schema.optional(SplitPref),
-  // Before the width decided, folding was a yes or no: a fold someone chose stays.
-  sidebar: Schema.optional(NavPref),
-  sidebarFolded: Schema.optional(Schema.Boolean),
-});
-
-/** The preferences this browser saved, each one that doesn't read falling back to its default. */
+/**
+ * The preferences this browser saved, each one that doesn't read falling back to its default.
+ * Older saves named the fold `sidebar` or `sidebarFolded` (a fold someone chose stays), and kept
+ * where a split panel sat (`split`), which details in the inspector no longer need.
+ */
 export const prefsFrom = (scheme: unknown, saved: unknown): Prefs => {
   const s = (typeof saved === 'object' && saved !== null ? saved : {}) as Record<string, unknown>;
   const pick = <A>(schema: Schema.Codec<A>, value: unknown, fallback: A): A =>
@@ -67,7 +63,7 @@ export const prefsFrom = (scheme: unknown, saved: unknown): Prefs => {
     utc: pick(Schema.Boolean, s.utc, DEFAULT_PREFS.utc),
     refreshMs: pick(RefreshMs, s.refreshMs, DEFAULT_PREFS.refreshMs),
     nav: pick(NavPref, s.nav ?? s.sidebar, s.sidebarFolded === true ? 'folded' : DEFAULT_PREFS.nav),
-    split: pick(SplitPref, s.split, DEFAULT_PREFS.split),
+    navWidth: pick(NavWidth, s.navWidth, DEFAULT_PREFS.navWidth),
   };
 };
 

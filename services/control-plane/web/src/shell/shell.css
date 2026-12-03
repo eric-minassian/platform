@@ -1,12 +1,16 @@
 /*
- * The toolbar workspace: the navigation on the canvas, a slim toolbar over the
- * page, a split panel under it (or beside it) for the selected row, and a
- * drawer on the right for alerts and help.
+ * The workspace: the sidebar on the canvas, the page on a panel inset beside
+ * it with the top bar over it, the inspector on the page's right for the
+ * selected row, and a drawer beside the panel for alerts and help. On a phone,
+ * the sidebar is a sheet and a glass bar at the bottom holds the destinations.
  */
 @layer components {
   .shell {
-    --nav-width: 248px;
-    --toolbar-height: 44px;
+    --nav-open-width: 232px;
+    --nav-width: var(--nav-open-width);
+    --rail-width: 56px;
+    --topbar-height: 48px;
+    position: relative;
     display: grid;
     grid-template-columns: var(--nav-width) minmax(0, 1fr) auto;
     height: 100dvh;
@@ -14,7 +18,12 @@
     transition: grid-template-columns var(--motion-slow) var(--ease-responsive);
   }
   .shell[data-nav='folded'] {
-    --nav-width: 52px;
+    --nav-width: var(--rail-width);
+  }
+  .shell[data-resizing] {
+    transition: none;
+    cursor: col-resize;
+    user-select: none;
   }
   @media (prefers-reduced-motion: reduce) {
     .shell {
@@ -22,213 +31,444 @@
     }
   }
 
-  /* ── Navigation ─────────────────────────────────────────────────────── */
+  /* ── Sidebar ────────────────────────────────────────────────────────── */
   .nav {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    min-width: 0;
     min-height: 0;
-    padding: 12px 12px 16px;
+    padding: 8px;
     overflow: hidden;
   }
-  .nav-top {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    height: 30px;
-    padding: 0 4px 0 8px;
-  }
-  .nav-brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-    color: var(--heading);
-    font-weight: 600;
-    font-size: 15px;
-    text-decoration: none;
-    border-radius: var(--radius-control);
-  }
-  .nav-brand > .icon {
-    width: 20px;
-    height: 20px;
-    color: var(--heading);
-  }
-  .nav-scope {
+  .nav-head {
     display: grid;
-    gap: 6px;
-    padding: 0 4px;
-  }
-  .nav-scope .picker {
-    width: 100%;
-    background: var(--surface);
+    gap: 8px;
+    padding-bottom: 6px;
   }
   .nav-list {
     flex: 1;
     min-height: 0;
-    overflow-y: auto;
-    overflow-x: hidden;
-    margin: 0 -4px;
-    padding: 0 4px;
-    scrollbar-width: thin;
-    scrollbar-color: var(--divider) transparent;
-  }
-  .nav-group {
-    display: grid;
+    display: flex;
+    flex-direction: column;
     gap: 1px;
-    margin-bottom: 12px;
+    margin: 0 -4px;
+    padding: 4px 4px 8px;
+    overflow: hidden auto;
   }
-  .nav-group-label {
-    margin: 0;
-    padding: 6px 8px 4px;
-    font-size: 12px;
-    line-height: 16px;
-    font-weight: 600;
-    color: var(--text-2);
-    white-space: nowrap;
+  .nav-section {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
   }
   .nav-item {
     position: relative;
     display: flex;
     align-items: center;
     gap: 10px;
-    height: 30px;
-    padding: 0 8px;
+    width: 100%;
+    height: 32px;
+    padding: 0 9px;
+    border: 0;
     border-radius: var(--radius-control);
+    background: none;
     color: var(--text);
+    font: inherit;
+    font-weight: 450;
+    text-align: left;
     text-decoration: none;
     white-space: nowrap;
-    transition: background var(--motion-fast) var(--ease-responsive);
+    transition:
+      background var(--motion-fast) var(--ease-responsive),
+      color var(--motion-fast) var(--ease-responsive);
   }
   .nav-item > .icon {
     color: var(--text-2);
-  }
-  /* Open, the navigation is words, as Cloudscape's side navigation is; folded, its icons stand in. */
-  .shell[data-nav='open'] .nav-item > .icon {
-    display: none;
+    transition: color var(--motion-fast) var(--ease-responsive);
   }
   .nav-item:hover {
     background: var(--hover);
+    color: var(--heading);
+  }
+  .nav-item:hover > .icon {
+    color: var(--text);
   }
   .nav-item[aria-current='page'] {
-    color: var(--nav-active);
-    font-weight: 600;
+    background: var(--nav-current);
+    color: var(--heading);
+    font-weight: 520;
   }
-  .nav-item[aria-current='page'] > .icon {
-    color: var(--nav-active);
+  .nav-item[aria-current='page'] > .icon,
+  .nav-item[data-here] > .icon {
+    color: var(--heading);
   }
-  .nav-item > .badge {
-    margin-left: auto;
+  .nav-item[data-here] {
+    color: var(--heading);
   }
   .nav-label {
+    flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
-    transition: opacity var(--motion-moderate);
   }
-  .nav-arriving {
-    animation: page-in var(--motion-slow) var(--ease-expand);
+  .nav-caret {
+    display: inline-flex;
+    color: var(--text-2);
+    transition: rotate var(--motion-moderate) var(--ease-responsive);
   }
-  /* Folded: icons on a rail, a filled square marks the page. */
-  .shell[data-nav='folded'] .nav {
-    padding-inline: 8px;
+  .nav-item[aria-expanded='true'] > .nav-caret {
+    rotate: 90deg;
   }
-  .shell[data-nav='folded'] .nav-label,
-  .shell[data-nav='folded'] .nav-group-label,
-  .shell[data-nav='folded'] .nav-scope,
-  .shell[data-nav='folded'] .nav-brand > span {
-    opacity: 0;
-    pointer-events: none;
+  /* A section's pages, under a hairline that runs from its icon. */
+  .nav-sub {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    animation: nav-sub-in var(--motion-moderate) var(--ease-responsive);
   }
-  .shell[data-nav='folded'] .nav-scope {
-    display: none;
-  }
-  .shell[data-nav='folded'] .nav-group-label {
-    height: 9px;
-    padding: 4px 8px;
-    overflow: hidden;
-  }
-  .shell[data-nav='folded'] .nav-item {
-    width: 36px;
-    padding: 0 10px;
-  }
-  .shell[data-nav='folded'] .nav-item[aria-current='page'] {
-    background: var(--control-checked);
-  }
-  .shell[data-nav='folded'] .nav-item[aria-current='page'] > .icon {
-    color: var(--canvas);
-  }
-  .shell[data-nav='folded'] .nav-item > .badge {
+  .nav-sub::before {
+    content: '';
     position: absolute;
-    top: -2px;
-    left: 22px;
+    top: 3px;
+    bottom: 3px;
+    left: 17px;
+    width: 1px;
+    background: var(--divider);
   }
-  .shell[data-nav='folded'] .nav-top {
-    padding-left: 10px;
+  .nav-item[data-sub] {
+    height: 30px;
+    padding-left: 32px;
+    color: var(--text-2);
+  }
+  .nav-item[data-sub]:hover,
+  .nav-item[data-sub][aria-current='page'] {
+    color: var(--heading);
+  }
+  .nav-item > .badge {
+    flex: none;
+  }
+  .nav-pip {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--bad-edge);
+    box-shadow: 0 0 0 2px var(--canvas);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .nav-sub {
+      animation: none;
+    }
   }
 
-  /* ── The page column: toolbar and content ───────────────────────────── */
-  .main {
-    display: grid;
-    grid-template-rows: var(--toolbar-height) minmax(0, 1fr);
+  /* The scope switcher: the app and its stage, as a card on the canvas. */
+  .scope {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
     min-width: 0;
-    min-height: 0;
-    border-inline: 1px solid var(--layout-border);
-    background: var(--canvas);
+    height: 46px;
+    padding: 0 8px 0 8px;
+    border: 1px solid var(--divider);
+    border-radius: 10px;
+    background: var(--surface);
+    box-shadow: var(--shadow-control);
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    transition: border-color var(--motion-fast) var(--ease-responsive);
   }
-  .toolbar {
+  .scope:hover {
+    border-color: var(--btn-border-hover);
+  }
+  .scope[aria-expanded='true'] {
+    border-color: var(--input-border);
+  }
+  .scope > .icon:last-child {
+    color: var(--text-2);
+  }
+  .scope-text {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    line-height: 1.25;
+  }
+  .scope-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--heading);
+    font-weight: 600;
+  }
+  .scope-meta {
     display: flex;
     align-items: center;
     gap: 6px;
     min-width: 0;
-    padding: 0 10px;
-    border-bottom: 1px solid var(--layout-border);
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: 12px;
+    white-space: nowrap;
   }
-  .toolbar-sep {
-    width: 1px;
-    height: 20px;
-    margin: 0 4px;
-    background: var(--divider);
+  .scope-meta > .dot {
+    width: 6px;
+    height: 6px;
+  }
+  .scope-meta > .mono {
+    font-size: 11.5px;
+    color: var(--text);
+  }
+  .scope-kind {
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 400;
+  }
+  .scope-mark {
+    display: inline-grid;
     flex: none;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: var(--heading);
+    color: var(--surface);
   }
-  .toolbar .btn {
-    flex: none;
+  .scope[data-look='rail'] {
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
   }
-  .crumbs {
+  .scope[data-look='bar'] {
+    height: 40px;
+    width: auto;
+    max-width: 100%;
+    padding: 0 8px 0 4px;
+    border-color: transparent;
+    background: transparent;
+    box-shadow: none;
+  }
+  .scope[data-look='bar']:active {
+    background: var(--hover);
+  }
+
+  /* Search: a field-like button with its shortcut. */
+  .nav-search {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 32px;
+    padding: 0 6px 0 9px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+    color: var(--text-2);
+    font: inherit;
+    text-align: left;
+    transition:
+      border-color var(--motion-fast) var(--ease-responsive),
+      color var(--motion-fast) var(--ease-responsive);
+  }
+  .nav-search:hover {
+    border-color: var(--btn-border-hover);
+    color: var(--text);
+  }
+  .nav-search > .kbd {
+    background: var(--surface);
+  }
+
+  /* The foot: the way out to every app, and the account. */
+  .nav-foot {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding-top: 8px;
+    border-top: 1px solid var(--divider);
+  }
+  .nav-account {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    min-height: 44px;
+    margin-top: 2px;
+    padding: 0 8px 0 6px;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    transition: background var(--motion-fast) var(--ease-responsive);
+  }
+  .nav-account:hover,
+  .nav-account[aria-expanded='true'] {
+    background: var(--hover);
+  }
+  .nav-account-who {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    line-height: 1.25;
+  }
+  .nav-account-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--heading);
+    font-weight: 500;
+  }
+
+  /* Folded: a rail of icons; names are tooltips, sections open as flyouts. */
+  .shell[data-nav='folded'] .nav {
+    align-items: center;
+  }
+  .shell[data-nav='folded'] .nav-head,
+  .shell[data-nav='folded'] .nav-list,
+  .shell[data-nav='folded'] .nav-foot {
+    justify-items: center;
+    align-items: center;
+    width: 100%;
+  }
+  .shell[data-nav='folded'] .nav-label,
+  .shell[data-nav='folded'] .nav-caret,
+  .shell[data-nav='folded'] .nav-search > .kbd,
+  .shell[data-nav='folded'] .nav-account-who,
+  .shell[data-nav='folded'] .nav-item > .badge {
+    display: none;
+  }
+  .shell[data-nav='folded'] .nav-item,
+  .shell[data-nav='folded'] .nav-search {
+    justify-content: center;
+    width: 40px;
+    padding: 0;
+  }
+  .shell[data-nav='folded'] .nav-item[data-here] {
+    background: var(--nav-current);
+  }
+  .shell[data-nav='folded'] .nav-account {
+    justify-content: center;
+    width: 40px;
+    padding: 0;
+  }
+
+  /* The sidebar's edge: drag it, or focus it and use the arrow keys. */
+  .nav-edge {
+    position: absolute;
+    z-index: 5;
+    top: 0;
+    bottom: 0;
+    left: calc(var(--nav-width) - 4px);
+    width: 8px;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  .nav-edge::after {
+    content: '';
+    position: absolute;
+    top: 8px;
+    bottom: 8px;
+    left: 3px;
+    width: 2px;
+    border-radius: 1px;
+    background: transparent;
+    transition: background var(--motion-fast) var(--ease-responsive);
+  }
+  .nav-edge:hover::after,
+  .shell[data-resizing] .nav-edge::after {
+    background: var(--input-border);
+  }
+  .nav-edge:focus-visible {
+    outline: none;
+  }
+  .nav-edge:focus-visible::after {
+    background: var(--focus);
+  }
+
+  /* ── The page's panel: the top bar and the content ──────────────────── */
+  .main {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    min-width: 0;
+    min-height: 0;
+    margin: 8px 8px 8px 0;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+    box-shadow: var(--shadow-container);
+    overflow: hidden;
+  }
+  .topbar-wrap {
+    position: relative;
+    z-index: 6;
+    border-bottom: 1px solid var(--divider);
+    background: var(--surface);
+  }
+  .topbar {
     display: flex;
     align-items: center;
     gap: 4px;
     min-width: 0;
-    flex: 1;
+    height: var(--topbar-height);
+    padding: 0 10px 0 8px;
+  }
+  .topbar .btn {
+    flex: none;
+  }
+  .topbar-sep {
+    flex: none;
+    width: 1px;
+    height: 18px;
+    margin: 0 4px;
+    background: var(--divider);
+  }
+  /* Two classes: they outrank a part's own display (`.btn`, `.tabs`). */
+  .topbar-wrap .topbar-phone {
+    display: none;
+  }
+  .crumbs {
+    min-width: 0;
     overflow: hidden;
     white-space: nowrap;
+    font-weight: 500;
   }
   .crumbs ol {
     display: flex;
     align-items: center;
     min-width: 0;
     margin: 0;
-    padding: 0;
+    padding: 0 0 0 4px;
     list-style: none;
   }
   .crumbs li {
     display: flex;
     align-items: center;
     min-width: 0;
+    color: var(--text-2);
   }
   .crumbs li + li::before {
-    content: '';
-    width: 6px;
-    height: 12px;
-    margin: 0 6px;
-    flex: none;
-    background: var(--input-border);
-    clip-path: polygon(80% 0, 100% 0, 20% 100%, 0 100%);
+    content: '/';
+    margin: 0 8px;
+    color: var(--input-border);
+    font-weight: 300;
   }
   .crumbs a,
   .crumbs span {
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .crumb-link {
+    color: var(--text-2);
+    text-decoration: none;
+    border-radius: 4px;
+    transition: color var(--motion-fast) var(--ease-responsive);
+  }
+  .crumb-link:hover {
+    color: var(--heading);
   }
   .crumbs [aria-current='page'] {
     color: var(--heading);
@@ -237,21 +477,21 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    height: 26px;
-    padding: 0 4px 0 8px;
+    height: 30px;
+    padding: 0 3px 0 10px;
+    border: 1px solid var(--warn-flash-border);
     border-radius: var(--radius-control);
-    border-left: 2px solid var(--warn-edge);
     background: var(--warn-flash);
     color: var(--flash-text);
-    font-size: 12px;
+    font-size: 12.5px;
     white-space: nowrap;
   }
+  .api-notice > .icon {
+    color: var(--warn);
+  }
   .api-notice .btn {
-    --control-height: 22px;
-    padding: 0 6px;
-    background: transparent;
-    border-color: var(--flash-control);
-    color: var(--flash-control);
+    --control-height-s: 22px;
+    padding: 0 7px;
   }
   .content {
     position: relative;
@@ -261,17 +501,14 @@
     overflow: hidden;
   }
 
-  /* A page: its scrolling body, and the split panel when a row is open. */
+  /* A page: its scrolling body, and the inspector when a row is open. */
   .frame {
+    position: relative;
     display: grid;
-    grid-template-rows: minmax(0, 1fr) auto;
-    grid-template-columns: minmax(0, 1fr);
-    min-height: 0;
-    min-width: 0;
-  }
-  .frame:has(> .split[data-side]) {
     grid-template-rows: minmax(0, 1fr);
     grid-template-columns: minmax(0, 1fr) auto;
+    min-height: 0;
+    min-width: 0;
   }
   .frame-body {
     min-height: 0;
@@ -281,16 +518,17 @@
   }
   .page {
     display: grid;
-    gap: 16px;
+    gap: 20px;
     align-content: start;
     max-width: 1400px;
     margin: 0 auto;
-    padding: 20px 28px 40px;
+    padding: 24px 28px 48px;
     animation: page-in var(--motion-slow) var(--ease-expand);
   }
   .page[data-fill] {
     height: 100%;
     grid-template-rows: auto minmax(0, 1fr);
+    gap: 16px;
     padding-bottom: 16px;
   }
   @media (prefers-reduced-motion: reduce) {
@@ -299,32 +537,25 @@
     }
   }
 
-  /* ── Split panel ────────────────────────────────────────────────────── */
+  /* ── Inspector ──────────────────────────────────────────────────────── */
   .split {
     position: relative;
     display: grid;
-    grid-template-rows: 44px minmax(0, 1fr);
+    grid-template-rows: 46px minmax(0, 1fr);
+    width: var(--split-size, 440px);
     min-height: 0;
     min-width: 0;
-    height: var(--split-size, 300px);
-    border-top: 1px solid var(--layout-border);
+    border-left: 1px solid var(--divider);
     background: var(--surface);
-    box-shadow: var(--shadow-split-bottom);
-  }
-  .frame > .split[data-side] {
-    height: auto;
-    width: var(--split-size, 420px);
-    border-top: 0;
-    border-left: 1px solid var(--layout-border);
-    box-shadow: var(--shadow-split-side);
+    animation: inspector-in var(--motion-slow) var(--ease-expand);
   }
   .split-header {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
-    padding: 0 8px 0 20px;
-    border-bottom: 1px solid var(--divider-2);
+    padding: 0 8px 0 16px;
+    border-bottom: 1px solid var(--divider);
   }
   .split-title {
     flex: 1;
@@ -332,60 +563,75 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 16px;
+    font-size: 14px;
     line-height: 20px;
-    font-weight: 500;
+    font-weight: 600;
     color: var(--heading);
   }
   .split-body {
     min-height: 0;
     overflow: auto;
-    padding: 14px 20px 20px;
+    padding: 14px 16px 20px;
   }
   .split-handle {
     position: absolute;
     z-index: 2;
-    inset: -4px 0 auto;
-    height: 8px;
-    cursor: row-resize;
-    touch-action: none;
-  }
-  .frame > .split[data-side] > .split-handle {
     inset: 0 auto 0 -4px;
     width: 8px;
-    height: auto;
     cursor: col-resize;
+    touch-action: none;
   }
-  .split-handle:hover,
+  .split-handle::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 3px;
+    width: 2px;
+    background: transparent;
+    transition: background var(--motion-fast) var(--ease-responsive);
+  }
+  .split-handle:hover::after {
+    background: var(--input-border);
+  }
   .split-handle:focus-visible {
-    background: linear-gradient(var(--focus), var(--focus)) center / 100% 2px no-repeat;
     outline: none;
   }
-  .frame > .split[data-side] > .split-handle:hover,
-  .frame > .split[data-side] > .split-handle:focus-visible {
-    background: linear-gradient(var(--focus), var(--focus)) center / 2px 100% no-repeat;
+  .split-handle:focus-visible::after {
+    background: var(--focus);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .split {
+      animation: none;
+    }
   }
 
-  /* ── Drawer ─────────────────────────────────────────────────────────── */
+  /* ── Drawer: a second panel beside the page's ───────────────────────── */
   .drawer {
     display: grid;
-    grid-template-rows: var(--toolbar-height) minmax(0, 1fr);
+    grid-template-rows: var(--topbar-height) minmax(0, 1fr);
     width: 320px;
     min-height: 0;
+    margin: 8px 8px 8px 0;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
     background: var(--surface);
+    box-shadow: var(--shadow-container);
+    overflow: hidden;
+    animation: inspector-in var(--motion-slow) var(--ease-expand);
   }
   .drawer-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 0 8px 0 18px;
-    border-bottom: 1px solid var(--layout-border);
+    padding: 0 8px 0 16px;
+    border-bottom: 1px solid var(--divider);
   }
   .drawer-title {
-    font-size: 16px;
+    font-size: 14px;
     line-height: 20px;
-    font-weight: 500;
+    font-weight: 600;
     color: var(--heading);
   }
   .drawer-body {
@@ -395,12 +641,139 @@
   .drawer-row {
     display: grid;
     gap: 6px;
-    padding: 14px 18px;
+    padding: 14px 16px;
     border-bottom: 1px solid var(--divider-2);
   }
 
-  /* ── Narrow and phone ───────────────────────────────────────────────── */
-  .nav-sheet-backdrop {
+  /* ── The scope switcher's popup: apps on the left, stages on the right ─ */
+  .scope-pop {
+    display: flex;
+    flex-direction: column;
+    width: 500px;
+    max-width: calc(100vw - 16px);
+    max-height: min(520px, calc(100dvh - 16px));
+    padding: 0;
+    overflow: hidden;
+  }
+  .scope-filter {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    height: 42px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--divider);
+    color: var(--text-2);
+  }
+  .scope-filter > input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: var(--heading);
+    font: inherit;
+    font-size: 13.5px;
+    outline: none;
+  }
+  .scope-filter > input::placeholder {
+    color: var(--placeholder);
+  }
+  .scope-panes {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    min-height: 0;
+    overflow: hidden;
+  }
+  .scope-panes[data-single] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .scope-pane {
+    min-width: 0;
+    max-height: 380px;
+    padding: 6px;
+    overflow-y: auto;
+  }
+  .scope-pane + .scope-pane {
+    border-left: 1px solid var(--divider);
+  }
+  .scope-group {
+    padding: 8px 8px 4px;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .scope-opt {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    height: 32px;
+    padding: 0 8px;
+    border-radius: var(--radius-row);
+    color: var(--text);
+    text-decoration: none;
+    transition: background var(--motion-fast) var(--ease-responsive);
+  }
+  .scope-opt:hover,
+  .scope-opt:focus-visible,
+  .scope-opt[data-peeked] {
+    background: var(--active);
+    color: var(--heading);
+  }
+  .scope-opt:focus-visible {
+    outline-offset: -2px;
+  }
+  .scope-opt[aria-current='true'] {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .scope-opt > .icon {
+    color: var(--text-2);
+  }
+  .scope-opt[aria-current='true'] > .icon:last-child {
+    color: var(--heading);
+  }
+  .scope-opt > .dot {
+    width: 7px;
+    height: 7px;
+  }
+  .scope-opt-label {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .scope-opt-label > .mono {
+    font-size: 12px;
+  }
+  .scope-empty {
+    padding: 10px 8px;
+    color: var(--text-2);
+  }
+  .scope-foot {
+    flex: none;
+    padding: 6px;
+    border-top: 1px solid var(--divider);
+  }
+
+  /* ── Narrow: the inspector slides over the list ─────────────────────── */
+  @media (max-width: 1023px) {
+    .frame > .split {
+      position: absolute;
+      z-index: 8;
+      inset: 0 0 0 auto;
+      width: min(var(--split-size, 440px), calc(100% - 40px));
+      box-shadow: var(--shadow-inspector);
+    }
+  }
+
+  /* ── Phone ──────────────────────────────────────────────────────────── */
+  .nav-sheet-backdrop,
+  .bottom-bar {
     display: none;
   }
   @media (max-width: 767px) {
@@ -414,10 +787,12 @@
       z-index: 40;
       inset: 0 auto 0 0;
       width: min(300px, 86vw);
+      padding: max(8px, env(safe-area-inset-top)) 8px max(8px, env(safe-area-inset-bottom));
+      border-right: 1px solid var(--divider);
       background: var(--canvas);
       box-shadow: var(--shadow-modal);
       translate: -105% 0;
-      transition: translate var(--motion-slow) var(--ease-responsive);
+      transition: translate var(--motion-expand) var(--ease-drawer);
     }
     .shell[data-sheet='nav'] > .nav {
       translate: 0 0;
@@ -428,37 +803,150 @@
       z-index: 39;
       inset: 0;
       background: var(--overlay);
-    }
-    .shell[data-nav='folded'] .nav-label,
-    .shell[data-nav='folded'] .nav-group-label,
-    .shell[data-nav='folded'] .nav-brand > span {
-      opacity: 1;
+      animation: fade-in var(--motion-slow) var(--ease-responsive);
     }
     .main {
-      border-inline: 0;
+      margin: 0;
+      border: 0;
+      border-radius: 0;
+      box-shadow: none;
+    }
+    .topbar {
+      height: 52px;
+      padding: 0 6px 0 8px;
+    }
+    .topbar-wrap .topbar-desk {
+      display: none;
+    }
+    .topbar-wrap .topbar-phone {
+      display: inline-flex;
+    }
+    .topbar-scope {
+      min-width: 0;
+      flex: 0 1 auto;
+    }
+    .topbar-wrap .section-tabs {
+      display: flex;
+      padding: 0 8px;
+      border-bottom: 0;
     }
     .page {
-      padding: 16px 16px 32px;
+      gap: 16px;
+      padding: 16px 16px 104px;
     }
-    .drawer,
-    .frame > .split,
-    .frame > .split[data-side] {
+    .page[data-fill] {
+      padding-bottom: 88px;
+    }
+    .drawer {
       position: fixed;
       z-index: 45;
       inset: 0;
       width: auto;
-      height: auto;
+      margin: 0;
       border: 0;
+      border-radius: 0;
+    }
+    .frame > .split {
+      position: fixed;
+      z-index: 45;
+      inset: 64px 0 0 0;
+      width: auto;
+      border: 0;
+      border-top: 1px solid var(--divider);
+      border-radius: 16px 16px 0 0;
+      box-shadow: var(--shadow-popover);
+      animation: sheet-in var(--motion-expand) var(--ease-drawer);
     }
     .split-handle {
       display: none;
     }
-    .crumbs li:not(:last-child),
-    .crumbs li:last-child::before {
-      display: none;
+    .bottom-bar {
+      display: flex;
+      position: fixed;
+      z-index: 30;
+      left: 50%;
+      bottom: calc(12px + env(safe-area-inset-bottom));
+      translate: -50% 0;
+      gap: 2px;
+      width: calc(100% - 24px);
+      max-width: 420px;
+      height: 58px;
+      padding: 5px;
+      border: 1px solid var(--popover-border);
+      border-radius: 18px;
+      background: var(--popover);
+      -webkit-backdrop-filter: var(--glass-blur);
+      backdrop-filter: var(--glass-blur);
+      box-shadow: var(--shadow-popover);
     }
-    .toolbar [data-wide] {
-      display: none;
+    .bottom-item {
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      min-width: 0;
+      padding: 0;
+      border: 0;
+      border-radius: 13px;
+      background: none;
+      color: var(--text-2);
+      font: inherit;
+      font-size: 10.5px;
+      font-weight: 500;
+      text-decoration: none;
+      transition:
+        background var(--motion-fast) var(--ease-responsive),
+        color var(--motion-fast) var(--ease-responsive),
+        scale var(--motion-fast) var(--ease-responsive);
     }
+    .bottom-item > .icon {
+      width: 19px;
+      height: 19px;
+    }
+    .bottom-item:active {
+      scale: 0.95;
+    }
+    .bottom-item[aria-current='page'],
+    .bottom-item[aria-expanded='true'] {
+      background: var(--active);
+      color: var(--heading);
+    }
+    .scope-panes {
+      grid-template-columns: minmax(0, 1fr);
+      overflow-y: auto;
+    }
+    .scope-pane {
+      max-height: none;
+    }
+    .scope-pane + .scope-pane {
+      border-left: 0;
+      border-top: 1px solid var(--divider);
+    }
+  }
+}
+
+@keyframes nav-sub-in {
+  from {
+    opacity: 0;
+    translate: 0 -3px;
+  }
+}
+@keyframes inspector-in {
+  from {
+    opacity: 0;
+    translate: 8px 0;
+  }
+}
+@keyframes sheet-in {
+  from {
+    opacity: 0.6;
+    translate: 0 24px;
+  }
+}
+@keyframes fade-in {
+  from {
+    opacity: 0;
   }
 }

@@ -44,6 +44,7 @@ const appSearch = { stage: optional(StageName), ...timeSearch };
 export const ErrorStatus = Schema.Literals(['open', 'resolved', 'ignored', 'all']);
 export const ErrorSource = Schema.Literals(['server', 'browser']);
 export const EventsTab = Schema.Literals(['trends', 'funnels', 'retention']);
+export const SettingsTab = Schema.Literals(['general', 'access']);
 
 export const AppRoute = Route.union({
   /** `denied`: the GitHub login the server turned away (not a platform member). */
@@ -167,7 +168,11 @@ export const AppRoute = Route.union({
   }),
   Secrets: Route.make('/apps/:app/secrets', { params: app, search: appSearch }),
   Cost: Route.make('/apps/:app/cost', { params: app, search: appSearch }),
-  Settings: Route.make('/apps/:app/settings', { params: app, search: appSearch }),
+  /** `tab`: General (the default) or Access, each listed in the navigation's Settings section. */
+  Settings: Route.make('/apps/:app/settings', {
+    params: app,
+    search: { ...appSearch, tab: optional(SettingsTab) },
+  }),
   /** A path under an app that no page answers. */
   AppNotFound: Route.make('/apps/:app/*', { params: app, search: appSearch }),
   NotFound: Route.make('/*'),

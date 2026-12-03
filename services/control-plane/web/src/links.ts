@@ -8,7 +8,7 @@ import { type AppName, StageName } from '@ericminassian/platform-core/platform-a
 import { Schema } from 'effect';
 import type { AppNavTag } from '#domain/nav';
 import type { TimeSearch } from '#domain/time';
-import { AppRoute, type AppPageRoute } from './routes.ts';
+import { AppRoute, type AppPageRoute, isAppPage } from './routes.ts';
 
 /** What every link keeps: the window, and under an app, the stage (prod is left out). */
 export const Here = Schema.Struct({
@@ -112,6 +112,10 @@ export const alertsHref = (
   search: Omit<Extract<AppRoute, { _tag: 'Alerts' }>['search'], 'stage' | 'range' | 'from' | 'to'> = {},
 ) => AppRoute.Alerts.href({ params: { app }, search: { ...appSearch(here), ...search } });
 
+/** The app's settings, on a tab: General (the default) or Access. */
+export const settingsHref = (app: AppName, here: Here, tab?: 'access') =>
+  AppRoute.Settings.href({ params: { app }, search: { ...appSearch(here), tab } });
+
 /** The same page of another stage, its filters kept. */
 export const withStage = (route: AppPageRoute, stage: StageName): string =>
   AppRoute.print({
@@ -127,23 +131,35 @@ export const orgHref = (here: Here, org: string) =>
   AppRoute.Org.href({ params: { org }, search: windowSearch(here) });
 export const platformHref = (here: Here) => AppRoute.Platform.href({ search: windowSearch(here) });
 
+/** The list a page belongs to: a deployment's is Deployments; a list is its own. */
+const listOf = (route: AppPageRoute): AppNavTag =>
+  (
+    {
+      Deployment: 'Deployments',
+      Trace: 'Traces',
+      Session: 'Sessions',
+      Flag: 'Flags',
+      AppNotFound: 'Overview',
+    } as const
+  )[route._tag as 'Deployment'] ?? (route._tag as AppNavTag);
+
 /**
  * Another app, on the same page when it's a list (its Logs for these Logs); one thing's page (a
  * deployment, a trace) belongs to this app, so only its list carries over. Filters name this app's
  * routes and rules, so only the window goes along.
  */
-export const otherAppHref = (route: AppPageRoute, app: AppName, here: Here): string => {
-  const tag =
-    (
-      {
-        Deployment: 'Deployments',
-        Trace: 'Traces',
-        Session: 'Sessions',
-        Flag: 'Flags',
-        AppNotFound: 'Overview',
-      } as const
-    )[route._tag as 'Deployment'] ?? (route._tag as AppNavTag);
-  return pageHref(app, tag, { time: here.time });
+export const otherAppHref = (route: AppPageRoute, app: AppName, here: Here): string =>
+  pageHref(app, listOf(route), { time: here.time });
+
+/**
+ * An app's stage, from the scope switcher: this app's other stage keeps the page and its filters
+ * (`withStage`); another app's lands on the same list (`otherAppHref`); from outside an app, on the
+ * app's overview.
+ */
+export const scopeHref = (route: AppRoute, app: AppName, stage: StageName, here: Here): string => {
+  if (!isAppPage(route)) return pageHref(app, 'Overview', { time: here.time, stage });
+  if (route.params.app === app) return withStage(route, stage);
+  return pageHref(app, listOf(route), { time: here.time, stage });
 };
 
 /** A page's title: the page, then the app, and the stage unless it's prod (`Logs · atlas staging`). */

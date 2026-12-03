@@ -1,7 +1,7 @@
 /**
  * The design system's stateless parts, as view functions of `h`: each returns
  * its root builder, so the caller chains handlers and children on it, and
- * styles come from `index.css` (One Theme's tokens; no colour here).
+ * styles come from `index.css` (the tokens in `tokens.css`; no colour here).
  */
 import type { View } from 'effect/ui';
 import type { Html } from 'effect/ui/html';
@@ -60,21 +60,22 @@ export const ExternalLink = <M>(h: Html.H<M>, href: string, text: string) =>
     .attrs({ href, target: '_blank', rel: 'noreferrer' })
     .children(text, h.span.class('sr-only').children(' (opens in a new tab)'), Icon(h, 'external', 's'));
 
-const STATUS_ICON: Record<Tone | 'loading', IconName> = {
-  ok: 'status-positive',
-  warn: 'status-warning',
-  bad: 'status-negative',
-  info: 'status-info',
-  muted: 'status-stopped',
-  loading: 'status-in-progress',
-};
-
-/** A status: a tinted chip with a 12px icon. The text says it, never the colour alone. */
+/**
+ * A status: a dot in the status colour beside the words, which say it, never the colour alone.
+ * Something in flight spins instead; `icon` puts a 12px icon where the dot is.
+ */
 export const StatusChip = <M>(h: Html.H<M>, tone: Tone | 'loading', text: string, icon?: IconName) =>
   h.span
     .class('chip')
     .attr('data-tone', tone === 'muted' ? undefined : tone)
-    .children(Icon(h, icon ?? STATUS_ICON[tone], 's'), h.span(text));
+    .children(
+      icon !== undefined
+        ? Icon(h, icon, 's')
+        : tone === 'loading'
+          ? Icon(h, 'status-in-progress', 's')
+          : h.span.class('dot').attr('aria-hidden', 'true'),
+      h.span(text),
+    );
 
 /** A pale pill: a count, a kind, a mark. */
 export const Badge = <M>(h: Html.H<M>, text: string, tone?: Tone) =>
@@ -101,8 +102,8 @@ const FLASH_ICON: Record<Exclude<Tone, 'muted'>, IconName> = {
 };
 
 /**
- * A notification on a page: tinted, with a 2px edge in the status colour. `actions` sit at its
- * end (neutral outline buttons); `alert` makes a screen reader announce it.
+ * A notification on a page: a tinted wash bordered in the status colour. `actions` sit at its
+ * end (quiet buttons); `alert` makes a screen reader announce it.
  */
 export const Flash = <M, C extends View.Children<M>, A extends View.Children<M> = []>(
   h: Html.H<M>,
@@ -129,7 +130,7 @@ export const Flash = <M, C extends View.Children<M>, A extends View.Children<M> 
     );
 
 /**
- * A container: white on the canvas with a faint border. The header has the title (with a count),
+ * A card: the surface with a hairline border and 12px corners. The header has the title (with a count),
  * a description and actions; `flush` lets a table reach its edges. `dimmed` fades the body while
  * a newer result loads over what's shown.
  */

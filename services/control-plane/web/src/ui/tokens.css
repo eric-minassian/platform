@@ -1,177 +1,189 @@
 /*
- * The console's design tokens: Cloudscape's "One Theme"
- * (github.com/cloudscape-design/components @ 1e7ec25, Apache-2.0), resolved to
- * values and named for what the console draws with them. Every colour the
- * console paints comes from here: components never use a literal colour.
+ * The console's design tokens, in Eric's design language (github.com/eric-minassian/design,
+ * after T3 Code): quiet zinc neutrals with hairline borders, true black in the dark where
+ * surfaces barely lift and borders do the separating, one blue spent on the next action,
+ * focus and selection, and glass on what floats. Every colour the console paints comes from
+ * here: components never use a literal colour.
  *
- * Colours are `light-dark()` pairs, so they follow `color-scheme`, which the
- * saved choice sets on `<html>` as `data-color-scheme` (light, dark or system)
- * before the first paint. Shadows differ in shape between the schemes, so they
- * are set per scheme below.
+ * Colours are `light-dark()` pairs, so they follow `color-scheme`, which the saved choice sets
+ * on `<html>` as `data-color-scheme` (light, dark or system) before the first paint. Shadows
+ * differ in shape between the schemes, so they are set per scheme below.
  */
 :root {
   color-scheme: light dark;
 
-  /* Type: Inter stands in for One Theme's Ember Modern, which isn't public. */
-  --font-ui: 'Inter Variable', 'Helvetica Neue', Arial, sans-serif;
-  --font-code: 'Geist Mono Variable', ui-monospace, Menlo, Consolas, monospace;
+  /* Type: Geist and Geist Mono. */
+  --font-ui: 'Geist Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-code: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 
-  /* Shape: near-square controls (4px), containers and notifications (2px), pill badges. */
-  --radius-control: 4px;
-  --radius-container: 2px;
-  --radius-badge: 16px;
-  --control-height: 30px;
-  --control-height-s: 26px;
+  /* Shape: 8px controls, 12px cards, 6px badges; 32px controls, 28px small ones. */
+  --radius-control: 8px;
+  --radius-container: 12px;
+  --radius-badge: 6px;
+  --radius-row: 6px;
+  --control-height: 32px;
+  --control-height-s: 28px;
 
-  /* Surfaces */
-  --canvas: light-dark(#f9f9f9, #100f0d);
-  --surface: light-dark(#ffffff, #161512);
-  --surface-header: light-dark(#ffffff, #161512);
-  --popover: light-dark(#ffffff, #262420);
-  --input: light-dark(#ffffff, #100f0d);
-  --input-disabled: light-dark(#eeedeb, #262420);
-  --cell-shaded: light-dark(#f3f3f1, #1b1a17);
-  --hover: light-dark(#f3f3f1, #1b1a17);
-  --selected: light-dark(#f5f7ff, #100f0d);
-  --overlay: rgba(0, 0, 0, 0.7);
-  --code: light-dark(#f8f8f7, #262420);
-  --today: light-dark(#f3f3f1, #3e3b35);
+  /* Surfaces: the sidebar sits on the canvas; pages sit on a panel that barely lifts off it. */
+  --canvas: light-dark(#f4f4f5, #000000);
+  --surface: light-dark(#ffffff, #0a0a0b);
+  --surface-header: light-dark(#ffffff, #0a0a0b);
+  --subtle: light-dark(#fafafa, #0e0e10);
+  --popover: light-dark(rgba(255, 255, 255, 0.82), rgba(22, 22, 24, 0.78));
+  --input: light-dark(#ffffff, rgba(255, 255, 255, 0.03));
+  --input-disabled: light-dark(#f4f4f5, rgba(255, 255, 255, 0.02));
+  --cell-shaded: light-dark(#fafafa, #0e0e10);
+  --hover: light-dark(rgba(9, 9, 11, 0.04), rgba(255, 255, 255, 0.045));
+  --active: light-dark(rgba(9, 9, 11, 0.065), rgba(255, 255, 255, 0.08));
+  --selected: light-dark(rgba(37, 99, 235, 0.07), rgba(59, 130, 246, 0.12));
+  --nav-current: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.075));
+  --overlay: rgba(0, 0, 0, 0.45);
+  --code: light-dark(rgba(9, 9, 11, 0.04), rgba(255, 255, 255, 0.05));
+  --today: light-dark(rgba(9, 9, 11, 0.05), rgba(255, 255, 255, 0.08));
 
-  /* Text */
-  --text: light-dark(#201e1b, #bab7b0);
-  --text-2: light-dark(#6f6b63, #aca9a2);
-  --heading: light-dark(#161512, #eeedeb);
-  --label: light-dark(#6f6b63, #949088);
-  --form-label: light-dark(#201e1b, #cbc9c3);
-  --placeholder: light-dark(#6f6b63, #aca9a2);
-  --text-disabled: light-dark(#bab7b0, #6f6b63);
-  --interactive: light-dark(#4c4942, #e3e1de);
-  --interactive-hover: light-dark(#161512, #f9f9f9);
-  --accent: light-dark(#295eff, #7598ff);
-  --link: light-dark(#201e1b, #cbc9c3);
-  --link-hover: light-dark(#295eff, #7598ff);
-  --link-line: light-dark(#949088, #6f6b63);
-  --filter-match: light-dark(#295eff, #5c7fff);
-  --filter-match-bg: light-dark(#f3f3f1, #100f0d);
-  --nav-active: light-dark(#295eff, #7598ff);
+  /* Text: heading > text > text-2 > placeholder. */
+  --text: light-dark(#27272a, #d4d4d8);
+  --text-2: light-dark(#71717a, #a1a1aa);
+  --heading: light-dark(#09090b, #fafafa);
+  --label: light-dark(#71717a, #a1a1aa);
+  --form-label: light-dark(#27272a, #e4e4e7);
+  --placeholder: light-dark(#a1a1aa, #71717a);
+  --text-disabled: light-dark(#a1a1aa, #52525b);
+  --interactive: light-dark(#3f3f46, #d4d4d8);
+  --interactive-hover: light-dark(#09090b, #fafafa);
+  --accent: light-dark(#2563eb, #3b82f6);
+  --accent-text: light-dark(#1d4ed8, #60a5fa);
+  --accent-soft: light-dark(rgba(37, 99, 235, 0.09), rgba(59, 130, 246, 0.16));
+  --link: light-dark(#09090b, #fafafa);
+  --link-hover: light-dark(#09090b, #fafafa);
+  --link-line: light-dark(rgba(9, 9, 11, 0.22), rgba(255, 255, 255, 0.24));
+  --filter-match: light-dark(#1d4ed8, #93c5fd);
+  --filter-match-bg: light-dark(rgba(37, 99, 235, 0.1), rgba(59, 130, 246, 0.18));
+  --nav-active: light-dark(#09090b, #fafafa);
 
-  /* Borders and focus */
-  --divider: light-dark(#e3e1de, #2f2d28);
-  --divider-2: light-dark(#eeedeb, #262420);
-  --layout-border: light-dark(#e3e1de, #2f2d28);
-  --input-border: light-dark(#949088, #6f6b63);
-  --input-border-disabled: light-dark(#eeedeb, #262420);
-  --input-focus: light-dark(#295eff, #7598ff);
-  --focus: light-dark(#295eff, #5c7fff);
-  --selected-border: light-dark(#295eff, #5c7fff);
-  --dropdown-border: light-dark(#bab7b0, #6f6b63);
-  --popover-border: light-dark(#bab7b0, #6f6b63);
-  --code-border: light-dark(#e3e1de, #2f2d28);
+  /* Borders and focus: hairlines, alpha so they sit on any surface. */
+  --divider: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.08));
+  --divider-2: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.055));
+  --layout-border: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.08));
+  --input-border: light-dark(rgba(9, 9, 11, 0.14), rgba(255, 255, 255, 0.12));
+  --input-border-disabled: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.06));
+  --input-focus: light-dark(#2563eb, #3b82f6);
+  --focus: light-dark(#2563eb, #3b82f6);
+  --focus-ring: light-dark(rgba(37, 99, 235, 0.22), rgba(59, 130, 246, 0.3));
+  --selected-border: light-dark(#2563eb, #3b82f6);
+  --dropdown-border: light-dark(rgba(9, 9, 11, 0.1), rgba(255, 255, 255, 0.1));
+  --popover-border: light-dark(rgba(9, 9, 11, 0.1), rgba(255, 255, 255, 0.1));
+  --code-border: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.08));
 
-  /* Buttons: the accent never fills one */
-  --btn-primary: light-dark(#262420, #e3e1de);
-  --btn-primary-hover: light-dark(#3e3b35, #f3f3f1);
-  --btn-primary-active: light-dark(#262420, #e3e1de);
-  --btn-primary-disabled: light-dark(#eeedeb, #2f2d28);
-  --btn-primary-text: light-dark(#f9f9f9, #161512);
-  --btn-primary-text-disabled: #949088;
-  --btn: light-dark(#f9f9f9, #201e1b);
-  --btn-hover: light-dark(#f8f8f7, #262420);
-  --btn-active: light-dark(#f3f3f1, #201e1b);
-  --btn-disabled: light-dark(#ffffff, #161512);
-  --btn-border: light-dark(#949088, #6f6b63);
-  --btn-border-hover: light-dark(#6f6b63, #949088);
-  --btn-border-disabled: light-dark(#bab7b0, #3e3b35);
-  --btn-text: light-dark(#3e3b35, #cbc9c3);
-  --btn-text-hover: light-dark(#201e1b, #eeedeb);
-  --btn-text-disabled: light-dark(#949088, #6f6b63);
-  --btn-link-hover: light-dark(#f8f8f7, #262420);
-  --btn-link-active: light-dark(#eeedeb, #201e1b);
-  --btn-link-text: light-dark(#3e3b35, #cbc9c3);
-  --btn-link-text-hover: light-dark(#3e3b35, #eeedeb);
-  --icon-btn: light-dark(#201e1b, #cbc9c3);
-  --icon-btn-hover: light-dark(#295eff, #7598ff);
-  --pressed: light-dark(#f5f7ff, #100f0d);
-  --pressed-border: light-dark(#295eff, #5c7fff);
-  --pressed-text: light-dark(#1b1a17, #ffffff);
+  /* Buttons: primary is the one blue; the rest are quiet. */
+  --btn-primary: light-dark(#2563eb, #2563eb);
+  --btn-primary-hover: light-dark(#1d4ed8, #3b82f6);
+  --btn-primary-active: light-dark(#1e40af, #1d4ed8);
+  --btn-primary-disabled: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.06));
+  --btn-primary-text: #ffffff;
+  --btn-primary-text-disabled: light-dark(#a1a1aa, #52525b);
+  --btn: light-dark(#ffffff, rgba(255, 255, 255, 0.035));
+  --btn-hover: light-dark(#f4f4f5, rgba(255, 255, 255, 0.07));
+  --btn-active: light-dark(#e4e4e7, rgba(255, 255, 255, 0.1));
+  --btn-disabled: light-dark(#ffffff, transparent);
+  --btn-border: light-dark(rgba(9, 9, 11, 0.12), rgba(255, 255, 255, 0.1));
+  --btn-border-hover: light-dark(rgba(9, 9, 11, 0.18), rgba(255, 255, 255, 0.16));
+  --btn-border-disabled: light-dark(rgba(9, 9, 11, 0.07), rgba(255, 255, 255, 0.06));
+  --btn-text: light-dark(#18181b, #e4e4e7);
+  --btn-text-hover: light-dark(#09090b, #fafafa);
+  --btn-text-disabled: light-dark(#a1a1aa, #52525b);
+  --btn-link-hover: light-dark(rgba(9, 9, 11, 0.05), rgba(255, 255, 255, 0.06));
+  --btn-link-active: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.09));
+  --btn-link-text: light-dark(#3f3f46, #d4d4d8);
+  --btn-link-text-hover: light-dark(#09090b, #fafafa);
+  --icon-btn: light-dark(#71717a, #a1a1aa);
+  --icon-btn-hover: light-dark(#09090b, #fafafa);
+  --pressed: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.08));
+  --pressed-border: light-dark(rgba(9, 9, 11, 0.16), rgba(255, 255, 255, 0.14));
+  --pressed-text: light-dark(#09090b, #fafafa);
 
   /* Controls */
-  --control: light-dark(#ffffff, #161512);
-  --control-border: light-dark(#949088, #6f6b63);
-  --control-checked: light-dark(#295eff, #5c7fff);
-  --control-disabled: light-dark(#e3e1de, #4c4942);
-  --toggle-track: light-dark(#4c4942, #949088);
-  --segment-wrapper: light-dark(#f9f9f9, #100f0d);
-  --segment-hover: light-dark(#ffffff, #201e1b);
-  --segment-active: light-dark(#f5f7ff, #100f0d);
-  --segment-border: light-dark(#949088, #6f6b63);
-  --segment-border-hover: light-dark(#949088, #6f6b63);
-  --segment-border-active: light-dark(#295eff, #5c7fff);
-  --segment-text: light-dark(#3e3b35, #cbc9c3);
-  --segment-text-hover: light-dark(#201e1b, #eeedeb);
-  --segment-text-active: light-dark(#1b1a17, #ffffff);
-  --tabs-divider: light-dark(#cbc9c3, #4c4942);
-  --tabs-underline: light-dark(#295eff, #7598ff);
-  --progress-track: light-dark(#eeedeb, #3e3b35);
-  --progress-value: light-dark(#295eff, #5c7fff);
+  --control: light-dark(#ffffff, rgba(255, 255, 255, 0.04));
+  --control-border: light-dark(rgba(9, 9, 11, 0.2), rgba(255, 255, 255, 0.2));
+  --control-checked: light-dark(#2563eb, #3b82f6);
+  --control-knob: #ffffff;
+  --control-disabled: light-dark(#e4e4e7, #27272a);
+  --toggle-track: light-dark(#d4d4d8, #3f3f46);
+  --segment-wrapper: light-dark(rgba(9, 9, 11, 0.045), rgba(255, 255, 255, 0.05));
+  --segment-hover: transparent;
+  --segment-active: light-dark(#ffffff, rgba(255, 255, 255, 0.1));
+  --segment-shadow: light-dark(rgba(9, 9, 11, 0.1), rgba(0, 0, 0, 0.4));
+  --segment-border: transparent;
+  --segment-border-hover: transparent;
+  --segment-border-active: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.06));
+  --segment-text: light-dark(#71717a, #a1a1aa);
+  --segment-text-hover: light-dark(#09090b, #fafafa);
+  --segment-text-active: light-dark(#09090b, #fafafa);
+  --tabs-divider: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.08));
+  --tabs-underline: light-dark(#09090b, #fafafa);
+  --progress-track: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.08));
+  --progress-value: light-dark(#2563eb, #3b82f6);
 
-  /* Status: text, chips (status indicators), edges (alerts and flashes) */
-  --ok: light-dark(#00802f, #aeffa8);
-  --warn: light-dark(#855900, #fced69);
-  --bad: light-dark(#db0000, #ff7a7a);
-  --info: light-dark(#295eff, #94afff);
-  --inactive: light-dark(#6f6b63, #aca9a2);
-  --ok-chip: light-dark(#effff1, #2bb53420);
-  --warn-chip: light-dark(#fffde5, #fbd33220);
-  --bad-chip: light-dark(#fff5f5, #ff7a7a20);
-  --info-chip: light-dark(#f5f7ff, #5c7fff20);
-  --neutral-chip: light-dark(#f3f3f1, #262420);
-  --ok-edge: light-dark(#00802f, #62ff57);
-  --warn-edge: light-dark(#855900, #fced69);
-  --bad-edge: light-dark(#db0000, #ff3d3d);
-  --info-edge: light-dark(#295eff, #7598ff);
+  /* Status: text, chips (tinted pills), edges and dots. */
+  --ok: light-dark(#15803d, #4ade80);
+  --warn: light-dark(#b45309, #fbbf24);
+  --bad: light-dark(#dc2626, #f87171);
+  --info: light-dark(#1d4ed8, #60a5fa);
+  --inactive: light-dark(#71717a, #a1a1aa);
+  --ok-chip: light-dark(rgba(22, 163, 74, 0.09), rgba(34, 197, 94, 0.13));
+  --warn-chip: light-dark(rgba(217, 119, 6, 0.1), rgba(245, 158, 11, 0.14));
+  --bad-chip: light-dark(rgba(220, 38, 38, 0.08), rgba(239, 68, 68, 0.15));
+  --info-chip: light-dark(rgba(37, 99, 235, 0.08), rgba(59, 130, 246, 0.15));
+  --neutral-chip: light-dark(rgba(9, 9, 11, 0.055), rgba(255, 255, 255, 0.07));
+  --ok-edge: light-dark(#16a34a, #22c55e);
+  --warn-edge: light-dark(#d97706, #f59e0b);
+  --bad-edge: light-dark(#dc2626, #ef4444);
+  --info-edge: light-dark(#2563eb, #3b82f6);
+  --muted-edge: light-dark(#a1a1aa, #52525b);
 
-  /* Badges: pale pills */
-  --badge-blue: light-dark(#dbe4ff, rgba(92, 127, 255, 0.2));
-  --badge-blue-text: light-dark(#003efa, #94afff);
-  --badge-green: light-dark(#d9ffd6, rgba(43, 181, 52, 0.2));
-  --badge-green-text: light-dark(#00802f, #aeffa8);
-  --badge-red: light-dark(#ffe0e0, rgba(255, 61, 61, 0.2));
-  --badge-red-text: light-dark(#c20000, #ff7a7a);
-  --badge-yellow: light-dark(#fffbbd, rgba(251, 211, 50, 0.2));
-  --badge-grey: light-dark(#eeedeb, #3e3b35);
-  --badge-grey-text: light-dark(#201e1b, #e3e1de);
+  /* Badges: tinted pills */
+  --badge-blue: var(--info-chip);
+  --badge-blue-text: var(--info);
+  --badge-green: var(--ok-chip);
+  --badge-green-text: var(--ok);
+  --badge-red: var(--bad-chip);
+  --badge-red-text: var(--bad);
+  --badge-yellow: var(--warn-chip);
+  --badge-grey: var(--neutral-chip);
+  --badge-grey-text: light-dark(#3f3f46, #d4d4d8);
 
-  /* Charts: Cloudscape's categorical palette and status colours */
-  --chart-1: light-dark(#688ae8, #486de8);
-  --chart-2: light-dark(#c33d69, #e07f9d);
-  --chart-3: light-dark(#2ea597, #018977);
-  --chart-4: light-dark(#8456ce, #b088f5);
-  --chart-5: light-dark(#e07941, #c55305);
-  --chart-6: light-dark(#3759ce, #8ea9ff);
-  --chart-7: light-dark(#962249, #ffb0c8);
-  --chart-8: light-dark(#096f64, #40bfa9);
-  --chart-grid: light-dark(#e3e1de, #4c4942);
-  --chart-axis: light-dark(#e3e1de, #4c4942);
-  --chart-neutral: #949088;
-  --chart-positive: light-dark(#67a353, #69ae34);
-  --chart-low: light-dark(#b2911c, #dfb52c);
-  --chart-medium: light-dark(#cc5f21, #f89256);
-  --chart-high: light-dark(#ba2e0f, #fe6e73);
-  --chart-critical: light-dark(#7d2105, #d63f38);
-  --chart-info: light-dark(#3184c2, #08aad2);
+  /* Charts: a categorical palette that holds in both schemes, and status colours. */
+  --chart-1: light-dark(#3b82f6, #3b82f6);
+  --chart-2: light-dark(#db2777, #f472b6);
+  --chart-3: light-dark(#0d9488, #2dd4bf);
+  --chart-4: light-dark(#7c3aed, #a78bfa);
+  --chart-5: light-dark(#ea580c, #fb923c);
+  --chart-6: light-dark(#0284c7, #38bdf8);
+  --chart-7: light-dark(#be185d, #f9a8d4);
+  --chart-8: light-dark(#65a30d, #a3e635);
+  --chart-grid: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.06));
+  --chart-axis: light-dark(rgba(9, 9, 11, 0.12), rgba(255, 255, 255, 0.12));
+  --chart-neutral: light-dark(#a1a1aa, #52525b);
+  --chart-slate: light-dark(#94a3b8, #64748b);
+  --chart-positive: light-dark(#16a34a, #22c55e);
+  --chart-low: light-dark(#f59e0b, #f59e0b);
+  --chart-medium: light-dark(#f97316, #fb923c);
+  --chart-high: light-dark(#ef4444, #f43f5e);
+  --chart-critical: light-dark(#b91c1c, #dc2626);
+  --chart-info: light-dark(#0ea5e9, #38bdf8);
 
-  /*
-   * Notification tints (flashes and alerts): a pale wash with a 2px edge in the
-   * status colour. One Theme computes these in its stylesheets, not as tokens.
-   */
-  --ok-flash: light-dark(#e9fce7, #03220d);
-  --info-flash: light-dark(#eaeffc, #08144f);
-  --bad-flash: light-dark(#fceded, #460303);
-  --warn-flash: light-dark(#fcfadb, #372603);
-  --flash-text: light-dark(#262420, #eeedeb);
-  --flash-control: light-dark(#262420, #eeedeb);
-  --flash-control-hover: light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.08));
+  /* Notification tints (flashes): a tinted wash with a border in the status colour. */
+  --ok-flash: light-dark(rgba(22, 163, 74, 0.06), rgba(34, 197, 94, 0.08));
+  --info-flash: light-dark(rgba(37, 99, 235, 0.05), rgba(59, 130, 246, 0.08));
+  --bad-flash: light-dark(rgba(220, 38, 38, 0.05), rgba(239, 68, 68, 0.08));
+  --warn-flash: light-dark(rgba(217, 119, 6, 0.06), rgba(245, 158, 11, 0.08));
+  --ok-flash-border: light-dark(rgba(22, 163, 74, 0.22), rgba(34, 197, 94, 0.22));
+  --info-flash-border: light-dark(rgba(37, 99, 235, 0.2), rgba(59, 130, 246, 0.24));
+  --bad-flash-border: light-dark(rgba(220, 38, 38, 0.2), rgba(239, 68, 68, 0.26));
+  --warn-flash-border: light-dark(rgba(217, 119, 6, 0.24), rgba(245, 158, 11, 0.24));
+  --flash-text: var(--text);
+  --flash-control: var(--btn-text);
+  --flash-control-hover: var(--btn-link-hover);
 
   /*
    * What the charts draw with: requests by status class, latency percentiles,
@@ -180,7 +192,7 @@
    * bucket still counting keeps.
    */
   --s2xx: var(--chart-1);
-  --s3xx: var(--chart-3);
+  --s3xx: var(--chart-slate);
   --s4xx: var(--chart-low);
   --s5xx: var(--chart-high);
   --p50: var(--chart-1);
@@ -189,38 +201,40 @@
   --p95: var(--chart-4);
   --p99: var(--chart-2);
   --series-1: var(--chart-1);
-  --series-2: var(--chart-3);
-  --series-3: var(--chart-4);
-  --series-4: var(--chart-2);
-  --series-5: var(--chart-6);
-  --series-6: var(--chart-8);
+  --series-2: var(--chart-4);
+  --series-3: var(--chart-3);
+  --series-4: var(--chart-5);
+  --series-5: var(--chart-2);
+  --series-6: var(--chart-6);
   --ok-mark: var(--chart-positive);
   --warn-mark: var(--chart-low);
   --bad-mark: var(--chart-high);
   --info-mark: var(--chart-info);
-  --share-0: light-dark(#f5f7ff, #161512);
-  --share-100: light-dark(#295eff, #7598ff);
+  --share-0: light-dark(#f4f7ff, #0b0f1a);
+  --share-100: light-dark(#2563eb, #3b82f6);
   --chart-partial: 40%;
 
-  /* Motion: One Theme's durations and easing. */
-  --motion-fast: 90ms;
-  --motion-moderate: 135ms;
-  --motion-slow: 180ms;
+  /* Motion: short and decelerating; the sheet's curve for things that slide. */
+  --motion-fast: 100ms;
+  --motion-moderate: 150ms;
+  --motion-slow: 200ms;
   --motion-expand: 300ms;
-  --ease-responsive: cubic-bezier(0, 0, 0, 1);
-  --ease-expand: cubic-bezier(0, 0, 0.2, 1);
+  --ease-responsive: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-expand: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-settle: cubic-bezier(0.3, 0, 0.2, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-  /* Elevation */
-  --shadow-container: 0px 0px 1px 1px #ebebeb, 0px 1px 8px 2px rgba(0, 0, 0, 0.12);
-  --shadow-dropdown: 0px 4px 20px 1px rgba(0, 0, 0, 0.1);
-  --shadow-modal: 0px 4px 20px 1px rgba(0, 0, 0, 0.1);
-  --shadow-popover: 0px 4px 20px 1px rgba(0, 0, 0, 0.1);
-  --shadow-sticky: 0px 4px 8px 1px rgba(0, 0, 0, 0.1);
-  --shadow-panel: 0px 0px 0px 1px #bebebe;
-  --shadow-split-bottom: 0px -36px 36px -36px rgba(0, 0, 0, 0.1);
-  --shadow-split-side: -1px 0px 1px 0px #ebebeb, -36px 6px 36px -36px rgba(0, 0, 0, 0.1);
-  --shadow-sticky-column-first: 4px 0px 8px 1px rgba(0, 0, 0, 0.1);
+  /* Elevation: only what floats casts a shadow. */
+  --glass-blur: blur(16px) saturate(1.5);
+  --shadow-container: 0 1px 2px rgba(9, 9, 11, 0.03);
+  --shadow-control: 0 1px 1px rgba(9, 9, 11, 0.04);
+  --shadow-dropdown: 0 16px 40px -12px rgba(9, 9, 11, 0.22), 0 4px 10px -4px rgba(9, 9, 11, 0.08);
+  --shadow-modal: 0 24px 64px -16px rgba(9, 9, 11, 0.3), 0 4px 12px -4px rgba(9, 9, 11, 0.08);
+  --shadow-popover: 0 16px 40px -12px rgba(9, 9, 11, 0.22), 0 4px 10px -4px rgba(9, 9, 11, 0.08);
+  --shadow-sticky: 0 4px 8px -4px rgba(9, 9, 11, 0.1);
+  --shadow-panel: 0 0 0 1px rgba(9, 9, 11, 0.08);
+  --shadow-inspector: -12px 0 32px -20px rgba(9, 9, 11, 0.2);
+  --shadow-sticky-column-first: 4px 0 8px -4px rgba(9, 9, 11, 0.1);
 }
 
 :root[data-color-scheme='light'] {
@@ -229,29 +243,29 @@
 
 :root[data-color-scheme='dark'] {
   color-scheme: dark;
-  --shadow-container: 0px 1px 8px 2px rgba(0, 0, 0, 0.6);
-  --shadow-dropdown: 0px 4px 20px 1px rgba(0, 0, 0, 1);
-  --shadow-modal: 0px 4px 20px 1px rgba(0, 0, 0, 1);
-  --shadow-popover: 0px 4px 20px 1px rgba(0, 0, 0, 1);
-  --shadow-sticky: 0px 4px 8px 1px rgba(0, 0, 0, 0.5);
-  --shadow-panel: 0px 0px 0px 1px #4b4b4b;
-  --shadow-split-bottom: 0px -36px 36px -36px rgba(0, 0, 0, 1);
-  --shadow-split-side: -1px 0px 1px 0px #222222, -36px 6px 36px -36px rgba(0, 0, 0, 1);
-  --shadow-sticky-column-first: 2px 4px 8px 1px rgba(0, 0, 0, 0.5);
+  --shadow-container: none;
+  --shadow-control: none;
+  --shadow-dropdown: 0 20px 48px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(0, 0, 0, 0.4);
+  --shadow-modal: 0 28px 72px -16px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(0, 0, 0, 0.4);
+  --shadow-popover: 0 20px 48px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(0, 0, 0, 0.4);
+  --shadow-sticky: 0 4px 8px -4px rgba(0, 0, 0, 0.6);
+  --shadow-panel: 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-inspector: -16px 0 40px -20px rgba(0, 0, 0, 0.9);
+  --shadow-sticky-column-first: 4px 0 8px -4px rgba(0, 0, 0, 0.6);
   --chart-partial: 55%;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-color-scheme='light']) {
-    --shadow-container: 0px 1px 8px 2px rgba(0, 0, 0, 0.6);
-    --shadow-dropdown: 0px 4px 20px 1px rgba(0, 0, 0, 1);
-    --shadow-modal: 0px 4px 20px 1px rgba(0, 0, 0, 1);
-    --shadow-popover: 0px 4px 20px 1px rgba(0, 0, 0, 1);
-    --shadow-sticky: 0px 4px 8px 1px rgba(0, 0, 0, 0.5);
-    --shadow-panel: 0px 0px 0px 1px #4b4b4b;
-    --shadow-split-bottom: 0px -36px 36px -36px rgba(0, 0, 0, 1);
-    --shadow-split-side: -1px 0px 1px 0px #222222, -36px 6px 36px -36px rgba(0, 0, 0, 1);
-    --shadow-sticky-column-first: 2px 4px 8px 1px rgba(0, 0, 0, 0.5);
+    --shadow-container: none;
+    --shadow-control: none;
+    --shadow-dropdown: 0 20px 48px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(0, 0, 0, 0.4);
+    --shadow-modal: 0 28px 72px -16px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(0, 0, 0, 0.4);
+    --shadow-popover: 0 20px 48px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(0, 0, 0, 0.4);
+    --shadow-sticky: 0 4px 8px -4px rgba(0, 0, 0, 0.6);
+    --shadow-panel: 0 0 0 1px rgba(255, 255, 255, 0.08);
+    --shadow-inspector: -16px 0 40px -20px rgba(0, 0, 0, 0.9);
+    --shadow-sticky-column-first: 4px 0 8px -4px rgba(0, 0, 0, 0.6);
     --chart-partial: 55%;
   }
 }

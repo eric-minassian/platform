@@ -239,15 +239,19 @@ describe('access', () => {
         ).map((row) => Locator.textOf(row));
         expect(rows.find((row) => row.startsWith('pr-41'))).toContain('Protected');
         expect(rows.find((row) => row.startsWith('prod'))).not.toContain('Protected');
-        // The stage picker marks the stage too.
-        yield* play.click(button('Stage: prod. Switch stage'));
-        const lock = Locator.attr('title', 'Protected');
+        // The scope switcher marks the stage too.
+        yield* play.click(
+          button('Switch app and stage: atlas, prod').pipe(
+            Locator.inside(HtmlLocator.role('navigation', { name: 'Navigation' })),
+          ),
+        );
+        const dialog = HtmlLocator.role('dialog', { name: 'Switch app and stage' });
         yield* play
-          .expect(lock.pipe(Locator.inside(HtmlLocator.role('menuitem', { name: /^pr-41/ }))))
+          .expect(HtmlLocator.role('link', { name: /^pr-41, .*protected$/ }).pipe(Locator.inside(dialog)))
           .toExist();
         yield* play
-          .expect(lock.pipe(Locator.inside(HtmlLocator.role('menuitem', { name: /^prod/ }))))
-          .toBeAbsent();
+          .expect(HtmlLocator.role('link', { name: /^prod, .*live$/ }).pipe(Locator.inside(dialog)))
+          .toExist();
       }),
     ),
   );
@@ -276,7 +280,13 @@ describe('access', () => {
           Locator.textOf(dd).includes('notes.example.com'),
         );
         expect(domain === undefined ? '' : Locator.textOf(domain)).toContain('Protected');
-        yield* play.expect(button('Stage: prod (protected). Switch stage')).toExist();
+        yield* play
+          .expect(
+            button('Switch app and stage: notes, prod (protected)').pipe(
+              Locator.inside(HtmlLocator.role('navigation', { name: 'Navigation' })),
+            ),
+          )
+          .toExist();
       }),
     ),
   );

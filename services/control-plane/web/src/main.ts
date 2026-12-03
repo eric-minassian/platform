@@ -11,7 +11,7 @@ import { BrowserHost, BrowserRouter } from 'effect/ui/html';
 import { COLOR_SCHEME_KEY, PREFS_KEY, prefsFrom } from '#domain/prefs';
 import { App } from './App.ts';
 import { AppRoute } from './routes.ts';
-import { readRememberedPages } from './shell/Navigation.ts';
+import { readRememberedPages } from './shell/stagePages.ts';
 
 const saved = (key: string): string | null => {
   try {

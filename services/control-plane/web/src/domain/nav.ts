@@ -1,8 +1,10 @@
 /**
- * An app's pages, grouped by what they're for. A page about a part of the
- * stage (jobs, email, a database…) appears only when the stage's live
- * deployment declares it (`stageFeatures`), so a small app gets a short
- * navigation, and a stage without it says how to add it.
+ * An app's pages, gathered into eight destinations: Overview, Deployments and
+ * Logs on their own, the rest as sections of a few pages each (Observability,
+ * Analytics, Resources, Settings). A page about a part of the stage (jobs,
+ * email, a database…) is listed only when the stage's live deployment declares
+ * it (`stageFeatures`), so a small app gets a short navigation, and a stage
+ * without it says how to add it.
  */
 import type { StageFeature } from '@ericminassian/platform-core';
 import type { IconName } from '../ui/icons.ts';
@@ -30,6 +32,9 @@ export type AppNavTag =
   | 'Cost'
   | 'Settings';
 
+/** A tab of the Settings page that the navigation lists as a page of its own. */
+export type SettingsTab = 'general' | 'access';
+
 export interface NavItem {
   readonly tag: AppNavTag;
   readonly label: string;
@@ -50,8 +55,11 @@ export interface NavItem {
   }[];
 }
 
-export interface NavGroup {
-  readonly label?: string;
+/** A destination: one page, or a section of several. */
+export interface NavSection {
+  readonly id: string;
+  readonly label: string;
+  readonly icon: IconName;
   readonly items: readonly NavItem[];
 }
 
@@ -59,42 +67,57 @@ export interface NavGroup {
 const ANALYTICS =
   'Set `analytics: true` in `plat.config.ts` and deploy to measure the stage’s pages in browsers.';
 
-export const APP_NAV: readonly NavGroup[] = [
+export const APP_NAV: readonly NavSection[] = [
   {
-    items: [
-      { tag: 'Overview', label: 'Overview', icon: 'grid-view' },
-      { tag: 'Deployments', label: 'Deployments', icon: 'layers' },
-    ],
+    id: 'overview',
+    label: 'Overview',
+    icon: 'grid-view',
+    items: [{ tag: 'Overview', label: 'Overview', icon: 'grid-view' }],
   },
   {
-    label: 'Observe',
+    id: 'deployments',
+    label: 'Deployments',
+    icon: 'layers',
+    items: [{ tag: 'Deployments', label: 'Deployments', icon: 'layers' }],
+  },
+  {
+    id: 'logs',
+    label: 'Logs',
+    icon: 'logs',
+    items: [{ tag: 'Logs', label: 'Logs', icon: 'logs' }],
+  },
+  {
+    id: 'observability',
+    label: 'Observability',
+    icon: 'activity',
     items: [
-      { tag: 'Logs', label: 'Logs', icon: 'script' },
       { tag: 'Traces', label: 'Traces', icon: 'waterfall' },
       { tag: 'Metrics', label: 'Metrics', icon: 'line-chart' },
       { tag: 'Errors', label: 'Errors', icon: 'bug' },
-      {
-        tag: 'Vitals',
-        label: 'Vitals',
-        keywords: ['web vitals', 'lcp', 'inp', 'cls'],
-        icon: 'gauge',
-        feature: 'analytics',
-        about: 'Core Web Vitals at the 75th percentile of page loads, rated by Google’s thresholds.',
-        absent: ANALYTICS,
-      },
       { tag: 'Alerts', label: 'Alerts', icon: 'notification' },
     ],
   },
   {
-    label: 'Product',
+    id: 'analytics',
+    label: 'Analytics',
+    icon: 'bar-chart',
     items: [
       {
         tag: 'Analytics',
-        label: 'Analytics',
-        keywords: ['visitors', 'page views'],
-        icon: 'pulse',
+        label: 'Traffic',
+        keywords: ['analytics', 'visitors', 'page views'],
+        icon: 'bar-chart',
         feature: 'analytics',
         about: 'Visitors and page views, measured in the browsers that load this stage’s pages.',
+        absent: ANALYTICS,
+      },
+      {
+        tag: 'Vitals',
+        label: 'Speed',
+        keywords: ['vitals', 'web vitals', 'lcp', 'inp', 'cls'],
+        icon: 'gauge',
+        feature: 'analytics',
+        about: 'Core Web Vitals at the 75th percentile of page loads, rated by Google’s thresholds.',
         absent: ANALYTICS,
       },
       {
@@ -119,6 +142,13 @@ export const APP_NAV: readonly NavGroup[] = [
         about: 'Visits to the stage’s pages. Open one for its timeline and replay.',
         absent: ANALYTICS,
       },
+    ],
+  },
+  {
+    id: 'flags',
+    label: 'Flags',
+    icon: 'flag',
+    items: [
       {
         tag: 'Flags',
         label: 'Flags',
@@ -133,8 +163,26 @@ export const APP_NAV: readonly NavGroup[] = [
     ],
   },
   {
-    label: 'Run',
+    id: 'resources',
+    label: 'Resources',
+    icon: 'box',
     items: [
+      {
+        tag: 'Database',
+        label: 'Database',
+        icon: 'database',
+        feature: 'db',
+        about: 'Read-only view of the stage’s table.',
+        absent: 'Set `db: true` in `plat.config.ts` and deploy.',
+      },
+      {
+        tag: 'Storage',
+        label: 'Storage',
+        icon: 'folder',
+        feature: 'storage',
+        about: 'Read-only view of the stage’s file stores.',
+        absent: 'Declare `storage` in `plat.config.ts` and deploy.',
+      },
       {
         tag: 'Jobs',
         label: 'Jobs',
@@ -162,38 +210,37 @@ export const APP_NAV: readonly NavGroup[] = [
     ],
   },
   {
-    label: 'Data',
+    id: 'settings',
+    label: 'Settings',
+    icon: 'settings',
     items: [
-      {
-        tag: 'Database',
-        label: 'Database',
-        icon: 'database',
-        feature: 'db',
-        about: 'Read-only view of the stage’s table.',
-        absent: 'Set `db: true` in `plat.config.ts` and deploy.',
-      },
-      {
-        tag: 'Storage',
-        label: 'Storage',
-        icon: 'folder',
-        feature: 'storage',
-        about: 'Read-only view of the stage’s file stores.',
-        absent: 'Declare `storage` in `plat.config.ts` and deploy.',
-      },
-    ],
-  },
-  {
-    label: 'Configure',
-    items: [
+      { tag: 'Settings', label: 'General', keywords: ['settings', 'repo', 'delete'], icon: 'settings' },
       // Short words: ⌘K matches letters in order, and a long phrase would catch others ("events").
       { tag: 'Secrets', label: 'Secrets', keywords: ['env', 'env vars', 'api key', 'keys'], icon: 'key' },
       { tag: 'Cost', label: 'Cost', keywords: ['billing', 'spend', 'aws bill'], icon: 'coin' },
-      { tag: 'Settings', label: 'Settings', icon: 'settings' },
     ],
   },
 ];
 
-export const NAV_ITEMS: readonly NavItem[] = APP_NAV.flatMap((group) => group.items);
+/** The Settings page's Access tab, listed in the Settings section after General. */
+export const ACCESS_ITEM = {
+  label: 'Access',
+  icon: 'lock-private',
+  keywords: ['protect', 'private', 'password', 'sign-in'],
+} as const;
+
+export const NAV_ITEMS: readonly NavItem[] = APP_NAV.flatMap((section) => section.items);
+
+/** What a part of the stage is called in a sentence ("atlas has no file stores on prod"). */
+export const FEATURE_NOUN: Readonly<Record<StageFeature, string>> = {
+  analytics: 'analytics',
+  flags: 'flags',
+  jobs: 'jobs',
+  email: 'email',
+  realtime: 'realtime channels',
+  db: 'database',
+  storage: 'file stores',
+};
 
 /** The page a route tag is listed as: a detail page belongs to its list. */
 export const navTagOf = (tag: string): AppNavTag | undefined => {
@@ -207,6 +254,12 @@ export const navTagOf = (tag: string): AppNavTag | undefined => {
 export const navItemOf = (tag: string): NavItem | undefined => {
   const listed = navTagOf(tag);
   return listed === undefined ? undefined : NAV_ITEMS.find((item) => item.tag === listed);
+};
+
+/** The section a page is in. */
+export const sectionOf = (tag: string): NavSection | undefined => {
+  const listed = navTagOf(tag);
+  return listed === undefined ? undefined : APP_NAV.find((s) => s.items.some((item) => item.tag === listed));
 };
 
 /** The pages of the parts a stage has. */
@@ -227,14 +280,14 @@ export const STABLE_PAGES: ReadonlySet<AppNavTag> = new Set(
   ).map((item) => item.tag),
 );
 
-/** The pages a stage's navigation lists, given what's known of its parts (`undefined`: not yet). */
+/** The sections a stage's navigation lists, given what's known of its parts (`undefined`: not yet). */
 export function listedPages(
   shown: readonly AppNavTag[] | undefined,
   current: AppNavTag | undefined,
-): ReadonlyArray<{ readonly label: string | undefined; readonly items: readonly NavItem[] }> {
-  return APP_NAV.map((group) => ({
-    label: group.label,
-    items: group.items.filter((item) =>
+): readonly NavSection[] {
+  return APP_NAV.map((section) => ({
+    ...section,
+    items: section.items.filter((item) =>
       shown === undefined
         ? STABLE_PAGES.has(item.tag)
         : item.feature === undefined ||
@@ -242,5 +295,5 @@ export function listedPages(
           // The page on screen is listed even when its part is missing, so the navigation shows where you are.
           item.tag === current,
     ),
-  })).filter((group) => group.items.length > 0);
+  })).filter((section) => section.items.length > 0);
 }

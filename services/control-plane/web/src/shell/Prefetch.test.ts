@@ -32,6 +32,7 @@ const LINKS = [
   '/apps/atlas/secrets',
   '/apps/atlas/cost',
   '/apps/atlas/settings',
+  '/apps/atlas/settings?tab=access',
 ];
 
 describe('prefetch', () => {
