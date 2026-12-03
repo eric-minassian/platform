@@ -136,6 +136,27 @@ describe('waitForEdge', () => {
     }),
   );
 
+  it.live("confirms a protected stage by its open health, as its pages answer the gate's 401", () =>
+    Effect.gen(function* () {
+      const fetch = edge({
+        '/__platform/health': [health('d-old'), health('d-new')],
+        '/index.html': [page('Sign in to open shop.example.com.', 401)],
+      });
+      const r = yield* waitForEdge('https://shop.example.com', 'd-new', checks, { intervalMs: 1 }).pipe(
+        Effect.provide(onEdge(fetch)),
+      );
+      assert.isTrue(r.ok);
+      // Without a health check to confirm it, the 401 is what it saw.
+      const gated = yield* waitForEdge(
+        'https://shop.example.com',
+        'd-new',
+        { health: false, indexHtml: Buffer.from(INDEX) },
+        { timeoutMs: 20, intervalMs: 5 },
+      ).pipe(Effect.provide(onEdge(fetch)));
+      assert.deepStrictEqual(gated.pending, ['/index.html → HTTP 401']);
+    }),
+  );
+
   it.live('reports what each unconfirmed check saw last when it times out', () =>
     Effect.gen(function* () {
       const fetch = edge({

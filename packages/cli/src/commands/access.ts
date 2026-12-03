@@ -1,6 +1,7 @@
 import {
   ACCESS_EMAIL_PATTERN,
   ACCESS_PROTECT,
+  ACCESS_TOKEN_ENV,
   ACCESS_TOKEN_MAX_SECONDS,
   type AccessProtect,
   AccessToken,
@@ -14,9 +15,10 @@ import {
 } from '@ericminassian/platform-core';
 import type { AppName } from '@ericminassian/platform-core/platform-api';
 import type { Command } from 'commander';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import pc from 'picocolors';
-import { Api } from '../api.ts';
+import { Api, isRefusal } from '../api.ts';
+import { exportEnv, maskValue } from '../github.ts';
 import { targetApp, targetStage } from '../runtime/project.ts';
 import { CliError, EXIT, Output } from '../util/output.ts';
 import { parseDuration } from '../util/time.ts';
@@ -204,26 +206,54 @@ export function registerAccess(program: Command): void {
       .description(
         "a protected stage's access cookie, for a script that can't sign in: send it as the Cookie header",
       )
-      .option('--for <duration>', 'how long it lasts, from 1m to 30d', '1h'),
+      .option('--for <duration>', 'how long it lasts, from 1m to 30d', '1h')
+      .option(
+        '--export',
+        `CI: mask it and leave it in ${ACCESS_TOKEN_ENV} for the job's later steps (the browser tests send it); nothing for a stage open to anyone`,
+      ),
   ).action(
     action(
-      Effect.fn('access.token')(function* (opts: { for: string }) {
+      Effect.fn('access.token')(function* (opts: { for: string; export?: boolean }) {
         const seconds = Math.round((yield* parseDuration(opts.for)) / 1000);
         if (seconds < 60 || seconds > ACCESS_TOKEN_MAX_SECONDS)
           return yield* usage(`a token lasts from 1m to 30d, not ${opts.for}`);
         const app = yield* targetApp;
         const stage = yield* targetStage;
-        const token = yield* (yield* Api).apps
-          .createAccessToken({ params: { app }, query: { stage }, payload: { seconds } })
-          .pipe(
-            withHints({
-              codes: {
-                not_protected: 'anyone can open it without a cookie; plat access protect closes it',
-                changed: 'its access changed a moment ago; the edge has the new key within a minute',
-              },
-            }),
-          );
         const out = yield* Output;
+        const create = (yield* Api).stages.createAccessToken({
+          params: { app },
+          query: { stage },
+          payload: { seconds },
+        });
+        if (opts.export) {
+          // An open stage needs nothing, so a pipeline can run this for every app.
+          const token = yield* create.pipe(
+            Effect.map(Option.some),
+            Effect.catchIf(
+              (e) => isRefusal(e) && e.code === 'not_protected',
+              () => Effect.succeedNone,
+            ),
+          );
+          if (Option.isNone(token))
+            return yield* out.result(
+              { app, stage, exported: false },
+              (v) => `${v.app}'s ${v.stage} is open to anyone: no token needed`,
+            );
+          yield* maskValue(token.value.value);
+          yield* exportEnv(ACCESS_TOKEN_ENV, token.value.value);
+          return yield* out.result(
+            { app, stage, exported: true, expiresAt: token.value.expiresAt },
+            (v) => `${pc.green('✓')} ${ACCESS_TOKEN_ENV} opens ${token.value.url} until ${v.expiresAt}`,
+          );
+        }
+        const token = yield* create.pipe(
+          withHints({
+            codes: {
+              not_protected: 'anyone can open it without a cookie; plat access protect closes it',
+              changed: 'its access changed a moment ago; the edge has the new key within a minute',
+            },
+          }),
+        );
         // The cookie alone on stdout, so `curl -b "$(plat access token)"` works.
         yield* out.encoded(AccessToken, token, (t) => t.cookie);
         return yield* out.success(

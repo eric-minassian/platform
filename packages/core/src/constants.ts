@@ -51,6 +51,14 @@ export const DEPLOYMENT_HEADER = 'x-platform-deployment';
 export const DEPLOYMENT_COOKIE = '__plat_deployment';
 /** Where `plat deploy --pin` leaves the pin for the job's later steps. */
 export const DEPLOYMENT_HEADER_ENV = 'PLATFORM_DEPLOYMENT_HEADER';
+/** The edge's proof of access to a protected stage, on its host alone (`__Host-`; core access.ts). */
+export const ACCESS_COOKIE = '__Host-plat-access';
+/**
+ * Where `plat access token --export` leaves a protected stage's access cookie
+ * for the job's later steps: the browser tests send it (`deploymentState()`),
+ * whether or not the deploy left a pin.
+ */
+export const ACCESS_TOKEN_ENV = 'PLATFORM_ACCESS_TOKEN';
 /**
  * The router distribution's origins a static request's origin group pairs:
  * the sites bucket, then the function that answers a build's missing file

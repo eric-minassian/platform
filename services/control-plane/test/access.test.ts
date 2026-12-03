@@ -240,7 +240,7 @@ describe('access', () => {
         const writes: SetStageAccessInput[] = [];
         const store = memoryState({ apps: [shop], stages: [stageOf('prod'), stageOf('pr-1')] });
         const bob = (yield* handlers({ store, routeWrites: writes }))('bob');
-        assert.deepStrictEqual(yield* refusal(bob.apps.createAccessToken(tokenFor('prod'))), [
+        assert.deepStrictEqual(yield* refusal(bob.stages.createAccessToken(tokenFor('prod'))), [
           'Conflict',
           'not_protected',
         ]);
@@ -248,7 +248,7 @@ describe('access', () => {
         yield* bob.apps.setAccess(shopAccess({ protect: 'previews', members: [], emails: [] }));
         const key = writes.find((w) => w.stage === 'pr-1')?.accessKey;
         const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-        const token = yield* bob.apps.createAccessToken(tokenFor('pr-1', 600));
+        const token = yield* bob.stages.createAccessToken(tokenFor('pr-1', 600));
         assert.deepStrictEqual(token, {
           app: 'shop',
           stage: 'pr-1',
@@ -258,58 +258,67 @@ describe('access', () => {
           expiresAt: new Date((now + 600) * 1000).toISOString(),
         });
         // An hour unless asked; prod is still open.
-        const hour = yield* bob.apps.createAccessToken(tokenFor('pr-1'));
+        const hour = yield* bob.stages.createAccessToken(tokenFor('pr-1'));
         assert.strictEqual(hour.value, cookieOf(key, now + 3600));
-        assert.deepStrictEqual(yield* refusal(bob.apps.createAccessToken(tokenFor('prod'))), [
+        assert.deepStrictEqual(yield* refusal(bob.stages.createAccessToken(tokenFor('prod'))), [
           'Conflict',
           'not_protected',
         ]);
-        assert.deepStrictEqual(yield* refusal(bob.apps.createAccessToken(tokenFor('pr-9'))), [
+        assert.deepStrictEqual(yield* refusal(bob.stages.createAccessToken(tokenFor('pr-9'))), [
           'NotFound',
           'not_found',
         ]);
       }),
     );
 
-    it.effect('mints for the app’s members alone, never CI, and only while the route has its key', () =>
-      Effect.gen(function* () {
-        const store = memoryState({
-          apps: [{ ...shop, access: { protect: 'all', members: [], emails: [] } }],
-          // prod's route carries the key; pr-1's deploy hasn't written it yet.
-          stages: [stageOf('prod'), stageOf('pr-1', { routePending: 'd-next' })],
-        });
-        const as = yield* handlers({
-          store,
-          settings: {
-            platform: {
-              ...platform,
-              members: [...platform.members, { github: 'cy', role: 'member' as const }],
+    it.effect(
+      'mints for whoever may deploy the stage, CI included, and only while the route has its key',
+      () =>
+        Effect.gen(function* () {
+          const store = memoryState({
+            apps: [{ ...shop, access: { protect: 'all', members: [], emails: [] } }],
+            // prod's route carries the key; pr-1's deploy hasn't written it yet.
+            stages: [stageOf('prod'), stageOf('pr-1', { routePending: 'd-next' })],
+          });
+          const as = yield* handlers({
+            store,
+            settings: {
+              platform: {
+                ...platform,
+                members: [...platform.members, { github: 'cy', role: 'member' as const }],
+              },
             },
-          },
-        });
-        yield* as('bob').apps.rotateAccess(shopApp);
-        // An admin manages every app.
-        yield* as('ada').apps.createAccessToken(tokenFor('prod'));
-        assert.deepStrictEqual(yield* refusal(as('cy').apps.createAccessToken(tokenFor('prod'))), [
-          'NotFound',
-          'not_found',
-        ]);
-        const ci: CiPrincipal = {
-          kind: 'ci',
-          repository: 'bob/shop',
-          repositoryOwner: 'bob',
-          ref: 'refs/heads/main',
-          eventName: 'push',
-        };
-        assert.deepStrictEqual(yield* refusal(as(ci).apps.createAccessToken(tokenFor('prod'))), [
-          'Forbidden',
-          'members_only',
-        ]);
-        assert.deepStrictEqual(yield* refusal(as('bob').apps.createAccessToken(tokenFor('pr-1'))), [
-          'Conflict',
-          'changed',
-        ]);
-      }),
+          });
+          yield* as('bob').apps.rotateAccess(shopApp);
+          // An admin manages every app.
+          yield* as('ada').stages.createAccessToken(tokenFor('prod'));
+          assert.deepStrictEqual(yield* refusal(as('cy').stages.createAccessToken(tokenFor('prod'))), [
+            'NotFound',
+            'not_found',
+          ]);
+          // A CI run of the app's repo deploys prod from main, so its browser tests may open it.
+          const ci = (repository: string, ref = 'refs/heads/main'): CiPrincipal => ({
+            kind: 'ci',
+            repository,
+            repositoryOwner: repository.split('/')[0]!,
+            ref,
+            eventName: 'push',
+          });
+          const run = yield* as(ci('bob/shop')).stages.createAccessToken(tokenFor('prod'));
+          assert.strictEqual(run.stage, 'prod');
+          assert.deepStrictEqual(
+            yield* refusal(as(ci('mallory/shop')).stages.createAccessToken(tokenFor('prod'))),
+            ['Forbidden', 'forbidden'],
+          );
+          assert.deepStrictEqual(
+            yield* refusal(as(ci('bob/shop', 'refs/heads/topic')).stages.createAccessToken(tokenFor('prod'))),
+            ['Forbidden', 'forbidden'],
+          );
+          assert.deepStrictEqual(yield* refusal(as('bob').stages.createAccessToken(tokenFor('pr-1'))), [
+            'Conflict',
+            'changed',
+          ]);
+        }),
     );
 
     it.effect('rotating gives every protected stage a new key, which ends the tokens signed before', () =>
@@ -322,7 +331,7 @@ describe('access', () => {
         assert.strictEqual(writes.length, 0);
 
         yield* bob.apps.setAccess(shopAccess({ protect: 'all', members: [], emails: [] }));
-        const before = yield* bob.apps.createAccessToken(tokenFor('prod'));
+        const before = yield* bob.stages.createAccessToken(tokenFor('prod'));
         yield* bob.apps.rotateAccess(shopApp);
         assert.deepStrictEqual(
           writes
@@ -335,7 +344,7 @@ describe('access', () => {
         assert.notStrictEqual(key, writes.find((w) => w.stage === 'prod')?.accessKey);
         const exp = Number(before.value.split('.')[0]);
         assert.notStrictEqual(before.value, cookieOf(key, exp));
-        const after = yield* bob.apps.createAccessToken(tokenFor('prod'));
+        const after = yield* bob.stages.createAccessToken(tokenFor('prod'));
         assert.strictEqual(after.value, cookieOf(key, exp));
         // The policy is as it was.
         const summary = yield* bob.apps.get(shopApp);

@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { beforeEach, describe, expect, it } from '@effect/vitest';
 import type {
   AccessToken,
@@ -336,6 +339,48 @@ describe('plat access', () => {
       "✗ shop's prod is open to anyone: it needs no token",
       '  anyone can open it without a cookie; plat access protect closes it',
     ]);
+  });
+
+  it('leaves the token, masked, for the job’s later steps in CI, and nothing for an open stage', async () => {
+    const githubEnv = join(mkdtempSync(join(tmpdir(), 'plat-access-')), 'env');
+    writeFileSync(githubEnv, '');
+    const ci = fakePlat(
+      ({ method, url, body }) => answer(method, url.pathname, body as Record<string, unknown> | null),
+      {
+        env: { GITHUB_ACTIONS: 'true', GITHUB_ENV: githubEnv },
+      },
+    );
+    await ci.run(
+      'access',
+      'token',
+      '--app',
+      'shop',
+      '--stage',
+      'pr-3',
+      '--export',
+      '--api-url',
+      'https://api.test',
+    );
+    expect(ci.exitCode).toBeUndefined();
+    expect(ci.sent.map((s) => `${s.method} ${s.url.pathname}${s.url.search}`)).toEqual([
+      'POST /v1/apps/shop/access/tokens?stage=pr-3',
+    ]);
+    // Masked before anything could print it, and never printed.
+    expect(lines(ci.io.out)).toEqual([
+      `::add-mask::${TOKEN.value}`,
+      `✓ PLATFORM_ACCESS_TOKEN opens ${TOKEN.url} until ${TOKEN.expiresAt}`,
+    ]);
+    expect(readFileSync(githubEnv, 'utf8')).toBe(`PLATFORM_ACCESS_TOKEN=${TOKEN.value}\n`);
+
+    refusals['POST /v1/apps/shop/access/tokens'] = {
+      status: 409,
+      code: 'not_protected',
+      message: "shop's prod is open to anyone: it needs no token",
+    };
+    await ci.run('access', 'token', '--app', 'shop', '--export', '--api-url', 'https://api.test');
+    expect(ci.exitCode).toBeUndefined();
+    expect(lines(ci.io.out)).toEqual(["shop's prod is open to anyone: no token needed"]);
+    expect(readFileSync(githubEnv, 'utf8')).toBe(`PLATFORM_ACCESS_TOKEN=${TOKEN.value}\n`);
   });
 
   it("rotates the keys of an app's protected stages, ending every cookie and token", async () => {

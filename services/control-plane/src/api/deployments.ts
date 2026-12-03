@@ -3,6 +3,8 @@
  * artifacts with the forms it gets back, and starts it; the worker runs it.
  */
 import {
+  ACCESS_COOKIE,
+  ACCESS_TOKEN_SECONDS,
   type ArtifactFile,
   isPreviewStage,
   MIN_SDK_VERSION,
@@ -10,7 +12,9 @@ import {
   PROD_STAGE,
   publicUrl,
   sdkSupported,
+  signAccessCookie,
   stageHost,
+  stageProtected,
 } from '@ericminassian/platform-core';
 import { parseManifest } from '@ericminassian/platform-core/parse-manifest';
 import {
@@ -22,8 +26,9 @@ import {
   NotFound,
   PlatformApi,
 } from '@ericminassian/platform-core/platform-api';
-import { DateTime, Effect, Option } from 'effect';
+import { Clock, DateTime, Effect, Option } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
+import { StageAccess } from '../access.ts';
 import { Artifacts } from '../artifacts.ts';
 import { actorOf, canDeclareAccountRoutes } from '../authz.ts';
 import { Settings } from '../config.ts';
@@ -33,7 +38,7 @@ import { Apps } from '../repos/apps.ts';
 import { Deployments } from '../repos/deployments.ts';
 import { Orgs } from '../repos/orgs.ts';
 import { Stages } from '../repos/stages.ts';
-import { Access, publicDeployment, publicStage, publicSummary } from './access.ts';
+import { Access, publicDeployment, publicStage, publicSummary, stageOf } from './access.ts';
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -44,6 +49,7 @@ export const StagesLive = HttpApiBuilder.group(
     const access = yield* Access;
     const jobs = yield* WorkerJobs;
     const stageRepo = yield* Stages;
+    const stageAccess = yield* StageAccess;
 
     return handlers.handleAll({
       list: Effect.fn('stages.list')(function* ({ params }) {
@@ -80,6 +86,39 @@ export const StagesLive = HttpApiBuilder.group(
             ...(payload?.deploymentId ? { deploymentId: payload.deploymentId } : {}),
           })
           .pipe(Effect.mapError((e) => new Conflict({ code: 'rollback_failed', message: e.message })));
+      }),
+
+      createAccessToken: Effect.fn('stages.createAccessToken')(function* ({ params, query, payload }) {
+        const stage = stageOf(query.stage);
+        // Whoever may deploy the stage: what it serves is theirs to change anyway.
+        const app = yield* access.stageApp(params.app, stage);
+        if (!stageProtected(app.access?.protect, stage)) {
+          return yield* new Conflict({
+            code: 'not_protected',
+            message: `${app.name}'s ${stage} is open to anyone: it needs no token`,
+          });
+        }
+        const live = Option.getOrUndefined(yield* stageRepo.get(app.name, stage));
+        if (!live?.route || live.status === 'destroying' || live.status === 'destroyed')
+          return yield* NotFound.of(`stage ${stage} of ${app.name}`);
+        // Signed with the key the route carries and will keep: one it's about to lose would end the
+        // token within minutes, and one it doesn't carry yet wouldn't open the stage until it did.
+        const key = yield* stageAccess.keyFor(app, stage);
+        if (!key || live.route.g !== key) {
+          return yield* new Conflict({
+            code: 'changed',
+            message: `${app.name}'s ${stage} is taking a new access key; try again in a minute`,
+          });
+        }
+        const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+        const expires = now + (payload.seconds ?? ACCESS_TOKEN_SECONDS);
+        const value = yield* Effect.promise(() => signAccessCookie(key, expires));
+        const expiresAt = new Date(expires * 1000).toISOString();
+        // Nothing else records a token: it is the router's cookie, checked against the key alone.
+        yield* Effect.logInfo('access token issued').pipe(
+          Effect.annotateLogs({ app: app.name, stage, by: actorOf(yield* CurrentPrincipal), expiresAt }),
+        );
+        return { app: app.name, stage, url: live.url, cookie: `${ACCESS_COOKIE}=${value}`, value, expiresAt };
       }),
     });
   }),

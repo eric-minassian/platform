@@ -453,18 +453,6 @@ export class AppsApi extends HttpApiGroup.make('apps')
       success: AppAccess,
       error: NotFoundError,
     }),
-    /**
-     * A protected stage's access cookie, for a script that can't sign in at the console
-     * (`AccessToken`). 409 `not_protected` for a stage open to anyone, and `changed` while the
-     * stage is taking a new key.
-     */
-    HttpApiEndpoint.post('createAccessToken', '/apps/:app/access/tokens', {
-      params: app,
-      query: stageQuery,
-      payload: CreateAccessTokenRequest,
-      success: AccessToken.pipe(HttpApiSchema.status(201)),
-      error: [NotFoundError, ConflictError],
-    }),
     /** Gives the app's protected stages new keys, which ends every cookie and token; its policy stays. */
     HttpApiEndpoint.post('rotateAccess', '/apps/:app/access/rotate', {
       params: app,
@@ -553,6 +541,19 @@ export class StagesApi extends HttpApiGroup.make('stages')
       success: RollbackResponse,
       error: [NotFoundError, ConflictError],
     }).middleware(MemberOnly),
+    /**
+     * A protected stage's access cookie, for a script that can't sign in at the console
+     * (`AccessToken`): for whoever may deploy the stage, CI runs included (their browser tests),
+     * since what it serves is theirs to change anyway. 409 `not_protected` for a stage open to
+     * anyone, and `changed` while the stage is taking a new key.
+     */
+    HttpApiEndpoint.post('createAccessToken', '/apps/:app/access/tokens', {
+      params: app,
+      query: stageQuery,
+      payload: CreateAccessTokenRequest,
+      success: AccessToken.pipe(HttpApiSchema.status(201)),
+      error: [NotFoundError, ConflictError, ForbiddenError],
+    }),
   )
   .middleware(Authenticated) {}
 

@@ -18,9 +18,20 @@
  * deploy` sees that a config sends it by the calls above (every
  * `storageState` through `deploymentState()`); otherwise the deploy waits for
  * the public route to switch, as the tests would test whatever it serves.
+ *
+ * A protected stage (`plat access protect`) admits only requests with its
+ * access cookie, or a pin; a deploy whose route changed more than its build
+ * (a stage's first, a changed config) has no pin. CI leaves the stage's
+ * access token in `PLATFORM_ACCESS_TOKEN` (`plat access token --export`),
+ * which goes as that cookie the same way.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { DEPLOYMENT_COOKIE, DEPLOYMENT_HEADER_ENV } from '@ericminassian/platform-core/constants';
+import {
+  ACCESS_COOKIE,
+  ACCESS_TOKEN_ENV,
+  DEPLOYMENT_COOKIE,
+  DEPLOYMENT_HEADER_ENV,
+} from '@ericminassian/platform-core/constants';
 
 /** Playwright's `storageState` object. */
 export interface StorageState {
@@ -38,10 +49,11 @@ export interface StorageState {
 }
 
 /**
- * `state` (a Playwright storage state, or the path of one) with a cookie that
- * pins the tests' requests to `baseURL` (default `BASE_URL`) to the deployment
- * CI just made. Without a pin (locally, or when the deploy waited for the
- * public route) it is `state` as given.
+ * `state` (a Playwright storage state, or the path of one) with the cookies
+ * CI left for `baseURL` (default `BASE_URL`): one that pins the tests'
+ * requests to the deployment CI just made, and a protected stage's access
+ * cookie. Without either (locally, or an open stage whose deploy waited for
+ * the public route) it is `state` as given.
  *
  * Playwright loads the config again in each worker, and starts a project's
  * workers once the projects it depends on are done, so a state file a setup
@@ -54,8 +66,9 @@ export function deploymentState(
 ): string | StorageState | undefined {
   const env = options.env ?? process.env;
   const pin = env[DEPLOYMENT_HEADER_ENV];
+  const access = env[ACCESS_TOKEN_ENV];
   const target = options.baseURL ?? env.BASE_URL;
-  if (!pin || !target) return state;
+  if ((!pin && !access) || !target) return state;
   let base: StorageState = { cookies: [], origins: [] };
   if (typeof state === 'string') {
     if (!existsSync(state)) return state;
@@ -64,21 +77,25 @@ export function deploymentState(
     base = state;
   }
   const url = new URL(target);
-  // `<deployment>.<expires>.…`: the browser drops the cookie when the router stops taking it.
-  const expires = Number(pin.split('.')[1]);
-  const cookie: StorageState['cookies'][number] = {
-    name: DEPLOYMENT_COOKIE,
-    value: pin,
-    // No leading dot: the stage's host alone, not its subdomains.
+  // Both are `<expires>…` in seconds, at the start of the access cookie and second in the pin
+  // (`<deployment>.<expires>.…`): the browser drops each when the router stops taking it.
+  const cookie = (name: string, value: string, expires: number): StorageState['cookies'][number] => ({
+    name,
+    value,
+    // No leading dot: the stage's host alone, not its subdomains (which `__Host-` requires too).
     domain: url.hostname,
     path: '/',
     expires: Number.isFinite(expires) ? expires : -1,
     httpOnly: true,
     secure: url.protocol === 'https:',
     sameSite: 'Lax',
-  };
+  });
+  const added = [
+    ...(pin ? [cookie(DEPLOYMENT_COOKIE, pin, Number(pin.split('.')[1]))] : []),
+    ...(access ? [cookie(ACCESS_COOKIE, access, Number(access.split('.')[0]))] : []),
+  ];
   const others = base.cookies.filter(
-    (c) => !(c.name === cookie.name && c.domain === cookie.domain && c.path === cookie.path),
+    (c) => !added.some((a) => c.name === a.name && c.domain === a.domain && c.path === a.path),
   );
-  return { ...base, cookies: [...others, cookie] };
+  return { ...base, cookies: [...others, ...added] };
 }

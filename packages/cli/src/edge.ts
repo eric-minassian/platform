@@ -265,6 +265,9 @@ const edgePoller = Effect.fnUntraced(function* (
       INDEX_PATH,
       Effect.gen(function* () {
         const res = yield* get(INDEX_PATH);
+        // A protected stage answers its pages with the access gate's 401 to anyone without its
+        // cookie (core access.ts); its health stays open, and shows the deployment there.
+        if (res.status === 401 && checks.health) return void (yield* discard(res));
         if (!ok(res)) return `HTTP ${yield* discard(res)}`;
         return servesBuild(expected, new Uint8Array(yield* res.arrayBuffer), deploymentId);
       }),
