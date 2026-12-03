@@ -10,6 +10,11 @@ const spanRows = HtmlLocator.role('row').pipe(Locator.inside(waterfall));
 const spanPanel = HtmlLocator.role('region', { name: 'Span' });
 /** The list while an older read stands in for the one loading, dimmed. */
 const settled = traces.pipe(Locator.inside(Locator.attr('aria-busy', 'true')));
+// Two calls to one route can start in the same second, so a row's name needn't be unique.
+const firstRow = (name: RegExp) =>
+  Locator.make(`the first trace row named ${name}`, (root) =>
+    Locator.all(root, HtmlLocator.role('row', { name }).pipe(Locator.inside(traces))).slice(0, 1),
+  );
 
 describe('traces', () => {
   it.live('filters by outcome, and a trace opens as a waterfall', () =>
@@ -35,15 +40,8 @@ describe('traces', () => {
         // The failed ones, once read: the last filters' rows stand in, dimmed, until then.
         yield* play.expect(settled).toBeAbsent();
 
-        const rows = Locator.all(
-          play.root.container,
-          HtmlLocator.role('row', { name: /\/api\// }).pipe(Locator.inside(traces)),
-        );
-        expect(rows.length).toBeGreaterThan(0);
-        yield* play.keydown(
-          HtmlLocator.role('row', { name: HtmlLocator.nameOf(play.root.container, rows[0]!) }),
-          'Enter',
-        );
+        yield* play.expect(firstRow(/\/api\//)).toExist();
+        yield* play.keydown(firstRow(/\/api\//), 'Enter');
         const route = yield* currentRoute;
         expect(route._tag).toBe('Trace');
         expect(route.search).toHaveProperty('at');
@@ -78,15 +76,8 @@ describe('traces', () => {
         // Page views alone: the filters on what calls did go.
         yield* play.expect(HtmlLocator.role('group', { name: 'Outcome' })).toBeAbsent();
         yield* play.expect(settled).toBeAbsent();
-        const rows = Locator.all(
-          play.root.container,
-          HtmlLocator.role('row', { name: /^view / }).pipe(Locator.inside(traces)),
-        );
-        expect(rows.length).toBeGreaterThan(0);
-        yield* play.keydown(
-          HtmlLocator.role('row', { name: HtmlLocator.nameOf(play.root.container, rows[0]!) }),
-          'Enter',
-        );
+        yield* play.expect(firstRow(/^view /)).toExist();
+        yield* play.keydown(firstRow(/^view /), 'Enter');
         yield* play.expect(waterfall).toExist();
         expect(Locator.all(play.root.container, spanRows).length).toBeGreaterThan(1);
         yield* play.expect(Locator.text('Page view').pipe(Locator.inside(spanPanel))).toExist();
@@ -98,14 +89,7 @@ describe('traces', () => {
     withConsole('/apps/atlas/traces?f=%7B%22recorded%22%3Atrue%2C%22outcome%22%3A%22error%22%7D', (play) =>
       Effect.gen(function* () {
         yield* play.expect(settled).toBeAbsent();
-        const rows = Locator.all(
-          play.root.container,
-          HtmlLocator.role('row', { name: /\/api\// }).pipe(Locator.inside(traces)),
-        );
-        yield* play.keydown(
-          HtmlLocator.role('row', { name: HtmlLocator.nameOf(play.root.container, rows[0]!) }),
-          'Enter',
-        );
+        yield* play.keydown(firstRow(/\/api\//), 'Enter');
         yield* play.expect(waterfall).toExist();
         const spans = Locator.all(play.root.container, spanRows);
         expect(spans.length).toBeGreaterThan(1);
