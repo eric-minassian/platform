@@ -23,6 +23,8 @@ import { LEVEL_COLORS } from './levels.ts';
 
 /** A row's height: one line of columns. */
 export const ROW = 28;
+/** A phone's row before it's measured: the time, level and stream over the message, which wraps. */
+const PHONE_ROW = 52;
 
 const highlight = <M>(h: Html.H<M>, text: string, q: string | undefined) => {
   const needle = q?.trim();
@@ -46,7 +48,7 @@ const row = <M>(h: Html.H<M>, line: LogLine, q: string | undefined, time: (ts: s
       .attr('data-level', level)
       .children(
         h.span
-          .class('log-dot')
+          .class('log-swatch')
           .attr('aria-hidden', 'true')
           .style({ background: LEVEL_COLORS[level] ?? 'var(--text-2)' }),
         level,
@@ -79,6 +81,7 @@ export const Source = Schema.Union([
 export type Source = typeof Source.Type;
 
 const LogListMessage = UiSchema.TaggedEnum({
+  ChangedPhone: { phone: Schema.Boolean },
   Scrolled: { last: Schema.Finite },
   ClickedLine: { key: Schema.String },
   PressedKey: { key: Schema.String },
@@ -107,6 +110,8 @@ export const LogList = Html.component({
     active: Schema.NullOr(Schema.String),
     scrollTo: Schema.NullOr(VirtualListScrollTo),
     seq: Schema.Finite,
+    /** A phone's rows wrap onto two lines or more, so they're measured. */
+    phone: Schema.Boolean,
   }),
   message: LogListMessage,
   events: LogListEvents,
@@ -140,18 +145,20 @@ export const LogList = Html.component({
   },
   restore: (model) => ({ ...model, scrollTo: null }),
 }).make({
-  init: () => ({ active: null, scrollTo: null, seq: 0 }),
+  init: () => ({ active: null, scrollTo: null, seq: 0, phone: false }),
   // While a line is open, ↑ and ↓ move it from anywhere but a field; a press the list
   // itself handled is already marked handled, so it doesn't move twice.
-  subscriptions: ({ props }) =>
-    props.open === null
+  subscriptions: ({ props }) => [
+    HtmlSubscription.onMediaQuery('(max-width: 767px)', (phone) => LogListMessage.ChangedPhone({ phone })),
+    ...(props.open === null
       ? []
       : [
           HtmlSubscription.shortcuts([
             { key: 'ArrowDown', repeat: true, message: LogListMessage.PressedKey({ key: 'ArrowDown' }) },
             { key: 'ArrowUp', repeat: true, message: LogListMessage.PressedKey({ key: 'ArrowUp' }) },
           ]),
-        ],
+        ]),
+  ],
   update: ($, message) => {
     const lines = linesOf($.props.source, $.queries);
     const open = (index: number) => {
@@ -166,6 +173,8 @@ export const LogList = Html.component({
     };
     const indexOf = (key: string | null) => (key === null ? -1 : lines.findIndex((l) => l.key === key));
     switch (message._tag) {
+      case 'ChangedPhone':
+        return $.evolve({ phone: message.phone });
       case 'Scrolled': {
         // The next page loads as the end comes into view.
         const pages = $.queries.pages;
@@ -228,11 +237,26 @@ export const LogList = Html.component({
     const rowId = (key: string) => h.id('line', key);
     const pages = h.queries.pages;
     const more = source._tag === 'Search' && AsyncResult.isSuccess(pages) ? pages.value.more : undefined;
+    // Shaped like the rows it stands for: a time, a level and a stream, then a message of some length.
     const empty = AsyncResult.isInitial(result)
       ? h.div
-          .class('grid gap-2 p-4')
+          .class('log-skeleton')
           .attr('aria-busy', 'true')
-          .children(Array.from({ length: 10 }, (_, i) => Skeleton(h, 'h-4 w-full').key(String(i))))
+          .children(
+            Array.from({ length: 14 }, (_, i) =>
+              h.div
+                .key(String(i))
+                .class('log-skeleton-row')
+                .children(
+                  Skeleton(h, 'log-skeleton-time'),
+                  Skeleton(h, 'log-skeleton-level'),
+                  Skeleton(h, 'log-skeleton-stream'),
+                  Skeleton(h, 'log-skeleton-message').style({
+                    width: `${[62, 48, 74, 40, 56, 68, 35][i % 7]}%`,
+                  }),
+                ),
+            ),
+          )
       : AsyncResult.isFailure(result) && lines.length === 0
         ? h.p
             .class('t-secondary p-5')
@@ -270,8 +294,8 @@ export const LogList = Html.component({
           ? h.div.class('log-empty').children(empty)
           : VirtualList(h, {
               props: {
-                itemSize: ROW,
-                measure: false,
+                itemSize: model.phone ? PHONE_ROW : ROW,
+                measure: model.phone,
                 keys: lines.map((l) => l.key),
                 overscan: 20,
                 initialCount: 40,

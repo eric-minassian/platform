@@ -68,10 +68,23 @@ export const AlertHistory = Html.component({
       dimmed: AsyncResult.isSuccess(result) && result.waiting,
       children: [
         AsyncResult.isInitial(result)
-          ? h.div
-              .class('grid gap-3 p-5')
-              .attr('aria-busy', 'true')
-              .children([0, 1, 2].map((i) => Skeleton(h, 'h-4 w-full').key(String(i))))
+          ? h.div.attr('aria-busy', 'true').children(
+              [0, 1, 2, 3].map((i) =>
+                h.div
+                  .key(String(i))
+                  .class('row-skeleton grid-cols-[6.5rem_5rem_minmax(0,1fr)]')
+                  .children(
+                    Skeleton(h, 'w-20'),
+                    Skeleton(h, 'w-16'),
+                    h.div
+                      .class('row-skeleton-lines')
+                      .children(
+                        Skeleton(h, ['w-32', 'w-28', 'w-36', 'w-24'][i] ?? 'w-28'),
+                        Skeleton(h, 'w-24'),
+                      ),
+                  ),
+              ),
+            )
           : failure !== undefined && events.length === 0
             ? h.p.class('t-secondary p-5').attr('role', 'alert').children(failureMessage(failure))
             : events.length === 0
@@ -87,23 +100,16 @@ export const AlertHistory = Html.component({
                       return h.li
                         .key(`${e.rule}:${e.ts}`)
                         .children(
+                          h.time.attr('datetime', e.ts).children(when(e.ts)),
                           StatusChip(h, STATE[e.to].tone, CHANGE[e.to]),
                           h.span
-                            .class('grid min-w-0 gap-0.5')
+                            .class('alert-history-rule')
                             .children(
-                              h.span.class('truncate').children(e.name),
-                              h.span
-                                .class('t-small t-secondary tabular truncate')
-                                .children(
-                                  e.value === null
-                                    ? 'No data'
-                                    : `${f(e.value)} (threshold ${f(e.threshold)})`,
-                                ),
+                              h.span.children(e.name),
+                              h.span.children(
+                                e.value === null ? 'No data' : `${f(e.value)} (threshold ${f(e.threshold)})`,
+                              ),
                             ),
-                          h.time
-                            .class('t-small t-secondary tabular whitespace-nowrap')
-                            .attr('datetime', e.ts)
-                            .children(when(e.ts)),
                         );
                     }),
                   ),

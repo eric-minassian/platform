@@ -326,12 +326,12 @@ const queuesPanel = (
       AsyncResult.match(result, {
         onInitial: () =>
           h.div
-            .class('grid gap-3 px-5 pb-4')
+            .class('grid gap-3 px-4 pb-4')
             .attr('aria-busy', 'true')
             .children(Skeleton(h, 'h-5 w-full').key('a'), Skeleton(h, 'h-5 w-2/3').key('b')),
         onFailure: () =>
           h.p
-            .class('t-secondary px-5 pb-4')
+            .class('t-secondary px-4 pb-4')
             .attr('role', 'alert')
             .children(
               failureOf(result) === undefined

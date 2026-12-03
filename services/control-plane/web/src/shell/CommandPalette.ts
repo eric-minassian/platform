@@ -19,7 +19,7 @@ import { Command, Component, Router, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { Dialog } from 'effect/ui/kit';
 import type { ApiFailure } from '#domain/errors';
-import { NAV_ITEMS, pagesOf } from '#domain/nav';
+import { ACCESS_ITEM, NAV_ITEMS, pagesOf, sectionOf } from '#domain/nav';
 import { RANGE_PRESETS } from '#domain/time';
 import {
   appsHref,
@@ -30,6 +30,7 @@ import {
   pageHref,
   platformHref,
   sessionHref,
+  settingsHref,
   stageOf,
   traceHref,
 } from '../links.ts';
@@ -179,14 +180,29 @@ const entriesOf = (route: AppRoute, query: string, queries: Reads): ReadonlyArra
     const shown = features === undefined ? undefined : pagesOf(features);
     for (const item of NAV_ITEMS) {
       if (item.feature !== undefined && !shown?.includes(item.tag)) continue;
+      // A page of a section reads with it: Traffic in Analytics, General in Settings.
+      const section = sectionOf(item.tag);
+      const within = section !== undefined && section.label !== item.label ? section.label : undefined;
       out.push({
         id: `page:${item.tag}`,
         group: app,
         label: item.label,
+        hint: within,
         icon: item.icon,
-        keywords: [app, ...(item.keywords ?? [])],
+        keywords: [app, ...(within === undefined ? [] : [within]), ...(item.keywords ?? [])],
         action: { _tag: 'href', href: pageHref(app, item.tag, here) },
       });
+      if (item.tag === 'Settings') {
+        out.push({
+          id: 'page:Settings:access',
+          group: app,
+          label: ACCESS_ITEM.label,
+          hint: within,
+          icon: ACCESS_ITEM.icon,
+          keywords: [app, 'settings', ...ACCESS_ITEM.keywords],
+          action: { _tag: 'href', href: settingsHref(app, here, 'access') },
+        });
+      }
       for (const view of item.views ?? []) {
         out.push({
           id: `view:${item.tag}:${view.tab}`,

@@ -112,7 +112,7 @@ export const VitalsPage = Html.component({
       ZoomedChart: (msg) => patch(zoomTo(msg.from, msg.to), 'push'),
     });
   },
-  head: ({ props }) => [Head.title(pageTitle('Vitals', props.route))],
+  head: ({ props }) => [Head.title(pageTitle('Speed', props.route))],
   view: (h) => {
     const { route } = h.props;
     const { search } = route;
@@ -134,7 +134,7 @@ export const VitalsPage = Html.component({
     return Page(h, {
       children: [
         PageHeader(h, {
-          title: 'Vitals',
+          title: 'Speed',
           description: 'Core Web Vitals at the 75th percentile of page loads, rated by Google’s thresholds.',
         }),
         FilterBar(h, {

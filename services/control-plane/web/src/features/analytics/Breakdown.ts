@@ -140,7 +140,7 @@ export const BreakdownCard = Html.component({
             })
           : AsyncResult.isFailure(result)
             ? h.p
-                .class('t-secondary flex flex-1 items-center justify-center px-5 py-8')
+                .class('t-secondary flex flex-1 items-center justify-center px-4 py-8')
                 .attr('role', 'alert')
                 .children(failure(result))
             : rowsLoading(h, shown),
@@ -159,8 +159,8 @@ const rowsLoading = <M>(h: Html.H<M>, shown: number) =>
     .class('flex flex-1 flex-col pb-1')
     .attr('aria-busy', 'true')
     .children(
-      h.div.class('flex h-9 items-end px-5 pb-1.5').children(Skeleton(h, 'h-3 w-20')),
-      h.div.class('flex flex-col px-3').children(
+      h.div.class('flex h-9 items-end px-4 pb-1.5').children(Skeleton(h, 'h-3 w-20')),
+      h.div.class('flex flex-col px-2').children(
         Array.from({ length: shown }, (_, i) =>
           h.div
             .key(String(i))
@@ -189,7 +189,7 @@ const rows = (
   const max = Math.max(1, ...list.map((r) => r[count] ?? 0));
   if (list.length === 0) {
     return h.p
-      .class('t-secondary flex flex-1 items-center justify-center px-5 py-8')
+      .class('t-secondary flex flex-1 items-center justify-center px-4 py-8')
       .children('Nothing in this range');
   }
   const { shown, all, active } = options;
@@ -209,7 +209,7 @@ const rows = (
       // All of them scroll in the room of the first `shown`: the card keeps its height, and its neighbour's.
       h.div.class('breakdown-scroll scrollbar-thin').children(
         h.ul
-          .class('flex flex-col px-3')
+          .class('flex flex-col px-2')
           .attr('aria-label', `${DIMENSION_LABELS[by]} by ${COUNT_LABEL[count].toLowerCase()}`)
           .children(
             (all ? list : list.slice(0, shown)).map((r) => {
@@ -297,7 +297,7 @@ export const DeviceSplit = Html.component({
       .attr('aria-label', 'Devices')
       .children(
         h.header.class('breakdown-header').children(h.h2.class('panel-title').children('Devices')),
-        h.div.class('flex min-h-[68px] flex-col justify-center px-5 pt-1 pb-4').children(
+        h.div.class('flex min-h-[68px] flex-col justify-center px-4 pt-1 pb-4').children(
           AsyncResult.isSuccess(result)
             ? split(h, result.value, active, result.waiting)
             : AsyncResult.isFailure(result)

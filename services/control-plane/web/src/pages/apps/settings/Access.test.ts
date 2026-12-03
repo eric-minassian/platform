@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from '@effect/vitest';
 import { CSRF_HEADER } from '@ericminassian/platform-core/platform-api';
 import { Effect } from 'effect';
+import { Router } from 'effect/ui';
 import { HtmlLocator } from 'effect/ui/html/testing';
 import { Locator } from 'effect/ui/testing';
 import { resetDemo, signInAs, unnamedControls, withConsole } from '../../../testing/console.ts';
@@ -37,6 +38,17 @@ const radio = (name: string) => inCard(HtmlLocator.role('radio', { name }));
 const picker = inCard(HtmlLocator.role('combobox', { name: 'Platform members' }));
 const emailField = inCard(HtmlLocator.role('textbox', { name: 'Email addresses' }));
 const save = button('Save access');
+/** Opens a tab of the Settings page, as its link would: the test host doesn't follow links. */
+const openTab = (root: Locator.Node, name: string) =>
+  Effect.flatMap(Router.Router, (router) => {
+    const tab = Locator.get(
+      root,
+      HtmlLocator.role('link', { name }).pipe(
+        Locator.inside(HtmlLocator.role('navigation', { name: 'Settings tabs' })),
+      ),
+    );
+    return router.navigate(tab.attrs?.href ?? '');
+  });
 const ADDRESS_ERROR = 'An address (name@example.com) or a domain (@example.com).';
 
 /** The entries of one of the card's lists, as text (a member's row starts with their avatar's initials). */
@@ -47,8 +59,8 @@ const listed = (root: Locator.Node, name: string) =>
   ).map((item) => Locator.textOf(item));
 
 describe('access', () => {
-  it.live('the card shows the saved policy, and a saved change reaches the rest of the page', () =>
-    withConsole('/apps/notes/settings', (play) =>
+  it.live('the card shows the saved policy, and a saved change reaches the General tab', () =>
+    withConsole('/apps/notes/settings?tab=access', (play) =>
       Effect.gen(function* () {
         yield* play.expect(card).toExist();
         expect(unnamedControls(play.root.container)).toEqual([]);
@@ -76,29 +88,32 @@ describe('access', () => {
           'lena@example.net',
           '@example.orgevery address at example.org',
         ]);
-        // A protected prod is left out of the directory.
+        // A protected prod is left out of the directory, on the General tab.
         const directory = HtmlLocator.role('region', { name: 'Public directory' });
+        yield* openTab(root, 'General');
         yield* play.expect(directory).toHaveText(/Not listed: prod is protected/);
+        yield* openTab(root, 'Access');
 
         yield* play.expect(save).toHaveAttribute('aria-disabled', 'true');
         yield* play.click(radio('Previews protected'));
         yield* play.expect(save).toHaveAttribute('aria-disabled', false);
         yield* play.click(save);
         yield* play.expect(Locator.text("Saved notes's access")).toExist();
-        // The app's record is read again: prod is public now, so the directory may list it.
-        yield* play.expect(directory).toHaveText(/Listed: anyone can read prod's description/);
         yield* play.expect(save).toHaveAttribute('aria-disabled', 'true');
         expect(yield* accessOf('notes')).toEqual({
           protect: 'previews',
           members: ['jo-marsh'],
           emails: ['lena@example.net', '@example.org'],
         });
+        // The app's record is read again: prod is public now, so the directory may list it.
+        yield* openTab(root, 'General');
+        yield* play.expect(directory).toHaveText(/Listed: anyone can read prod's description/);
       }),
     ),
   );
 
   it.live('an address is checked before it goes on the list, and lowercased', () =>
-    withConsole('/apps/atlas/settings', (play) =>
+    withConsole('/apps/atlas/settings?tab=access', (play) =>
       Effect.gen(function* () {
         yield* play.expect(radio('Previews protected')).toBeChecked();
         yield* play.type(emailField, 'lena');
@@ -135,7 +150,7 @@ describe('access', () => {
   );
 
   it.live('a bad address left in the field stops the save, and says why', () =>
-    withConsole('/apps/atlas/settings', (play) =>
+    withConsole('/apps/atlas/settings?tab=access', (play) =>
       Effect.gen(function* () {
         yield* play.click(radio('All stages protected'));
         yield* play.type(emailField, 'not an address');
@@ -152,7 +167,7 @@ describe('access', () => {
   );
 
   it.live('the member picker offers platform members outside the org, and adds them', () =>
-    withConsole('/apps/atlas/settings', (play) =>
+    withConsole('/apps/atlas/settings?tab=access', (play) =>
       Effect.gen(function* () {
         // demo's members manage atlas, and admins always get in: the others are offered.
         yield* play.expect(picker).toBeDisabled(false);
@@ -180,7 +195,7 @@ describe('access', () => {
   );
 
   it.live('with every platform member in its org or let in, there is no one to add', () =>
-    withConsole('/apps/notes/settings', (play) =>
+    withConsole('/apps/notes/settings?tab=access', (play) =>
       Effect.gen(function* () {
         yield* play.expect(picker).toHaveText('No other platform members');
         yield* play.expect(picker).toBeDisabled();
@@ -189,7 +204,7 @@ describe('access', () => {
   );
 
   it.live('Public hides the lists, and keeps them for when a stage is protected again', () =>
-    withConsole('/apps/notes/settings', (play) =>
+    withConsole('/apps/notes/settings?tab=access', (play) =>
       Effect.gen(function* () {
         yield* play.expect(emailField).toExist();
         yield* play.click(radio('Public'));

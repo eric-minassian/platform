@@ -18,7 +18,45 @@ const moveTo = <E>(
     yield* play.click(inOrg(button('Move app')));
   });
 
+const tabs = HtmlLocator.role('navigation', { name: 'Settings tabs' });
+const tab = (name: string) => HtmlLocator.role('link', { name }).pipe(Locator.inside(tabs));
+
 describe('settings', () => {
+  it.live('General and Access are tabs of the page, each in the address with the stage and window kept', () =>
+    withConsole('/apps/atlas/settings?stage=pr-41&range=7d', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(HtmlLocator.role('heading', { name: 'Settings', level: 1 })).toExist();
+        yield* play.expect(tab('General')).toHaveAttribute('aria-current', 'page');
+        yield* play
+          .expect(tab('General'))
+          .toHaveAttribute('href', '/apps/atlas/settings?stage=pr-41&range=7d');
+        yield* play.expect(tab('Access')).toHaveAttribute('aria-current', false);
+        yield* play
+          .expect(tab('Access'))
+          .toHaveAttribute('href', '/apps/atlas/settings?stage=pr-41&range=7d&tab=access');
+        // General holds the record; who can open it is the other tab's.
+        yield* play.expect(HtmlLocator.role('textbox', { name: 'Repository' })).toExist();
+        yield* play.expect(HtmlLocator.role('form', { name: 'Access' })).toBeAbsent();
+      }),
+    ),
+  );
+
+  it.live('the Access tab holds only who can open the stages', () =>
+    withConsole('/apps/atlas/settings?tab=access', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(HtmlLocator.role('form', { name: 'Access' })).toExist();
+        yield* play.expect(tab('Access')).toHaveAttribute('aria-current', 'page');
+        yield* play.expect(tab('General')).toHaveAttribute('aria-current', false);
+        yield* play.expect(tab('General')).toHaveAttribute('href', '/apps/atlas/settings');
+        expect(unnamedControls(play.root.container)).toEqual([]);
+        for (const name of ['Description', 'Repository']) {
+          yield* play.expect(HtmlLocator.role('textbox', { name })).toBeAbsent();
+        }
+        yield* play.expect(HtmlLocator.role('region', { name: 'Delete app' })).toBeAbsent();
+      }),
+    ),
+  );
+
   it.live('each setting saves on its own, once it changed', () =>
     withConsole('/apps/atlas/settings', (play) =>
       Effect.gen(function* () {

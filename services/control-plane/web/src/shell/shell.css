@@ -531,6 +531,12 @@
     gap: 16px;
     padding-bottom: 16px;
   }
+  /* A page that fills the frame scrolls in its own parts: no gutter is kept for a scrollbar the
+     frame never shows. */
+  .frame-body:has(> .page[data-fill]) {
+    overflow: hidden;
+    scrollbar-gutter: auto;
+  }
   @media (prefers-reduced-motion: reduce) {
     .page {
       animation: none;

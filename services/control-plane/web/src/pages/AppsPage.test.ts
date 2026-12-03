@@ -34,29 +34,45 @@ describe('apps', () => {
     ),
   );
 
-  it.live('apps of more than one org show their org, and the list narrows to one org', () =>
+  it.live('apps of more than one org come under their org, and the list narrows to one org', () =>
     withConsole('/', (play) =>
       Effect.gen(function* () {
-        yield* play.expect(HtmlLocator.role('columnheader', { name: 'Org' })).toExist();
-        const notes = Locator.all(play.root.container, HtmlLocator.role('row')).find(
-          (row) => Locator.all(row, HtmlLocator.role('link', { name: 'notes' })).length > 0,
+        yield* play.expect(appLink('atlas')).toExist();
+        // Each org heads its own group of rows, its name a link to its page.
+        const kestrel = Locator.all(play.root.container, HtmlLocator.role('rowgroup')).find(
+          (group) => Locator.all(group, HtmlLocator.role('link', { name: 'notes' })).length > 0,
         );
         expect(
-          notes && Locator.get(notes, HtmlLocator.role('link', { name: 'kestrel' })).attrs?.['href'],
+          kestrel && Locator.get(kestrel, HtmlLocator.role('link', { name: 'kestrel' })).attrs?.['href'],
         ).toBe('/orgs/kestrel');
+        yield* play.expect(appLink('demo')).toHaveAttribute('href', '/orgs/demo');
         yield* play.click(HtmlLocator.role('button', { name: 'Org filter' }));
         yield* play.click(HtmlLocator.role('menuitem', { name: 'kestrel' }));
         expect((yield* currentRoute).search).toMatchObject({ org: 'kestrel' });
         yield* play.expect(appLink('atlas')).toBeAbsent();
-        yield* play.expect(HtmlLocator.role('heading', { name: '1 app in kestrel' })).toExist();
-        // One org's apps need no column saying which.
-        yield* play.expect(HtmlLocator.role('columnheader', { name: 'Org' })).toBeAbsent();
+        yield* play.expect(HtmlLocator.role('region', { name: '1 app in kestrel' })).toExist();
+        // One org's apps need no heading saying which.
+        yield* play.expect(appLink('kestrel')).toBeAbsent();
+      }),
+    ),
+  );
+
+  it.live('the summary adds up the prod stages: how many apps, their traffic, errors and cost', () =>
+    withConsole('/', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(appLink('atlas')).toExist();
+        for (const label of ['Apps', 'Requests', '5xx rate', 'Cost']) {
+          yield* play
+            .expect(Locator.text(label, { exact: true }).pipe(Locator.inside(HtmlLocator.role('main'))))
+            .toExist();
+        }
+        yield* play.expect(Locator.text('4 up · 1 alerting')).toExist();
       }),
     ),
   );
 
   it.live('a column header sorts the list by it, then the other way, then back', () =>
-    withConsole('/', (play) =>
+    withConsole('/?org=demo', (play) =>
       Effect.gen(function* () {
         const names = () =>
           Locator.all(play.root.container, HtmlLocator.role('row').pipe(Locator.inside(table)))

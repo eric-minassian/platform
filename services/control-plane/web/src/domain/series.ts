@@ -169,10 +169,12 @@ export function linesOf(
       : key;
   return ordered.map((s) => {
     const grouped = query.groupBy !== undefined;
+    const kept = outcomeOf(query);
     const color =
       (grouped && (query.groupBy === 'status' || query.groupBy === 'outcome')
         ? STATUS_COLORS[s.key]
         : undefined) ??
+      (!grouped && kept !== undefined ? STATUS_COLORS[kept] : undefined) ??
       (!grouped &&
       PERCENTILE_COLORS[query.stat] &&
       (query.metric === 'latency' || query.metric === 'job_duration')
@@ -189,6 +191,19 @@ export function linesOf(
       additive: isAdditive(query),
     };
   });
+}
+
+/**
+ * The one outcome a query keeps, so its line is drawn in that outcome's color: a count of failed
+ * runs or realtime errors is red, not "the first series". A query grouped by something else (failed
+ * runs by job) keeps categorical colors, since its lines must be told apart.
+ */
+function outcomeOf(query: NamedSeriesQuery): string | undefined {
+  const { filter } = query;
+  if (filter === undefined) return undefined;
+  if (filter.outcome !== undefined) return filter.outcome;
+  if (filter.status?.length === 1) return filter.status[0];
+  return query.metric === 'realtime' && filter.measure === 'errors' ? 'error' : undefined;
 }
 
 /** A slot allocator for one chart: each call hands out the next categorical color. */

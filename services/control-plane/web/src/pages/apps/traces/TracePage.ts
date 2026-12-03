@@ -13,7 +13,7 @@ import { failureMessage, failureOf } from '#domain/errors';
 import { fmtMs, shortId } from '#domain/format';
 import { timeFormat } from '#domain/time';
 import { layoutTrace, type TraceLayout } from '#domain/trace';
-import { LEVEL_TONE } from '../../../features/logs/levels.ts';
+import { LEVEL_COLORS, LEVEL_TONE } from '../../../features/logs/levels.ts';
 import { SpanDetail } from '../../../features/traces/SpanDetail.ts';
 import { statusWord, Waterfall } from '../../../features/traces/Waterfall.ts';
 import { deploymentHref, logsHref, pageTitle, stageOf, timeOf } from '../../../links.ts';
@@ -225,7 +225,7 @@ export const TracePage = Html.component({
 const traceLines = <M>(h: Html.H<M>, layout: TraceLayout) =>
   Panel(h, {
     title: 'Logs',
-    description: 'Lines written during the trace, with the span they were written in',
+    description: 'Lines written during the trace, with the span each was written in',
     flush: true,
     children: [
       h.ul
@@ -243,18 +243,23 @@ const traceLines = <M>(h: Html.H<M>, layout: TraceLayout) =>
             return h.li
               .key(l.key)
               .class('trace-line')
+              .attr('data-tone', LEVEL_TONE[l.level])
               .children(
-                h.span.class('t-secondary tabular').children(`+${fmtMs(l.at)}`),
+                h.span.class('trace-line-at').children(`+${fmtMs(l.at)}`),
+                h.span.class('trace-line-level').children(
+                  h.span
+                    .class('log-swatch')
+                    .attr('aria-hidden', 'true')
+                    .style({ background: LEVEL_COLORS[l.level] ?? 'var(--chart-1)' }),
+                  l.level,
+                ),
                 h.span
-                  .attr('data-tone', LEVEL_TONE[l.level] ?? (l.level === 'page' ? 'info' : undefined))
-                  .children(l.level),
-                h.span
-                  .class('min-w-0 break-words')
+                  .class('trace-line-text')
                   .children(
                     l.text,
                     fields === undefined ? null : h.span.class('t-secondary').children(` ${fields}`),
                   ),
-                h.span.class('trace-line-owner truncate').children(owner?.label ?? ''),
+                h.span.class('trace-line-owner').children(owner?.label ?? ''),
               );
           }),
         ),

@@ -193,7 +193,7 @@ export const VitalsTable = Html.component({
       ],
       children: [
         failure !== undefined && !AsyncResult.isSuccess(result)
-          ? h.p.class('t-secondary px-5 py-6').attr('role', 'alert').children(failureMessage(failure))
+          ? h.p.class('t-secondary px-4 py-6').attr('role', 'alert').children(failureMessage(failure))
           : AsyncResult.isSuccess(result) && rows.length === 0
             ? EmptyState(h, { title: 'No page loads in this range' })
             : h.div.class('overflow-x-auto').children(
@@ -352,16 +352,16 @@ export const ElementsCard = Html.component({
               list,
             })
           : failure !== undefined
-            ? h.p.class('t-secondary px-5 py-6').attr('role', 'alert').children(failureMessage(failure))
+            ? h.p.class('t-secondary px-4 py-6').attr('role', 'alert').children(failureMessage(failure))
             : h.div
                 .class('flex flex-col')
                 .attr('aria-busy', 'true')
                 .children(
-                  h.div.class('element-row h-10').children(Skeleton(h, 'h-3 w-16')),
+                  h.div.class('element-row element-head').children(Skeleton(h, 'h-3 w-16')),
                   [70, 55, 62].map((w) =>
                     h.div
                       .key(String(w))
-                      .class('element-row h-11')
+                      .class('element-row')
                       .children(
                         Skeleton(h, 'h-3.5').style({ width: `${w}%` }),
                         Skeleton(h, 'element-page h-3.5 w-24'),

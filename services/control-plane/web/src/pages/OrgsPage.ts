@@ -133,12 +133,12 @@ export const OrgsPage = Html.component({
           children: [
             AsyncResult.isInitial(result)
               ? h.div
-                  .class('grid gap-3 p-5')
+                  .class('grid gap-3 p-4')
                   .attr('aria-busy', 'true')
                   .children(Array.from({ length: 3 }, (_, i) => Skeleton(h, 'h-10 w-full').key(String(i))))
               : !AsyncResult.isSuccess(result)
                 ? h.p
-                    .class('t-secondary p-5')
+                    .class('t-secondary p-4')
                     .attr('role', 'alert')
                     .children(
                       failureOf(result) === undefined
@@ -229,7 +229,7 @@ const orgsTable = (
   );
   const header = (label: string, key: string, numeric = false) =>
     SortHeader(h, { label, key, sort, onSort: OrgsMessage.ClickedSort({ key, numeric }), numeric });
-  return h.table.class('tbl').children(
+  return h.table.class('tbl orgs-table').children(
     h.thead.children(
       h.tr.children(
         header('Org', 'name'),

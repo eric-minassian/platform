@@ -1,25 +1,65 @@
 /*
- * The log workspace: facets beside a card that holds the volume (or the live
- * bar) over a dense list of 28px rows, and the open line in the split panel.
+ * The log workspace fills the page's panel edge to edge: the facets in a
+ * column at the left, and beside them the search row, the volume (or the live
+ * bar) and a dense list of 28px rows; the open line is in the inspector.
  */
 @layer components {
-  .logs-body {
+  /* The workspace takes the page's whole panel: no frame of padding and no cap on its width. */
+  .page[data-fill]:has(> .logs) {
+    max-width: none;
+    padding: 0;
+    gap: 0;
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .logs {
     display: grid;
+    grid-template-columns: 232px minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
-    gap: 12px;
+    grid-template-areas:
+      'facets toolbar'
+      'facets card';
     min-height: 0;
   }
-  .logs-workspace {
-    display: grid;
-    grid-template-columns: 208px minmax(0, 1fr);
-    gap: 20px;
-    min-height: 0;
+  .logs[data-mode='insights'] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      'toolbar'
+      'card';
   }
-  .logs-facets {
-    min-height: 0;
-    overflow-y: auto;
-    padding: 2px 2px 16px 0;
-    scrollbar-width: thin;
+
+  /* ── The search row ─────────────────────────────────────────────────── */
+  .logs-toolbar {
+    grid-area: toolbar;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    min-height: 53px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--divider);
+  }
+  .logs-toolbar-title {
+    flex: 1;
+    min-width: 0;
+    padding-left: 4px;
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 600;
+    color: var(--heading);
+  }
+  .logs-search {
+    flex: 1;
+    min-width: 0;
+  }
+  .log-search {
+    font-size: 12.5px;
+  }
+  .log-search::placeholder {
+    font-family: var(--font-ui);
+    font-size: 13px;
+  }
+  .logs-modes {
+    flex: none;
   }
   .btn.logs-filters-toggle {
     display: none;
@@ -27,50 +67,172 @@
   .logs-filters-toggle > .badge {
     height: 18px;
     padding: 0 6px;
+    font-variant-numeric: tabular-nums;
   }
-  .facet-title {
-    display: block;
-    margin-bottom: 4px;
-    padding: 0;
+
+  /* ── Facets ─────────────────────────────────────────────────────────── */
+  .logs-facets {
+    grid-area: facets;
+    min-height: 0;
+    overflow-y: auto;
+    border-right: 1px solid var(--divider);
+    scrollbar-width: thin;
+  }
+  .facets {
+    display: grid;
+    align-content: start;
+    gap: 6px;
+    padding: 6px 8px 24px;
+  }
+  .facets-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 40px;
+    padding: 0 6px;
+  }
+  .facets-title {
     font-size: 12px;
     line-height: 16px;
     font-weight: 600;
+    color: var(--heading);
+  }
+  .facets-note {
+    padding: 2px 6px 6px;
+    font-size: 12px;
+    line-height: 16px;
     color: var(--text-2);
+  }
+  .facet-group {
+    display: grid;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .facet-legend {
+    display: block;
+    width: 100%;
+    padding: 0;
+  }
+  .facet-toggle {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    height: 28px;
+    padding: 0 6px 0 2px;
+    border: 0;
+    border-radius: var(--radius-row);
+    background: none;
+    color: var(--text-2);
+    font: 500 12px/16px var(--font-ui);
+    text-align: left;
+    cursor: pointer;
+    transition: color var(--motion-fast) var(--ease-responsive);
+  }
+  .facet-toggle:hover {
+    color: var(--heading);
+  }
+  .facet-toggle > .icon {
+    width: 14px;
+    height: 14px;
+    transition: rotate var(--motion-moderate) var(--ease-responsive);
+  }
+  .facet-toggle[aria-expanded='false'] > .icon {
+    rotate: -90deg;
+  }
+  .facet-skeleton-title {
+    height: 28px;
+    padding-left: 20px;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 28px;
   }
   .facet-option {
     display: flex;
     align-items: center;
     gap: 8px;
-    min-height: 26px;
-    padding: 0 4px;
-    margin: 0 -4px;
-    border-radius: var(--radius-control);
+    min-height: 27px;
+    padding: 0 6px;
+    border-radius: var(--radius-row);
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--text);
     cursor: pointer;
+    transition: background var(--motion-fast) var(--ease-responsive);
   }
   .facet-option:hover {
     background: var(--hover);
   }
+  .facet-option > .check {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    border-radius: 4px;
+  }
+  .facet-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .facet-label.mono {
+    font-size: 12px;
+  }
+  .facet-count {
+    flex: none;
+    font-size: 11.5px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .skeleton.facet-skeleton-check {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+  }
+
+  /* ── The card: the volume or the live bar, over the list ────────────── */
   .logs-card {
+    grid-area: card;
     display: flex;
     flex-direction: column;
     min-width: 0;
     min-height: 0;
     overflow: hidden;
-    background: var(--surface);
-    border-radius: var(--radius-container);
-    box-shadow: var(--shadow-container);
   }
   .log-volume {
     flex: none;
     display: grid;
-    gap: 6px;
-    min-height: 140px;
-    padding: 12px 20px 4px;
-    border-bottom: 1px solid var(--divider-2);
+    gap: 4px;
+    padding: 10px 16px 6px;
+    border-bottom: 1px solid var(--divider);
   }
   p.log-volume {
-    min-height: 0;
-    padding-block: 10px;
+    padding-block: 12px;
+    font-size: 12.5px;
+  }
+  .log-volume-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 16px;
+    min-height: 20px;
+  }
+  .log-volume-total {
+    color: var(--text-2);
+    font-size: 12.5px;
+  }
+  .log-volume-total > strong {
+    color: var(--heading);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .log-volume-head > .legend {
+    margin-left: auto;
   }
   .live-bar {
     flex: none;
@@ -78,11 +240,13 @@
     align-items: center;
     gap: 10px;
     height: 44px;
-    padding: 0 12px 0 20px;
-    border-bottom: 1px solid var(--divider-2);
+    padding: 0 12px 0 16px;
+    border-bottom: 1px solid var(--divider);
     color: var(--text-2);
+    font-size: 13px;
   }
   .live-dot {
+    flex: none;
     width: 8px;
     height: 8px;
     border-radius: 50%;
@@ -103,17 +267,22 @@
       animation: none;
     }
   }
+  .logs-tail-flash {
+    flex: none;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--divider);
+  }
 
   /* ── The list ───────────────────────────────────────────────────────── */
   .log-list {
-    --log-cols: 104px 64px 72px minmax(0, 1fr);
+    --log-cols: 96px 64px 64px minmax(0, 1fr);
     flex: 1;
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
     min-height: 0;
   }
   .log-list[data-date] {
-    --log-cols: 164px 64px 72px minmax(0, 1fr);
+    --log-cols: 152px 64px 64px minmax(0, 1fr);
   }
   .log-head,
   .log-row {
@@ -121,14 +290,14 @@
     grid-template-columns: var(--log-cols);
     column-gap: 12px;
     align-items: center;
-    padding: 0 20px;
+    padding: 0 16px;
   }
   .log-head {
-    height: 32px;
-    border-bottom: 1px solid var(--divider);
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--heading);
+    height: 30px;
+    border-bottom: 1px solid var(--divider-2);
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-2);
   }
   .log-viewport {
     min-height: 0;
@@ -144,22 +313,30 @@
     position: relative;
   }
   .log-row {
-    height: 28px;
-    font: 400 12.5px/18px var(--font-code);
+    position: relative;
+    font: 400 12px/18px var(--font-code);
+    color: var(--text);
     cursor: pointer;
   }
   .log-row:hover {
     background: var(--hover);
   }
   .log-list[data-tinted] .log-row[data-level='error'] {
-    background: color-mix(in srgb, var(--bad-flash) 70%, transparent);
+    background: color-mix(in srgb, var(--bad-flash) 80%, transparent);
   }
-  .log-list[data-tinted] .log-row[data-level='warn'] {
-    background: color-mix(in srgb, var(--warn-flash) 70%, transparent);
+  .log-list[data-tinted] .log-row[data-level='error']:hover {
+    background: var(--bad-flash);
   }
   .log-list .log-row[aria-selected='true'] {
     background: var(--selected);
-    box-shadow: inset 2px 0 0 var(--selected-border);
+  }
+  /* The open row: a bar in the accent at its left edge. */
+  .log-row[aria-selected='true']::before {
+    content: '';
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 2px;
+    background: var(--selected-border);
   }
   .log-viewport:focus-visible .log-row[data-active] {
     box-shadow: inset 0 0 0 1px var(--focus);
@@ -175,14 +352,20 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
-    font: 400 12px/16px var(--font-ui);
     color: var(--text-2);
   }
-  .log-dot {
+  .log-level[data-level='error'] {
+    color: var(--bad);
+  }
+  .log-level[data-level='warn'] {
+    color: var(--warn);
+  }
+  /* A level's mark: the square its bars have in the volume above. */
+  .log-swatch {
     flex: none;
     width: 7px;
     height: 7px;
-    border-radius: 50%;
+    border-radius: 2px;
   }
   .log-stream {
     min-width: 0;
@@ -199,7 +382,17 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    color: var(--text);
+  }
+  /* Errors and warnings read in their colour, unless every line is one level. */
+  .log-list[data-tinted] .log-message[data-level='error'] {
+    color: var(--bad);
+  }
+  .log-list[data-tinted] .log-message[data-level='warn'] {
+    color: var(--warn);
+  }
+  .log-message[data-level='system'],
+  .log-message[data-level='debug'] {
+    color: var(--text-2);
   }
   .log-match {
     border-radius: 2px;
@@ -215,34 +408,49 @@
     display: grid;
     place-items: center;
     height: 32px;
-    font-size: 12px;
+    font: 400 12px/16px var(--font-ui);
     color: var(--text-2);
   }
-  .log-search {
-    font-size: 13px;
+  .log-skeleton {
+    overflow: hidden;
   }
-  .log-search::placeholder {
-    font-family: var(--font-ui);
-    font-size: 14px;
+  .log-skeleton-row {
+    display: grid;
+    grid-template-columns: var(--log-cols);
+    column-gap: 12px;
+    align-items: center;
+    height: 28px;
+    padding: 0 16px;
+  }
+  .log-skeleton-row > .skeleton {
+    height: 10px;
+    border-radius: 3px;
+  }
+  .log-skeleton-row > .log-skeleton-time {
+    width: 84px;
+  }
+  .log-skeleton-row > .log-skeleton-level {
+    width: 36px;
+  }
+  .log-skeleton-row > .log-skeleton-stream {
+    width: 44px;
   }
 
   /* ── The open line ──────────────────────────────────────────────────── */
-  .detail-section {
-    display: grid;
-    gap: 6px;
+  .log-detail-keys {
+    display: none;
+    align-items: center;
+    gap: 2px;
+    margin-right: 4px;
   }
-  .log-detail-message {
-    margin: 0;
-    padding-left: 10px;
-    border-left: 2px solid var(--level);
-    font: 400 13px/20px var(--font-code);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    color: var(--text);
+  @media (hover: hover) and (min-width: 1024px) {
+    .log-detail-keys {
+      display: inline-flex;
+    }
   }
   .log-fields {
     display: grid;
-    grid-template-columns: minmax(72px, auto) minmax(0, 1fr) auto;
+    grid-template-columns: minmax(64px, 96px) minmax(0, 1fr) auto;
     column-gap: 12px;
     margin: 0;
     font: 400 12px/18px var(--font-code);
@@ -252,21 +460,22 @@
     grid-column: 1 / -1;
     grid-template-columns: subgrid;
     align-items: start;
+    min-height: 34px;
     border-bottom: 1px solid var(--divider-2);
   }
-  .log-field:last-child {
-    border-bottom: 0;
-  }
   .log-field > dt {
-    padding: 5px 0;
+    padding: 8px 0;
     color: var(--text-2);
+    font-size: 11.5px;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .log-field > dd {
     margin: 0;
-    padding: 5px 0;
+    padding: 8px 0;
     overflow-wrap: anywhere;
+    color: var(--heading);
   }
   .log-field > :last-child {
     align-self: center;
@@ -280,6 +489,10 @@
     .log-field-filter:focus-visible {
       opacity: 1;
     }
+  }
+  .log-raw {
+    max-height: 320px;
+    overflow: auto;
   }
   .log-context {
     /* The anchor's offsetTop is measured from here. */
@@ -295,7 +508,7 @@
   }
   .log-context-line {
     display: grid;
-    grid-template-columns: 150px minmax(0, 1fr);
+    grid-template-columns: 136px minmax(0, 1fr);
     gap: 12px;
     padding: 2px 10px;
   }
@@ -303,12 +516,27 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+  .log-context-line[data-level='error'] > .log-message {
+    color: var(--bad);
+  }
+  .log-context-line[data-level='warn'] > .log-message {
+    color: var(--warn);
+  }
   .log-context-line[data-anchor] {
     background: var(--selected);
     box-shadow: inset 2px 0 0 var(--selected-border);
   }
 
   /* ── Insights ───────────────────────────────────────────────────────── */
+  .logs-insights {
+    grid-area: card;
+    display: grid;
+    align-content: start;
+    gap: 16px;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 20px 24px 32px;
+  }
   .insights-editor:focus-within {
     box-shadow:
       var(--shadow-container),
@@ -318,12 +546,12 @@
     display: block;
     width: 100%;
     min-height: 120px;
-    padding: 14px 20px;
+    padding: 14px 16px;
     border: 0;
     border-radius: var(--radius-container) var(--radius-container) 0 0;
     background: transparent;
-    color: var(--text);
-    font: 400 13px/20px var(--font-code);
+    color: var(--heading);
+    font: 400 12.5px/20px var(--font-code);
     resize: vertical;
     outline: none;
   }
@@ -340,49 +568,104 @@
     overflow-wrap: anywhere;
   }
 
-  /* ── Narrow and phone ───────────────────────────────────────────────── */
+  /* ── Narrow: the facets open from the Filters button, above the list ── */
   @media (max-width: 1023px) {
-    .logs-workspace {
+    .logs {
       grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: auto minmax(0, 1fr);
-      gap: 12px;
+      grid-template-rows: auto auto minmax(0, 1fr);
+      grid-template-areas:
+        'toolbar'
+        'facets'
+        'card';
     }
     .logs-facets {
       display: none;
-      max-height: 40vh;
-      padding: 12px 16px;
-      background: var(--surface);
-      border-radius: var(--radius-container);
-      box-shadow: var(--shadow-container);
+      max-height: 44vh;
+      border-right: 0;
+      border-bottom: 1px solid var(--divider);
+      background: var(--subtle);
     }
     .logs-facets[data-shown] {
       display: block;
     }
+    /* Side by side when there's room: each facet a column. */
+    .facets {
+      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+      align-items: start;
+      gap: 4px 12px;
+    }
+    .facets-head,
+    .facets > .facets-note {
+      grid-column: 1 / -1;
+    }
     .btn.logs-filters-toggle {
       display: inline-flex;
+      flex: none;
     }
   }
+
+  /* ── Phone: two-line rows, and room for the bottom bar ──────────────── */
   @media (max-width: 767px) {
-    .log-list,
-    .log-list[data-date] {
-      --log-cols: 84px 8px minmax(0, 1fr);
+    .logs-toolbar {
+      flex-wrap: wrap;
+      padding: 10px 12px;
     }
-    .log-head,
-    .log-row {
-      padding: 0 12px;
-      column-gap: 8px;
+    .logs-search {
+      flex-basis: 100%;
     }
-    .log-list .log-stream {
-      display: none;
-    }
-    .log-level {
-      font-size: 0;
-    }
-    .log-head > :nth-child(2) {
-      visibility: hidden;
+    .logs[data-mode='insights'] .logs-toolbar-title {
+      flex-basis: auto;
     }
     .log-volume {
       padding-inline: 12px;
+    }
+    .log-head {
+      display: none;
+    }
+    /* The time, the level and the stream on a line over the message, which wraps. */
+    .log-list .log-row {
+      grid-template-columns: auto auto minmax(0, 1fr);
+      grid-template-areas:
+        'time level stream'
+        'message message message';
+      row-gap: 3px;
+      align-items: center;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--divider-2);
+    }
+    .log-row .log-time {
+      grid-area: time;
+    }
+    .log-row .log-level {
+      grid-area: level;
+      font-size: 11.5px;
+    }
+    .log-row .log-stream {
+      grid-area: stream;
+      justify-self: end;
+      font-size: 11.5px;
+    }
+    .log-row .log-message {
+      grid-area: message;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .log-skeleton-row {
+      grid-template-columns: auto auto minmax(0, 1fr);
+      height: 52px;
+      padding: 0 14px;
+    }
+    .log-skeleton-row > .log-skeleton-message {
+      grid-column: 1 / -1;
+    }
+    /* The bottom bar floats over the list's end: its last rows scroll clear of it. */
+    .log-viewport,
+    .log-empty,
+    .logs-insights {
+      padding-bottom: 84px;
+    }
+    .logs-insights {
+      padding-inline: 16px;
     }
   }
 }

@@ -219,12 +219,12 @@ const secretsPanel = (
       AsyncResult.match(result, {
         onInitial: () =>
           h.div
-            .class('grid gap-3 px-5 pb-4')
+            .class('grid gap-3 px-4 pb-4')
             .attr('aria-busy', 'true')
             .children(Array.from({ length: 3 }, (_, i) => Skeleton(h, 'h-6 w-full').key(String(i)))),
         onFailure: () =>
           h.p
-            .class('t-secondary px-5 pb-4')
+            .class('t-secondary px-4 pb-4')
             .attr('role', 'alert')
             .children(
               failureOf(result) === undefined
@@ -291,7 +291,7 @@ const secretsTable = (
                 title: r.updatedAt === undefined ? undefined : fmtDateTime(r.updatedAt),
               })
               .children(r.updatedAt === undefined ? '—' : relTime(r.updatedAt)),
-            h.td.class('w-0 whitespace-nowrap text-right').children(rowAction(h, r, busy)),
+            h.td.class('w-0 py-0 whitespace-nowrap text-right').children(rowAction(h, r, busy)),
           );
         }),
       ),

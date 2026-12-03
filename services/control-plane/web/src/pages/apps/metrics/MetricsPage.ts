@@ -144,30 +144,33 @@ export const MetricsPage = Html.component({
         }),
         Panel(h, {
           label: 'Chart',
+          flush: true,
           children: [
-            h.div.class('mb-4 flex flex-wrap items-center gap-2').children(
+            h.div.class('chart-toolbar').children(
               segmented('Chart', view.chart, CHARTS, (chart) => change({ ...view, chart })),
               scaled
                 ? segmented('Scale', view.scale ?? 'linear', SCALES, (scale) => change({ ...view, scale }))
                 : null,
               h.span
-                .class('t-small t-secondary tabular ml-auto')
+                .class('chart-toolbar-note')
                 .children(bucketLabel(QUERY_RESOLUTION_MS[resolutionOf(time)])),
             ),
-            MetricView(h, {
-              key: 'chart',
-              props: {
-                app,
-                stage,
-                time,
-                view,
-                height: 340,
-                legend: true,
-                empty: 'No data in this range',
-                zoomable: true,
-              },
-              onEmit: { Zoomed: ({ from, to }) => MetricsMessage.ZoomedChart({ from, to }) },
-            }),
+            h.div.class('chart-body').children(
+              MetricView(h, {
+                key: 'chart',
+                props: {
+                  app,
+                  stage,
+                  time,
+                  view,
+                  height: 340,
+                  legend: true,
+                  empty: 'No data in this range',
+                  zoomable: true,
+                },
+                onEmit: { Zoomed: ({ from, to }) => MetricsMessage.ZoomedChart({ from, to }) },
+              }),
+            ),
           ],
         }),
         scaled

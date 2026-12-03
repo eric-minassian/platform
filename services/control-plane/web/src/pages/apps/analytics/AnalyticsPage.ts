@@ -134,7 +134,7 @@ export const AnalyticsPage = Html.component({
       ZoomedChart: (msg) => patch(zoomTo(msg.from, msg.to), 'push'),
     });
   },
-  head: ({ props }) => [Head.title(pageTitle('Analytics', props.route))],
+  head: ({ props }) => [Head.title(pageTitle('Traffic', props.route))],
   view: (h) => {
     const { route } = h.props;
     const { search } = route;
@@ -158,7 +158,7 @@ export const AnalyticsPage = Html.component({
     return Page(h, {
       children: [
         PageHeader(h, {
-          title: 'Analytics',
+          title: 'Traffic',
           description: 'Visitors and page views, measured in the browsers that load this stage’s pages.',
           actions: [
             summary !== undefined

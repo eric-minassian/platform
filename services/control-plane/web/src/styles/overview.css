@@ -1,3 +1,519 @@
 /* The overview: the app's cockpit (its live deployment, health, one chart, what needs attention). */
 @layer components {
+  /* ── The header: the app's mark, name and status, its repository and a visit ── */
+  .overview-header {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 12px 14px;
+  }
+  /* A phone keeps the mark beside the name and puts the buttons under both. */
+  @media (width < 40rem) {
+    .overview-header {
+      grid-template-columns: auto minmax(0, 1fr);
+    }
+    .overview-header > :last-child {
+      grid-column: 1 / -1;
+    }
+  }
+  .overview-header > .app-mark {
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    font-size: 17px;
+  }
+
+  /* ── The live deployment, in one line: facts between hairlines ─────────── */
+  .live-strip {
+    container-type: inline-size;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    min-height: 48px;
+    padding: 8px 10px 8px 16px;
+  }
+  .live-label {
+    flex: none;
+    padding-right: 16px;
+    border-right: 1px solid var(--divider);
+    color: var(--text-2);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 20px;
+    white-space: nowrap;
+  }
+  .live-facts {
+    display: flex;
+    flex: 1 1 0;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 0;
+    min-width: 0;
+    margin: 0;
+    font-size: 13px;
+  }
+  .live-fact {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    padding: 0 14px;
+  }
+  .live-fact:first-child {
+    padding-left: 0;
+  }
+  .live-fact + .live-fact {
+    border-left: 1px solid var(--divider-2);
+  }
+  .live-fact > dd {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    margin: 0;
+    color: var(--text);
+  }
+  /* Where it came from takes what the line has left, its message cut short. */
+  .live-fact[data-fact='source'] {
+    flex: 1 1 12rem;
+  }
+  .live-fact[data-fact='source'] > dd {
+    width: 100%;
+  }
+  .live-actions {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+  }
+  .live-nothing {
+    flex: 1 1 20rem;
+    color: var(--text-2);
+  }
+  /* A narrow strip: its label and actions on top, a fact to a line under them. */
+  @container (max-width: 52rem) {
+    .live-label {
+      border-right: 0;
+      padding-right: 0;
+    }
+    .live-actions {
+      order: 1;
+    }
+    .live-facts {
+      order: 2;
+      flex-basis: 100%;
+      display: grid;
+      gap: 6px;
+      padding-bottom: 4px;
+    }
+    .live-fact,
+    .live-fact:first-child {
+      padding: 0;
+    }
+    .live-fact + .live-fact {
+      border-left: 0;
+    }
+  }
+
+  /* ── Health: tiles between hairlines, each with its trend along the bottom ─ */
+  .tiles {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    overflow: hidden;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+    box-shadow: var(--shadow-container);
+  }
+  /* Each tile draws the hairlines on its left and top; the card's edge hides those at its border. */
+  .tile {
+    display: grid;
+    grid-template-rows: auto auto 1fr;
+    gap: 2px;
+    min-width: 0;
+    padding: 12px 14px 0;
+    box-shadow:
+      -1px 0 0 var(--divider-2),
+      0 -1px 0 var(--divider-2);
+  }
+  .tile-label {
+    color: var(--text-2);
+    font-size: 12.5px;
+    line-height: 18px;
+  }
+  .tile-figure {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 8px;
+    min-width: 0;
+  }
+  .tile-value {
+    color: var(--heading);
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 28px;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .tile-value[data-tone='bad'] {
+    color: var(--bad);
+  }
+  .tile-delta {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 16px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .tile-delta > .icon {
+    width: 12px;
+    height: 12px;
+  }
+  .tile-delta[data-tone='ok'] {
+    color: var(--ok);
+  }
+  .tile-delta[data-tone='bad'] {
+    color: var(--bad);
+  }
+  .tile-spark {
+    align-self: end;
+    height: 36px;
+    margin: 8px -14px 0;
+  }
+  .tile-spark > svg {
+    width: 100%;
+    height: 100%;
+  }
+  .uptime-bars {
+    display: flex;
+    align-items: stretch;
+    gap: 2px;
+    height: 100%;
+    padding: 8px 14px 12px;
+  }
+  .uptime-bars > span {
+    flex: 1 1 0;
+    min-width: 1px;
+    border-radius: 1px;
+    background: var(--ok-edge);
+  }
+  .uptime-bars > span[data-state='down'] {
+    background: var(--bad-edge);
+  }
+
+  /* ── The one chart: what it draws, picked above it ─────────────────────── */
+  .overview-chart-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding: 12px 12px 4px 16px;
+  }
+  .overview-chart-header > .seg {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .overview-chart-about {
+    flex: 1 1 10rem;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: 12.5px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* ── Two columns: what needs a look and the routes; the stage around them ─ */
+  .overview-columns {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: 20px;
+  }
+  @media (width >= 75rem) {
+    .overview-columns {
+      grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    }
+  }
+  .overview-column {
+    display: grid;
+    align-content: start;
+    gap: 20px;
+    min-width: 0;
+  }
+
+  /* A card's rows, between hairlines; a row that's a link lights up under the pointer. */
+  .card-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .card-list > li + li {
+    border-top: 1px solid var(--divider-2);
+  }
+  .card-list a:hover,
+  .stage-card:hover {
+    background: var(--hover);
+  }
+  .card-list a:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 2px var(--focus);
+  }
+  .card-list > li:last-child > a,
+  .card-list > li:last-child > .stage-card {
+    border-radius: 0 0 calc(var(--radius-container) - 1px) calc(var(--radius-container) - 1px);
+  }
+  .card-note {
+    padding: 14px 16px;
+    color: var(--text-2);
+  }
+  .card-more {
+    padding: 10px 16px;
+    border-top: 1px solid var(--divider-2);
+    font-size: 12.5px;
+  }
+
+  /* ── Needs attention ───────────────────────────────────────────────────── */
+  .attn-row {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 12px;
+    padding: 10px 16px;
+    color: inherit;
+    text-decoration: none;
+  }
+  .attn-icon {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border: 1px solid var(--divider);
+    border-radius: 8px;
+    background: var(--subtle);
+    color: var(--text-2);
+  }
+  .attn-icon[data-tone='bad'] {
+    border-color: var(--bad-flash-border);
+    background: var(--bad-flash);
+    color: var(--bad);
+  }
+  .attn-icon[data-tone='warn'] {
+    border-color: var(--warn-flash-border);
+    background: var(--warn-flash);
+    color: var(--warn);
+  }
+  .attn-icon[data-tone='ok'] {
+    border-color: var(--ok-flash-border);
+    background: var(--ok-flash);
+    color: var(--ok);
+  }
+  .attn-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .attn-detail {
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: 12.5px;
+    line-height: 18px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .attn-meta {
+    color: var(--text-2);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .attn-clear {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 16px;
+  }
+
+  /* ── Routes: the method quiet beside the path ──────────────────────────── */
+  .top-route {
+    display: flex;
+    align-items: baseline;
+    min-width: 0;
+  }
+  .top-route-method {
+    flex: none;
+    width: 3.5em;
+    color: var(--text-2);
+    font: 500 11.5px var(--font-code);
+  }
+  .top-route-path {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* A phone sets the method over the path, which wraps at its slashes rather than being cut. */
+  @media (width < 40rem) {
+    .top-route {
+      flex-direction: column;
+    }
+    .top-route-method {
+      width: auto;
+      font-size: 10.5px;
+      line-height: 14px;
+    }
+    .top-route-path {
+      white-space: normal;
+    }
+  }
+
+  /* ── The other stages ──────────────────────────────────────────────────── */
+  .stage-card {
+    position: relative;
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 12px;
+    padding: 10px 16px;
+  }
+  .stage-card-icon {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border: 1px solid var(--divider);
+    border-radius: 8px;
+    color: var(--text-2);
+  }
+  .stage-card-name {
+    color: var(--heading);
+    font-weight: 500;
+    text-decoration: none;
+  }
+  /* The name's link covers the row. */
+  .stage-card-name::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+  }
+  .stage-card-name:focus-visible {
+    outline: none;
+  }
+  .stage-card:has(.stage-card-name:focus-visible) {
+    box-shadow: inset 0 0 0 2px var(--focus);
+  }
+
+  /* ── Speed ─────────────────────────────────────────────────────────────── */
+  .speed-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto 9.5rem;
+    align-items: center;
+    column-gap: 16px;
+    min-height: 40px;
+    padding: 8px 16px;
+  }
+  .speed-value {
+    color: var(--heading);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+  }
+  .speed-value[data-tone='warn'] {
+    color: var(--warn);
+  }
+  .speed-value[data-tone='bad'] {
+    color: var(--bad);
+  }
+
+  /* ── Resources: what's declared, then how to add the rest ──────────────── */
+  .res-row {
+    display: grid;
+    grid-template-columns: 16px auto minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 10px;
+    min-height: 38px;
+    padding: 8px 16px;
+    color: inherit;
+    text-decoration: none;
+  }
+  .res-row > .icon {
+    color: var(--text-2);
+  }
+  .res-name {
+    overflow: hidden;
+    color: var(--heading);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .res-kind {
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .res-value {
+    overflow: hidden;
+    max-width: 14rem;
+    color: var(--text-2);
+    font-size: 12.5px;
+    text-align: right;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .res-missing {
+    border-top: 1px solid var(--divider-2);
+    background: var(--subtle);
+    border-radius: 0 0 calc(var(--radius-container) - 1px) calc(var(--radius-container) - 1px);
+  }
+  .res-missing-title {
+    padding: 10px 16px 2px;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .res-missing .card-list > li + li {
+    border-top: 0;
+  }
+  .res-absent {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr);
+    column-gap: 10px;
+    padding: 6px 16px 8px;
+  }
+  .res-absent > .icon {
+    margin-top: 2px;
+    color: var(--text-2);
+  }
+  .res-absent-name {
+    color: var(--text);
+  }
+  .res-absent-how {
+    color: var(--text-2);
+    font-size: 12.5px;
+    line-height: 18px;
+  }
+
+  /* ── Recent deployments ────────────────────────────────────────────────── */
+  .recent-row {
+    display: grid;
+    grid-template-columns: 8px minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 12px;
+    padding: 10px 16px;
+    color: inherit;
+    text-decoration: none;
+  }
+  .recent-message {
+    overflow: hidden;
+    color: var(--heading);
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }

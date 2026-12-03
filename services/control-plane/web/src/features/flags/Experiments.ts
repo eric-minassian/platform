@@ -185,14 +185,14 @@ export const Experiments = Html.component({
         children: [
           failure === undefined
             ? h.div
-                .class('grid gap-3 px-5 py-4')
+                .class('grid gap-3 px-4 py-4')
                 .attr('aria-busy', 'true')
                 .children(
                   Array.from({ length: variantsOf(flag).length + 1 }, (_, i) =>
                     Skeleton(h, 'h-4 w-full').key(String(i)),
                   ),
                 )
-            : h.p.class('t-secondary px-5 py-4').attr('role', 'alert').children(failureMessage(failure)),
+            : h.p.class('t-secondary px-4 py-4').attr('role', 'alert').children(failureMessage(failure)),
         ],
       });
     }
@@ -319,9 +319,9 @@ const results = (
           value !== undefined
             ? resultsTable(h, value, variantsOf(flag))
             : failure !== undefined
-              ? h.p.class('t-secondary px-5 py-4').attr('role', 'alert').children(failureMessage(failure))
+              ? h.p.class('t-secondary px-4 py-4').attr('role', 'alert').children(failureMessage(failure))
               : h.div
-                  .class('grid gap-3 px-5 py-4')
+                  .class('grid gap-3 px-4 py-4')
                   .attr('aria-busy', 'true')
                   .children(
                     Array.from({ length: Math.max(2, x.variants.length) }, (_, i) =>

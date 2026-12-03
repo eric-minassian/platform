@@ -148,7 +148,7 @@ export const RuleDetail = Html.component({
           onEmit: { Zoomed: ({ from, to }) => RuleDetailMessage.ZoomedChart({ from, to }) },
         }),
         h.p
-          .class('t-small t-secondary mt-3')
+          .class('rule-note')
           .children(
             `${rule.evaluatedAt === undefined ? '' : `Checked ${relTime(rule.evaluatedAt)} · `}${
               rule.condition.minutes === 60 ? 'Hourly' : `${rule.condition.minutes}-minute`

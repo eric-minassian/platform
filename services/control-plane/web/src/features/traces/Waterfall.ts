@@ -24,6 +24,38 @@ import { IconButton, Panel } from '../../ui/parts.ts';
 /** A row's height. */
 export const SPAN_ROW = 32;
 
+/** What each family of calls draws in, so a trace reads by what it waited on. */
+const SPAN_COLORS: Readonly<Record<string, string>> = {
+  db: 'var(--chart-4)',
+  fetch: 'var(--chart-3)',
+  storage: 'var(--chart-5)',
+  queue: 'var(--chart-6)',
+  email: 'var(--chart-2)',
+  realtime: 'var(--chart-8)',
+};
+
+const ROOT_FAMILY: Readonly<Record<string, string>> = { req: 'request', job: 'job', view: 'page view' };
+/** The legend's order after the trace's own kind (which leads): the families, then the rest. */
+const FAMILY_ORDER = [...Object.keys(SPAN_COLORS), 'other', 'failed'];
+
+/** What a span's colour stands for: its root's kind, or the family of its call (`db.query` is `db`). */
+export function spanFamily(s: Pick<TraceSpan, 'op' | 'failed' | 'event'>): string {
+  if (s.failed) return 'failed';
+  if (s.event.t !== 'span') return ROOT_FAMILY[s.event.t] ?? s.event.t;
+  const family = s.op.split('.')[0] ?? '';
+  return family in SPAN_COLORS ? family : 'other';
+}
+
+/**
+ * A span's bar colour: the request, job or page view in the first chart colour, its calls by
+ * family, anything else slate, and a failure red.
+ */
+export function spanColor(s: Pick<TraceSpan, 'op' | 'failed' | 'event'>): string {
+  if (s.failed) return 'var(--bad-mark)';
+  if (s.event.t !== 'span') return 'var(--chart-1)';
+  return SPAN_COLORS[s.op.split('.')[0] ?? ''] ?? 'var(--chart-slate)';
+}
+
 /** How a span's status reads: a request's code, else OK or Failed. */
 export const statusWord = (s: TraceSpan): string =>
   s.event.t === 'req' ? s.status : s.failed ? 'Failed' : 'OK';
@@ -185,14 +217,42 @@ export const Waterfall = Html.component({
     const view = layout.root?.event.t === 'view';
     const rowId = (value: string) => h.id('span', value);
     const intervals = Math.max(1, axis.ticks.length - 1);
+    // What the bars' colours stand for: the trace's own kind first, its calls' families, then failures.
+    const families = new Map<string, string>();
+    for (const s of layout.byValue.values()) {
+      const family = spanFamily(s);
+      if (!families.has(family)) families.set(family, spanColor(s));
+    }
+    const legendOrder = (family: string) => {
+      const i = FAMILY_ORDER.indexOf(family);
+      return i < 0 ? -1 : i;
+    };
+    const ordered = [...families].toSorted(([a], [b]) => legendOrder(a) - legendOrder(b));
+    const legend =
+      families.size < 2
+        ? null
+        : h.ul
+            .class('legend wf-legend max-md:hidden')
+            .attr('aria-label', 'Span colours')
+            .children(
+              ordered.map(([family, color]) =>
+                h.li
+                  .key(family)
+                  .class('legend-item')
+                  .children(h.span.class('legend-swatch').style({ background: color }), family),
+              ),
+            );
     return Panel(h, {
       title: 'Spans',
       description: `${fmtNum(spanCount)} ${spanCount === 1 ? 'span' : 'spans'} over ${fmtMs(layout.total)}`,
       flush: true,
       actions:
         branches.length === 0
-          ? undefined
+          ? legend === null
+            ? undefined
+            : [legend]
           : [
+              legend,
               IconButton(h, { icon: 'treeview-expand', label: 'Expand all spans', size: 's' }).on(
                 'click',
                 WaterfallMessage.ClickedExpandAll(),
@@ -319,6 +379,7 @@ export const Waterfall = Html.component({
                                   h.span.class('wf-bar').style({
                                     left: pct(s.start),
                                     width: `max(2px, ${(s.duration / span) * 100}%)`,
+                                    background: spanColor(s),
                                   }),
                                   marks,
                                 ),

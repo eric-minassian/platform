@@ -97,7 +97,7 @@ export const FlagsPage = Html.component({
           children: [
             flags === undefined || (undecided && !flags.some((f) => f.declared))
               ? failure !== undefined && flags === undefined
-                ? h.p.class('t-secondary px-5 py-6').attr('role', 'alert').children(failureMessage(failure))
+                ? h.p.class('t-secondary px-4 py-6').attr('role', 'alert').children(failureMessage(failure))
                 : flagsLoading(h)
               : flags.length === 0
                 ? EmptyState(h, {
@@ -236,7 +236,7 @@ const flagsLoading = <M>(h: Html.H<M>) =>
       Array.from({ length: 4 }, (_, i) =>
         h.div
           .key(String(i))
-          .class('flex h-[62px] items-center gap-6 border-b border-[var(--divider-2)] px-5')
+          .class('flex h-[62px] items-center gap-6 border-b border-[var(--divider-2)] px-4')
           .children(
             h.div.class('grid w-48 gap-1.5').children(Skeleton(h, 'h-3.5 w-32'), Skeleton(h, 'h-3 w-24')),
             Skeleton(h, 'h-4 w-16'),

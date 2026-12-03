@@ -24,14 +24,16 @@ import { bucketFormat, timeFormat } from '#domain/time';
 import {
   BAR_SLOT_PX,
   barBudget,
+  CHART_THEME,
+  GRID,
   intervalsFor,
   linearAxis,
   logAxis,
   mergeBuckets,
-  TICK_LABELS,
   tickLabel,
   timeAxis,
   timeDomain,
+  valueAxis,
 } from './axis.ts';
 import { ChartFrames } from './ChartFrames.ts';
 import { ChartGroup } from './ChartGroup.ts';
@@ -431,12 +433,12 @@ function definitionOf(
       x: { scale: x, axis: xAxis },
       y: {
         scale: y,
-        grid: true,
-        axis: { ticks: { values: axis.ticks, format: tickLabel(format) }, tickLabels: TICK_LABELS },
+        grid: GRID,
+        axis: valueAxis({ values: axis.ticks, format: tickLabel(format) }),
       },
     },
     ...(marked ? { margin: { top: MARKER_STRIP_PX } } : {}),
-    theme: { grid: 'var(--chart-grid)', muted: 'var(--text-2)', foreground: 'var(--text-2)' },
+    theme: CHART_THEME,
     focus: 'group-x',
     maxFocusDistance: Number.POSITIVE_INFINITY,
     ...(cursor

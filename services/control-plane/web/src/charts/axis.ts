@@ -212,8 +212,31 @@ export function tickAnchor(
   return t === ticks[0] && t === start ? 'start' : 'middle';
 }
 
-/** Tick labels: 12px, in the axis text color rather than TanStack's faded default (10px on a narrow chart). */
-export const TICK_LABELS = { fontSize: 12, opacity: 1 } as const;
+/** Tick labels: 11px, in the axis text color rather than TanStack's faded default (10px on a narrow chart). */
+export const TICK_LABELS = { fontSize: 11, opacity: 1 } as const;
+
+/** Every chart's paint: hairline gridlines, and labels in the secondary text colour. */
+export const CHART_THEME = {
+  grid: 'var(--chart-grid)',
+  muted: 'var(--text-2)',
+  foreground: 'var(--text-2)',
+} as const;
+
+/**
+ * Gridlines in the `--chart-grid` hairline as it is: TanStack fades its grid group to 11%, which
+ * would all but hide a colour that is already faint.
+ */
+export const GRID = { stroke: 'var(--chart-grid)', strokeOpacity: 1, strokeWidth: 1 } as const;
+
+/** A value axis: its labels beside the gridlines, with no line or tick stubs of its own. */
+export const valueAxis = <T>(ticks: {
+  readonly values: readonly T[];
+  readonly format: (value: T) => string;
+}) => ({
+  line: false,
+  ticks: { ...ticks, line: false as const },
+  tickLabels: TICK_LABELS,
+});
 
 const DAY = 86_400_000;
 
@@ -286,7 +309,9 @@ export function timeAxis({
     label: (t) => format(new Date(t)),
   });
   return {
-    ticks: { values: values.map((t) => new Date(t)), format },
+    // The time axis keeps its baseline, a shade darker than the gridlines; no tick stubs.
+    line: { stroke: 'var(--chart-axis)', strokeOpacity: 1 },
+    ticks: { values: values.map((t) => new Date(t)), format, line: false as const },
     tickLabels: {
       ...TICK_LABELS,
       // `timeTicks` spaced them already; thinning would drop an end.

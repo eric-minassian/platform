@@ -147,7 +147,7 @@ export const AlertsPage = Html.component({
             ),
           ),
           cell().attr('data-numeric', '').children(valueOf(r)),
-          cell().class('t-secondary whitespace-nowrap max-sm:hidden').children(relTime(r.stateSince)),
+          cell().class('t-secondary whitespace-nowrap tabular max-sm:hidden').children(relTime(r.stateSince)),
           cell()
             .class('max-sm:hidden')
             .children(
@@ -180,11 +180,25 @@ export const AlertsPage = Html.component({
         AsyncResult.isInitial(result)
           ? Panel(h, {
               label: 'Alert rules',
+              flush: true,
               children: [
-                h.div
-                  .class('grid gap-3')
-                  .attr('aria-busy', 'true')
-                  .children([0, 1, 2, 3].map((i) => Skeleton(h, 'h-5 w-full').key(String(i)))),
+                h.div.attr('aria-busy', 'true').children(
+                  [0, 1, 2].map((i) =>
+                    h.div
+                      .key(String(i))
+                      .class('row-skeleton grid-cols-[5rem_minmax(0,1fr)_4rem]')
+                      .children(
+                        Skeleton(h, 'w-14'),
+                        h.div
+                          .class('row-skeleton-lines')
+                          .children(
+                            Skeleton(h, ['w-36', 'w-32', 'w-28'][i] ?? 'w-32'),
+                            Skeleton(h, ['w-3/5', 'w-1/2', 'w-2/3'][i] ?? 'w-1/2'),
+                          ),
+                        Skeleton(h, 'ml-auto w-10'),
+                      ),
+                  ),
+                ),
               ],
             })
           : failure !== undefined && all.length === 0

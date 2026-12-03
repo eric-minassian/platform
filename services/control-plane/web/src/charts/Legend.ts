@@ -134,9 +134,23 @@ export const ChartLegend = <M>(
     );
 };
 
-/** A chart's place while it loads: its size, shimmering. */
+/**
+ * A chart's place while it loads, shaped like one: its size, its gridlines, and stubs where the
+ * axis labels go, shimmering.
+ */
 export const ChartSkeleton = <M>(h: Html.H<M>, height: number) =>
   h.div
-    .class('skeleton w-full')
+    .class('chart-skeleton')
     .attrs({ 'aria-busy': 'true' })
-    .style({ height: `${height}px` });
+    .style({ height: `${height}px` })
+    .children(
+      h.div
+        .class('chart-skeleton-y')
+        .attr('aria-hidden', 'true')
+        .children([0, 1, 2].map((i) => h.div.key(String(i)).class('skeleton'))),
+      h.div.class('chart-skeleton-plot').attr('aria-hidden', 'true'),
+      h.div
+        .class('chart-skeleton-x')
+        .attr('aria-hidden', 'true')
+        .children([0, 1, 2, 3, 4].map((i) => h.div.key(String(i)).class('skeleton'))),
+    );

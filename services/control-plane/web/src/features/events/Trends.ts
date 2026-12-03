@@ -171,7 +171,7 @@ export const Trends = Html.component({
             dimmed: AsyncResult.isSuccess(result) && result.waiting,
             children: [
               failure !== undefined && data === undefined
-                ? h.p.class('t-secondary px-5 py-6').attr('role', 'alert').children(failureMessage(failure))
+                ? h.p.class('t-secondary px-4 py-6').attr('role', 'alert').children(failureMessage(failure))
                 : eventsTable(h, data, colors, model.sort ?? BY_COUNT, selected?.name),
             ],
           }),

@@ -8,6 +8,7 @@ describe('analytics', () => {
   it.live('five figures against the previous period, a chart, the live count and the breakdowns', () =>
     withConsole('/apps/atlas/analytics', (play) =>
       Effect.gen(function* () {
+        yield* play.expect(HtmlLocator.role('heading', { name: 'Traffic', level: 1 })).toExist();
         yield* play.expect(Locator.text(' online')).toHaveText(/^[\d.,]+K? visitors? online$/);
         for (const label of ['Visitors', 'Page views', 'Sessions', 'Bounce rate', 'Time per session'])
           yield* play.expect(Locator.text(label)).toExist();

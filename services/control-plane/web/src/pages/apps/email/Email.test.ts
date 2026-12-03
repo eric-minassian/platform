@@ -25,9 +25,7 @@ describe('email', () => {
 
   it.live('a stage without email says how to add it', () =>
     withConsole('/apps/atlas/email', (play) =>
-      Effect.gen(function* () {
-        yield* play.expect(Locator.text('atlas has no email on prod')).toExist();
-      }),
+      play.expect(Locator.text('atlas has no email on prod')).toExist(),
     ),
   );
 });

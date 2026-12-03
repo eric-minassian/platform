@@ -20,7 +20,7 @@ import { ListErrors } from '../../../queries/observe.ts';
 import { AppRoute, ErrorSource, ErrorStatus } from '../../../routes.ts';
 import type { IconName } from '../../../ui/Icon.ts';
 import { Page } from '../../../ui/Page.ts';
-import { EmptyState, PageHeader, Panel, Skeleton, StatusChip } from '../../../ui/parts.ts';
+import { Badge, EmptyState, PageHeader, Panel, Skeleton, StatusChip } from '../../../ui/parts.ts';
 
 const ErrorsRoute = AppRoute.subset(['Errors']);
 type ErrorsRoute = typeof ErrorsRoute.Type;
@@ -197,22 +197,22 @@ export const ErrorsPage = Html.component({
             .attr('data-truncate', '')
             .children(
               h.div
-                .class('grid min-w-0 max-w-[40rem] gap-0.5')
+                .class('grid min-w-0 max-w-[44rem] gap-0.5')
                 .children(
-                  h.span.class('block truncate font-medium text-[var(--heading)]').children(g.name),
                   h.span
-                    .class('flex min-w-0 items-center gap-2 t-small t-secondary')
+                    .class('error-name')
                     .children(
-                      isBrowser(g) ? h.span.class('badge').children('Browser') : null,
-                      h.span.class('truncate').children(g.message),
+                      h.span.class('mono').children(g.name),
+                      isBrowser(g) ? Badge(h, 'Browser', 'info') : null,
                     ),
+                  h.span.class('error-summary').children(g.message),
                 ),
             ),
           status === 'all'
             ? h.td.class('max-sm:hidden').children(StatusChip(h, statusTone(g.status), statusText(g.status)))
             : null,
           h.td.attr('data-numeric', '').children(fmtNum(g.count)),
-          h.td.class('whitespace-nowrap t-secondary').children(relTime(g.lastSeen)),
+          h.td.class('whitespace-nowrap t-secondary tabular').children(relTime(g.lastSeen)),
         );
     };
     return Page(h, {
@@ -221,7 +221,7 @@ export const ErrorsPage = Html.component({
           title: 'Errors',
           description: "Grouped by name, message and the first frame of the app's own code.",
         }),
-        h.div.class('flex flex-wrap items-center gap-2').children(
+        h.div.class('filter-row').children(
           segmented('Status', status, STATUSES, (next) => ErrorsMessage.ClickedStatus({ status: next })),
           // Last in the row: known once the stage's manifest is, it moves nothing when it comes.
           sources
@@ -234,17 +234,23 @@ export const ErrorsPage = Html.component({
           dimmed: AsyncResult.isSuccess(result) && result.waiting,
           children: [
             AsyncResult.isInitial(result)
-              ? h.div
-                  .class('grid gap-3 p-5')
-                  .attr('aria-busy', 'true')
-                  .children(
-                    [0, 1, 2, 3, 4].map((i) =>
-                      h.div
-                        .key(String(i))
-                        .class('grid gap-1.5')
-                        .children(Skeleton(h, 'h-4 w-2/5'), Skeleton(h, 'h-3 w-3/5')),
-                    ),
-                  )
+              ? h.div.attr('aria-busy', 'true').children(
+                  [0, 1, 2, 3].map((i) =>
+                    h.div
+                      .key(String(i))
+                      .class('row-skeleton grid-cols-[minmax(0,1fr)_3rem_5rem]')
+                      .children(
+                        h.div
+                          .class('row-skeleton-lines')
+                          .children(
+                            Skeleton(h, ['w-28', 'w-24', 'w-32', 'w-20'][i] ?? 'w-24'),
+                            Skeleton(h, ['w-3/5', 'w-1/2', 'w-2/5', 'w-2/3'][i] ?? 'w-1/2'),
+                          ),
+                        Skeleton(h, 'ml-auto w-8'),
+                        Skeleton(h, 'w-14'),
+                      ),
+                  ),
+                )
               : failure !== undefined && all.length === 0
                 ? h.p.class('t-secondary p-5').attr('role', 'alert').children(failureMessage(failure))
                 : groups.length === 0

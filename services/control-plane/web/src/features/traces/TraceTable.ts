@@ -107,7 +107,7 @@ export const TraceTable = Html.component({
           preventDefault: true,
         })
         .children(
-          cell().class('mono t-small t-secondary whitespace-nowrap').children(when(t.ts)),
+          cell().class('mono t-small t-secondary whitespace-nowrap tabular').children(when(t.ts)),
           h.td.attr('data-truncate', '').children(
             h.a
               .class('link block truncate')
@@ -126,15 +126,13 @@ export const TraceTable = Html.component({
           cell()
             .attr('data-numeric', '')
             .children(
-              h.span.class('inline-flex items-center justify-end gap-2').children(
+              h.span.class('trace-dur').children(
                 h.span
                   .class('trace-bar max-sm:hidden')
                   .attrs({ 'aria-hidden': 'true', 'data-failed': t.failed ? '' : undefined })
-                  .style({ width: `${Math.max(2, (t.dur / longest) * 96)}px` }),
+                  .style({ width: `${Math.max(2, (t.dur / longest) * 72)}px` }),
                 // On a phone the outcome column goes: a failed trace's duration turns red instead.
-                h.span
-                  .class('w-14 text-right tabular', t.failed && 'max-sm:text-[var(--bad)]')
-                  .children(fmtMs(t.dur)),
+                h.span.class('tabular', t.failed && 'max-sm:text-[var(--bad)]').children(fmtMs(t.dur)),
               ),
             ),
           cell()

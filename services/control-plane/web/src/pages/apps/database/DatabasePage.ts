@@ -274,7 +274,7 @@ export const DatabasePage = Html.component({
             children: [
               AsyncResult.isFailure(items) && rows.length === 0
                 ? h.p
-                    .class('t-secondary px-5 pb-4')
+                    .class('t-secondary px-4 pb-4')
                     .attr('role', 'alert')
                     .children(
                       failureOf(items) === undefined
@@ -284,7 +284,7 @@ export const DatabasePage = Html.component({
                 : null,
               AsyncResult.isInitial(items)
                 ? h.div
-                    .class('grid gap-3 p-5')
+                    .class('grid gap-3 p-4')
                     .attr('aria-busy', 'true')
                     .children(Array.from({ length: 6 }, (_, i) => Skeleton(h, 'h-5 w-full').key(String(i))))
                 : rows.length === 0
@@ -303,7 +303,7 @@ export const DatabasePage = Html.component({
                     })
                   : itemsTable(h, rows, fields, model.open),
               hasMore
-                ? h.div.class('border-t border-[var(--divider-2)] px-5 py-2.5').children(
+                ? h.div.class('border-t border-[var(--divider-2)] px-4 py-2.5').children(
                     Button(h, { size: 's', disabled: more?._tag === 'Loading' })
                       .on('click', DatabaseMessage.ClickedMore())
                       .children(more?._tag === 'Loading' ? 'Loading…' : 'Load more'),
@@ -385,9 +385,9 @@ const itemsTable = (
                     .attr('data-numeric', c.numeric ? '' : undefined)
                     .children(value(h, row[c.field], c.kind)),
                 ),
-                h.td.class('w-0').children(
+                h.td.class('w-0 py-0').children(
                   IconButton(h, {
-                    icon: 'side-bar',
+                    icon: 'panel-right',
                     label: `Open ${nameOf(row, fields[0])}`,
                     size: 's',
                   }).on('click', DatabaseMessage.ClickedItem({ key })),
