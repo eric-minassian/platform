@@ -1691,8 +1691,8 @@ the edge instead of reusing a day-old copy of their own.
     config) has none: the app workflow runs
     `plat access token --export`, which masks it into
     `PLATFORM_ACCESS_TOKEN`, and `deploymentState()` sends it as the cookie.
-    `plat deploy`'s own edge check reads the always-open health there, as a
-    protected stage's pages answer it with the gate's 401. The router can't tell it
+    `plat deploy`'s own edge check mints one too when the gate answers it, and
+    reads `index.html` as on an open stage. The router can't tell it
     from a sign-in's cookie, so nothing changes at the edge and nothing is
     stored: each mint is logged with who asked, and `plat access rotate`
     (`POST /v1/apps/:app/access/rotate`: a new epoch, the policy as it was)
@@ -2024,13 +2024,20 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
     deployment live. Edges elsewhere can still serve the previous version for
     a few seconds after that, so `plat deploy` and `plat rollback` then wait
     until the edge nearest the machine running them serves it too.
+  - The servers of one edge location don't switch together (2026-12-03,
+    Primer's first prod deploy). 49 s after the route write, `plat deploy`
+    saw the new revision and `index.html`; 14 s later a browser on the same
+    machine was sent the previous deployment's page, and its next request,
+    a second later, reached the new server. So the CLI's check asks on a new
+    connection each time and needs three answers in a row from each path.
   - Measured on the template app: first deploy ~25 s, redeploy ~14 s,
     rollback ~8 s at the edge. A Web Function cold start took ~0.4 s, peaking
     at 182 MB.
 - **Two endpoints per stage (verified 2026-11-15 on a throwaway stage: three
   deploys, two rollbacks).** Sampling the API and `index.html` back to back
   during each switch never showed the new server with the old static files.
-  Creating the second endpoint took ~3 s; rollback to the previous deployment
+  That holds per edge server: a browser's requests can reach servers that
+  haven't switched together (see the 2026-12-03 note above). Creating the second endpoint took ~3 s; rollback to the previous deployment
   was a 2.5 s route write.
 - **KVS writes from a Web Function.**
   - `PutKey` (SigV4A-signed) failed with "Authentication failed" when called

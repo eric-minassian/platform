@@ -33,10 +33,13 @@ import {
 } from './github.ts';
 import { appSdkVersion, loadProject } from './project.ts';
 import { Env } from './runtime/env.ts';
-import { appName } from './runtime/project.ts';
+import { appName, stageName } from './runtime/project.ts';
 import { attempt, attemptPromise, CliError, EXIT, Output } from './util/output.ts';
 
 export const TERMINAL_STATUSES: readonly DeploymentStatus[] = ['succeeded', 'failed', 'rolled_back'];
+
+/** How long the token the edge check opens a protected stage with lasts: past any edge wait. */
+const EDGE_ACCESS_SECONDS = 15 * 60;
 
 export interface DeployOptions {
   cwd: string;
@@ -194,9 +197,19 @@ export const followDeployment = Effect.fn('followDeployment')(function* (
     Effect.gen(function* () {
       if (check || !d.url || d.servedElsewhere !== undefined) return;
       pin = opts.sendsPin ? d.pin : undefined;
+      const api = yield* Api;
       check = yield* startEdgeCheck(d.url, id, opts.checks, {
         ...(pin ? { pin } : {}),
         ...(opts.edgeIntervalMs ? { intervalMs: opts.edgeIntervalMs } : {}),
+        // A protected stage's gate answers the check's page requests; whoever may deploy it may open it.
+        access: Effect.gen(function* () {
+          const token = yield* api.stages.createAccessToken({
+            params: { app: yield* appName(d.app) },
+            query: { stage: yield* stageName(d.stage) },
+            payload: { seconds: EDGE_ACCESS_SECONDS },
+          });
+          return token.cookie;
+        }),
       });
     });
   const deployment = yield* waitForDeployment(id, {

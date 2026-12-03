@@ -5,6 +5,16 @@
  * machine serves it too. Whatever runs next (smoke or e2e checks in CI) then
  * tests the new version, not the previous one.
  *
+ * The servers of one edge location pick the change up at different times: a
+ * browser has opened a page of the previous deployment 14 s after this check
+ * saw the new one, while its next request reached the new server. So each
+ * check asks on a connection of its own, and passes only once it has seen the
+ * new deployment `EDGE_CONFIRMATIONS` times in a row.
+ *
+ * A protected stage answers its pages with the access gate's 401. Whoever may
+ * deploy a stage may mint its access token, so `plat deploy` passes one in
+ * (`access`), and the check reads `index.html` as an open stage's.
+ *
  * A deployment whose route changed nothing but its build has a pin instead
  * (`DEPLOYMENT_HEADER`): the platform calls it live at once, and requests
  * carrying the pin are served it at every edge. When the caller says the
@@ -31,6 +41,12 @@ export const INDEX_PATH = '/index.html';
 
 /** Route changes have taken 5–55 s to reach a given edge (docs/DESIGN.md, "Risks"). */
 export const EDGE_TIMEOUT_MS = 180_000;
+
+/**
+ * Answers in a row, each on a new connection, that a check needs from the public route. One
+ * answer is enough for a pin, which every edge serves as soon as the deployment is written.
+ */
+export const EDGE_CONFIRMATIONS = 3;
 
 /** What this machine can request to tell the new deployment from the previous one. */
 export interface EdgeChecks {
@@ -147,6 +163,7 @@ export const startEdgeCheck = Effect.fn('startEdgeCheck')(function* (
     intervalMs?: number;
     /** The deployment's pin: check what requests carrying it are served. */
     pin?: string;
+    access?: AccessCookie;
   } = {},
 ) {
   if (!hasEdgeChecks(checks)) return { confirm: () => Effect.void, stop: Effect.void } satisfies EdgeCheck;
@@ -155,7 +172,8 @@ export const startEdgeCheck = Effect.fn('startEdgeCheck')(function* (
   yield* (yield* Output).step(`waiting for ${url} to serve ${deploymentId} to ${asked}`);
   const edge = yield* edgePoller(url, deploymentId, checks, {
     ...(opts.intervalMs === undefined ? {} : { intervalMs: opts.intervalMs }),
-    ...(pin ? { headers: { [DEPLOYMENT_HEADER]: pin } } : {}),
+    ...(pin ? { pin } : {}),
+    ...(opts.access ? { access: opts.access } : {}),
   });
   // `confirm` sets the deadline; the scope ends a check nobody confirms.
   const fiber = yield* Effect.forkScoped(edge.served);
@@ -202,8 +220,9 @@ export const waitForEdge = Effect.fn('waitForEdge')(function* (
   opts: {
     timeoutMs?: number;
     intervalMs?: number;
-    /** Sent with every request, e.g. the deployment's pin. */
-    headers?: Record<string, string>;
+    /** The deployment's pin, sent with every request. */
+    pin?: string;
+    access?: AccessCookie;
   } = {},
 ) {
   const timeoutMs = opts.timeoutMs ?? EDGE_TIMEOUT_MS;
@@ -218,26 +237,43 @@ const HealthBody = Schema.Struct({ revision: Schema.optional(Schema.Unknown) });
 const decodeHealth = Schema.decodeUnknownOption(HealthBody);
 
 /**
+ * A protected stage's access cookie (`name=value`), for a check that meets its
+ * gate. Asked for when the gate first answers, and again each round until it
+ * succeeds.
+ */
+export type AccessCookie = Effect.Effect<string, unknown>;
+
+/**
  * Asks the edge, every `intervalMs`, each path not yet seen serving
- * `deploymentId`: `served` succeeds with the time from the first request once
- * every path has; `status` says what the ones still pending saw last. A
- * request cut short (interrupted) saw nothing new.
+ * `deploymentId` enough times in a row (`EDGE_CONFIRMATIONS`): `served`
+ * succeeds with the time from the first request once every path has; `status`
+ * says what the ones still pending saw last. A request cut short (interrupted)
+ * saw nothing new.
  */
 const edgePoller = Effect.fnUntraced(function* (
   url: string,
   deploymentId: string,
   checks: EdgeChecks,
-  opts: { intervalMs?: number; headers?: Record<string, string>; timeoutMs?: number },
+  opts: { intervalMs?: number; pin?: string; access?: AccessCookie; timeoutMs?: number },
 ) {
   const http = yield* HttpClient.HttpClient;
   const start = yield* Clock.currentTimeMillis;
+  const confirmations = opts.pin ? 1 : EDGE_CONFIRMATIONS;
+  let cookie: string | undefined;
   // Each request gets up to 10 s, less near the deadline (`timeoutMs`; none for a started check).
   const deadline = start + (opts.timeoutMs ?? Number.POSITIVE_INFINITY);
   const get = (path: string) =>
     Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
+      const headers: Record<string, string> = {
+        'cache-control': 'no-cache',
+        // A new connection each time, so the answers come from more than one of the edge's servers.
+        connection: 'close',
+        ...(opts.pin ? { [DEPLOYMENT_HEADER]: opts.pin } : {}),
+        ...(cookie ? { cookie } : {}),
+      };
       return yield* http
-        .get(new URL(path, url), { headers: { ...opts.headers, 'cache-control': 'no-cache' } })
+        .get(new URL(path, url), { headers })
         .pipe(Effect.timeout(Math.max(1_000, Math.min(10_000, deadline - now))));
     });
 
@@ -264,10 +300,19 @@ const edgePoller = Effect.fnUntraced(function* (
     probes.set(
       INDEX_PATH,
       Effect.gen(function* () {
-        const res = yield* get(INDEX_PATH);
-        // A protected stage answers its pages with the access gate's 401 to anyone without its
-        // cookie (core access.ts); its health stays open, and shows the deployment there.
-        if (res.status === 401 && checks.health) return void (yield* discard(res));
+        let res = yield* get(INDEX_PATH);
+        // A protected stage's gate answers its pages with 401 to a request without its cookie
+        // (core access.ts).
+        if (res.status === 401 && cookie === undefined && opts.access) {
+          yield* discard(res);
+          const access = yield* opts.access.pipe(
+            Effect.map((value) => ({ value })),
+            Effect.catch((e) => Effect.succeed({ refused: e instanceof Error ? e.message : String(e) })),
+          );
+          if ('refused' in access) return `HTTP 401, and no access token: ${access.refused}`;
+          cookie = access.value;
+          res = yield* get(INDEX_PATH);
+        }
         if (!ok(res)) return `HTTP ${yield* discard(res)}`;
         return servesBuild(expected, new Uint8Array(yield* res.arrayBuffer), deploymentId);
       }),
@@ -275,6 +320,8 @@ const edgePoller = Effect.fnUntraced(function* (
   }
 
   const last = new Map<string, string>();
+  // How many times in a row each path still pending has seen this deployment.
+  const seen = new Map<string, number>();
   // Each round asks only the paths still pending.
   const round = Effect.suspend(() =>
     Effect.forEach(
@@ -284,7 +331,11 @@ const edgePoller = Effect.fnUntraced(function* (
           Effect.catch((e) => Effect.succeed(describeFetchError(e))),
           Effect.tap((saw) =>
             Effect.sync(() => {
-              if (saw === undefined) probes.delete(path);
+              const times = saw === undefined ? (seen.get(path) ?? 0) + 1 : 0;
+              seen.set(path, times);
+              if (times >= confirmations) probes.delete(path);
+              else if (saw === undefined)
+                last.set(path, `this deployment, ${times} of ${confirmations} times in a row`);
               else last.set(path, saw);
             }),
           ),
