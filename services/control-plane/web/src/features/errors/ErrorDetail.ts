@@ -37,7 +37,7 @@ import {
 import { windowArgs } from '../../queries/window.ts';
 import { ConsoleKey } from '../../shell/ConsoleKey.ts';
 import { Icon, type IconName } from '../../ui/Icon.ts';
-import { Button, KeyValues, StatusChip } from '../../ui/parts.ts';
+import { Badge, Button, KeyValues, StatusChip } from '../../ui/parts.ts';
 import { SplitPanel } from '../../ui/SplitPanel.ts';
 import { StackTrace } from '../logs/StackTrace.ts';
 import { RouteLabel } from '../traces/TraceTable.ts';
@@ -163,26 +163,22 @@ export const ErrorDetail = Html.component({
       slots: {
         actions: null,
         body: h.section
-          .class('grid gap-5')
+          .class('detail')
           .attr('aria-label', group.name)
           .children(
             h.div
-              .class('grid gap-3')
+              .class('detail-meta')
               .children(
-                h.div
-                  .class('flex flex-wrap items-center gap-2')
-                  .children(
-                    StatusChip(h, statusTone(group.status), capitalized(group.status)),
-                    isBrowser(group) ? h.span.class('badge').children('Browser') : null,
-                  ),
-                h.p.class('error-message').children(group.message),
-                h.div
-                  .class('flex flex-wrap gap-2')
-                  .children(
-                    triage('resolved', 'status-positive', 'Resolve'),
-                    triage('ignored', 'status-stopped', 'Ignore'),
-                    triage('open', 'undo', 'Reopen'),
-                  ),
+                StatusChip(h, statusTone(group.status), capitalized(group.status)),
+                isBrowser(group) ? Badge(h, 'Browser', 'info') : null,
+              ),
+            h.p.class('detail-message').attr('data-tone', 'bad').children(group.message),
+            h.div
+              .class('detail-actions')
+              .children(
+                triage('resolved', 'status-positive', 'Resolve'),
+                triage('ignored', 'status-stopped', 'Ignore'),
+                triage('open', 'undo', 'Reopen'),
               ),
             KeyValues(h, [
               ['Events, all time', h.span.class('tabular').children(fmtNum(group.count))],
@@ -216,7 +212,7 @@ export const ErrorDetail = Html.component({
                       .attr('href', deploymentHref(app, here, sample.rev))
                       .children(shortId(sample.rev)),
               ],
-            ]),
+            ]).class('detail-facts'),
             occurrences(h, h.queries.occurrences, {
               app,
               here,
@@ -230,12 +226,12 @@ export const ErrorDetail = Html.component({
             h.section
               .class('detail-section')
               .children(
-                h.h3.class('t-heading-xs').children('Stack'),
+                h.h3.class('detail-title').children('Stack'),
                 sample.stack === undefined
                   ? h.p.class('t-secondary').children('This error came without a stack trace.')
                   : StackTrace(h, sample.stack),
               ),
-            h.div.class('flex flex-wrap gap-2').children(
+            h.div.class('detail-actions mt-0').children(
               linkButton(
                 h,
                 logsHref(app, here, {
@@ -298,11 +294,15 @@ const occurrences = <M>(
   const read = AsyncResult.isSuccess(result) ? result.value : undefined;
   const total = read?.value.counts.reduce((n, c) => n + c, 0);
   return h.section.class('detail-section').children(
-    h.h3.class('t-heading-xs').children('Occurrences'),
-    h.p
-      .class('t-small t-secondary')
+    h.h3
+      .class('detail-title')
       .children(
-        `${total === undefined ? 'Events' : `${fmtNum(total)} ${total === 1 ? 'event' : 'events'}`} in this range, with deployments marked`,
+        'Occurrences',
+        h.span
+          .class('detail-title-end')
+          .children(
+            `${total === undefined ? '' : `${fmtNum(total)} ${total === 1 ? 'event' : 'events'} `}in this range`,
+          ),
       ),
     read === undefined
       ? AsyncResult.isFailure(result)
@@ -346,8 +346,8 @@ const occurrences = <M>(
           ),
           read.value.revs.length === 0
             ? null
-            : h.div.class('grid gap-1').children(
-                h.h4.class('t-small font-medium').children('By deployment'),
+            : h.div.class('detail-section').children(
+                h.h4.class('detail-title').children('By deployment'),
                 h.ul
                   .class('error-revs')
                   .attr('aria-label', 'Events by deployment')

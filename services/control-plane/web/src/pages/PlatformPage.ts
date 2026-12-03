@@ -175,9 +175,9 @@ export const PlatformPage = Html.component({
           children: [
             o === undefined
               ? failed
-                ? h.div.class('px-5').children(gap(h, failure, 'The members'))
+                ? h.div.class('px-4').children(gap(h, failure, 'The members'))
                 : h.div
-                    .class('grid gap-3 p-5')
+                    .class('grid gap-3 p-4')
                     .attr('aria-busy', 'true')
                     .children(Skeleton(h, 'h-8 w-full'), Skeleton(h, 'h-8 w-full'))
               : h.table
@@ -321,7 +321,7 @@ const edgeFloor = <M>(
     actions: [StatusChip(h, on ? 'warn' : 'muted', on ? 'On' : 'Off')],
     children: [
       h.div.class('grid gap-4').children(
-        h.dl.class('kv').children(
+        h.dl.class('kv edge-figures').children(
           h.div.children(
             h.dt('Turns on at'),
             h.dd.class('t-heading-m tabular').children(e.threshold === undefined ? '—' : fmtNum(e.threshold)),
@@ -388,9 +388,9 @@ const edgeFloor = <M>(
             )
           : h.p.class('t-secondary').children('No requests reached the floor in the last 24 hours.'),
         on
-          ? h.div.class('-mx-5 border-t border-[var(--divider-2)]').children(
+          ? h.div.class('-mx-4 border-t border-[var(--divider-2)]').children(
               e.samples.length === 0
-                ? h.p.class('t-secondary px-5 py-6').children('Nothing blocked in the last three hours.')
+                ? h.p.class('t-secondary px-4 py-6').children('Nothing blocked in the last three hours.')
                 : h.table
                     .class('tbl')
                     .attr('aria-label', 'Blocked requests')

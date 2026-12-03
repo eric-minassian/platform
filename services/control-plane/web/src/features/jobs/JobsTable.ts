@@ -142,7 +142,7 @@ export const JobsTable = Html.component({
             ),
           onFailure: () =>
             h.p
-              .class('t-secondary px-5 pb-4')
+              .class('t-secondary px-4 pb-4')
               .attr('role', 'alert')
               .children(
                 failureOf(result) === undefined

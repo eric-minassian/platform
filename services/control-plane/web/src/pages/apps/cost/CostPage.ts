@@ -112,7 +112,7 @@ export const CostPage = Html.component({
               ariaLabel: `${app} cost per day`,
             }),
             h.footer
-              .class('panel-footer t-small t-secondary -mx-5 -mb-4 mt-4')
+              .class('panel-footer t-small t-secondary -mx-4 -mb-4 mt-4')
               .children('Shared platform resources (router, tables, buckets) count under Platform.'),
           ],
         }),

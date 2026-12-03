@@ -26,6 +26,7 @@ import { ListDeployments } from '../../queries/deployments.ts';
 import { GetLogStats } from '../../queries/logs.ts';
 import { WindowArgs } from '../../queries/window.ts';
 import { ConsoleKey } from '../../shell/ConsoleKey.ts';
+import { Icon } from '../../ui/Icon.ts';
 import { Button, Skeleton } from '../../ui/parts.ts';
 import { LEVEL_COLORS, LEVELS, levelRank } from './levels.ts';
 
@@ -93,6 +94,7 @@ const statsProps = {
 
 const FacetsMessage = UiSchema.TaggedEnum({
   ToggledValue: { key: Schema.String, value: Schema.String },
+  ToggledGroup: { key: Schema.String },
   ClickedClear: {},
   ClickedClearTrace: {},
 });
@@ -106,18 +108,26 @@ export const Facets = Html.component({
     /** The stage's streams (`web`, `worker`, `browser`), listed even when the range has none of their lines. */
     streams: Schema.Array(Schema.String),
   }),
-  model: Schema.Null,
+  model: Schema.Struct({
+    /** The facets folded to their title. */
+    folded: Schema.Array(Schema.String),
+  }),
   message: FacetsMessage,
   events: FacetsEvents,
   queries: { stats: { query: GetLogStats, args: ({ props }) => statsArgs(props) } },
 }).make({
-  init: () => null,
+  init: () => ({ folded: [] }),
   update: ($, message) => {
     switch (message._tag) {
       case 'ToggledValue':
         return $.emit(
           FacetsEvents.Changed({ f: toggleFilter($.props.f, message.key as FacetKey, message.value) }),
         );
+      case 'ToggledGroup':
+        return $.evolve({
+          folded: (folded) =>
+            folded.includes(message.key) ? folded.filter((k) => k !== message.key) : [...folded, message.key],
+        });
       case 'ClickedClear':
         return $.emit(FacetsEvents.Changed({ f: {} }));
       case 'ClickedClearTrace': {
@@ -128,7 +138,7 @@ export const Facets = Html.component({
         return absurd<never>(message);
     }
   },
-  view: (h) => {
+  view: (h, model) => {
     const { f } = h.props;
     const stats = AsyncResult.isSuccess(h.queries.stats) ? h.queries.stats.value : undefined;
     const stale = AsyncResult.isSuccess(h.queries.stats) && h.queries.stats.waiting;
@@ -155,62 +165,78 @@ export const Facets = Html.component({
             .on('change', FacetsMessage.ToggledValue({ key, value })),
           key === 'levels'
             ? h.span
-                .class('log-dot')
+                .class('log-swatch')
                 .attr('aria-hidden', 'true')
                 .style({ background: LEVEL_COLORS[value] ?? 'var(--text-2)' })
             : null,
-          h.span
-            .class(key === 'levels' ? 'min-w-0 flex-1 truncate' : 'mono min-w-0 flex-1 truncate')
-            .children(label),
+          h.span.class('facet-label', key !== 'levels' && 'mono').children(label),
           count === undefined
             ? null
             : h.span
-                .class('t-small t-secondary tabular', stale && 'opacity-60')
+                .class('facet-count', stale && 'opacity-60')
                 .attr('aria-hidden', 'true')
                 .children(fmtNum(count)),
         );
-    return h.div.class('grid content-start gap-5').children(
+    // A facet's title folds it away, as in a file tree.
+    const legend = (key: string, title: string) => {
+      const open = !model.folded.includes(key);
+      return h.legend.class('facet-legend').children(
+        h.button
+          .class('facet-toggle')
+          .attrs({ type: 'button', 'aria-expanded': open ? 'true' : 'false' })
+          .on('click', FacetsMessage.ToggledGroup({ key }))
+          .children(Icon(h, 'angle-down', 's'), title),
+      );
+    };
+    return h.div.class('facets').children(
       h.header
-        .class('flex h-7 items-center justify-between')
+        .class('facets-head')
         .children(
-          h.h2.class('t-heading-xs').children('Filters'),
+          h.h2.class('facets-title').children('Filters'),
           filterCount(f) > 0
             ? Button(h, { variant: 'link', size: 's' })
                 .on('click', FacetsMessage.ClickedClear())
                 .children('Clear')
             : null,
         ),
-      isPattern(h.props.q)
-        ? h.p.class('t-small t-secondary -mt-3').children('No counts for a filter pattern.')
-        : null,
+      isPattern(h.props.q) ? h.p.class('facets-note').children('No counts for a filter pattern.') : null,
       f.trace === undefined
         ? null
         : h.fieldset
-            .class('min-w-0')
+            .class('facet-group')
             .children(
-              h.legend.class('facet-title').children('Trace'),
-              h.label
-                .class('facet-option')
-                .attr('title', f.trace)
-                .children(
-                  h.input
-                    .class('check')
-                    .attr('type', 'checkbox')
-                    .checked(true)
-                    .on('change', FacetsMessage.ClickedClearTrace()),
-                  h.span.class('mono min-w-0 flex-1 truncate').children(f.trace),
-                ),
+              legend('trace', 'Trace'),
+              model.folded.includes('trace')
+                ? null
+                : h.label
+                    .class('facet-option')
+                    .attr('title', f.trace)
+                    .children(
+                      h.input
+                        .class('check')
+                        .attr('type', 'checkbox')
+                        .checked(true)
+                        .on('change', FacetsMessage.ClickedClearTrace()),
+                      h.span.class('facet-label mono').children(f.trace),
+                    ),
             ),
       loading
-        ? FACETS.slice(0, 3).map((facet, i) =>
+        ? FACETS.slice(0, 4).map((facet, i) =>
             h.div
               .key(facet.key)
-              .class('grid gap-1')
+              .class('facet-group')
               .attr('aria-busy', 'true')
               .children(
-                h.span.class('facet-title').children(facet.title),
-                Array.from({ length: [4, 2, 5][i] ?? 3 }, (_, row) =>
-                  Skeleton(h, 'h-4 w-full').key(String(row)),
+                h.span.class('facet-legend facet-skeleton-title').children(facet.title),
+                Array.from({ length: [4, 3, 5, 3][i] ?? 3 }, (_, row) =>
+                  h.div
+                    .key(String(row))
+                    .class('facet-option')
+                    .children(
+                      Skeleton(h, 'facet-skeleton-check'),
+                      Skeleton(h, `h-3 ${['w-16', 'w-24', 'w-20', 'w-28', 'w-14'][(row + i) % 5]}`),
+                      Skeleton(h, 'ml-auto h-3 w-7'),
+                    ),
                 ),
               ),
           )
@@ -231,21 +257,25 @@ export const Facets = Html.component({
                 : values;
             // Without counts (a filter pattern search) only picked values are listed.
             if (ordered.length === 0 && (facet.key !== 'levels' || stats === undefined)) return null;
+            const open = !model.folded.includes(facet.key);
             return h.fieldset
               .key(facet.key)
-              .class('min-w-0')
+              .class('facet-group')
               .children(
-                h.legend.class('facet-title').children(facet.title),
-                ordered.length === 0 ? h.p.class('t-small t-secondary').children('None in this range') : null,
-                ordered.map((c) =>
-                  option(
-                    facet.key,
-                    c.value,
-                    stats === undefined ? undefined : c.count,
-                    selected.includes(c.value),
-                    facet.key === 'revs' ? shortId(c.value) : c.value,
-                  ),
-                ),
+                legend(facet.key, facet.title),
+                !open
+                  ? null
+                  : ordered.length === 0
+                    ? h.p.class('facets-note').children('None in this range')
+                    : ordered.map((c) =>
+                        option(
+                          facet.key,
+                          c.value,
+                          stats === undefined ? undefined : c.count,
+                          selected.includes(c.value),
+                          facet.key === 'revs' ? shortId(c.value) : c.value,
+                        ),
+                      ),
               );
           }),
     );
@@ -280,7 +310,13 @@ export const Volume = Html.component({
     }
     const result = h.queries.stats;
     if (AsyncResult.isInitial(result)) {
-      return h.div.class('log-volume').children(Skeleton(h, 'h-4 w-20'), ChartSkeleton(h, VOLUME_HEIGHT));
+      return h.div
+        .class('log-volume')
+        .attr('aria-busy', 'true')
+        .children(
+          h.div.class('log-volume-head').children(Skeleton(h, 'h-4 w-24')),
+          ChartSkeleton(h, VOLUME_HEIGHT),
+        );
     }
     if (!AsyncResult.isSuccess(result)) {
       const failure = failureOf(result);
@@ -302,15 +338,12 @@ export const Volume = Html.component({
       .class('log-volume transition-opacity', result.waiting && 'opacity-60')
       .attr('aria-busy', result.waiting ? 'true' : undefined)
       .children(
-        h.div.class('flex h-5 flex-wrap items-center gap-x-4 gap-y-1').children(
+        h.div.class('log-volume-head').children(
           h.p
-            .class('t-secondary')
-            .children(
-              h.span.class('font-semibold text-[var(--heading)] tabular').children(fmtNum(stats.total)),
-              ' lines',
-            ),
+            .class('log-volume-total')
+            .children(h.strong.class('tabular').children(fmtNum(stats.total)), ' lines'),
           h.ul
-            .class('legend ml-auto')
+            .class('legend')
             .attr('aria-label', 'Levels')
             .children(
               series.map((s) =>

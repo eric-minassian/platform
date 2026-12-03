@@ -22,7 +22,7 @@ export const Flagged = <M>(h: Html.H<M>, text: string, bad: boolean) =>
 
 /** The payload indented when it's complete JSON; a cut preview stays as it came. */
 export const prettyJson = (text: string): string =>
-  Option.match(Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))(text), {
+  Option.match(Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(text), {
     onNone: () => text,
     onSome: (value) => JSON.stringify(value, null, 2),
   });

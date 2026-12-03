@@ -367,7 +367,7 @@ const loading = (h: Html.H<SessionMessage>) => [
             flush: true,
             children: [
               h.div
-                .class('grid gap-3 px-5 py-4')
+                .class('grid gap-3 px-4 py-4')
                 .attr('aria-busy', 'true')
                 .children(Array.from({ length: 6 }, (_, i) => Skeleton(h, 'h-4 w-full').key(String(i)))),
             ],

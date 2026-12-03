@@ -19,11 +19,9 @@ describe('sign-in', () => {
 
   it.live('someone the server turned away is told why', () =>
     withConsole('/login?denied=octocat', (play) =>
-      Effect.gen(function* () {
-        yield* play
-          .expect(HtmlLocator.role('alert').pipe(Locator.inside(HtmlLocator.role('main'))))
-          .toHaveText(/@octocat isn't a member/);
-      }),
+      play
+        .expect(HtmlLocator.role('alert').pipe(Locator.inside(HtmlLocator.role('main'))))
+        .toHaveText(/@octocat isn't a member/),
     ),
   );
 });

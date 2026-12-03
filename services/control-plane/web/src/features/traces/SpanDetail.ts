@@ -25,7 +25,7 @@ import { KeyValues, StatusChip } from '../../ui/parts.ts';
 import { SplitPanel } from '../../ui/SplitPanel.ts';
 import { valueLabel } from '../analytics/parts.ts';
 import { stackFrames } from '../logs/StackTrace.ts';
-import { statusWord } from './Waterfall.ts';
+import { spanColor, statusWord } from './Waterfall.ts';
 
 /** Fields every event has, or that the span's facts already show. */
 const SHOWN = new Set([
@@ -157,14 +157,29 @@ const body = <M>(h: Html.H<M>, app: AppName, here: Here, layout: TraceLayout, sp
   const own = layout.lines.filter((l) => l.span === span.value);
   const errors = own.filter((l) => l.event.t === 'err');
   const logs = own.length - errors.length;
-  return h.div.class('grid gap-5').children(
+  const total = Math.max(layout.total, 1);
+  return h.div.class('detail').children(
     h.div
-      .class('flex flex-wrap items-center gap-2')
+      .class('detail-meta')
       .children(
         StatusChip(h, span.failed ? 'bad' : 'ok', statusWord(span)),
         h.span
-          .class('t-secondary')
+          .class('min-w-0 truncate')
           .children(span.depth === 0 ? ROOT_KIND[span.event.t] : `In ${parent?.label ?? 'its caller'}`),
+      ),
+    // Where the span sits in the trace, drawn as the waterfall draws it.
+    h.div
+      .class('span-timeline')
+      .attr('aria-hidden', 'true')
+      .children(
+        h.div.class('span-timeline-track').children(
+          h.span.class('span-timeline-bar').style({
+            left: `${(span.start / total) * 100}%`,
+            width: `${(span.duration / total) * 100}%`,
+            background: spanColor(span),
+          }),
+        ),
+        h.div.class('span-timeline-ends').children(h.span('0ms'), h.span(fmtMs(layout.total))),
       ),
     KeyValues(h, [
       ['Starts', h.span.class('tabular').children(`+${fmtMs(span.start)}`)],
@@ -190,13 +205,13 @@ const body = <M>(h: Html.H<M>, app: AppName, here: Here, layout: TraceLayout, sp
         'Span id',
         span.event.span === undefined ? null : h.span.class('mono t-small').children(span.event.span),
       ],
-    ]),
+    ]).class('detail-facts'),
     attributes.length === 0
       ? null
       : h.section
-          .class('grid gap-2')
+          .class('detail-section')
           .children(
-            h.h3.class('t-heading-xs').children('Attributes'),
+            h.h3.class('detail-title').children('Attributes'),
             h.dl
               .class('span-attrs')
               .children(
@@ -256,15 +271,15 @@ const errorDetail = <M>(h: Html.H<M>, line: TraceLine) => {
   const e = line.event;
   return h.section
     .key(line.key)
-    .class('grid gap-2')
+    .class('detail-section')
     .children(
       h.h3
-        .class('t-heading-xs')
+        .class('detail-title')
         .children('Error at ', h.span.class('tabular').children(`+${fmtMs(line.at)}`)),
       h.div.class('span-error').children(
         h.p
           .class('span-error-message')
-          .children(h.span.class('font-medium').children(e.name), `: ${e.message}`),
+          .children(h.span.class('font-semibold').children(e.name), `: ${e.message}`),
         e.stack === undefined
           ? null
           : h.pre.class('span-error-stack').children(

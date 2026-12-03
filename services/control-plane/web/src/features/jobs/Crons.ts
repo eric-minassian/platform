@@ -137,7 +137,7 @@ export const Crons = Html.component({
         jobs === undefined
           ? AsyncResult.isFailure(result)
             ? h.p
-                .class('t-secondary px-5 pb-4')
+                .class('t-secondary px-4 pb-4')
                 .attr('role', 'alert')
                 .children(
                   failureOf(result) === undefined
@@ -145,7 +145,7 @@ export const Crons = Html.component({
                     : failureMessage(failureOf(result)!),
                 )
             : h.div
-                .class('grid gap-3 px-5 pb-4')
+                .class('grid gap-3 px-4 pb-4')
                 .attr('aria-busy', 'true')
                 .children(Skeleton(h, 'h-5 w-full').key('a'), Skeleton(h, 'h-5 w-2/3').key('b'))
           : jobs.crons.length === 0
@@ -185,7 +185,7 @@ export const Crons = Html.component({
                                   .attr('title', last === null ? undefined : fmtDateTime(last))
                                   .children(last === null ? 'never' : relTime(last)),
                           ),
-                        h.td.class('w-0 whitespace-nowrap text-right').children(
+                        h.td.class('w-0 py-0 whitespace-nowrap text-right').children(
                           // Only the icon on a phone, where the words would push the table past its card.
                           Button(h, { size: 's', icon: 'play', disabled: busy || isRunning })
                             .attr('aria-label', `Run ${c.name} now`)

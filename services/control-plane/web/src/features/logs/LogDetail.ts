@@ -19,9 +19,9 @@ import { GetLogContext, KeyedLine } from '../../queries/logs.ts';
 import { ConsoleKey } from '../../shell/ConsoleKey.ts';
 import { CopyText } from '../../ui/clipboard.ts';
 import { Icon } from '../../ui/Icon.ts';
-import { Button, IconButton, Kbd, Skeleton, StatusChip } from '../../ui/parts.ts';
+import { Badge, Button, IconButton, Kbd, Skeleton } from '../../ui/parts.ts';
 import { SplitPanel } from '../../ui/SplitPanel.ts';
-import { LEVEL_COLORS, LEVEL_TONE } from './levels.ts';
+import { LEVEL_TONE } from './levels.ts';
 import { StackTrace } from './StackTrace.ts';
 
 /** Fields shown elsewhere in the panel, or that every line has. */
@@ -154,44 +154,42 @@ export const LogDetail = Html.component({
     const showing = model.context === key;
     return SplitPanel(h, {
       key: 'line',
-      props: { title: `${level} · ${when(line.ts)}${utc ? ' UTC' : ''}`, label: 'Log line' },
+      props: { title: `${when(line.ts)}${utc ? ' UTC' : ''}`, label: 'Log line' },
       onEmit: { RequestedClose: () => LogDetailMessage.RequestedClose() },
       slots: {
         actions: h.span
-          .class('t-small t-secondary hidden items-center gap-1 wide:flex')
+          .class('log-detail-keys')
           .attr('aria-hidden', 'true')
-          .children(Kbd(h, '↑'), Kbd(h, '↓'), 'move'),
+          .children(Kbd(h, '↑'), Kbd(h, '↓')),
         body: h.div
-          .class('grid gap-5')
+          .class('detail')
           .attr('aria-keyshortcuts', 'ArrowUp ArrowDown Escape')
           .children(
-            h.div.class('grid gap-3').children(
-              h.div.class('flex flex-wrap items-center gap-2').children(
-                StatusChip(h, LEVEL_TONE[level] ?? 'muted', level),
-                h.time
-                  .class('mono t-small tabular')
-                  .attr('datetime', line.ts)
-                  .children(`${when(line.ts)}${utc ? ' UTC' : ''}`),
-                h.span.class('mono t-small t-secondary').children(line.stream),
+            h.div
+              .class('detail-meta')
+              .children(
+                Badge(h, level, LEVEL_TONE[level]),
+                h.span.class('mono').children(line.stream),
+                h.time.class('sr-only').attr('datetime', line.ts).children(when(line.ts)),
               ),
-              h.p
-                .class('log-detail-message')
-                .style({ '--level': LEVEL_COLORS[level] ?? 'var(--text-2)' })
-                .children(line.message),
-              h.div.class('flex flex-wrap gap-2').children(
-                isStageStream(line.stream)
-                  ? Button(h, { size: 's', icon: 'list-view' })
-                      .attr('aria-expanded', showing ? 'true' : 'false')
-                      .on('click', LogDetailMessage.ClickedContext())
-                      .children(showing ? 'Hide context' : 'Show context')
-                  : null,
-                line.trace === undefined
-                  ? null
-                  : h.a
-                      .class('btn')
-                      .attrs({ href: traceHref(app, here, line.trace, at), 'data-size': 's' })
-                      .children(h.span.class('inline-flex').children(Icon(h, 'waterfall')), 'Open trace'),
-              ),
+            h.p.class('detail-message').attr('data-tone', LEVEL_TONE[level]).children(line.message),
+            h.div.class('detail-actions').children(
+              isStageStream(line.stream)
+                ? Button(h, { size: 's', icon: 'list-view' })
+                    .attr('aria-expanded', showing ? 'true' : 'false')
+                    .on('click', LogDetailMessage.ClickedContext())
+                    .children(showing ? 'Hide context' : 'Show context')
+                : null,
+              line.trace === undefined
+                ? null
+                : h.a
+                    .class('btn')
+                    .attrs({ href: traceHref(app, here, line.trace, at), 'data-size': 's' })
+                    .children(h.span.class('inline-flex').children(Icon(h, 'waterfall')), 'Open trace'),
+              Button(h, { size: 's', icon: 'copy' })
+                .attr('aria-label', 'Copy the line as JSON')
+                .on('click', LogDetailMessage.ClickedCopy())
+                .children('Copy JSON'),
             ),
             showing ? context(h, h.queries.context, when) : null,
             section(h, 'Fields', [
@@ -203,7 +201,7 @@ export const LogDetail = Html.component({
                     .key(name)
                     .class('log-field')
                     .children(
-                      h.dt.children(name),
+                      h.dt.attr('title', name).children(name),
                       h.dd.children(
                         name === 'trace' && typeof value === 'string'
                           ? h.a
@@ -223,41 +221,20 @@ export const LogDetail = Html.component({
               ),
             ]),
             stack === undefined ? null : section(h, 'Stack', [StackTrace(h, stack)]),
-            section(
-              h,
-              'Raw',
-              [h.pre.class('code-block').children(JSON.stringify(line.event ?? line, null, 2))],
-              [
-                IconButton(h, { icon: 'copy', label: 'Copy the line as JSON', size: 's' }).on(
-                  'click',
-                  LogDetailMessage.ClickedCopy(),
-                ),
-              ],
-            ),
+            section(h, 'Raw', [
+              h.pre.class('code-block log-raw').children(JSON.stringify(line.event ?? line, null, 2)),
+            ]),
           ),
       },
     });
   },
 });
 
-/** A titled part of the panel, with its actions at the right of the title. */
-const section = <M, C extends View.Children<M>, A extends View.Children<M> = []>(
-  h: Html.H<M>,
-  title: string,
-  body: C,
-  actions?: A,
-) =>
+/** A titled part of the panel. */
+const section = <M, C extends View.Children<M>>(h: Html.H<M>, title: string, body: C) =>
   h.section
     .class('detail-section')
-    .children(
-      h.header
-        .class('flex h-7 items-center gap-2')
-        .children(
-          h.h3.class('t-heading-xs').children(title),
-          actions === undefined ? null : h.div.class('ml-auto flex items-center').children(actions),
-        ),
-      h.div.children(body),
-    );
+    .children(h.h3.class('detail-title').children(title), h.div.children(body));
 
 /** The 40 lines either side of the open one in its stream, newest first as the list reads, the open one marked. */
 const context = <M>(
@@ -270,9 +247,19 @@ const context = <M>(
 ) => {
   if (AsyncResult.isInitial(result)) {
     return h.div
-      .class('grid gap-2')
+      .class('log-context')
       .attr('aria-busy', 'true')
-      .children(Array.from({ length: 6 }, (_, i) => Skeleton(h, 'h-4 w-full').key(String(i))));
+      .children(
+        Array.from({ length: 7 }, (_, i) =>
+          h.div
+            .key(String(i))
+            .class('log-context-line')
+            .children(
+              Skeleton(h, 'my-1 h-3'),
+              Skeleton(h, 'my-1 h-3').style({ width: `${[70, 45, 60, 85, 50, 65, 40][i]}%` }),
+            ),
+        ),
+      );
   }
   if (!AsyncResult.isSuccess(result)) {
     const failure = failureOf(result);

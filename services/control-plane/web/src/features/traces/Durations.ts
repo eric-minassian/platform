@@ -81,17 +81,39 @@ export const Durations = Html.component({
       title: 'Duration',
       description:
         h.props.f.kind === 'view'
-          ? 'Page views by time to first paint. Pick one to open it, drag to zoom.'
-          : 'Traces with spans: failed, slow and sampled. Pick one to open it, drag to zoom.',
+          ? 'Page views by time to first paint: pick one to open it, drag to zoom'
+          : 'Traces with spans, failed, slow and sampled: pick one to open it, drag to zoom',
       dimmed: stale,
       actions:
         read === undefined
           ? undefined
           : [
-              h.span
-                .class('t-small t-secondary tabular')
+              h.ul
+                .class('legend')
+                .attr('aria-label', 'Legend')
                 .children(
-                  `${fmtNum(traces.length)}${read.value.truncated ? '+' : ''} traces · ${fmtNum(failed)} failed`,
+                  h.li
+                    .class('legend-item')
+                    .children(
+                      h.span
+                        .class('legend-swatch')
+                        .attr('data-mark', 'dot')
+                        .style({ background: 'var(--chart-1)' }),
+                      h.span
+                        .class('tabular')
+                        .children(
+                          `${fmtNum(traces.length - failed)}${read.value.truncated ? '+' : ''} ${h.props.f.kind === 'view' ? 'page views' : 'succeeded'}`,
+                        ),
+                    ),
+                  h.li
+                    .class('legend-item')
+                    .children(
+                      h.span
+                        .class('legend-swatch')
+                        .attr('data-mark', 'dot')
+                        .style({ background: 'var(--s5xx)' }),
+                      h.span.class('tabular').children(`${fmtNum(failed)} failed`),
+                    ),
                 ),
             ],
       children: [

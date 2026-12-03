@@ -210,49 +210,47 @@ export const Navigation = NavigationDef.make({
                 )
               : platformNav(h, route, folded, admin),
           ),
-        h.div
-          .class('nav-foot')
-          .children(
-            isAppPage(route)
-              ? [
-                  navLink(
-                    h,
-                    {
-                      key: 'apps',
-                      label: 'All apps',
-                      icon: 'grid-view',
-                      href: appsHref(here),
-                      current: false,
-                    },
-                    { folded },
-                  ),
-                  navLink(
-                    h,
-                    { key: 'orgs', label: 'Orgs', icon: 'group', href: orgsHref(here), current: false },
-                    { folded },
-                  ),
-                  admin
-                    ? navLink(
-                        h,
-                        {
-                          key: 'platform',
-                          label: 'Platform',
-                          icon: 'security',
-                          href: platformHref(here),
-                          current: false,
-                        },
-                        { folded },
-                      )
-                    : null,
-                ]
-              : null,
-            me === undefined
-              ? h.div
-                  .class('nav-account')
-                  .attr('aria-hidden', 'true')
-                  .children(h.span.class('skeleton size-6 rounded-full'))
-              : AccountMenu(h, { key: 'account', props: { me, compact: folded } }),
-          ),
+        h.div.class('nav-foot').children(
+          isAppPage(route)
+            ? [
+                navLink(
+                  h,
+                  {
+                    key: 'apps',
+                    label: 'All apps',
+                    icon: 'grid-view',
+                    href: appsHref(here),
+                    current: false,
+                  },
+                  { folded },
+                ),
+                navLink(
+                  h,
+                  { key: 'orgs', label: 'Orgs', icon: 'group', href: orgsHref(here), current: false },
+                  { folded },
+                ),
+                admin
+                  ? navLink(
+                      h,
+                      {
+                        key: 'platform',
+                        label: 'Platform',
+                        icon: 'security',
+                        href: platformHref(here),
+                        current: false,
+                      },
+                      { folded },
+                    )
+                  : null,
+              ]
+            : null,
+          me === undefined
+            ? h.div
+                .class('nav-account')
+                .attr('aria-hidden', 'true')
+                .children(h.span.class('skeleton size-6 rounded-full'))
+            : AccountMenu(h, { key: 'account', props: { me, compact: folded } }),
+        ),
       );
   },
 });

@@ -3,6 +3,7 @@
 @import '@fontsource-variable/geist-mono';
 @import './ui/tokens.css';
 @import './shell/shell.css';
+@import './charts/charts.css';
 @import './features/logs/logs.css';
 @import './styles/org.css';
 @import './styles/overview.css';
@@ -448,6 +449,19 @@
   }
   .panel-body[data-flush] {
     padding: 0;
+  }
+  /* A row's hover or selection at the card's edge follows its corners. `clip`, not
+     `hidden`: it makes no scroll container, so a table's sticky header still sticks. */
+  .panel > .panel-body[data-flush] {
+    overflow: clip;
+  }
+  .panel > .panel-body[data-flush]:first-child {
+    border-top-left-radius: calc(var(--radius-container) - 1px);
+    border-top-right-radius: calc(var(--radius-container) - 1px);
+  }
+  .panel > .panel-body[data-flush]:last-child {
+    border-bottom-left-radius: calc(var(--radius-container) - 1px);
+    border-bottom-right-radius: calc(var(--radius-container) - 1px);
   }
   .panel-footer {
     border-top: 1px solid var(--divider-2);
@@ -1704,75 +1718,6 @@
     height: 100%;
     border-radius: 2px;
     background: var(--progress-value);
-  }
-
-  /* ── Charts: TanStack Charts read their colours through these ─────────── */
-  .chart-host {
-    position: relative;
-    color: var(--text-2);
-    font-family: var(--font-ui);
-    font-size: 11px;
-    font-variant-numeric: tabular-nums;
-    user-select: none;
-    --ts-chart-tooltip-background: var(--popover);
-    --ts-chart-tooltip-color: var(--text);
-    --ts-chart-tooltip-border: 1px solid var(--popover-border);
-    --ts-chart-tooltip-border-radius: 8px;
-    --ts-chart-tooltip-shadow: var(--shadow-popover);
-    --ts-chart-tooltip-font: 400 12px/1.5 var(--font-ui);
-    --ts-chart-tooltip-active-row-background: var(--hover);
-    --ts-chart-crosshair-label-halo: var(--surface);
-  }
-  .chart-surface {
-    position: absolute;
-    inset: 0;
-  }
-  .chart-overlay {
-    position: absolute;
-    inset: 0;
-    overflow: hidden;
-    pointer-events: none;
-  }
-  .chart-marker-line {
-    position: absolute;
-    width: 1px;
-    border-left: 1px dashed color-mix(in srgb, var(--text-2) 50%, transparent);
-  }
-  .chart-marker-label {
-    position: absolute;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    height: 16px;
-    padding: 0 5px;
-    border: 1px solid var(--divider);
-    border-radius: 4px;
-    background: var(--surface);
-    color: var(--text-2);
-    font: 500 10.5px/1 var(--font-code);
-    white-space: nowrap;
-    pointer-events: auto;
-  }
-  .chart-reference-label {
-    position: absolute;
-    padding: 0 4px;
-    border-radius: 3px;
-    background: color-mix(in srgb, var(--surface) 85%, transparent);
-    color: var(--text-2);
-    font-size: 11px;
-    line-height: 16px;
-    white-space: nowrap;
-  }
-  .chart-selection {
-    position: absolute;
-    border-inline: 1px solid var(--focus);
-    background: color-mix(in srgb, var(--focus) 12%, transparent);
-  }
-  .chart-empty {
-    display: grid;
-    place-items: center;
-    color: var(--text-2);
-    font-size: 12px;
   }
 }
 

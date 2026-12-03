@@ -24,7 +24,7 @@ import { AppRoute } from '../../../routes.ts';
 import { ConsoleKey } from '../../../shell/ConsoleKey.ts';
 import { Icon } from '../../../ui/Icon.ts';
 import { Page } from '../../../ui/Page.ts';
-import { Button, Flash, IconButton, Kbd, PageHeader } from '../../../ui/parts.ts';
+import { Button, Flash, IconButton, Kbd } from '../../../ui/parts.ts';
 
 const LogsRoute = AppRoute.subset(['Logs']);
 type LogsRoute = typeof LogsRoute.Type;
@@ -91,7 +91,7 @@ const SearchBox = Html.component({
     }
   },
   view: (h, model) =>
-    h.search.class('min-w-0 flex-1').children(
+    h.search.class('logs-search').children(
       h.form.on('submit', SearchBoxMessage.SubmittedSearch()).children(
         h.div.class('ctl-wrap').children(
           Icon(h, 'search', 's'),
@@ -265,34 +265,44 @@ export const LogsPage = Html.component({
         : { _tag: 'Search', app, stage, window, ...scoped };
     const count = filterCount(f);
 
-    const header = PageHeader(h, {
-      title: 'Logs',
-      actions: [
-        h.div
-          .class('seg')
-          .attrs({ role: 'group', 'aria-label': 'Mode' })
-          .children(
-            MODES.map(({ mode: m, label }) =>
-              h.button
-                .key(m)
-                .class('seg-item')
-                .attrs({ type: 'button', 'aria-pressed': m === mode ? 'true' : 'false' })
-                .on('click', LogsMessage.ClickedMode({ mode: m }))
-                .children(label),
-            ),
-          ),
-      ],
-    });
+    // The mode switch sits at the right of the workspace's top row in every mode, so it stays put
+    // as the reader moves between them.
+    const modes = h.div
+      .class('seg logs-modes')
+      .attrs({ role: 'group', 'aria-label': 'Mode' })
+      .children(
+        MODES.map(({ mode: m, label }) =>
+          h.button
+            .key(m)
+            .class('seg-item')
+            .attrs({ type: 'button', 'aria-pressed': m === mode ? 'true' : 'false' })
+            .on('click', LogsMessage.ClickedMode({ mode: m }))
+            .children(label),
+        ),
+      );
+    // The top bar names the page; the heading is for assistive technology and the outline.
+    const title = h.h1.class('sr-only').children('Logs');
 
     if (mode === 'insights') {
       return Page(h, {
+        fill: true,
         children: [
-          header,
-          Insights(h, {
-            key: 'insights',
-            props: { app, stage, window, query: route.search.insights ?? '' },
-            onEmit: { Ran: ({ query }) => LogsMessage.RanInsights({ query }) },
-          }),
+          title,
+          h.div
+            .class('logs')
+            .attr('data-mode', 'insights')
+            .children(
+              h.div
+                .class('logs-toolbar')
+                .children(h.h2.class('logs-toolbar-title').children('Logs Insights'), modes),
+              h.div.class('logs-insights').children(
+                Insights(h, {
+                  key: 'insights',
+                  props: { app, stage, window, query: route.search.insights ?? '' },
+                  onEmit: { Ran: ({ query }) => LogsMessage.RanInsights({ query }) },
+                }),
+              ),
+            ),
         ],
       });
     }
@@ -314,6 +324,7 @@ export const LogsPage = Html.component({
               .class('live-dot')
               .attrs({ 'aria-hidden': 'true', 'data-paused': model.pausedAt === null ? undefined : '' }),
             h.span
+              .class('min-w-0 truncate')
               .attrs({ role: 'status' })
               .children(
                 model.pausedAt === null
@@ -334,28 +345,36 @@ export const LogsPage = Html.component({
     return Page(h, {
       fill: true,
       children: [
-        header,
-        h.div.class('logs-body').children(
-          h.div.class('flex gap-2').children(
-            SearchBox(h, {
-              key: `search:${q ?? ''}`,
-              props: { q: q ?? null },
-              onEmit: { Searched: ({ q: next }) => LogsMessage.Searched({ q: next }) },
-            }),
-            Button(h, { icon: 'filter' })
-              .class('logs-filters-toggle')
-              .attrs({
-                'aria-expanded': model.filtersShown ? 'true' : 'false',
-                'aria-controls': h.id('facets'),
-                'aria-label': count > 0 ? `Filters, ${count} applied` : 'Filters',
-              })
-              .on('click', LogsMessage.ClickedFilters())
-              .children(
-                'Filters',
-                count > 0 ? h.span.class('badge').attr('aria-hidden', 'true').children(String(count)) : null,
-              ),
-          ),
-          h.div.class('logs-workspace').children(
+        title,
+        h.div
+          .class('logs')
+          .attrs({ 'data-mode': mode, 'data-filters': model.filtersShown ? '' : undefined })
+          .children(
+            h.div.class('logs-toolbar').children(
+              SearchBox(h, {
+                key: `search:${q ?? ''}`,
+                props: { q: q ?? null },
+                onEmit: { Searched: ({ q: next }) => LogsMessage.Searched({ q: next }) },
+              }),
+              Button(h, { icon: 'filter' })
+                .class('logs-filters-toggle')
+                .attrs({
+                  'aria-expanded': model.filtersShown ? 'true' : 'false',
+                  'aria-controls': h.id('facets'),
+                  'aria-label': count > 0 ? `Filters, ${count} applied` : 'Filters',
+                })
+                .on('click', LogsMessage.ClickedFilters())
+                .children(
+                  'Filters',
+                  count > 0
+                    ? h.span
+                        .class('badge')
+                        .attrs({ 'aria-hidden': 'true', 'data-tone': 'info' })
+                        .children(String(count))
+                    : null,
+                ),
+              modes,
+            ),
             h.aside
               .id(h.id('facets'))
               .class('logs-facets')
@@ -383,7 +402,7 @@ export const LogsPage = Html.component({
                 tailError === null || mode !== 'live'
                   ? null
                   : h.div
-                      .class('p-3')
+                      .class('logs-tail-flash')
                       .children(Flash(h, { tone: 'warn', title: 'The tail stopped', children: [tailError] })),
                 LogList(h, {
                   key: mode,
@@ -399,7 +418,6 @@ export const LogsPage = Html.component({
                 }),
               ),
           ),
-        ),
       ],
       split:
         model.open === null

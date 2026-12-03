@@ -1,14 +1,15 @@
 /**
- * An app stage at a glance: the deployment that's live and where it came
- * from, five figures against the previous period (and with analytics,
- * visitors and the Core Web Vitals' p75 as browsers measured them), the charts
- * that explain most incidents (page views, status, latency, errors, and job
- * runs when the app has jobs) on one cursor with deployment markers, the
- * busiest routes, what happened lately, and the custom metrics and rate
- * limits the stage recorded.
+ * An app stage's cockpit, read top to bottom: what's live and where it came
+ * from; six figures of its health against the period before, each with its
+ * trend; one chart to read them over time (by status, latency, errors, page
+ * views or job runs) with deployment markers; what needs attention and its
+ * routes; and beside them its other stages, its speed in browsers, the parts
+ * `plat.config.ts` declares (and how to add the rest), and its latest
+ * deployments. A figure or a chart the stage can't have isn't shown.
  */
 import {
   type AppSummary,
+  bucketPercentile,
   type CustomMetricStats,
   type DeploymentRecord,
   type LimitStats,
@@ -16,50 +17,64 @@ import {
   percentile,
   QUERY_RESOLUTION_MS,
   type QueryResolution,
+  type ResolvedManifest,
+  STAGE_FEATURES,
   type SeriesQuery,
   type SeriesResponse,
+  type StageFeature,
   seriesUnit,
   stageFeatures,
+  type UptimePoint,
 } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { absurd, Clock, Duration, Schema, Stream } from 'effect';
+import { absurd, Clock, Duration, Option, Schema, Stream } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Command, Head, Router, Subscription, UiSchema, type View } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { ToastProvider } from 'effect/ui/kit';
-import { fmtVital, RATING_TONE, ratingOf, VITAL_LABELS } from '#domain/analytics';
+import { fmtVital, RATING_LABEL, RATING_TONE, ratingOf, resMs, VITAL_LABELS } from '#domain/analytics';
 import { ApiFailure, failureMessage, failureOf } from '#domain/errors';
 import { fmtMs, fmtNum, fmtPct, fmtUsd, pctDigits, relTime, shortId, type Tone } from '#domain/format';
+import { NAV_ITEMS } from '#domain/nav';
 import { formatterFor } from '#domain/series';
 import { isProtected, statusTone } from '#domain/status';
 import { resolveWindow, type TimeSearch, zoomTo } from '#domain/time';
-import { resolutionOf } from '#domain/view';
+import { plainQuery, resolutionOf } from '#domain/view';
 import { Sparkline, settled, SPARKLINE_POINTS } from '../../charts/Sparkline.ts';
-import { Delta } from '../../features/analytics/parts.ts';
+import { Segmented } from '../../features/analytics/parts.ts';
 import { RollbackStage } from '../../features/deployments/commands.ts';
 import {
   actorLabel,
+  actorShort,
   COMPUTE_LABEL,
-  deploymentName,
   DeploymentSource,
   DeploymentState,
+  deploymentName,
+  deploymentTone,
+  inProgress,
+  RefMark,
+  STAGE_LABEL,
+  STATUS_LABEL,
 } from '../../features/deployments/parts.ts';
-import { ChartPanel } from '../../features/metrics/ChartPanel.ts';
+import { noAlert } from '../../features/metrics/ChartPanel.ts';
+import { MetricView } from '../../features/metrics/MetricView.ts';
 import {
   alertsHref,
   deploymentHref,
   errorsHref,
-  hereOf,
+  flagHref,
+  type Here,
   logsHref,
   metricsHref,
   pageHref,
   stageOf,
   timeOf,
 } from '../../links.ts';
-import { GetAlertHistory, ListAlertRules } from '../../queries/alerts.ts';
+import { ListAlertRules } from '../../queries/alerts.ts';
 import { GetAnalyticsSummary, GetVitals } from '../../queries/analytics.ts';
 import { GetAppSummary } from '../../queries/apps.ts';
 import { GetDeployment, ListDeployments } from '../../queries/deployments.ts';
+import { ListDeadLetters } from '../../queries/jobs.ts';
 import {
   GetCustomMetrics,
   GetLimits,
@@ -68,24 +83,26 @@ import {
   GetView,
   ListErrors,
 } from '../../queries/observe.ts';
+import { ListJobStats } from '../../queries/traces.ts';
 import { windowArgs } from '../../queries/window.ts';
 import { AppRoute } from '../../routes.ts';
 import { ConsoleKey } from '../../shell/ConsoleKey.ts';
+import { AppMark } from '../../ui/AppMark.ts';
 import { ConfirmDialog } from '../../ui/Confirm.ts';
-import { Icon } from '../../ui/Icon.ts';
+import { Icon, type IconName } from '../../ui/Icon.ts';
+import { MenuButton, type MenuEntry } from '../../ui/MenuButton.ts';
 import { Page } from '../../ui/Page.ts';
 import {
   Badge,
   Button,
   EmptyState,
   ExternalLink,
-  KeyValues,
   Link,
   PageHeader,
   Panel,
   Skeleton,
-  Stat,
   StatusChip,
+  WithCode,
 } from '../../ui/parts.ts';
 
 const OverviewRoute = AppRoute.subset(['Overview']);
@@ -131,9 +148,77 @@ const TimeSearchSchema = Schema.Struct({
   to: Schema.optional(Schema.Finite),
 });
 
+/** The charts the cockpit's one chart switches between; job runs only for a stage with jobs. */
+const ChartKey = Schema.Literals(['requests', 'latency', 'errors', 'page-views', 'jobs']);
+type ChartKey = typeof ChartKey.Type;
+
+interface ChartSpec {
+  readonly key: ChartKey;
+  readonly label: string;
+  readonly about: string;
+  readonly view: MetricsView;
+  readonly empty: string;
+}
+
+const CHARTS: readonly [ChartSpec, ...ChartSpec[]] = [
+  {
+    key: 'requests',
+    label: 'Requests',
+    about: 'Server requests by status class',
+    view: STATUS,
+    empty: 'No requests in this range',
+  },
+  {
+    key: 'latency',
+    label: 'Latency',
+    about: 'p50, p95 and p99 on a log scale',
+    view: LATENCY,
+    empty: 'No requests in this range',
+  },
+  {
+    key: 'errors',
+    label: '5xx rate',
+    about: 'Share of requests answered with a 5xx',
+    view: ERROR_RATE,
+    empty: 'No requests in this range',
+  },
+  {
+    key: 'page-views',
+    label: 'Page views',
+    about: 'Pages served at the edge, up to an hour behind',
+    view: PAGE_VIEWS,
+    empty: 'No page views in this range',
+  },
+  {
+    key: 'jobs',
+    label: 'Job runs',
+    about: 'Runs by outcome',
+    view: JOB_RUNS,
+    empty: 'No runs in this range',
+  },
+];
+
 /** A stage's parts from its live manifest, else the summary's. */
 const featuresOf = (summary: AppSummary | undefined, live: DeploymentRecord | undefined, stage: string) =>
   live?.manifest !== undefined ? stageFeatures(live.manifest) : summary?.features?.[stage];
+
+/** A record's stage as the API's name for it (always one: the API wrote it). */
+const stageNameOf = (stage: string) => Option.getOrUndefined(Schema.decodeOption(StageName)(stage));
+
+/** Who started a deployment, short: CI, the platform, or a login. The full name is its title. */
+/** A card's link to the page with the rest: quiet, at the header's end. */
+const MoreLink = <M>(h: Html.H<M>, href: string, text: string, label?: string) =>
+  h.a
+    .class('btn')
+    .attrs({ 'data-variant': 'link', 'data-size': 's', href, 'aria-label': label })
+    .children(text, Icon(h, 'angle-right', 's'));
+
+/** The lock beside a protected stage's name or domain, said for screen readers. */
+const Lock = <M>(h: Html.H<M>) =>
+  h.span
+    .class('inline-flex t-secondary')
+    .attr('title', 'Protected')
+    .children(Icon(h, 'lock-private', 's'), h.span.class('sr-only').children('Protected'));
 
 // ---------------------------------------------------------------------------
 // The page
@@ -141,12 +226,15 @@ const featuresOf = (summary: AppSummary | undefined, live: DeploymentRecord | un
 
 const OverviewMessage = UiSchema.TaggedEnum({
   ZoomedChart: { from: Schema.Finite, to: Schema.Finite },
+  PickedChart: { value: ChartKey },
+  PickedChartMenu: {},
 });
+type Msg = typeof OverviewMessage.Type;
 
 export const OverviewPage = Html.component({
   name: 'OverviewPage',
   props: Schema.Struct({ route: OverviewRoute }),
-  model: Schema.Null,
+  model: Schema.Struct({ chart: ChartKey }),
   message: OverviewMessage,
   queries: {
     summary: { query: GetAppSummary, args: ({ props }) => ({ app: props.route.params.app }) },
@@ -165,20 +253,32 @@ export const OverviewPage = Html.component({
     },
   },
 }).make({
-  init: () => null,
-  // A drag across any chart zooms the page's window; Back returns to the one before.
-  update: ($, { from, to }) =>
-    $.run(
-      Router.patchSearch(OverviewRoute, $.props.route, zoomTo(from, to), { history: 'push' }).pipe(
-        Command.asNoop,
-      ),
-    ),
+  init: () => ({ chart: 'requests' as const }),
+  update: ($, message) => {
+    switch (message._tag) {
+      // A drag across the chart zooms the page's window; Back returns to the one before.
+      case 'ZoomedChart':
+        return $.run(
+          Router.patchSearch(OverviewRoute, $.props.route, zoomTo(message.from, message.to), {
+            history: 'push',
+          }).pipe(Command.asNoop),
+        );
+      case 'PickedChart':
+        return $.evolve({ chart: message.value });
+      // The menu's entries are links.
+      case 'PickedChartMenu':
+        return $.model;
+      default:
+        return absurd<never>(message);
+    }
+  },
   head: ({ props }) => [Head.title(titleOf(props.route))],
-  view: (h) => {
+  view: (h, model) => {
     const { route } = h.props;
     const app = route.params.app;
     const stage = stageOf(route);
     const time = timeOf(route);
+    const here: Here = { time, stage };
     const summary = AsyncResult.isSuccess(h.queries.summary) ? h.queries.summary.value : undefined;
     const current = summary?.stages.find((s) => s.stage === stage);
     if (summary !== undefined && current === undefined) {
@@ -210,110 +310,83 @@ export const OverviewPage = Html.component({
         : 0;
     const live = AsyncResult.isSuccess(h.queries.live) ? h.queries.live.value : undefined;
     const features = featuresOf(summary, live, stage);
-    // Unknown until the summary answers: the job chart's place is held rather than inserted later.
-    const hasJobs = features === undefined || features.includes('jobs');
-    const analytics = features?.includes('analytics');
-    const zoom = ({ from, to }: { readonly from: number; readonly to: number }) =>
-      OverviewMessage.ZoomedChart({ from, to });
-    const chart = (key: string, title: string, description: string, view: MetricsView, empty: string) =>
-      ChartPanel(h, {
-        key,
-        props: { app, stage, time, view, title, description, empty },
-        onEmit: { Zoomed: zoom },
-      });
+    const analytics = features === undefined ? null : features.includes('analytics');
+    const jobs = features?.includes('jobs') ?? false;
+    const charts = CHARTS.filter((c) => c.key !== 'jobs' || jobs);
+    const chart = charts.find((c) => c.key === model.chart) ?? CHARTS[0];
     return Page(h, {
       children: [
         header(h, route, summary, firing),
-        LiveDeployment(h, { key: 'live', props: { app, stage, time } }),
-        Figures(h, {
-          key: 'figures',
-          props: { app, stage, time, cost: summary?.costMonthToDateUsd ?? null },
+        LiveStrip(h, { key: 'live', props: { app, stage, time } }),
+        Health(h, {
+          key: 'health',
+          props: {
+            app,
+            stage,
+            time,
+            analytics,
+            ...(summary === undefined ? {} : { cost: summary.costMonthToDateUsd ?? null }),
+          },
         }),
-        analytics === false
-          ? null
-          : analytics === undefined
-            ? statsLoading(h, 'browser-loading')
-            : BrowserFigures(h, { key: 'browser', props: { app, stage, time } }),
-        h.div
-          .class('grid grid-cols-1 gap-4 wide:grid-cols-2')
-          .children(
-            chart(
-              'page-views',
-              'Page views',
-              'Pages served at the edge, up to an hour behind',
-              PAGE_VIEWS,
-              'No page views in this range',
-            ),
-            chart(
-              'requests',
-              'Requests',
-              'Server requests by status class',
-              STATUS,
-              'No requests in this range',
-            ),
-            chart('latency', 'Latency', 'Percentiles on a log scale', LATENCY, 'No requests in this range'),
-            chart(
-              'errors',
-              '5xx rate',
-              'Share of requests answered with a 5xx',
-              ERROR_RATE,
-              'No requests in this range',
-            ),
-            hasJobs
-              ? h.div
-                  .class('wide:col-span-2')
-                  .children(chart('jobs', 'Job runs', 'By outcome', JOB_RUNS, 'No runs in this range'))
-              : null,
-          ),
-        h.div
-          .class('grid grid-cols-1 gap-4 wide:grid-cols-[3fr_2fr]')
-          .children(
+        chartPanel(h, app, stage, time, chart, charts),
+        h.div.class('overview-columns').children(
+          h.div.class('overview-column').children(
+            Attention(h, {
+              key: 'attention',
+              props: { app, stage, time, jobs, analytics: analytics === true },
+            }),
             TopRoutes(h, { key: 'routes', props: { app, stage, time } }),
-            ActivityCard(h, { key: 'activity', props: { app, stage, time } }),
+            Recorded(h, { key: 'recorded', props: { app, stage, time } }),
           ),
-        Recorded(h, { key: 'recorded', props: { app, stage, time } }),
+          h.div
+            .class('overview-column')
+            .children(
+              OtherStages(h, { key: 'stages', props: { app, stage, time } }),
+              analytics === true ? Speed(h, { key: 'speed', props: { app, stage, time } }) : null,
+              resourcesCard(h, app, here, summary, current?.currentDeployment, live, features),
+              RecentDeployments(h, { key: 'recent', props: { app, stage, time } }),
+            ),
+        ),
       ],
     });
   },
 });
 
-export const titleOf = (route: OverviewRoute) => {
+const titleOf = (route: OverviewRoute) => {
   const stage = stageOf(route);
   return `Overview · ${stage === 'prod' ? route.params.app : `${route.params.app} ${stage}`}`;
 };
 
-const header = (
-  h: Html.H<typeof OverviewMessage.Type>,
-  route: OverviewRoute,
-  summary: AppSummary | undefined,
-  firing: number,
-) => {
+const header = (h: Html.H<Msg>, route: OverviewRoute, summary: AppSummary | undefined, firing: number) => {
   const app = route.params.app;
   const stage = stageOf(route);
   const current = summary?.stages.find((s) => s.stage === stage);
   const up = stage === 'prod' ? summary?.health?.up : undefined;
+  // An app with hosts of its own in platform.config.ts is visited at the first.
   const host = stage === 'prod' ? summary?.hosts?.[0] : undefined;
   const visit = current === undefined ? undefined : host !== undefined ? `https://${host}` : current.url;
-  return h.header.class('flex flex-wrap items-end gap-x-4 gap-y-2').children(
-    h.div.class('grid min-w-0 flex-1 gap-1').children(
+  const live = current?.status === 'active' && up !== false;
+  return h.header.class('overview-header').children(
+    AppMark(h, app, 'm'),
+    h.div.class('grid min-w-0 flex-[1_1_min(100%,20rem)] gap-0.5').children(
       h.div.class('flex flex-wrap items-center gap-x-3 gap-y-1').children(
-        h.h1.class('t-heading-xl').children(app),
+        h.h1.class('t-heading-xl break-words').children(app),
         current === undefined
           ? null
           : StatusChip(
               h,
-              up === false ? 'bad' : current.status === 'active' ? 'ok' : statusTone(current.status),
-              up === false ? 'Down' : current.status === 'active' ? 'Live' : current.status,
-            ),
+              up === false ? 'bad' : current.status === 'deploying' ? 'loading' : statusTone(current.status),
+              up === false ? 'Down' : STAGE_LABEL[current.status],
+            ).attr('data-live', live ? '' : undefined),
         // Firing alerts sit beside the status, in the title's line: as prominent as a banner, but
         // arriving with the rules never pushes the page down.
         firing > 0
           ? h.a
               .class('badge')
-              .attrs({ 'data-tone': 'bad', href: alertsHref(app, hereOf(route)) })
+              .attrs({ 'data-tone': 'bad', href: alertsHref(app, { time: timeOf(route), stage }) })
               .children(
                 Icon(h, 'notification', 's'),
-                firing === 1 ? ' 1 alert firing' : ` ${firing} alerts firing`,
+                firing === 1 ? '1 alert firing' : `${firing} alerts firing`,
               )
           : null,
       ),
@@ -328,38 +401,95 @@ const header = (
         ? null
         : h.a
             .class('btn')
-            .attrs({ href: `https://github.com/${summary.app.repo}`, target: '_blank', rel: 'noreferrer' })
-            .children(Icon(h, 'git-branch'), 'Repository'),
+            .attrs({
+              href: `https://github.com/${summary.app.repo}`,
+              target: '_blank',
+              rel: 'noreferrer',
+              title: 'Repository',
+            })
+            .children(Icon(h, 'git-branch'), summary.app.repo),
       visit === undefined || current?.status === 'destroyed'
         ? null
         : h.a
             .class('btn')
-            .attrs({
-              'data-variant': 'primary',
-              href: visit,
-              target: '_blank',
-              rel: 'noreferrer',
-              'aria-label': `Open ${app}`,
-            })
-            .children('Open app', Icon(h, 'external')),
+            .attrs({ 'data-variant': 'primary', href: visit, target: '_blank', rel: 'noreferrer' })
+            .children('Visit', Icon(h, 'external')),
     ),
   );
 };
 
-/** Figures' places while they load: as many as there will be, their size. */
-const statsLoading = <M>(h: Html.H<M>, key: string, count = 5) =>
-  h.div
-    .key(key)
-    .class('stats')
-    .attr('aria-busy', 'true')
+/** The one chart: a segmented control picks what it draws; its menu opens it in Metrics or starts an alert. */
+const chartPanel = (
+  h: Html.H<Msg>,
+  app: AppName,
+  stage: StageName,
+  time: TimeSearch,
+  chart: ChartSpec,
+  charts: ReadonlyArray<ChartSpec>,
+) => {
+  const here = { time, stage };
+  const first = chart.view.queries[0];
+  const refusal = noAlert(first);
+  const entries: MenuEntry[] = [
+    {
+      value: 'metrics',
+      label: 'Open in Metrics',
+      icon: 'line-chart',
+      href: metricsHref(app, here, chart.view),
+    },
+    first !== undefined && refusal === undefined
+      ? {
+          value: 'alert',
+          label: 'Create alert',
+          icon: 'notification',
+          href: alertsHref(app, here, { draft: plainQuery(first) }),
+        }
+      : { value: 'alert', label: 'Create alert', icon: 'notification', disabled: true, note: refusal },
+  ];
+  return h.section
+    .class('panel')
+    .attr('aria-label', `${chart.label} chart`)
     .children(
-      Array.from({ length: count }, (_, i) =>
-        h.div
-          .key(String(i))
-          .class('panel stat')
-          .children(Skeleton(h, 'h-4 w-20'), Skeleton(h, 'h-7 w-24'), Skeleton(h, 'h-3 w-28')),
+      h.header.class('overview-chart-header').children(
+        h.h2.class('sr-only').children(chart.label),
+        Segmented(h, {
+          label: 'Chart',
+          value: chart.key,
+          options: charts.map((c) => ({ value: c.key, label: c.label })),
+          onPick: (value) => OverviewMessage.PickedChart({ value }),
+        }),
+        h.p.class('overview-chart-about').children(chart.about),
+        MenuButton(h, {
+          key: 'chart-menu',
+          props: {
+            entries,
+            label: `More for ${chart.label}`,
+            icon: 'ellipsis',
+            look: 'icon',
+            align: 'end',
+            size: 's',
+          },
+          onEmit: { Picked: () => OverviewMessage.PickedChartMenu() },
+        }),
+      ),
+      h.div.class('panel-body').children(
+        MetricView(h, {
+          key: 'chart',
+          props: {
+            app,
+            stage,
+            time,
+            view: chart.view,
+            height: 240,
+            legend: true,
+            empty: chart.empty,
+            zoomable: true,
+          },
+          onEmit: { Zoomed: ({ from, to }) => OverviewMessage.ZoomedChart({ from, to }) },
+        }),
       ),
     );
+};
 
 // ---------------------------------------------------------------------------
 // The live deployment
@@ -371,14 +501,16 @@ const LiveMessage = UiSchema.TaggedEnum({
   RequestedCloseConfirm: {},
   SucceededRollback: { name: Schema.String },
   FailedRollback: { reason: Schema.String },
+  PickedMenu: {},
 });
 
 /**
- * The stage's live deployment, led with as Vercel leads a project: where it runs, what it is and
- * where it came from, with its logs and an instant rollback to the one before.
+ * The stage's live deployment in one line, as Vercel leads a project: its state and id, where it
+ * came from, when and by whom, how it runs and where it's served, with an instant rollback to the
+ * one before.
  */
-const LiveDeployment = Html.component({
-  name: 'LiveDeployment',
+const LiveStrip = Html.component({
+  name: 'LiveStrip',
   props: Schema.Struct({ app: AppName, stage: StageName, time: TimeSearchSchema }),
   model: Schema.Struct({ confirming: Schema.Boolean, error: Schema.NullOr(Schema.String) }),
   message: LiveMessage,
@@ -426,6 +558,8 @@ const LiveDeployment = Html.component({
         });
       case 'FailedRollback':
         return $.evolve({ error: message.reason });
+      case 'PickedMenu':
+        return $.model;
       default:
         return absurd<never>(message);
     }
@@ -436,100 +570,140 @@ const LiveDeployment = Html.component({
     const summary = AsyncResult.isSuccess(h.queries.summary) ? h.queries.summary.value : undefined;
     const current = summary?.stages.find((s) => s.stage === stage);
     const title = stage === 'prod' ? 'Production deployment' : `Live on ${stage}`;
-    if (current === undefined) return liveLoading(h);
+    if (current === undefined) return stripLoading(h, title);
+    const label = stage === 'prod' ? 'Production' : current.preview ? 'Preview' : stage;
     const deployments = AsyncResult.isSuccess(h.queries.deployments) ? h.queries.deployments.value : [];
-    // The list, read alongside the stage, has the live deployment too: the card needn't wait for its own read.
+    // The list, read alongside the stage, has the live deployment too: the strip needn't wait for its own read.
     const live =
       (AsyncResult.isSuccess(h.queries.record) ? h.queries.record.value : undefined) ??
       deployments.find((d) => d.id === current.currentDeployment);
+    const strip = <C extends View.Children<typeof LiveMessage.Type>>(children: C) =>
+      h.section
+        .class('panel live-strip')
+        .attr('aria-label', title)
+        .children(h.h2.class('live-label').children(label), children);
     if (current.currentDeployment !== undefined && live === undefined) {
       const failure = failureOf(h.queries.record);
       return failure === undefined
-        ? liveLoading(h)
-        : Panel(h, {
-            title,
-            children: [h.p.class('t-secondary py-4').attr('role', 'alert').children(failureMessage(failure))],
-          });
+        ? stripLoading(h, title)
+        : strip([h.p.class('t-secondary').attr('role', 'alert').children(failureMessage(failure))]);
+    }
+    if (live === undefined) {
+      return strip([
+        h.p
+          .class('live-nothing')
+          .children(
+            h.span.class('font-medium text-[var(--heading)]').children(`Nothing is live on ${stage} yet. `),
+            'Run ',
+            h.code.class('mono').children(`plat deploy${stage === 'prod' ? '' : ` --stage ${stage}`}`),
+            ', or push to the repository.',
+          ),
+      ]);
     }
     const previous = previousOf(h.queries);
     const host = stage === 'prod' ? summary?.hosts?.[0] : undefined;
     const visit =
       host !== undefined ? { host, url: `https://${host}` } : { host: current.host, url: current.url };
+    const fact = (key: string, name: string, value: View.Input<typeof LiveMessage.Type>) =>
+      h.div
+        .key(key)
+        .class('live-fact')
+        .attr('data-fact', key)
+        .children(h.dt.class('sr-only').children(name), h.dd.children(value));
     return h.div.class('contents').children(
-      Panel(h, {
-        title,
-        actions:
-          live === undefined
-            ? []
-            : [
-                h.a
-                  .key('logs')
-                  .class('btn')
-                  .attr('href', logsHref(app, here, { f: { revs: [live.id] } }))
-                  .children(Icon(h, 'script'), 'View logs'),
-                previous === undefined
-                  ? null
-                  : Button(h, { icon: 'undo' })
-                      .key('rollback')
-                      .on('click', LiveMessage.ClickedRollback())
-                      .children('Instant rollback'),
-                h.a
-                  .key('deployments')
-                  .class('btn')
-                  .attr('href', pageHref(app, 'Deployments', here))
-                  .children(Icon(h, 'layers'), 'Deployments'),
-              ],
-        children: [
-          live === undefined
-            ? EmptyState(h, {
-                icon: 'layers',
-                title: `Nothing is live on ${stage} yet`,
-                children: [
-                  'Run ',
-                  h.code.class('mono').children(`plat deploy${stage === 'prod' ? '' : ` --stage ${stage}`}`),
-                  ', or push to the repository.',
-                ],
-              })
-            : KeyValues(h, [
-                [
-                  'Deployment',
-                  h.a
-                    .class('link inline-flex items-center gap-2')
-                    .attr('href', deploymentHref(app, here, live.id))
-                    .children(h.span.class('mono').children(shortId(live.id)), Badge(h, 'Current', 'info')),
-                ],
-                ['Status', DeploymentState(h, live)],
-                [
-                  'Domain',
-                  h.span
-                    .class('flex min-w-0 items-center gap-1.5')
-                    .children(
-                      ExternalLink(h, visit.url, visit.host),
-                      isProtected(summary?.app, stage)
-                        ? h.span
-                            .attr('title', 'Protected')
-                            .children(
-                              Icon(h, 'lock-private', 's'),
-                              h.span.class('sr-only').children('Protected'),
-                            )
-                        : null,
-                    ),
-                ],
-                ['Compute', current.compute === undefined ? '—' : COMPUTE_LABEL[current.compute]],
-                ['Source', DeploymentSource(h, live, { repo: summary?.app.repo })],
-                [
-                  'Created',
-                  h.span.children(
-                    relTime(live.finishedAt ?? live.createdAt),
-                    h.span.class('t-secondary').children(` by ${actorLabel(live.actor)}`),
-                  ),
-                ],
-              ]),
+      strip([
+        h.dl.class('live-facts').children(
+          fact(
+            'state',
+            'Deployment',
+            h.span.class('inline-flex items-center gap-2').children(
+              DeploymentState(h, live, { buildTime: false }),
+              Link(h, deploymentHref(app, here, live.id), { plain: true })
+                .class('mono')
+                .attr('title', 'Inspect the deployment')
+                .children(shortId(live.id)),
+            ),
+          ),
+          fact('source', 'Source', DeploymentSource(h, live, { repo: summary?.app.repo })),
+          fact(
+            'created',
+            'Deployed',
+            h.span
+              .class('whitespace-nowrap t-secondary')
+              .attr('title', actorLabel(live.actor))
+              .children(`${relTime(live.finishedAt ?? live.createdAt)} by ${actorShort(live.actor)}`),
+          ),
+          current.compute === undefined
+            ? null
+            : fact(
+                'compute',
+                'Compute',
+                h.span.class('whitespace-nowrap t-secondary').children(COMPUTE_LABEL[current.compute]),
+              ),
           current.status === 'active'
             ? null
-            : h.p.class('t-secondary mt-3').children(`The stage is ${current.status}.`),
-        ],
-      }),
+            : fact(
+                'stage',
+                'Stage',
+                StatusChip(
+                  h,
+                  current.status === 'deploying' || current.status === 'destroying'
+                    ? 'loading'
+                    : statusTone(current.status),
+                  STAGE_LABEL[current.status],
+                ),
+              ),
+          fact(
+            'domain',
+            'Domain',
+            h.span
+              .class('inline-flex min-w-0 items-center gap-1.5')
+              .children(
+                ExternalLink(h, visit.url, visit.host),
+                isProtected(summary?.app, stage) ? Lock(h) : null,
+              ),
+          ),
+        ),
+        h.div.class('live-actions').children(
+          previous === undefined
+            ? null
+            : Button(h, { icon: 'undo', size: 's' })
+                .attr('title', `Roll ${stage} back to ${deploymentName(previous)}, without a new build`)
+                .on('click', LiveMessage.ClickedRollback())
+                .children('Roll back'),
+          MenuButton(h, {
+            key: 'menu',
+            props: {
+              entries: [
+                {
+                  value: 'inspect',
+                  label: 'Inspect deployment',
+                  icon: 'layers',
+                  href: deploymentHref(app, here, live.id),
+                },
+                {
+                  value: 'logs',
+                  label: 'View logs',
+                  icon: 'script',
+                  href: logsHref(app, here, { f: { revs: [live.id] } }),
+                },
+                {
+                  value: 'deployments',
+                  label: 'All deployments',
+                  icon: 'history',
+                  href: pageHref(app, 'Deployments', here),
+                },
+              ],
+              label: 'More for the live deployment',
+              icon: 'ellipsis',
+              look: 'icon',
+              align: 'end',
+              size: 's',
+            },
+            onEmit: { Picked: () => LiveMessage.PickedMenu() },
+          }),
+        ),
+      ]),
       previous === undefined
         ? null
         : ConfirmDialog(h, {
@@ -563,28 +737,36 @@ const previousOf = (queries: {
     : list.find((d) => d.id !== live.id && d.status === 'succeeded' && d.createdAt < live.createdAt);
 };
 
-const liveLoading = <M>(h: Html.H<M>) =>
+const stripLoading = <M>(h: Html.H<M>, title: string) =>
   h.section
-    .class('panel')
-    .attr('aria-busy', 'true')
+    .class('panel live-strip')
+    .attrs({ 'aria-label': title, 'aria-busy': 'true' })
     .children(
-      h.header.class('panel-header').children(Skeleton(h, 'h-5 w-44')),
-      h.div
-        .class('panel-body')
-        .children(
+      Skeleton(h, 'h-4 w-20'),
+      h.div.class('live-facts').children(
+        ['w-24', 'w-80', 'w-28', 'w-20', 'w-36'].map((w) =>
           h.div
-            .class('kv')
-            .children(
-              [24, 20, 32, 28, 40, 36].map((w) =>
-                h.div.key(String(w)).children(Skeleton(h, 'h-3 w-16'), Skeleton(h, `h-4 w-${w}`)),
-              ),
-            ),
+            .key(w)
+            .class('live-fact')
+            .children(Skeleton(h, `h-4 ${w} max-w-full`)),
         ),
+      ),
     );
 
 // ---------------------------------------------------------------------------
-// Figures: the window against the one before
+// Health: six figures against the period before, each with its trend
 // ---------------------------------------------------------------------------
+
+/**
+ * The window just before this one, of the same length. A moving window's is pinned to the start
+ * of the current bucket, so its args change once a bucket rather than on every refresh.
+ */
+const previousWindow = (time: TimeSearch, now: number, res: QueryResolution): TimeSearch => {
+  const step = QUERY_RESOLUTION_MS[res];
+  const w = resolveWindow(time, Math.floor(now / step) * step);
+  const span = w.to - w.from;
+  return { from: w.from - span, to: w.from };
+};
 
 interface Totals {
   readonly requests: number;
@@ -602,31 +784,48 @@ const totals = (status: SeriesResponse, histogram: SeriesResponse): Totals => {
   return { requests: sum(), errors: sum('5xx'), p95: percentile(hist, 95) };
 };
 
-/**
- * The window just before this one, of the same length. A moving window's is pinned to the start
- * of the current bucket, so its args change once a bucket rather than on every refresh.
- */
-export const previousWindow = (time: TimeSearch, now: number, res: QueryResolution): TimeSearch => {
-  const step = QUERY_RESOLUTION_MS[res];
-  const w = resolveWindow(time, Math.floor(now / step) * step);
-  const span = w.to - w.from;
-  return { from: w.from - span, to: w.from };
+/** Each bucket's figures, without the bucket still counting: what a tile's sparkline draws. */
+const trendsOf = (status: SeriesResponse | undefined, histogram: SeriesResponse | undefined, at: number) => {
+  const over = <T>(r: SeriesResponse | undefined, values: readonly T[]) =>
+    r === undefined
+      ? []
+      : settled(
+          values,
+          r.timestamps.map((t) => Date.parse(t)),
+          QUERY_RESOLUTION_MS[r.res],
+          at,
+        );
+  const requests =
+    status?.timestamps.map((_, i) => status.series.reduce((n, s) => n + (s.values[i] ?? 0), 0)) ?? [];
+  const errors = status?.series.find((s) => s.key === '5xx')?.values ?? [];
+  return {
+    requests: over(status, requests),
+    rate: over(
+      status,
+      requests.map((n, i) => (n > 0 ? (errors[i] ?? 0) / n : null)),
+    ),
+    p95: over(
+      histogram,
+      (histogram?.histogram ?? []).map((counts) => bucketPercentile(counts, 95)),
+    ),
+  };
 };
 
-const FiguresMessage = UiSchema.TaggedEnum({ ReadClock: { now: Schema.Finite } });
+const HealthMessage = UiSchema.TaggedEnum({ ReadClock: { now: Schema.Finite } });
 
-/** Reads the clock: the period before a moving window is measured from now. */
-
-const Figures = Html.component({
-  name: 'Figures',
+const Health = Html.component({
+  name: 'Health',
   props: Schema.Struct({
     app: AppName,
     stage: StageName,
     time: TimeSearchSchema,
-    cost: Schema.NullOr(Schema.Finite),
+    /** The app's cost this month: absent while the summary loads, null when it has none yet. */
+    cost: Schema.optional(Schema.NullOr(Schema.Finite)),
+    /** Whether the stage measures browsers: null until its parts are known. */
+    analytics: Schema.NullOr(Schema.Boolean),
   }),
   model: Schema.Struct({ now: Schema.NullOr(Schema.Finite) }),
-  message: FiguresMessage,
+  message: HealthMessage,
   reads: { prefs: ConsoleKey },
   queries: {
     figures: {
@@ -644,11 +843,10 @@ const Figures = Html.component({
       args: ({ props, model }) => {
         if (model.now === null) return undefined;
         const res = resolutionOf(props.time);
-        const before = previousWindow(props.time, model.now, res);
         return {
           app: props.app,
           stage: props.stage,
-          window: windowArgs(before, 0),
+          window: windowArgs(previousWindow(props.time, model.now, res), 0),
           res,
           queries: [STATUS_QUERY, HISTOGRAM_QUERY],
         };
@@ -659,6 +857,19 @@ const Figures = Html.component({
       args: ({ props, reads }) =>
         props.stage === 'prod'
           ? { app: props.app, stage: props.stage, window: windowArgs(props.time, reads.prefs.refreshMs) }
+          : undefined,
+    },
+    // The Analytics page's read, in the same buckets: one request for both.
+    visitors: {
+      query: GetAnalyticsSummary,
+      args: ({ props, reads }) =>
+        props.analytics === true
+          ? {
+              app: props.app,
+              stage: props.stage,
+              window: windowArgs(props.time, reads.prefs.refreshMs),
+              res: resolutionOf(props.time),
+            }
           : undefined,
     },
   },
@@ -673,121 +884,291 @@ const Figures = Html.component({
       Subscription.make('clock', step, (ms) =>
         (ms === 0 ? Stream.succeed<void>(undefined) : Stream.tick(Duration.millis(ms))).pipe(
           Stream.mapEffect(() => Clock.currentTimeMillis),
-          Stream.map((now) => FiguresMessage.ReadClock({ now })),
+          Stream.map((now) => HealthMessage.ReadClock({ now })),
         ),
       ),
     ];
   },
   view: (h) => {
+    const { app, stage, time, analytics } = h.props;
+    const here = { time, stage };
+    const prod = stage === 'prod';
+    const count = 3 + (prod ? 2 : 0) + (analytics === false ? 0 : 1);
     const result = h.queries.figures;
-    if (AsyncResult.isInitial(result)) return statsLoading(h, 'figures');
+    if (AsyncResult.isInitial(result)) return tilesLoading(h, count);
     if (!AsyncResult.isSuccess(result)) {
       return h.div
-        .class('panel stat')
+        .class('tiles')
         .attr('role', 'alert')
-        .children(h.p.class('t-secondary').children(failureMessage(failureOf(result) ?? fallback)));
+        .children(h.p.class('tile t-secondary pb-3').children(failureMessage(failureOf(result) ?? fallback)));
     }
     const [status, hist] = result.value.responses;
     const now = status === undefined || hist === undefined ? undefined : totals(status, hist);
+    const trends = trendsOf(status, hist, result.value.at);
     const before = AsyncResult.isSuccess(h.queries.previous) ? h.queries.previous.value.responses : undefined;
     const prior =
       before?.[0] !== undefined && before[1] !== undefined ? totals(before[0], before[1]) : undefined;
     const rate = now?.requests ? now.errors / now.requests : null;
     const prevRate = prior?.requests ? prior.errors / prior.requests : null;
+    const comparing = () => h.span.class('tile-delta').children('comparing…');
     const uptime = AsyncResult.isSuccess(h.queries.uptime) ? h.queries.uptime.value : undefined;
     const up = uptime?.length ? uptime.filter((u) => u.ok).length / uptime.length : null;
-    const pending = h.span.class('t-secondary').children('comparing…');
-    const stage = h.props.stage;
-    return h.div
-      .class('stats transition-opacity', result.waiting && 'opacity-60')
-      .attr('aria-busy', result.waiting ? 'true' : undefined)
-      .children(
-        h.div.class('panel').children(
-          Stat(h, {
-            label: 'Requests',
-            value: fmtNum(now?.requests),
-            note: prior === undefined ? pending : Delta(h, now?.requests ?? null, prior.requests, 'none'),
-          }),
-        ),
-        h.div.class('panel').children(
-          Stat(h, {
-            label: '5xx rate',
-            value: rate === null ? '—' : fmtPct(rate),
-            note: prior === undefined ? pending : Delta(h, rate, prevRate, 'down', true),
-          }),
-        ),
-        h.div.class('panel').children(
-          Stat(h, {
-            label: 'p95 latency',
-            value: fmtMs(now?.p95),
-            note: prior === undefined ? pending : Delta(h, now?.p95 ?? null, prior.p95, 'down'),
-          }),
-        ),
-        h.div.class('panel').children(
-          Stat(h, {
+    const visitors = h.queries.visitors;
+    const v = AsyncResult.isSuccess(visitors) ? visitors.value : undefined;
+    return h.div.class('tiles transition-opacity', result.waiting && 'opacity-60').children(
+      tile(h, {
+        key: 'requests',
+        label: 'Requests',
+        value: fmtNum(now?.requests),
+        note: prior === undefined ? comparing() : change(h, now?.requests ?? null, prior.requests, 'none'),
+        spark: Spark(h, trends.requests, 'Requests'),
+      }),
+      tile(h, {
+        key: 'errors',
+        label: '5xx rate',
+        value: rate === null ? '—' : fmtPct(rate),
+        tone: rate !== null && rate > 0.01 ? 'bad' : undefined,
+        note: prior === undefined ? comparing() : change(h, rate, prevRate, 'down', true),
+        spark: Spark(h, trends.rate, '5xx rate', 'var(--s5xx)'),
+      }),
+      tile(h, {
+        key: 'p95',
+        label: 'p95 latency',
+        value: fmtMs(now?.p95),
+        note: prior === undefined ? comparing() : change(h, now?.p95 ?? null, prior.p95, 'down'),
+        spark: Spark(h, trends.p95, 'p95 latency'),
+      }),
+      prod
+        ? tile(h, {
+            key: 'uptime',
             label: 'Uptime',
-            value:
-              stage === 'prod' && uptime === undefined
-                ? '…'
-                : up === null
-                  ? '—'
-                  : fmtPct(up, up === 1 ? 0 : 2),
+            value: uptime === undefined ? '…' : up === null ? '—' : fmtPct(up, up === 1 ? 0 : 2),
             note:
-              stage !== 'prod'
-                ? 'prod stages only'
-                : uptime === undefined
-                  ? undefined
-                  : uptime.length > 0
-                    ? `${fmtNum(uptime.length)} five-minute checks`
-                    : 'no checks in this range',
-          }),
-        ),
-        h.div.class('panel').children(
-          Stat(h, {
-            label: 'Cost, month to date',
-            value: h.props.cost === null ? '…' : fmtUsd(h.props.cost),
-            note: 'tagged to this app',
-          }),
-        ),
-      );
+              uptime === undefined
+                ? undefined
+                : h.span
+                    .class('tile-delta')
+                    .children(uptime.length > 0 ? `${fmtNum(uptime.length)} checks` : 'no checks'),
+            spark: uptime === undefined ? null : UptimeBars(h, uptime),
+          })
+        : null,
+      analytics === false
+        ? null
+        : analytics === null || AsyncResult.isInitial(visitors)
+          ? tileLoading(h, 'visitors')
+          : tile(h, {
+              key: 'visitors',
+              label: Link(h, pageHref(app, 'Analytics', here), { plain: true }).children('Visitors'),
+              value: v === undefined ? '—' : fmtNum(v.totals.visitors),
+              note:
+                v === undefined
+                  ? h.span.class('tile-delta').children("couldn't be read")
+                  : change(h, v.totals.visitors, v.previous.visitors, 'up'),
+              spark:
+                v === undefined
+                  ? null
+                  : Spark(
+                      h,
+                      settled(
+                        v.series.map((p) => p.visitors),
+                        v.series.map((p) => Date.parse(p.t)),
+                        resMs(v.res),
+                        Date.parse(v.to),
+                      ),
+                      'Visitors',
+                    ),
+            }),
+      prod
+        ? tile(h, {
+            key: 'cost',
+            label: Link(h, pageHref(app, 'Cost', here), { plain: true }).children('Cost'),
+            value: h.props.cost === undefined ? '…' : fmtUsd(h.props.cost),
+            note: h.span.class('tile-delta').children('month to date'),
+            spark: null,
+          })
+        : null,
+    );
   },
 });
 
 /** What a failed read says when it failed without an `ApiFailure` (a defect). */
 const fallback = new ApiFailure({ kind: 'invalid', message: "These figures couldn't be read." });
 
+const tile = <M>(
+  h: Html.H<M>,
+  t: {
+    readonly key: string;
+    readonly label: View.Input<M>;
+    readonly value: string;
+    readonly tone?: 'bad' | undefined;
+    readonly note?: View.Input<M> | undefined;
+    readonly spark: View.Input<M>;
+  },
+) =>
+  h.div
+    .key(t.key)
+    .class('tile')
+    .children(
+      h.div.class('tile-label').children(t.label),
+      h.div
+        .class('tile-figure')
+        .children(h.span.class('tile-value').attr('data-tone', t.tone).children(t.value), t.note ?? null),
+      h.div.class('tile-spark').children(t.spark),
+    );
+
+const tileLoading = <M>(h: Html.H<M>, key: string) =>
+  h.div
+    .key(key)
+    .class('tile')
+    .attr('aria-busy', 'true')
+    .children(
+      Skeleton(h, 'h-4 w-16'),
+      Skeleton(h, 'mt-1 h-6 w-24'),
+      h.div.class('tile-spark').children(Skeleton(h, 'mx-3.5 mb-2 h-5')),
+    );
+
+/** The tiles' places while they load: as many as there will be, their size. */
+const tilesLoading = <M>(h: Html.H<M>, count: number) =>
+  h.div
+    .class('tiles')
+    .attr('aria-busy', 'true')
+    .children(Array.from({ length: count }, (_, i) => tileLoading(h, String(i))));
+
+/** A tile's trend: the width of the tile, its shape against its own peak. */
+const Spark = <M>(h: Html.H<M>, values: ReadonlyArray<number | null>, what: string, color?: string) =>
+  Sparkline(h, values, {
+    width: 240,
+    height: 32,
+    color: color ?? 'var(--chart-1)',
+    label: `${what} over the range`,
+  }).attr('preserveAspectRatio', 'none');
+
+/** Up or down, a bar for each run of checks: a check that failed marks its bar. */
+const UPTIME_BARS = 40;
+
+const UptimeBars = <M>(h: Html.H<M>, points: ReadonlyArray<UptimePoint>) => {
+  const per = Math.max(1, Math.ceil(points.length / UPTIME_BARS));
+  const bars = Array.from({ length: Math.ceil(points.length / per) }, (_, i) =>
+    points.slice(i * per, (i + 1) * per),
+  );
+  const down = points.filter((p) => !p.ok).length;
+  return h.div
+    .class('uptime-bars')
+    .attrs({
+      role: 'img',
+      'aria-label':
+        points.length === 0
+          ? 'No checks in this range'
+          : down === 0
+            ? `Up at every one of ${points.length} checks`
+            : `Down at ${down} of ${points.length} checks`,
+    })
+    .children(
+      bars.map((run, i) => h.span.key(String(i)).attr('data-state', run.every((p) => p.ok) ? 'up' : 'down')),
+    );
+};
+
+/** A figure against the period before, short enough for a tile: an arrow and the change. */
+const change = <M>(
+  h: Html.H<M>,
+  now: number | null,
+  before: number | null,
+  better: 'up' | 'down' | 'none',
+  points = false,
+) => {
+  if (now === null || before === null || (before === 0 && !points)) {
+    return h.span.class('tile-delta').children('no earlier data');
+  }
+  const diff = points ? (now - before) * 100 : before === 0 ? 0 : (now - before) / before;
+  if (points ? Math.abs(diff) < 0.05 : Math.abs(diff) < 0.005) {
+    return h.span.class('tile-delta').children('no change');
+  }
+  const good =
+    better === 'none' || (!points && Math.abs(diff) < 0.03) ? undefined : diff > 0 === (better === 'up');
+  const size = points
+    ? `${Math.abs(diff) < 10 ? Math.abs(diff).toFixed(1) : Math.abs(diff).toFixed(0)} pts`
+    : fmtPct(Math.abs(diff));
+  return h.span
+    .class('tile-delta')
+    .attrs({
+      'data-tone': good === undefined ? undefined : good ? 'ok' : 'bad',
+      title: 'Against the period before',
+    })
+    .children(
+      Icon(h, diff > 0 ? 'arrow-up' : 'arrow-down', 's'),
+      size,
+      h.span.class('sr-only').children(diff > 0 ? ' more than before' : ' less than before'),
+    );
+};
+
 // ---------------------------------------------------------------------------
-// What browsers measured
+// Needs attention
 // ---------------------------------------------------------------------------
+
+interface Concern {
+  readonly key: string;
+  readonly icon: IconName;
+  readonly tone: 'bad' | 'warn';
+  readonly title: string;
+  /** The title is a name in code type: an error's, a job's. */
+  readonly code?: boolean | undefined;
+  readonly badge?: string | undefined;
+  readonly detail?: string | undefined;
+  readonly meta?: string | undefined;
+  readonly href: string;
+}
 
 const CORE_VITALS = ['lcp', 'inp', 'cls'] as const;
 
-/** With analytics: visitors and browser errors against the period before, and the Core Web Vitals' p75. */
-const BrowserFigures = Html.component({
-  name: 'BrowserFigures',
-  props: Schema.Struct({ app: AppName, stage: StageName, time: TimeSearchSchema }),
+/** Open errors listed before the rest are left to the Errors page. */
+const ERRORS_SHOWN = 4;
+
+/**
+ * What a person should look at first: firing alerts, a deployment that failed, dead letters and
+ * jobs that fail, open errors, and Core Web Vitals rated poor. Each links to its page.
+ */
+const Attention = Html.component({
+  name: 'Attention',
+  props: Schema.Struct({
+    app: AppName,
+    stage: StageName,
+    time: TimeSearchSchema,
+    jobs: Schema.Boolean,
+    analytics: Schema.Boolean,
+  }),
   model: Schema.Null,
   message: Schema.Never,
   reads: { prefs: ConsoleKey },
   queries: {
-    // The Analytics page's reads, in the same buckets: one request for both.
-    summary: {
-      query: GetAnalyticsSummary,
-      args: ({ props, reads }) => ({
-        app: props.app,
-        stage: props.stage,
-        window: windowArgs(props.time, reads.prefs.refreshMs),
-        res: resolutionOf(props.time),
-      }),
+    rules: { query: ListAlertRules, args: ({ props }) => ({ app: props.app, stage: props.stage }) },
+    errors: {
+      query: ListErrors,
+      args: ({ props }) => ({ app: props.app, stage: props.stage, status: 'open' as const }),
     },
+    deployments: { query: ListDeployments, args: ({ props }) => ({ app: props.app, stage: props.stage }) },
+    jobs: {
+      query: ListJobStats,
+      args: ({ props, reads }) =>
+        props.jobs
+          ? { app: props.app, stage: props.stage, window: windowArgs(props.time, reads.prefs.refreshMs) }
+          : undefined,
+    },
+    dead: {
+      query: ListDeadLetters,
+      args: ({ props }) => (props.jobs ? { app: props.app, stage: props.stage } : undefined),
+    },
+    // The Speed card's read: one request for both.
     vitals: {
       query: GetVitals,
-      args: ({ props, reads }) => ({
-        app: props.app,
-        stage: props.stage,
-        window: windowArgs(props.time, reads.prefs.refreshMs),
-        res: resolutionOf(props.time),
-      }),
+      args: ({ props, reads }) =>
+        props.analytics
+          ? {
+              app: props.app,
+              stage: props.stage,
+              window: windowArgs(props.time, reads.prefs.refreshMs),
+              res: resolutionOf(props.time),
+            }
+          : undefined,
     },
   },
 }).make({
@@ -796,85 +1177,191 @@ const BrowserFigures = Html.component({
   view: (h) => {
     const { app, stage, time } = h.props;
     const here = { time, stage };
-    const summary = h.queries.summary;
-    if (AsyncResult.isInitial(summary)) return statsLoading(h, 'browser');
-    if (!AsyncResult.isSuccess(summary)) {
-      return h.div
-        .class('panel stat')
-        .attr('role', 'alert')
-        .children(h.p.class('t-secondary').children("The browser figures couldn't be read."));
-    }
-    const s = summary.value;
-    const vitals = AsyncResult.isSuccess(h.queries.vitals) ? h.queries.vitals.value : undefined;
-    const vitalsFailed = vitals === undefined && AsyncResult.isFailure(h.queries.vitals);
-    const label = (text: string, href: string) => Link(h, href, { plain: true }).children(text);
-    return h.div.class('stats transition-opacity', summary.waiting && 'opacity-60').children(
-      h.div
-        .class('panel')
-        .children(
-          h.div
-            .class('stat')
-            .children(
-              h.div.class('stat-label').children(label('Visitors', pageHref(app, 'Analytics', here))),
-              h.div.class('stat-value').children(fmtNum(s.totals.visitors)),
-              h.div.class('stat-note').children(Delta(h, s.totals.visitors, s.previous.visitors, 'up')),
-            ),
-        ),
-      h.div
-        .class('panel')
-        .children(
-          h.div
-            .class('stat')
-            .children(
-              h.div
-                .class('stat-label')
-                .children(label('Browser errors', errorsHref(app, here, { source: 'browser' }))),
-              h.div.class('stat-value').children(fmtNum(s.totals.errors)),
-              h.div.class('stat-note').children(Delta(h, s.totals.errors, s.previous.errors, 'down')),
-            ),
-        ),
-      CORE_VITALS.map((v) => {
-        const measured = vitals?.vitals.find((x) => x.vital === v);
+    const q = h.queries;
+    const loading = AsyncResult.isInitial(q.rules) || AsyncResult.isInitial(q.errors);
+    const rules = AsyncResult.isSuccess(q.rules) ? q.rules.value : [];
+    const errors = AsyncResult.isSuccess(q.errors) ? q.errors.value : [];
+    const newest = AsyncResult.isSuccess(q.deployments) ? q.deployments.value[0] : undefined;
+    const jobs = AsyncResult.isSuccess(q.jobs) ? q.jobs.value.jobs : [];
+    const dead = AsyncResult.isSuccess(q.dead) ? q.dead.value : undefined;
+    const vitals = AsyncResult.isSuccess(q.vitals) ? q.vitals.value.vitals : [];
+    const jobsHref = pageHref(app, 'Jobs', here);
+    const openErrors = errors.toSorted((a, b) => b.lastSeen.localeCompare(a.lastSeen));
+    const concerns: Concern[] = [
+      ...rules
+        .filter((r) => r.stage === stage && r.state === 'alarm')
+        .map((r): Concern => {
+          const fmt = formatterFor(seriesUnit(r.query));
+          const value = r.value === undefined || r.value === null ? 'No data' : fmt(r.value);
+          return {
+            key: `alert:${r.id}`,
+            icon: 'notification',
+            tone: 'bad',
+            title: r.name,
+            badge: 'Firing',
+            detail: `${value} · ${r.condition.op} ${fmt(r.condition.threshold)} over ${r.condition.minutes} min`,
+            meta: r.stateSince === undefined ? undefined : relTime(r.stateSince),
+            href: alertsHref(app, here, { rule: r.id }),
+          };
+        }),
+      ...(newest?.status === 'failed'
+        ? [
+            {
+              key: `deploy:${newest.id}`,
+              icon: 'layers' as const,
+              tone: 'bad' as const,
+              title: `Deployment ${deploymentName(newest)} failed`,
+              detail: newest.error ?? newest.message?.split('\n')[0],
+              meta: relTime(newest.createdAt),
+              href: deploymentHref(app, here, newest.id),
+            },
+          ]
+        : []),
+      ...(dead !== undefined && dead.total > 0
+        ? [
+            {
+              key: 'dead-letters',
+              icon: 'checklist' as const,
+              tone: 'warn' as const,
+              title: dead.total === 1 ? '1 dead letter' : `${fmtNum(dead.total)} dead letters`,
+              detail: `Given up on: ${[...new Set(dead.items.map((d) => d.name))].join(', ') || 'unknown jobs'}`,
+              href: jobsHref,
+            },
+          ]
+        : []),
+      ...jobs
+        .filter((j) => j.error > 0)
+        .toSorted((a, b) => b.error - a.error)
+        .map((j): Concern => ({
+          key: `job:${j.kind}:${j.name}`,
+          icon: 'checklist',
+          tone: 'bad',
+          title: j.name,
+          code: true,
+          badge: j.kind,
+          detail: `${fmtNum(j.error)} of ${fmtNum(j.ok + j.error)} runs failed`,
+          meta: j.lastRun === undefined ? undefined : relTime(j.lastRun),
+          href: jobsHref,
+        })),
+      ...openErrors.slice(0, ERRORS_SHOWN).map((g): Concern => ({
+        key: `error:${g.fingerprint}`,
+        icon: 'bug',
+        tone: 'bad',
+        title: g.name,
+        code: true,
+        badge: g.count === 1 ? '1 event' : `${fmtNum(g.count)} events`,
+        detail: g.message,
+        meta: relTime(g.lastSeen),
+        href: errorsHref(app, here, { fp: g.fingerprint }),
+      })),
+      ...CORE_VITALS.flatMap((name): Concern[] => {
+        const measured = vitals.find((x) => x.vital === name);
         const p75 = measured?.count ? measured.p75 : null;
-        const rating = ratingOf(v, p75);
-        return h.div
-          .key(v)
-          .class('panel')
-          .children(
-            h.div.class('stat').children(
-              h.div
-                .class('stat-label')
-                .children(label(`${VITAL_LABELS[v]} p75`, pageHref(app, 'Vitals', here))),
-              h.div
-                .class('stat-value')
-                .attr(
-                  'data-tone',
-                  rating !== undefined && rating !== 'good' ? RATING_TONE[rating] : undefined,
-                )
-                .children(vitals !== undefined || vitalsFailed ? fmtVital(v, p75) : '…'),
-              h.div
-                .class('stat-note')
-                .children(
-                  vitalsFailed
-                    ? 'couldn’t load the vitals'
-                    : vitals === undefined
-                      ? 'measuring…'
-                      : measured?.count
-                        ? `${fmtPct(measured.good)} good · ${fmtNum(measured.count)} loads`
-                        : 'no page loads reported it',
-                ),
-            ),
-          );
+        return ratingOf(name, p75) === 'poor'
+          ? [
+              {
+                key: `vital:${name}`,
+                icon: 'gauge',
+                tone: 'warn',
+                title: `${VITAL_LABELS[name]} is poor`,
+                detail: `p75 ${fmtVital(name, p75)} · ${fmtPct(measured?.poor ?? 0)} of page loads poor`,
+                href: pageHref(app, 'Vitals', here),
+              },
+            ]
+          : [];
       }),
-    );
+    ];
+    const more = openErrors.length - ERRORS_SHOWN;
+    const checked = [
+      'firing alerts',
+      'open errors',
+      h.props.jobs ? 'failing jobs' : undefined,
+      h.props.analytics ? 'poor vitals' : undefined,
+    ].filter((w) => w !== undefined);
+    return Panel(h, {
+      title: 'Needs attention',
+      count: loading || concerns.length === 0 ? undefined : concerns.length,
+      flush: true,
+      actions: [MoreLink(h, errorsHref(app, here), 'Errors')],
+      children: [
+        loading
+          ? h.ul
+              .class('card-list')
+              .attr('aria-busy', 'true')
+              .children(
+                [0, 1, 2].map((i) =>
+                  h.li
+                    .key(String(i))
+                    .class('attn-row')
+                    .children(
+                      Skeleton(h, 'h-7 w-7 rounded-lg'),
+                      h.span
+                        .class('grid gap-1.5')
+                        .children(Skeleton(h, 'h-3.5 w-40'), Skeleton(h, 'h-3 w-64 max-w-full')),
+                      Skeleton(h, 'h-3 w-8'),
+                    ),
+                ),
+              )
+          : concerns.length === 0
+            ? h.div.class('attn-clear').children(
+                h.span
+                  .class('attn-icon')
+                  .attr('data-tone', 'ok')
+                  .children(Icon(h, 'status-positive', 's')),
+                h.span
+                  .class('grid gap-0.5')
+                  .children(
+                    h.span.class('font-medium text-[var(--heading)]').children('Nothing needs attention'),
+                    h.span
+                      .class('t-small t-secondary')
+                      .children(`No ${checked.slice(0, -1).join(', ')} or ${checked.at(-1)}.`),
+                  ),
+              )
+            : h.ul.class('card-list').children(concerns.map((c) => concernRow(h, c))),
+        more > 0
+          ? h.p
+              .class('card-more')
+              .children(
+                Link(h, errorsHref(app, here), { plain: true }).children(
+                  more === 1 ? '1 more open error' : `${more} more open errors`,
+                ),
+              )
+          : null,
+      ],
+    });
   },
 });
 
-// ---------------------------------------------------------------------------
-// Busiest routes
-// ---------------------------------------------------------------------------
+const concernRow = <M>(h: Html.H<M>, c: Concern) =>
+  h.li.key(c.key).children(
+    h.a
+      .class('attn-row')
+      .attr('href', c.href)
+      .children(
+        h.span
+          .class('attn-icon')
+          .attr('data-tone', c.tone)
+          .children(Icon(h, c.icon, 's')),
+        h.span
+          .class('grid min-w-0 gap-0.5')
+          .children(
+            h.span
+              .class('attn-title')
+              .children(
+                h.span.class(c.code ? 'mono truncate' : 'truncate').children(c.title),
+                c.badge === undefined ? null : Badge(h, c.badge, c.badge === 'Firing' ? 'bad' : undefined),
+              ),
+            c.detail === undefined
+              ? null
+              : h.span.class('attn-detail').attr('title', c.detail).children(c.detail),
+          ),
+        c.meta === undefined ? null : h.span.class('attn-meta').children(c.meta),
+      ),
+  );
 
-const RoutesMessage = UiSchema.TaggedEnum({});
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
 
 const TopRoutes = Html.component({
   name: 'TopRoutes',
@@ -926,16 +1413,11 @@ const TopRoutes = Html.component({
       scale: 'log',
     };
     return Panel(h, {
-      title: 'Busiest routes',
+      title: 'Routes',
+      description: 'By requests',
       flush: true,
       dimmed: AsyncResult.isSuccess(routes) && routes.waiting,
-      actions: [
-        h.a
-          .key('latency')
-          .class('btn')
-          .attrs({ 'data-variant': 'link', href: metricsHref(app, here, byRoute) })
-          .children('Latency by route'),
-      ],
+      actions: [MoreLink(h, metricsHref(app, here, byRoute), 'Latency by route').key('latency')],
       children: [
         AsyncResult.match(routes, {
           onInitial: () =>
@@ -945,7 +1427,7 @@ const TopRoutes = Html.component({
             ),
           onFailure: (failure) =>
             h.p
-              .class('t-secondary px-5 py-4')
+              .class('t-secondary px-4 py-4')
               .attr('role', 'alert')
               .children(failureMessage(failureOf(failure) ?? fallback)),
           onSuccess: ({ value }) => {
@@ -961,29 +1443,43 @@ const TopRoutes = Html.component({
                   top.map((r) => {
                     const route = `${r.method} ${r.route}`;
                     const rate = r.s5xx / r.req;
-                    return h.tr
-                      .key(route)
-                      .children(
-                        h.td
-                          .attr('data-truncate', '')
-                          .children(h.span.class('mono').attr('title', route).children(route)),
-                        h.td.attr('data-numeric', '').children(fmtNum(r.req)),
-                        h.td
-                          .attr('data-numeric', '')
-                          .children(
+                    return h.tr.key(route).children(
+                      h.td
+                        .attr('data-truncate', '')
+                        .attr('title', route)
+                        .children(
+                          h.span.class('top-route').children(
+                            h.span.class('top-route-method').children(r.method),
+                            // Where a phone may wrap a long path: at its slashes.
                             h.span
-                              .class(rate > 0.01 ? 'text-[var(--bad)]' : '')
-                              .children(fmtPct(rate, digits)),
+                              .class('top-route-path mono')
+                              .children(
+                                r.route
+                                  .split('/')
+                                  .flatMap((part, i) => (i === 0 ? [part] : [h.wbr, `/${part}`])),
+                              ),
                           ),
-                        h.td
-                          .attr('data-numeric', '')
-                          .children(
-                            h.span
-                              .class((r.p95 ?? 0) >= 1000 ? 'text-[var(--warn)]' : '')
-                              .children(fmtMs(r.p95)),
-                          ),
-                        h.td.class('max-sm:hidden').children(Sparkline(h, trendOf(route), { width: 84 })),
-                      );
+                        ),
+                      h.td.attr('data-numeric', '').children(fmtNum(r.req)),
+                      h.td
+                        .attr('data-numeric', '')
+                        .children(
+                          h.span.class(rate > 0.01 ? 'text-[var(--bad)]' : '').children(fmtPct(rate, digits)),
+                        ),
+                      h.td
+                        .attr('data-numeric', '')
+                        .children(
+                          h.span
+                            .class((r.p95 ?? 0) >= 1000 ? 'text-[var(--warn)]' : '')
+                            .children(fmtMs(r.p95)),
+                        ),
+                      h.td.class('max-sm:hidden').children(
+                        Sparkline(h, trendOf(route), {
+                          width: 72,
+                          color: rate > 0.01 ? 'var(--bad-edge)' : 'var(--chart-1)',
+                        }),
+                      ),
+                    );
                   }),
                 );
           },
@@ -992,23 +1488,21 @@ const TopRoutes = Html.component({
     });
   },
 });
-void RoutesMessage;
 
 const routesTable = <M, C extends View.Children<M>>(h: Html.H<M>, rows: C) =>
-  h.table
-    .class('tbl table-fixed')
-    .children(
-      h.thead.children(
-        h.tr.children(
-          h.th.children('Route'),
-          h.th.class('w-24').attr('data-numeric', '').children('Requests'),
-          h.th.class('w-20').attr('data-numeric', '').children('5xx'),
-          h.th.class('w-20').attr('data-numeric', '').children('p95'),
-          h.th.class('w-32 max-sm:hidden').children('Trend'),
-        ),
+  h.table.class('tbl table-fixed').children(
+    h.thead.children(
+      h.tr.children(
+        h.th.children('Route'),
+        // Narrower figures on a phone, so a route's path keeps some room.
+        h.th.class('w-24 max-sm:w-[4.5rem]').attr('data-numeric', '').children('Requests'),
+        h.th.class('w-20 max-sm:w-16').attr('data-numeric', '').children('5xx'),
+        h.th.class('w-20 max-sm:w-[4.5rem]').attr('data-numeric', '').children('p95'),
+        h.th.class('w-28 max-sm:hidden').children('Trend'),
       ),
-      h.tbody.children(rows),
-    );
+    ),
+    h.tbody.children(rows),
+  );
 
 const skeletonRow = <M>(h: Html.H<M>, i: number) =>
   h.tr
@@ -1021,143 +1515,8 @@ const skeletonRow = <M>(h: Html.H<M>, i: number) =>
       h.td.children(Skeleton(h, 'ml-auto h-3.5 w-10')),
       h.td.children(Skeleton(h, 'ml-auto h-3.5 w-8')),
       h.td.children(Skeleton(h, 'ml-auto h-3.5 w-10')),
-      h.td.class('max-sm:hidden').children(Skeleton(h, 'h-3.5 w-[84px]')),
+      h.td.class('max-sm:hidden').children(Skeleton(h, 'h-3.5 w-[72px]')),
     );
-
-// ---------------------------------------------------------------------------
-// Activity
-// ---------------------------------------------------------------------------
-
-interface ActivityItem {
-  readonly key: string;
-  readonly at: number;
-  readonly icon: 'layers' | 'bug' | 'notification' | 'status-positive';
-  readonly tone: Tone | undefined;
-  readonly title: string;
-  readonly code?: string | undefined;
-  readonly detail?: string | undefined;
-  readonly href?: string | undefined;
-}
-
-const ActivityCard = Html.component({
-  name: 'ActivityCard',
-  props: Schema.Struct({ app: AppName, stage: StageName, time: TimeSearchSchema }),
-  model: Schema.Null,
-  message: Schema.Never,
-  reads: { prefs: ConsoleKey },
-  queries: {
-    deployments: { query: ListDeployments, args: ({ props }) => ({ app: props.app, stage: props.stage }) },
-    errors: {
-      query: ListErrors,
-      args: ({ props }) => ({ app: props.app, stage: props.stage, status: 'open' as const }),
-    },
-    rules: { query: ListAlertRules, args: ({ props }) => ({ app: props.app, stage: props.stage }) },
-    alerts: {
-      query: GetAlertHistory,
-      args: ({ props, reads }) => ({
-        app: props.app,
-        stage: props.stage,
-        window: windowArgs(props.time, reads.prefs.refreshMs),
-      }),
-    },
-  },
-}).make({
-  init: () => null,
-  update: ($) => $.model,
-  view: (h) => {
-    const { app, stage, time } = h.props;
-    const here = { time, stage };
-    const q = h.queries;
-    // Empty only once every source answered: until then it's loading, not quiet.
-    const loading =
-      AsyncResult.isInitial(q.deployments) ||
-      AsyncResult.isInitial(q.errors) ||
-      AsyncResult.isInitial(q.alerts);
-    const deployments = AsyncResult.isSuccess(q.deployments) ? q.deployments.value : [];
-    const errors = AsyncResult.isSuccess(q.errors) ? q.errors.value : [];
-    const rules = AsyncResult.isSuccess(q.rules) ? q.rules.value : [];
-    const alerts = AsyncResult.isSuccess(q.alerts) ? q.alerts.value.events : [];
-    // Values in the rule's own unit (ms, %, …); a deleted rule's events read as plain numbers.
-    const formatOf = (id: string) => {
-      const rule = rules.find((r) => r.id === id);
-      return rule === undefined ? fmtNum : formatterFor(seriesUnit(rule.query));
-    };
-    const items: ActivityItem[] = [
-      ...deployments.slice(0, 6).map((d): ActivityItem => ({
-        key: `deploy:${d.id}`,
-        at: Date.parse(d.finishedAt ?? d.createdAt),
-        icon: 'layers',
-        tone: d.status === 'failed' ? 'bad' : undefined,
-        title:
-          d.status === 'failed' ? 'Failed to deploy' : d.computeSwitchOf ? 'Switched compute of' : 'Deployed',
-        code: d.commit?.slice(0, 7) ?? shortId(d.id),
-        detail: [d.message?.split('\n')[0], d.actor.replace(/^ci:/, 'CI ')].filter(Boolean).join(' · '),
-        href: deploymentHref(app, here, d.id),
-      })),
-      ...errors.slice(0, 4).map((g): ActivityItem => ({
-        key: `error:${g.fingerprint}`,
-        at: Date.parse(g.lastSeen),
-        icon: 'bug',
-        tone: 'bad',
-        title: `${g.name} · ${fmtNum(g.count)} events`,
-        detail: g.message,
-        href: errorsHref(app, here, { fp: g.fingerprint }),
-      })),
-      ...alerts.slice(0, 6).map((e): ActivityItem => ({
-        key: `alert:${e.rule}:${e.ts}`,
-        at: Date.parse(e.ts),
-        icon: e.to === 'alarm' ? 'notification' : 'status-positive',
-        tone: e.to === 'alarm' ? 'bad' : 'ok',
-        title: `${e.to === 'alarm' ? 'Fired' : e.to === 'ok' ? 'Recovered' : 'No data'}: ${e.name}`,
-        detail:
-          e.value === null
-            ? undefined
-            : `${formatOf(e.rule)(e.value)} (threshold ${formatOf(e.rule)(e.threshold)})`,
-        href: alertsHref(app, here, { rule: e.rule }),
-      })),
-    ]
-      .filter((i) => Number.isFinite(i.at))
-      .toSorted((a, b) => b.at - a.at)
-      .slice(0, 8);
-    return Panel(h, {
-      title: 'Activity',
-      flush: true,
-      children: [
-        loading
-          ? h.div
-              .class('grid gap-3 px-5 py-4')
-              .attr('aria-busy', 'true')
-              .children(Array.from({ length: 6 }, (_, i) => Skeleton(h, 'h-4 w-full').key(String(i))))
-          : items.length === 0
-            ? EmptyState(h, { title: 'Nothing happened lately' })
-            : h.ul.class('activity').children(
-                items.map((i) =>
-                  h.li
-                    .key(i.key)
-                    .class('activity-item')
-                    .children(
-                      h.span.class('activity-icon').attr('data-tone', i.tone).children(Icon(h, i.icon)),
-                      h.span
-                        .class('min-w-0 truncate')
-                        .children(
-                          i.href === undefined ? i.title : Link(h, i.href, { plain: true }).children(i.title),
-                          i.code === undefined
-                            ? null
-                            : h.span.children(' ', h.code.class('mono').children(i.code)),
-                        ),
-                      h.span
-                        .class('t-small t-secondary tabular whitespace-nowrap')
-                        .children(relTime(new Date(i.at).toISOString())),
-                      i.detail === undefined || i.detail === ''
-                        ? null
-                        : h.span.class('col-start-2 truncate t-small t-secondary').children(i.detail),
-                    ),
-                ),
-              ),
-      ],
-    });
-  },
-});
 
 // ---------------------------------------------------------------------------
 // What the stage recorded
@@ -1198,12 +1557,8 @@ const Recorded = Html.component({
     const here = { time, stage };
     const custom = h.queries.custom;
     const limits = h.queries.limits;
-    // Its place is held while it loads: most stages that record anything record both.
-    if (AsyncResult.isInitial(custom) || AsyncResult.isInitial(limits)) {
-      return h.div
-        .class('grid grid-cols-1 gap-4 wide:grid-cols-2')
-        .children(h.div.class('panel skeleton h-32').key('a'), h.div.class('panel skeleton h-32').key('b'));
-    }
+    // Nothing is held for them: most stages record neither, and they sit last in their column.
+    if (AsyncResult.isInitial(custom) || AsyncResult.isInitial(limits)) return h.div.class('contents');
     const c = AsyncResult.isSuccess(custom) ? custom.value : undefined;
     const l = AsyncResult.isSuccess(limits) ? limits.value : undefined;
     // Trends end on the last bucket that's over.
@@ -1228,21 +1583,22 @@ const Recorded = Html.component({
     if (metrics.length === 0 && checked.length === 0) return h.div.class('contents');
     const dimmed =
       (AsyncResult.isSuccess(custom) && custom.waiting) || (AsyncResult.isSuccess(limits) && limits.waiting);
-    return h.div.class('grid grid-cols-1 gap-4 wide:grid-cols-2', dimmed && 'opacity-60').children(
+    return h.div.class('contents').children(
       metrics.length === 0
         ? null
         : Panel(h, {
             title: 'Custom metrics',
             description: 'Recorded with Metrics.count and Metrics.value',
             flush: true,
+            dimmed,
             children: [
-              h.table.class('tbl').children(
+              h.table.class('tbl table-fixed').children(
                 h.thead.children(
                   h.tr.children(
                     h.th.children('Metric'),
-                    h.th.attr('data-numeric', '').children('Value'),
-                    h.th.attr('data-numeric', '').children('Recorded'),
-                    h.th.class('max-sm:hidden').children('Trend'),
+                    h.th.class('w-28').attr('data-numeric', '').children('Value'),
+                    h.th.class('w-24').attr('data-numeric', '').children('Recorded'),
+                    h.th.class('w-28 max-sm:hidden').children('Trend'),
                   ),
                 ),
                 h.tbody.children(
@@ -1280,7 +1636,7 @@ const Recorded = Html.component({
                         Sparkline(
                           h,
                           m.points.map((p) => (isTotal(m) ? p.sum : p.count ? p.sum / p.count : null)),
-                          { width: 84 },
+                          { width: 72 },
                         ),
                       ),
                     );
@@ -1295,14 +1651,15 @@ const Recorded = Html.component({
             title: 'Rate limits',
             description: 'Checks by limit',
             flush: true,
+            dimmed,
             children: [
-              h.table.class('tbl').children(
+              h.table.class('tbl table-fixed').children(
                 h.thead.children(
                   h.tr.children(
                     h.th.children('Limit'),
-                    h.th.attr('data-numeric', '').children('Allowed'),
-                    h.th.attr('data-numeric', '').children('Denied'),
-                    h.th.class('max-sm:hidden').children('Denied over time'),
+                    h.th.class('w-24').attr('data-numeric', '').children('Allowed'),
+                    h.th.class('w-28').attr('data-numeric', '').children('Denied'),
+                    h.th.class('w-28 max-sm:hidden').children('Denied'),
                   ),
                 ),
                 h.tbody.children(
@@ -1341,7 +1698,7 @@ const Recorded = Html.component({
                         Sparkline(
                           h,
                           x.points.map((p) => p.denied),
-                          { width: 84 },
+                          { width: 72, color: 'var(--warn-edge)' },
                         ),
                       ),
                     );
@@ -1351,5 +1708,532 @@ const Recorded = Html.component({
             ],
           }),
     );
+  },
+});
+
+// ---------------------------------------------------------------------------
+// The app's other stages: its previews from prod, the rest from a preview
+// ---------------------------------------------------------------------------
+
+/** Prod first, then the rest, newest first. */
+const prodFirst = <S extends { readonly stage: string; readonly updatedAt: string }>(stages: readonly S[]) =>
+  stages.toSorted(
+    (a, b) =>
+      Number(a.stage !== 'prod') - Number(b.stage !== 'prod') || b.updatedAt.localeCompare(a.updatedAt),
+  );
+
+const OtherStages = Html.component({
+  name: 'OtherStages',
+  props: Schema.Struct({ app: AppName, stage: StageName, time: TimeSearchSchema }),
+  model: Schema.Null,
+  message: Schema.Never,
+  queries: {
+    summary: { query: GetAppSummary, args: ({ props }) => ({ app: props.app }) },
+    // Each stage's live deployment, for where it came from: read once, kept an hour.
+    lives: {
+      queryMany: GetDeployment,
+      args: ({ props, queries }) =>
+        AsyncResult.isSuccess(queries.summary)
+          ? queries.summary.value.stages.flatMap((s) =>
+              s.stage === props.stage || s.status === 'destroyed' || s.currentDeployment === undefined
+                ? []
+                : [{ id: s.currentDeployment }],
+            )
+          : [],
+    },
+  },
+}).make({
+  init: () => null,
+  update: ($) => $.model,
+  view: (h) => {
+    const { app, stage, time } = h.props;
+    const here = { time, stage };
+    const prod = stage === 'prod';
+    const title = prod ? 'Previews' : 'Other stages';
+    const summary = h.queries.summary;
+    const all = MoreLink(h, pageHref(app, 'Deployments', here), 'All stages');
+    if (!AsyncResult.isSuccess(summary)) {
+      return Panel(h, {
+        title,
+        flush: true,
+        children: [
+          h.div
+            .class('grid gap-2 px-4 py-3')
+            .attr('aria-busy', 'true')
+            .children(Skeleton(h, 'h-4 w-40'), Skeleton(h, 'h-3 w-56 max-w-full')),
+        ],
+      });
+    }
+    const lives = new Map(
+      h.queries.lives.flatMap((entry) =>
+        AsyncResult.isSuccess(entry.result) ? [[entry.args.id, entry.result.value] as const] : [],
+      ),
+    );
+    const others = prodFirst(
+      summary.value.stages.filter(
+        (s) => s.stage !== stage && s.status !== 'destroyed' && (!prod || s.preview),
+      ),
+    );
+    return Panel(h, {
+      title,
+      count: others.length === 0 ? undefined : others.length,
+      flush: true,
+      actions: [all],
+      children: [
+        others.length === 0
+          ? h.p.class('card-note').children('No previews. Each pull request deploys one of its own.')
+          : h.ul.class('card-list').children(
+              others.map((s) => {
+                const lock = isProtected(summary.value.app, s.stage);
+                const live = s.currentDeployment === undefined ? undefined : lives.get(s.currentDeployment);
+                return h.li.key(s.stage).children(
+                  h.div.class('stage-card').children(
+                    h.span
+                      .class('stage-card-icon')
+                      .children(
+                        Icon(h, lock ? 'lock-private' : s.preview ? 'git-pull-request' : 'globe', 's'),
+                      ),
+                    h.span.class('grid min-w-0 gap-0.5').children(
+                      h.span.class('flex min-w-0 items-center gap-2').children(
+                        h.a
+                          .class('stage-card-name mono')
+                          .attr('href', pageHref(app, 'Overview', { time, stage: stageNameOf(s.stage) }))
+                          .children(s.stage),
+                        lock ? h.span.class('sr-only').children(', protected') : null,
+                        RefMark(h, live, { chip: true }),
+                      ),
+                      h.span
+                        .class('t-small t-secondary truncate')
+                        .children(`${s.host} · ${relTime(s.updatedAt)}`),
+                    ),
+                    h.span.class('dot').attrs({
+                      'data-tone': statusTone(s.status),
+                      role: 'img',
+                      'aria-label': STAGE_LABEL[s.status],
+                      title: STAGE_LABEL[s.status],
+                    }),
+                  ),
+                );
+              }),
+            ),
+      ],
+    });
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Speed: the Core Web Vitals as browsers measured them
+// ---------------------------------------------------------------------------
+
+const Speed = Html.component({
+  name: 'Speed',
+  props: Schema.Struct({ app: AppName, stage: StageName, time: TimeSearchSchema }),
+  model: Schema.Null,
+  message: Schema.Never,
+  reads: { prefs: ConsoleKey },
+  queries: {
+    vitals: {
+      query: GetVitals,
+      args: ({ props, reads }) => ({
+        app: props.app,
+        stage: props.stage,
+        window: windowArgs(props.time, reads.prefs.refreshMs),
+        res: resolutionOf(props.time),
+      }),
+    },
+  },
+}).make({
+  init: () => null,
+  update: ($) => $.model,
+  view: (h) => {
+    const { app, stage, time } = h.props;
+    const href = pageHref(app, 'Vitals', { time, stage });
+    const result = h.queries.vitals;
+    const vitals = AsyncResult.isSuccess(result) ? result.value : undefined;
+    const failed = AsyncResult.isFailure(result) && vitals === undefined;
+    return Panel(h, {
+      title: 'Speed',
+      description: 'Core Web Vitals at the 75th percentile of page loads',
+      flush: true,
+      children: [
+        failed
+          ? h.p.class('card-note').attr('role', 'alert').children("The vitals couldn't be read.")
+          : h.ul.class('card-list').children(
+              CORE_VITALS.map((v) => {
+                const measured = vitals?.vitals.find((x) => x.vital === v);
+                const p75 = measured?.count ? measured.p75 : null;
+                const rating = ratingOf(v, p75);
+                return h.li
+                  .key(v)
+                  .class('speed-row')
+                  .children(
+                    Link(h, href, { plain: true }).children(`${VITAL_LABELS[v]} p75`),
+                    vitals === undefined
+                      ? Skeleton(h, 'h-4 w-12')
+                      : h.span
+                          .class('speed-value')
+                          .attr('data-tone', rating === undefined ? undefined : RATING_TONE[rating])
+                          .children(fmtVital(v, p75)),
+                    vitals === undefined
+                      ? Skeleton(h, 'h-4 w-20')
+                      : rating === undefined
+                        ? h.span.class('t-small t-secondary').children('Not measured')
+                        : StatusChip(h, RATING_TONE[rating], RATING_LABEL[rating]),
+                  );
+              }),
+            ),
+      ],
+    });
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Resources: what plat.config.ts declares, and how to add the rest
+// ---------------------------------------------------------------------------
+
+interface Resource {
+  readonly key: string;
+  readonly icon: IconName;
+  readonly name: string;
+  /** The name is the config's (a store, a queue): in code type. */
+  readonly code: boolean;
+  readonly kind: string;
+  readonly value?: string | undefined;
+  readonly href: string;
+}
+
+const FEATURE_LABEL: Record<StageFeature, string> = {
+  db: 'Database',
+  storage: 'Storage',
+  jobs: 'Jobs',
+  email: 'Email',
+  realtime: 'Realtime',
+  analytics: 'Analytics',
+  flags: 'Flags',
+};
+
+const FEATURE_ICON: Record<StageFeature, IconName> = {
+  db: 'database',
+  storage: 'folder',
+  jobs: 'checklist',
+  email: 'envelope',
+  realtime: 'broadcast',
+  analytics: 'bar-chart',
+  flags: 'flag',
+};
+
+/** The navigation's page for each part: where its row links. */
+const FEATURE_PAGE = {
+  db: 'Database',
+  storage: 'Storage',
+  jobs: 'Jobs',
+  email: 'Email',
+  realtime: 'Realtime',
+  analytics: 'Analytics',
+  flags: 'Flags',
+} as const satisfies Record<StageFeature, string>;
+
+/** Rows the card lists before it says how many more the config declares. */
+const RESOURCES_SHOWN = 12;
+
+/** Each thing the live manifest declares, by the name the config gives it. */
+const resourcesOf = (app: AppName, here: Here, m: ResolvedManifest): Resource[] => {
+  const page = (f: StageFeature) => pageHref(app, FEATURE_PAGE[f], here);
+  return [
+    ...(m.db
+      ? [
+          {
+            key: 'db',
+            icon: 'database' as const,
+            name: 'Database',
+            code: false,
+            kind: 'table',
+            href: page('db'),
+          },
+        ]
+      : []),
+    ...m.storage.map((name) => ({
+      key: `storage:${name}`,
+      icon: 'folder' as const,
+      name,
+      code: true,
+      kind: 'storage',
+      value: m.storageOptions[name]?.public ? 'public' : undefined,
+      href: page('storage'),
+    })),
+    ...Object.keys(m.queues).map((name) => ({
+      key: `queue:${name}`,
+      icon: 'checklist' as const,
+      name,
+      code: true,
+      kind: 'queue',
+      href: page('jobs'),
+    })),
+    ...m.events.map((name) => ({
+      key: `event:${name}`,
+      icon: 'pulse' as const,
+      name,
+      code: true,
+      kind: 'event',
+      href: page('jobs'),
+    })),
+    ...Object.entries(m.crons).map(([name, c]) => ({
+      key: `cron:${name}`,
+      icon: 'calendar' as const,
+      name,
+      code: true,
+      kind: 'cron',
+      value: c.schedule,
+      href: page('jobs'),
+    })),
+    ...(m.email === undefined
+      ? []
+      : [
+          {
+            key: 'email',
+            icon: 'envelope' as const,
+            name: m.email.name ?? 'Email',
+            code: false,
+            kind: 'email',
+            value: `${fmtNum(m.email.dailyLimit)} a day`,
+            href: page('email'),
+          },
+        ]),
+    ...(m.realtime === undefined
+      ? []
+      : [
+          {
+            key: 'realtime',
+            icon: 'broadcast' as const,
+            name: 'Realtime',
+            code: false,
+            kind: 'channels',
+            value: m.realtime.channels.join(', '),
+            href: page('realtime'),
+          },
+        ]),
+    ...(m.analytics === undefined
+      ? []
+      : [
+          {
+            key: 'analytics',
+            icon: 'bar-chart' as const,
+            name: 'Analytics',
+            code: false,
+            kind: 'browser',
+            value: m.analytics.replay > 0 ? `replay ${fmtPct(m.analytics.replay)}` : undefined,
+            href: page('analytics'),
+          },
+        ]),
+    ...Object.keys(m.flags).map((name) => ({
+      key: `flag:${name}`,
+      icon: 'flag' as const,
+      name,
+      code: true,
+      kind: 'flag',
+      href: flagHref(app, here, name),
+    })),
+  ];
+};
+
+const resourcesCard = (
+  h: Html.H<Msg>,
+  app: AppName,
+  here: Here,
+  summary: AppSummary | undefined,
+  liveId: string | undefined,
+  live: DeploymentRecord | undefined,
+  features: readonly StageFeature[] | undefined,
+) => {
+  const title = 'Resources';
+  // Until the stage's parts are known, their rows' places are held.
+  if (summary === undefined || (liveId !== undefined && features === undefined)) {
+    return Panel(h, {
+      title,
+      flush: true,
+      children: [
+        h.ul
+          .class('card-list')
+          .attr('aria-busy', 'true')
+          .children(
+            ['w-24', 'w-32', 'w-20', 'w-28'].map((w) =>
+              h.li
+                .key(w)
+                .class('res-row')
+                .children(Skeleton(h, 'h-4 w-4'), Skeleton(h, `h-3.5 ${w}`)),
+            ),
+          ),
+      ],
+    });
+  }
+  if (features === undefined) {
+    return Panel(h, {
+      title,
+      children: [h.p.class('t-secondary').children(`Nothing is live on ${here.stage ?? 'prod'} yet.`)],
+    });
+  }
+  const declared =
+    live?.manifest === undefined
+      ? features.map((f): Resource => ({
+          key: f,
+          icon: FEATURE_ICON[f],
+          name: FEATURE_LABEL[f],
+          code: false,
+          kind: '',
+          href: pageHref(app, FEATURE_PAGE[f], here),
+        }))
+      : resourcesOf(app, here, live.manifest);
+  const missing = STAGE_FEATURES.filter((f) => !features.includes(f));
+  const more = declared.length - RESOURCES_SHOWN;
+  return Panel(h, {
+    title,
+    count: declared.length === 0 ? undefined : declared.length,
+    flush: true,
+    children: [
+      declared.length === 0
+        ? h.p.class('card-note').children('The live deployment declares no resources.')
+        : h.ul.class('card-list').children(
+            declared.slice(0, RESOURCES_SHOWN).map((r) =>
+              h.li.key(r.key).children(
+                h.a
+                  .class('res-row')
+                  .attr('href', r.href)
+                  .children(
+                    Icon(h, r.icon, 's'),
+                    h.span.class(r.code ? 'res-name mono' : 'res-name').children(r.name),
+                    h.span.class('res-kind').children(r.kind),
+                    r.value === undefined
+                      ? null
+                      : h.span
+                          .class(r.kind === 'cron' ? 'res-value mono' : 'res-value')
+                          .attr('title', r.value)
+                          .children(r.value),
+                  ),
+              ),
+            ),
+          ),
+      more > 0 ? h.p.class('card-note').children(`${more} more in plat.config.ts`) : null,
+      missing.length === 0
+        ? null
+        : h.div.class('res-missing').children(
+            h.h3.class('res-missing-title').children('Not declared'),
+            h.ul.class('card-list').children(
+              missing.map((f) =>
+                h.li
+                  .key(f)
+                  .class('res-absent')
+                  .children(
+                    Icon(h, FEATURE_ICON[f], 's'),
+                    h.span
+                      .class('grid gap-0.5')
+                      .children(
+                        h.span.class('res-absent-name').children(FEATURE_LABEL[f]),
+                        h.span
+                          .class('res-absent-how')
+                          .children(WithCode(h, NAV_ITEMS.find((i) => i.feature === f)?.absent ?? '')),
+                      ),
+                  ),
+              ),
+            ),
+          ),
+    ],
+  });
+};
+
+// ---------------------------------------------------------------------------
+// Recent deployments
+// ---------------------------------------------------------------------------
+
+const RECENT_SHOWN = 5;
+
+const RecentDeployments = Html.component({
+  name: 'RecentDeployments',
+  props: Schema.Struct({ app: AppName, stage: StageName, time: TimeSearchSchema }),
+  model: Schema.Null,
+  message: Schema.Never,
+  queries: {
+    summary: { query: GetAppSummary, args: ({ props }) => ({ app: props.app }) },
+    deployments: { query: ListDeployments, args: ({ props }) => ({ app: props.app, stage: props.stage }) },
+  },
+}).make({
+  init: () => null,
+  update: ($) => $.model,
+  view: (h) => {
+    const { app, stage, time } = h.props;
+    const here = { time, stage };
+    const list = h.queries.deployments;
+    const live = AsyncResult.isSuccess(h.queries.summary)
+      ? h.queries.summary.value.stages.find((s) => s.stage === stage)?.currentDeployment
+      : undefined;
+    return Panel(h, {
+      title: 'Recent deployments',
+      flush: true,
+      actions: [MoreLink(h, pageHref(app, 'Deployments', here), 'All', 'All deployments')],
+      children: [
+        AsyncResult.isInitial(list)
+          ? h.ul
+              .class('card-list')
+              .attr('aria-busy', 'true')
+              .children(
+                [0, 1, 2].map((i) =>
+                  h.li
+                    .key(String(i))
+                    .class('recent-row')
+                    .children(
+                      Skeleton(h, 'h-2 w-2 rounded-full'),
+                      h.span
+                        .class('grid gap-1.5')
+                        .children(Skeleton(h, 'h-3.5 w-48 max-w-full'), Skeleton(h, 'h-3 w-32')),
+                      Skeleton(h, 'h-3 w-6'),
+                    ),
+                ),
+              )
+          : !AsyncResult.isSuccess(list)
+            ? h.p
+                .class('card-note')
+                .attr('role', 'alert')
+                .children(failureMessage(failureOf(list) ?? fallback))
+            : list.value.length === 0
+              ? h.p.class('card-note').children(`No deployments to ${stage} yet.`)
+              : h.ul.class('card-list').children(
+                  list.value.slice(0, RECENT_SHOWN).map((d) => {
+                    const branch = d.ref
+                      ?.replace(/^refs\/heads\//, '')
+                      .replace(/^refs\/pull\/(\d+)\/.*/, '#$1');
+                    const tone: Tone = inProgress.has(d.status) ? 'info' : deploymentTone(d);
+                    return h.li.key(d.id).children(
+                      h.a
+                        .class('recent-row')
+                        .attr('href', deploymentHref(app, here, d.id))
+                        .children(
+                          h.span.class('dot').attrs({
+                            'data-tone': tone,
+                            role: 'img',
+                            'aria-label': STATUS_LABEL[d.status],
+                          }),
+                          h.span.class('grid min-w-0 gap-0.5').children(
+                            h.span
+                              .class('flex min-w-0 items-center gap-2')
+                              .children(
+                                h.span
+                                  .class('recent-message')
+                                  .children(d.message?.split('\n')[0] ?? `Deployment ${deploymentName(d)}`),
+                                d.id === live ? Badge(h, 'Current', 'info') : null,
+                              ),
+                            h.span.class('t-small t-secondary truncate').children(
+                              h.span.class('mono').children(d.commit?.slice(0, 7) ?? deploymentName(d)),
+                              [branch, `by ${actorShort(d.actor)}`]
+                                .filter((part) => part !== undefined)
+                                .map((part) => ` · ${part}`)
+                                .join(''),
+                            ),
+                          ),
+                          h.span.class('attn-meta').children(relTime(d.createdAt)),
+                        ),
+                    );
+                  }),
+                ),
+      ],
+    });
   },
 });

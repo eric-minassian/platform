@@ -20,6 +20,24 @@ describe('deployments', () => {
     ),
   );
 
+  it.live('each stage heads its deployments, and the search and stage filter narrow them', () =>
+    withConsole('/apps/atlas/deployments', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(list).toExist();
+        yield* play.expect(HtmlLocator.role('list', { name: 'Deployments to pr-41' })).toExist();
+        yield* play.type(HtmlLocator.role('searchbox', { name: 'Filter deployments' }), 'feed url');
+        const shown = Locator.all(play.root.container, rows);
+        expect(shown.map((row) => Locator.textOf(row))).toEqual([expect.stringContaining('8c9jqmph')]);
+        yield* play.expect(Locator.text('1 deployment', { exact: true })).toExist();
+        yield* play.click(HtmlLocator.role('button', { name: 'Stage filter' }));
+        yield* play.click(HtmlLocator.role('menuitem', { name: /^pr-41/ }));
+        yield* play.expect(list).toBeAbsent();
+        yield* play.expect(HtmlLocator.role('link', { name: 'prod' })).toBeAbsent();
+        yield* play.expect(Locator.text('No deployment matches.')).toExist();
+      }),
+    ),
+  );
+
   it.live('the live deployment is marked, and only older ones offer a rollback', () =>
     withConsole('/apps/atlas/deployments', (play) =>
       Effect.gen(function* () {

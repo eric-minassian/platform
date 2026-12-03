@@ -236,7 +236,7 @@ export const StoragePage = Html.component({
             prefix === '' ? null : prefixPath(h, route, prefix),
             AsyncResult.isFailure(objects) && listed.length === 0
               ? h.p
-                  .class('t-secondary px-5 pb-4')
+                  .class('t-secondary px-4 pb-4')
                   .attr('role', 'alert')
                   .children(
                     failureOf(objects) === undefined
@@ -246,7 +246,7 @@ export const StoragePage = Html.component({
               : null,
             AsyncResult.isInitial(objects)
               ? h.div
-                  .class('grid gap-3 p-5')
+                  .class('grid gap-3 p-4')
                   .attr('aria-busy', 'true')
                   .children(Array.from({ length: 6 }, (_, i) => Skeleton(h, 'h-5 w-full').key(String(i))))
               : listed.length === 0
@@ -265,7 +265,7 @@ export const StoragePage = Html.component({
                   })
                 : objectsTable(h, route, prefix, listed),
             hasMore
-              ? h.div.class('border-t border-[var(--divider-2)] px-5 py-2.5').children(
+              ? h.div.class('border-t border-[var(--divider-2)] px-4 py-2.5').children(
                   Button(h, { size: 's', disabled: more?._tag === 'Loading' })
                     .on('click', StorageMessage.ClickedMore())
                     .children(more?._tag === 'Loading' ? 'Loading…' : 'Load more'),
@@ -364,7 +364,7 @@ const objectsTable = (
                     .children(relTime(o.lastModified)),
             ),
             h.td
-              .class('w-0 text-right')
+              .class('w-0 py-0 text-right')
               .children(
                 IconButton(h, { icon: 'download', label: `Download ${o.key}`, size: 's' }).on(
                   'click',

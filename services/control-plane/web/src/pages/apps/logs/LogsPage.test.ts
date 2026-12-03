@@ -54,6 +54,23 @@ describe('logs', () => {
     ),
   );
 
+  it.live('a facet folds to its title, and opens again', () =>
+    withConsole('/apps/atlas/logs', (play) =>
+      Effect.gen(function* () {
+        const level = HtmlLocator.role('button', { name: 'Level' }).pipe(
+          Locator.inside(HtmlLocator.role('complementary', { name: 'Filters' })),
+        );
+        yield* play.expect(level).toHaveAttribute('aria-expanded', 'true');
+        yield* play.click(level);
+        yield* play.expect(level).toHaveAttribute('aria-expanded', 'false');
+        yield* play.expect(HtmlLocator.role('checkbox', { name: 'error' })).toBeAbsent();
+        yield* play.expect(HtmlLocator.role('checkbox', { name: 'worker' })).toExist();
+        yield* play.click(level);
+        yield* play.expect(HtmlLocator.role('checkbox', { name: 'error' })).toExist();
+      }),
+    ),
+  );
+
   it.live('on a narrow screen the facets open from a Filters button that counts them', () =>
     withConsole('/apps/atlas/logs', (play) =>
       Effect.gen(function* () {
@@ -83,9 +100,9 @@ describe('logs', () => {
         yield* play
           .expect(HtmlLocator.role('heading', { name: 'Raw' }).pipe(Locator.inside(panel)))
           .toExist();
-        yield* play
-          .expect(HtmlLocator.role('button', { name: 'Show context' }).pipe(Locator.inside(panel)))
-          .toExist();
+        for (const name of ['Show context', 'Copy the line as JSON']) {
+          yield* play.expect(HtmlLocator.role('button', { name }).pipe(Locator.inside(panel))).toExist();
+        }
         yield* play.press('ArrowDown');
         yield* play
           .expect(HtmlLocator.role('option', { name: second }))

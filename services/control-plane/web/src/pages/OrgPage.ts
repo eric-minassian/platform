@@ -659,7 +659,7 @@ const membersPanel = (h: Html.H<Msg>, org: OrgRecord, me: MeResponse, manage: bo
                   )
                   .children(relTime(m.addedAt)),
                 manage
-                  ? h.td.class('w-0 whitespace-nowrap text-right').children(
+                  ? h.td.class('w-0 py-0 whitespace-nowrap text-right').children(
                       MenuButton(h, {
                         key: `menu:${m.github}`,
                         props: {
@@ -868,6 +868,6 @@ const detailsPanel = (h: Html.H<Msg>, org: OrgRecord) =>
         .children(
           `CI deploys of the org's apps are accepted from platform members' repositories${org.github === undefined ? '' : ` and from ${org.github}'s`}.`,
         ),
-      h.footer.class('panel-footer t-small t-secondary -mx-5 -mb-4 mt-4').children('Owners change these.'),
+      h.footer.class('panel-footer t-small t-secondary -mx-4 -mb-4 mt-4').children('Owners change these.'),
     ],
   });

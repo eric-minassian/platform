@@ -131,14 +131,12 @@ const ScopeSwitcherView = ScopeSwitcherNoDeps.make({
     const stages = (peeked?.stages ?? []).filter((s) => s.status !== 'destroyed');
 
     const trigger = (() => {
-      const element = h.button
-        .class('scope')
-        .attrs({
-          type: 'button',
-          'data-look': look,
-          'aria-label': label,
-          title: look === 'rail' ? label : undefined,
-        });
+      const element = h.button.class('scope').attrs({
+        type: 'button',
+        'data-look': look,
+        'aria-label': label,
+        title: look === 'rail' ? label : undefined,
+      });
       if (look === 'rail') {
         return element.children(
           app === undefined ? h.span.class('scope-mark').children(Icon(h, 'mark')) : AppMark(h, app, 'm'),

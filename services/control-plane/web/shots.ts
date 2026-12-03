@@ -50,7 +50,7 @@ const PAGES: Record<string, string> = {
   cost: '/apps/atlas/cost',
   settings: '/apps/atlas/settings',
   // Every stage protected, other members and addresses let in.
-  access: '/apps/notes/settings',
+  access: '/apps/notes/settings?tab=access',
   // atlas protects its previews: pr-41 is marked in the scope switcher.
   switcher: '/apps/atlas/deployments',
   orgs: '/orgs',

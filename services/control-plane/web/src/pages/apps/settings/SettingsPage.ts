@@ -1,10 +1,10 @@
 /**
- * An app's record: its description and the repository CI may deploy it
- * from, each saved on its own; the org whose members manage it, which its
- * owners can move it out of; who may open its stages; and whether the
- * public directory lists it, which plat.config.ts decides. Deleting the app
- * removes only that record, and only once no stage is left; it asks for the
- * app's name first.
+ * An app's record, in two tabs. General: its description and the repository
+ * CI may deploy it from, each saved on its own; the org whose members manage
+ * it, which its owners can move it out of; whether the public directory lists
+ * it, which plat.config.ts decides; and deleting it, which removes only that
+ * record, only once no stage is left, and asks for the app's name first.
+ * Access: who may open its stages.
  */
 import { type AppSummary, OPEN_ACCESS, platformNames, REPO_PATTERN } from '@ericminassian/platform-core';
 import type { AppName } from '@ericminassian/platform-core/platform-api';
@@ -18,10 +18,10 @@ import { isProtected } from '#domain/status';
 import type { TimeSearch } from '#domain/time';
 import { AccessCard } from '../../../features/access/AccessCard.ts';
 import { OrgCard } from '../../../features/settings/OrgCard.ts';
-import { pageHref, pageTitle, timeOf } from '../../../links.ts';
+import { hereOf, pageHref, pageTitle, settingsHref, timeOf } from '../../../links.ts';
 import { GetAppSummary } from '../../../queries/apps.ts';
 import { RemoveApp, UpdateApp } from '../../../queries/settings.ts';
-import { AppRoute } from '../../../routes.ts';
+import { AppRoute, type SettingsTab } from '../../../routes.ts';
 import { ConfirmDialog } from '../../../ui/Confirm.ts';
 import { Page } from '../../../ui/Page.ts';
 import { Button, Link, PageHeader, Skeleton } from '../../../ui/parts.ts';
@@ -149,28 +149,37 @@ export const SettingsPage = Html.component({
     Failed: ($, { reason, where }) =>
       where === 'delete' ? $.evolve({ deleteError: reason }) : $.send(ToastProvider, toast(reason, 'error')),
   },
-  head: ({ props }) => [Head.title(pageTitle('Settings', props.route))],
+  head: ({ props }) => [
+    Head.title(pageTitle(props.route.search.tab === 'access' ? 'Access' : 'Settings', props.route)),
+  ],
   view: (h, model) => {
     const { route } = h.props;
     const app = route.params.app;
     const time = timeOf(route);
-    const header = PageHeader(h, {
-      title: 'Settings',
-      description: `The record of ${app}: what it is, where it deploys from, which org manages it and who can open it.`,
-    });
+    const tab = route.search.tab ?? 'general';
+    const header = [
+      PageHeader(h, {
+        title: 'Settings',
+        description:
+          tab === 'access'
+            ? `Who can open ${app}'s stages.`
+            : `The record of ${app}: what it is, where it deploys from and which org manages it.`,
+      }),
+      tabsOf(h, route, tab),
+    ];
     const result = h.queries.summary;
     // The layout says when the app couldn't be read; until it's read, the cards hold their places.
     if (!AsyncResult.isSuccess(result)) {
       return Page(h, {
         children: [
-          header,
+          ...header,
           h.div
             .class('grid max-w-3xl gap-5')
             .attr('aria-busy', 'true')
             .children(
-              ['h-36', 'h-36', 'h-44', 'h-64'].map((size, i) =>
+              (tab === 'access' ? ['h-64'] : ['h-36', 'h-36', 'h-44', 'h-24']).map((size, i) =>
                 h.div
-                  .key(String(i))
+                  .key(`${tab}:${i}`)
                   .class('panel grid gap-3 p-5')
                   .children(
                     Skeleton(h, 'h-4 w-32'),
@@ -184,13 +193,32 @@ export const SettingsPage = Html.component({
     }
     const summary = result.value;
     const record = summary.app;
+    if (tab === 'access') {
+      return Page(h, {
+        children: [
+          ...header,
+          h.div.class('grid max-w-3xl gap-5').children(
+            AccessCard(h, {
+              key: 'access',
+              props: {
+                app,
+                org: record.org,
+                owners: record.owners,
+                access: record.access ?? OPEN_ACCESS,
+                fixed: app === platformNames.controlPlaneApp,
+              },
+            }),
+          ),
+        ],
+      });
+    }
     const saving = h.isRunning(UpdateApp);
     const description = model.description ?? record.description ?? '';
     const repo = model.repo ?? record.repo;
     const repoBad = !REPO_PATTERN.test(repo.trim());
     return Page(h, {
       children: [
-        header,
+        ...header,
         h.div.class('grid max-w-3xl gap-5').children(
           SettingCard(h, {
             title: 'Description',
@@ -244,16 +272,6 @@ export const SettingsPage = Html.component({
             key: 'org',
             props: { app, org: record.org, owners: record.owners, repo: record.repo, time },
           }),
-          AccessCard(h, {
-            key: 'access',
-            props: {
-              app,
-              org: record.org,
-              owners: record.owners,
-              access: record.access ?? OPEN_ACCESS,
-              fixed: app === platformNames.controlPlaneApp,
-            },
-          }),
           directoryPanel(h, summary),
           deletePanel(h, summary, app, time),
         ),
@@ -287,6 +305,30 @@ export const SettingsPage = Html.component({
     });
   },
 });
+
+/**
+ * General and Access, as links: each tab is a page of its own, kept in the address. A phone's bar
+ * lists them with the section's other pages, so there they're left to it.
+ */
+const tabsOf = (h: Html.H<Msg>, route: typeof SettingsRoute.Type, tab: typeof SettingsTab.Type) => {
+  const here = hereOf(route);
+  const app = route.params.app;
+  return h.nav
+    .class('tabs settings-tabs')
+    .attr('aria-label', 'Settings tabs')
+    .children(
+      [
+        { key: 'general' as const, label: 'General', href: settingsHref(app, here) },
+        { key: 'access' as const, label: 'Access', href: settingsHref(app, here, 'access') },
+      ].map((t) =>
+        h.a
+          .key(t.key)
+          .class('tab')
+          .attrs({ href: t.href, 'aria-current': t.key === tab ? 'page' : undefined })
+          .children(t.label),
+      ),
+    );
+};
 
 /** The stages that keep the app from being deleted. */
 const liveStages = (summary: AppSummary) => summary.stages.filter((s) => s.status !== 'destroyed');

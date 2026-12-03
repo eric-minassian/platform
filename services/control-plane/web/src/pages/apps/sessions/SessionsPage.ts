@@ -288,7 +288,7 @@ export const SessionsPage = Html.component({
                   })
                 : sessionsTable(h, value.sessions, { app, here, utc: h.reads.prefs.utc })
               : failure !== undefined
-                ? h.p.class('t-secondary px-5 py-6').attr('role', 'alert').children(failureMessage(failure))
+                ? h.p.class('t-secondary px-4 py-6').attr('role', 'alert').children(failureMessage(failure))
                 : sessionsLoading(h),
             // Always read from logs: the note holds its line while the first answer loads, and goes on failure.
             failure !== undefined && value === undefined
@@ -431,7 +431,7 @@ const sessionsLoading = <M>(h: Html.H<M>) =>
       Array.from({ length: 12 }, (_, i) =>
         h.div
           .key(String(i))
-          .class('flex h-[53px] items-center gap-6 border-b border-[var(--divider-2)] px-5')
+          .class('flex h-[53px] items-center gap-6 border-b border-[var(--divider-2)] px-4')
           .children(
             Skeleton(h, 'h-3.5 w-24'),
             Skeleton(h, 'h-3.5').style({ width: `${[30, 22, 40, 26, 34, 20][i % 6]}%` }),

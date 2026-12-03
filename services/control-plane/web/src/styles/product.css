@@ -98,8 +98,8 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 8px 12px;
-    min-height: 46px;
-    padding: 12px 20px 4px;
+    min-height: 44px;
+    padding: 12px 16px 4px;
   }
   /* A title keeps room for itself: on a narrow card the choices wrap under it rather than squeeze it. */
   .breakdown-header > .panel-title {
@@ -111,11 +111,11 @@
     align-items: end;
     gap: 0 12px;
     height: 32px;
-    padding: 0 20px 6px;
-    color: var(--label);
+    padding: 0 16px 6px;
+    color: var(--text-2);
     font-size: 12px;
     line-height: 16px;
-    font-weight: 600;
+    font-weight: 500;
   }
   .breakdown-columns[data-bounces],
   .breakdown-row[data-bounces] {
@@ -155,19 +155,20 @@
   .breakdown-bar {
     position: absolute;
     inset: 4px auto 4px 0;
-    border-radius: var(--radius-control);
-    background: color-mix(in srgb, var(--info-mark) 12%, transparent);
+    border-radius: var(--radius-row);
+    background: var(--active);
     pointer-events: none;
     transition:
       width var(--motion-slow) var(--ease-responsive),
       background var(--motion-moderate);
   }
-  /* The filter's row: its bar darker and an accent rule at its start, as a selected row has. */
+  /* The filter's row: its bar in the accent's wash and a rule at its start, as a selected row has. */
   .breakdown-row[aria-pressed='true'] {
+    color: var(--heading);
     font-weight: 500;
   }
   .breakdown-row[aria-pressed='true'] > .breakdown-bar {
-    background: color-mix(in srgb, var(--info-mark) 28%, transparent);
+    background: var(--accent-soft);
   }
   .breakdown-row[aria-pressed='true']::before {
     content: '';
@@ -180,7 +181,7 @@
   }
   .breakdown-more {
     margin-top: auto;
-    padding: 6px 20px;
+    padding: 6px 16px;
     border-top: 1px solid var(--divider-2);
   }
   @media (prefers-reduced-motion: reduce) {
@@ -318,25 +319,31 @@
     flex-direction: column;
     gap: 2px;
     min-width: 0;
-    padding: 14px 16px 12px;
-    border: 1px solid transparent;
+    padding: 12px 14px 12px;
+    border: 1px solid var(--divider);
     border-radius: var(--radius-container);
     background: var(--surface);
     box-shadow: var(--shadow-container);
     color: var(--text);
     font: inherit;
     text-align: left;
+    transition:
+      border-color var(--motion-fast) var(--ease-responsive),
+      background var(--motion-fast) var(--ease-responsive);
   }
   .vital-card[data-last] {
     grid-column: span 2;
   }
   button.vital-card:hover {
-    border-color: var(--divider);
+    border-color: var(--input-border);
+  }
+  button.vital-card:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
   .vital-card[aria-pressed='true'] {
-    border-color: var(--selected-border);
-    background: var(--selected);
-    box-shadow: inset 0 0 0 1px var(--selected-border);
+    border-color: var(--heading);
+    background: var(--subtle);
   }
   .vital-card-name {
     display: flex;
@@ -348,11 +355,12 @@
     display: none;
   }
   .vital-card-value {
-    height: 32px;
+    height: 30px;
     margin-top: 4px;
-    font-size: 24px;
-    line-height: 32px;
-    letter-spacing: -0.01em;
+    font-size: 22px;
+    line-height: 30px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
     color: var(--heading);
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
@@ -407,20 +415,21 @@
     grid-template-columns: minmax(0, 1fr) 3.5rem 4.5rem;
     align-items: center;
     gap: 0 16px;
-    min-height: 56px;
-    padding: 0 20px;
+    min-height: 48px;
+    padding: 0 16px;
     border-bottom: 1px solid var(--divider-2);
+    font-size: 13px;
   }
   .element-row:last-child {
     border-bottom: 0;
   }
   .element-row.element-head {
-    min-height: 32px;
-    padding-bottom: 6px;
-    align-items: end;
-    border-bottom: 1px solid var(--divider);
-    color: var(--heading);
-    font-weight: 600;
+    min-height: 34px;
+    align-items: center;
+    border-bottom: 1px solid var(--divider-2);
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
   }
   .element-page {
     display: none;
@@ -428,7 +437,7 @@
   @media (min-width: 48rem) {
     .element-row {
       grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) 4rem 5rem;
-      min-height: 44px;
+      min-height: 36px;
     }
     .element-page {
       display: block;
@@ -503,7 +512,7 @@
     border-radius: 0 0 var(--radius-container) var(--radius-container);
   }
   .retention-bar {
-    padding: 10px 20px;
+    padding: 10px 16px;
     border-bottom: 1px solid var(--divider-2);
   }
   .retention-phrase {
@@ -544,13 +553,13 @@
     height: 24px;
     margin-top: 8px;
     overflow: hidden;
-    border-radius: var(--radius-control);
-    background: var(--divider-2);
+    border-radius: var(--radius-row);
+    background: var(--active);
   }
   .funnel-fill {
     position: absolute;
     inset: 0 auto 0 0;
-    border-radius: var(--radius-control);
+    border-radius: var(--radius-row);
     background: var(--chart-1);
     transition: width var(--motion-slow);
   }
@@ -576,9 +585,9 @@
   .retention th {
     height: 32px;
     padding: 0 8px;
-    color: var(--label);
+    color: var(--text-2);
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     white-space: nowrap;
     transition: color var(--motion-fast);
   }
@@ -673,6 +682,7 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
     margin: 0;
     overflow: hidden;
+    border: 1px solid var(--divider);
     border-radius: var(--radius-container);
     background: var(--surface);
     box-shadow: var(--shadow-container);
@@ -684,13 +694,13 @@
     gap: 4px;
     min-width: 0;
     margin: -1px 0 0 -1px;
-    padding: 14px 20px;
+    padding: 12px 16px;
     border-top: 1px solid var(--divider-2);
     border-left: 1px solid var(--divider-2);
   }
   .session-facts dt {
-    color: var(--label);
-    font-size: 13px;
+    color: var(--text-2);
+    font-size: 12.5px;
   }
   .session-facts dd {
     min-width: 0;
@@ -823,6 +833,7 @@
     flex-direction: column;
     min-width: 0;
     overflow: hidden;
+    border: 1px solid var(--divider);
     border-radius: var(--radius-container);
     background: var(--surface);
     box-shadow: var(--shadow-container);
@@ -831,6 +842,7 @@
   .replay[data-full] {
     width: 100%;
     height: 100%;
+    border: 0;
     border-radius: 0;
   }
   .replay-frame {
@@ -839,7 +851,9 @@
     flex-grow: 1;
     width: 100%;
     overflow: hidden;
-    background: var(--cell-shaded);
+    background-color: var(--subtle);
+    background-image: radial-gradient(var(--divider) 1px, transparent 1px);
+    background-size: 16px 16px;
   }
   .replay-frame[data-zoom='actual'] {
     overflow: auto;
@@ -853,10 +867,14 @@
     max-height: 62vh;
     min-height: 240px;
   }
+  /* The recorded page, set on the ground with a hairline and a soft shadow. */
   .replay-stage {
     position: relative;
     flex: none;
     margin: auto;
+    box-shadow:
+      0 0 0 1px var(--divider),
+      0 8px 24px -12px rgba(0, 0, 0, 0.25);
   }
   .replay-root {
     position: absolute;
@@ -873,7 +891,7 @@
     inset: 0;
     display: grid;
     place-items: center;
-    background: var(--cell-shaded);
+    background: var(--subtle);
   }
   .replay-controls {
     display: flex;
@@ -922,21 +940,20 @@
   .scrubber-track {
     position: relative;
     width: 100%;
-    height: 6px;
-    border-radius: 3px;
-    background: var(--divider-2);
+    height: 4px;
+    border-radius: 2px;
+    background: var(--active);
     pointer-events: none;
   }
   .scrubber-fill {
     position: absolute;
     inset: 0 auto 0 0;
-    border-radius: 3px;
-    background: var(--heading);
-    opacity: 0.8;
+    border-radius: 2px;
+    background: var(--accent);
   }
   .scrubber-mark {
     position: absolute;
-    top: -4px;
+    top: -5px;
     width: 2px;
     height: 14px;
     border-radius: 1px;
@@ -963,8 +980,8 @@
     border: 2px solid var(--surface);
     border-radius: 50%;
     translate: -50% -50%;
-    background: var(--heading);
-    box-shadow: var(--shadow-container);
+    background: var(--accent);
+    box-shadow: 0 0 0 1px var(--divider);
   }
   .scrubber-input {
     position: absolute;
@@ -980,6 +997,13 @@
   }
 
   /* ── Flags ─────────────────────────────────────────────────────────────── */
+  /* The table opens its card: the head's corners follow the card's. */
+  .flags-table > thead > tr:first-child > th:first-child {
+    border-top-left-radius: calc(var(--radius-container) - 1px);
+  }
+  .flags-table > thead > tr:first-child > th:last-child {
+    border-top-right-radius: calc(var(--radius-container) - 1px);
+  }
   .flag-name {
     display: flex;
     flex-direction: column;

@@ -37,12 +37,10 @@ export const LoginPage = Html.component({
     // The server keeps only a path on this site (`safeRedirect`).
     const redirect = h.props.route.search.redirect ?? '/';
     const denied = h.props.route.search.denied;
-    return h.main.class('grid min-h-dvh place-items-center px-4 py-10').children(
-      h.div.class('grid w-full max-w-sm gap-6').children(
-        h.div
-          .class('flex items-center gap-2.5 font-semibold text-[var(--heading)]')
-          .children(Icon(h, 'mark', 'l'), 'Platform'),
-        h.section.class('panel grid gap-5 p-6').children(
+    return h.main.class('login').children(
+      h.div.class('login-box').children(
+        h.section.class('panel login-card').children(
+          h.span.class('login-mark').children(Icon(h, 'mark', 'l')),
           h.div
             .class('grid gap-1')
             .children(
@@ -61,7 +59,7 @@ export const LoginPage = Html.component({
                 ],
               }),
           h.a
-            .class('btn')
+            .class('btn login-button')
             .attrs({
               'data-variant': 'primary',
               href: `/auth/github/login?redirect=${encodeURIComponent(redirect)}`,
@@ -70,7 +68,7 @@ export const LoginPage = Html.component({
             .children(githubMark(h), 'Sign in with GitHub'),
         ),
         h.p
-          .class('t-secondary px-1 text-pretty')
+          .class('login-note')
           .children(
             'Agents and scripts use the CLI instead: ',
             h.code.class('mono text-[var(--heading)]').children('plat login'),

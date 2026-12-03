@@ -21,7 +21,7 @@ import { Component, Mount } from 'effect/ui';
 import type { Html } from 'effect/ui/html';
 import { fmtMs, fmtNum, fmtPct } from '#domain/format';
 import { bucketFormat } from '#domain/time';
-import { TICK_LABELS, timeAxis, timeDomain } from './axis.ts';
+import { CHART_THEME, timeAxis, timeDomain, valueAxis } from './axis.ts';
 import { ChartFrames } from './ChartFrames.ts';
 import { ChartGroup } from './ChartGroup.ts';
 import { MARKER_STRIP_PX, markersWithin } from './overlay.ts';
@@ -130,23 +130,20 @@ function definitionOf(
       },
       y: {
         scale: scaleLinear().domain([0, bins.length]),
-        axis: {
-          // Ticks sit on bin edges: edge b is the upper bound of bin b - 1.
-          ticks: {
-            values: Array.from({ length: Math.floor(bins.length / 3) + 1 }, (_, i) => i * 3).filter(
-              (v) => v > 0,
-            ),
-            format: (edge: number) => fmtMs(LATENCY_BUCKETS_MS[edge - 1] ?? 0),
-          },
-          tickLabels: TICK_LABELS,
-        },
+        // Ticks sit on bin edges: edge b is the upper bound of bin b - 1.
+        axis: valueAxis({
+          values: Array.from({ length: Math.floor(bins.length / 3) + 1 }, (_, i) => i * 3).filter(
+            (v) => v > 0,
+          ),
+          format: (edge: number) => fmtMs(LATENCY_BUCKETS_MS[edge - 1] ?? 0),
+        }),
       },
     },
     ...(markersWithin(args.markers, domain[0], domain[1]).length > 0
       ? { margin: { top: MARKER_STRIP_PX } }
       : {}),
     color: { scale: () => scaleSequential(shareColor), domain: [0, 1] },
-    theme: { grid: 'var(--chart-grid)', muted: 'var(--text-2)', foreground: 'var(--text-2)' },
+    theme: CHART_THEME,
     ...(cursor
       ? { cursor: { use: cursorHost, controller: cursor, mode: 'focus' as const, match: 'x' as const } }
       : {}),

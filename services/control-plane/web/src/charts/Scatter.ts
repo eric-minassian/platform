@@ -12,7 +12,7 @@ import { Component, Mount } from 'effect/ui';
 import type { Html } from 'effect/ui/html';
 import { fmtMs } from '#domain/format';
 import { timeFormat } from '#domain/time';
-import { logAxis, TICK_LABELS, tickLabel, timeAxis } from './axis.ts';
+import { CHART_THEME, GRID, logAxis, tickLabel, timeAxis, valueAxis } from './axis.ts';
 import { ChartFrames } from './ChartFrames.ts';
 import { ChartSkeleton } from './Legend.ts';
 import { MARKER_STRIP_PX, markersWithin } from './overlay.ts';
@@ -97,13 +97,13 @@ function definitionOf(args: ScatterArgs, width: number) {
       },
       y: {
         scale: scaleLog().domain(axis.domain).clamp(true),
-        grid: true,
-        axis: { ticks: { values: axis.ticks, format: tickLabel(fmtMs) }, tickLabels: TICK_LABELS },
+        grid: GRID,
+        axis: valueAxis({ values: axis.ticks, format: tickLabel(fmtMs) }),
       },
     },
     ...(markersWithin(args.markers, from, to).length > 0 ? { margin: { top: MARKER_STRIP_PX } } : {}),
     color: { domain: ['ok', 'failed'], range: ['var(--chart-1)', 'var(--s5xx)'] },
-    theme: { grid: 'var(--chart-grid)', muted: 'var(--text-2)', foreground: 'var(--text-2)' },
+    theme: CHART_THEME,
     focus: 'nearest',
     tooltip: {
       use: tooltip,

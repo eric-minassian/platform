@@ -52,6 +52,12 @@ describe('traces', () => {
         expect(Locator.all(play.root.container, spanRows).length).toBeGreaterThan(1);
         yield* play.expect(HtmlLocator.role('button', { name: 'Collapse all spans' })).toExist();
         yield* play.expect(HtmlLocator.role('button', { name: 'Expand all spans' })).toExist();
+        // The bars' colours are named: a failure, and each family of the calls.
+        yield* play
+          .expect(
+            Locator.text('failed').pipe(Locator.inside(HtmlLocator.role('list', { name: 'Span colours' }))),
+          )
+          .toExist();
         yield* play
           .expect(HtmlLocator.role('link', { name: 'Logs' }).pipe(Locator.inside(HtmlLocator.role('main'))))
           .toHaveAttribute('href', /f=.*trace/);

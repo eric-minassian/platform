@@ -199,7 +199,7 @@ export const Retention = Html.component({
         AsyncResult.isSuccess(result)
           ? cohortsTable(h, result.value, model.at)
           : failure !== undefined
-            ? h.p.class('t-secondary px-5 py-6').attr('role', 'alert').children(failureMessage(failure))
+            ? h.p.class('t-secondary px-4 py-6').attr('role', 'alert').children(failureMessage(failure))
             : cohortsLoading(h, cohorts),
       ],
     });

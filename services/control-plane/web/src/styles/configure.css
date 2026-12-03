@@ -1,9 +1,16 @@
-/* The Jobs, Secrets and Settings pages' own styles. */
+/* The Secrets, Settings, Orgs, Org, Platform, sign-in and not-found pages' own styles. */
 @layer components {
   /* ── Secrets: a value's field, with the button that shows it at its end ── */
   .ctl-wrap.secret-value > .ctl {
     padding-left: 10px;
     padding-right: 36px;
+  }
+
+  /* ── Settings: General and Access; a phone's bar has them with Secrets and Cost ── */
+  @media (max-width: 767px) {
+    .settings-tabs {
+      display: none;
+    }
   }
 
   /* ── Settings: the people and addresses an app lets in ──────────────── */
@@ -25,5 +32,100 @@
     border-top: 1px solid var(--divider-2);
   }
 
-  /* ── Jobs: the figures fade while a newer window's runs load over them ── */
+  /* ── Sign in: one column in the middle of the window ─────────────────── */
+  .login {
+    display: grid;
+    place-items: center;
+    min-height: 100dvh;
+    padding: 40px 16px;
+    background: var(--canvas);
+  }
+  .login-box {
+    display: grid;
+    gap: 20px;
+    width: 100%;
+    max-width: 360px;
+  }
+  .login-card {
+    display: grid;
+    justify-items: center;
+    gap: 20px;
+    padding: 32px 28px 28px;
+    text-align: center;
+  }
+  .login-mark {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border: 1px solid var(--divider);
+    border-radius: 12px;
+    background: var(--subtle);
+    color: var(--heading);
+  }
+  .login-card > .flash {
+    width: 100%;
+    text-align: left;
+  }
+  .btn.login-button {
+    width: 100%;
+    height: 40px;
+    font-size: 14px;
+  }
+  .login-note {
+    padding: 0 8px;
+    color: var(--text-2);
+    font-size: 12.5px;
+    line-height: 18px;
+    text-align: center;
+    text-wrap: pretty;
+  }
+
+  /* ── Not found: what's missing, and the way back ─────────────────────── */
+  .not-found {
+    display: grid;
+    justify-items: center;
+    align-content: center;
+    gap: 6px;
+    min-height: 50dvh;
+    padding: 40px 16px;
+    text-align: center;
+  }
+  .not-found-code {
+    margin-bottom: 6px;
+    padding: 2px 8px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-badge);
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 18px;
+  }
+  .not-found-action {
+    margin-top: 14px;
+  }
+
+  /* ── Tables that open their card: the head's corners follow the card's ── */
+  .orgs-table > thead > tr:first-child > th:first-child {
+    border-top-left-radius: calc(var(--radius-container) - 1px);
+  }
+  .orgs-table > thead > tr:first-child > th:last-child {
+    border-top-right-radius: calc(var(--radius-container) - 1px);
+  }
+
+  /* ── Platform: the edge floor's figures, each from the top of its column ── */
+  .kv.edge-figures > div {
+    align-content: start;
+  }
+  .kv.edge-figures dd.t-heading-m {
+    font-size: 18px;
+    line-height: 26px;
+  }
+  .kv.edge-figures dd[data-tone='warn'] {
+    color: var(--warn);
+  }
+  .kv.edge-figures dd.t-secondary {
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 16px;
+  }
 }

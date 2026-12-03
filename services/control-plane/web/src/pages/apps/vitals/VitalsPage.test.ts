@@ -8,6 +8,7 @@ describe('vitals', () => {
   it.live('each vital rated with its split; choosing one charts it and lists pages and elements', () =>
     withConsole('/apps/atlas/vitals', (play) =>
       Effect.gen(function* () {
+        yield* play.expect(HtmlLocator.role('heading', { name: 'Speed', level: 1 })).toExist();
         const vitals = HtmlLocator.role('group', { name: 'Vitals' });
         yield* play
           .expect(HtmlLocator.role('button', { name: /^LCP: \d/ }).pipe(Locator.inside(vitals)))

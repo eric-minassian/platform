@@ -4,6 +4,9 @@ import { HtmlLocator } from 'effect/ui/html/testing';
 import { Locator } from 'effect/ui/testing';
 import { currentRoute, requested, unnamedControls, withConsole } from '../testing/console.ts';
 
+/** What `HtmlLocator.role` accepts, for the helpers that wrap it. */
+type Role = Parameters<typeof HtmlLocator.role>[0];
+
 const nav = HtmlLocator.role('navigation', { name: 'Navigation' });
 const search = HtmlLocator.role('combobox', { name: 'Search pages, apps, traces and sessions' });
 
@@ -12,9 +15,9 @@ describe('shell', () => {
     withConsole('/apps/atlas/settings', (play) =>
       Effect.gen(function* () {
         yield* play.expect(HtmlLocator.role('heading', { level: 1, name: 'Settings' })).toExist();
-        const inNav = (role: string, name?: string) =>
+        const inNav = (role: Role, name?: string) =>
           HtmlLocator.role(role, name === undefined ? {} : { name }).pipe(Locator.inside(nav));
-        const names = (role: string) =>
+        const names = (role: Role) =>
           Locator.all(play.root.container, inNav(role)).map((node) =>
             HtmlLocator.nameOf(play.root.container, node).replace(/\s+/g, ' '),
           );
@@ -157,7 +160,7 @@ describe('shell', () => {
           HtmlLocator.role('button', { name: 'Switch app and stage: atlas, prod' }).pipe(Locator.inside(nav)),
         );
         const dialog = HtmlLocator.role('dialog', { name: 'Switch app and stage' });
-        const inDialog = (role: string, name: string | RegExp) =>
+        const inDialog = (role: Role, name: string | RegExp) =>
           HtmlLocator.role(role, { name }).pipe(Locator.inside(dialog));
         for (const org of ['demo', 'kestrel']) yield* play.expect(inDialog('group', org)).toExist();
         for (const app of ['atlas', 'inbox', 'shortlinks', 'notes', 'All apps']) {

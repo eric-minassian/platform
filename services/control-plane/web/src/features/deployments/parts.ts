@@ -1,12 +1,13 @@
 /**
  * What the Deployments list, a deployment's page and the Overview share: how
- * a deployment's state, source and author read.
+ * a deployment's state, source, branch and author read.
  */
 import type { DeploymentRecord, DeploymentStatus, StageRecord } from '@ericminassian/platform-core';
 import type { Html } from 'effect/ui/html';
 import { fmtSpan, shortId, type Tone } from '#domain/format';
 import { statusTone } from '#domain/status';
 import { Icon } from '../../ui/Icon.ts';
+import { MemberAvatar } from '../../ui/members.ts';
 import { StatusChip } from '../../ui/parts.ts';
 
 export const inProgress: ReadonlySet<DeploymentStatus> = new Set(['queued', 'running', 'awaiting_upload']);
@@ -30,8 +31,36 @@ export const STAGE_LABEL: Record<StageRecord['status'], string> = {
 
 export const COMPUTE_LABEL = { request: 'Request mode', instance: 'Instance mode' } as const;
 
-export const actorLabel = (actor: string) =>
-  actor === 'platform' ? 'Platform' : actor.startsWith('ci:') ? `CI ${actor.slice(3)}` : actor;
+/** The member who started a deployment: its actor, or who ran the workflow (`ci:<repo>@<login>`). */
+export const deployerOf = (actor: string): string | undefined => {
+  if (actor === 'platform') return undefined;
+  if (!actor.startsWith('ci:')) return actor;
+  const login = actor.split('@')[1];
+  return login === '' ? undefined : login;
+};
+
+/** Who deployed, in full: "eric", "eric via CI (example/atlas)", "CI (example/atlas)", "Platform". */
+export const actorLabel = (actor: string) => {
+  if (actor === 'platform') return 'Platform';
+  if (!actor.startsWith('ci:')) return actor;
+  const repo = actor.slice(3).split('@')[0];
+  const login = deployerOf(actor);
+  return login === undefined ? `CI (${repo})` : `${login} via CI (${repo})`;
+};
+
+/** Who deployed, in a word: the member, else "CI" or "Platform". */
+export const actorShort = (actor: string) => deployerOf(actor) ?? (actor === 'platform' ? 'Platform' : 'CI');
+
+/** Who deployed, as a face: the member's photo, or a mark for CI or the platform. Decorative. */
+export const ActorMark = <M>(h: Html.H<M>, actor: string) => {
+  const login = deployerOf(actor);
+  return login === undefined
+    ? h.span
+        .class('actor-mark')
+        .attrs({ 'aria-hidden': 'true', title: actorLabel(actor) })
+        .children(actor === 'platform' ? 'P' : 'CI')
+    : MemberAvatar(h, login).attr('title', actorLabel(actor));
+};
 
 /** A deployment by the id every list shows (not its commit, which several deployments can share). */
 export const deploymentName = (d: DeploymentRecord) => shortId(d.id);
@@ -58,6 +87,27 @@ export const DeploymentState = <M>(
     .children(
       StatusChip(h, inProgress.has(d.status) ? 'loading' : deploymentTone(d), STATUS_LABEL[d.status]),
       took === undefined ? null : h.span.class('t-secondary tabular').children(`built in ${took}`),
+    );
+};
+
+/** Where a deployment came from, in a word: its pull request (`#41`) or its branch. `chip` outlines it. */
+export const RefMark = <M>(
+  h: Html.H<M>,
+  d: DeploymentRecord | undefined,
+  options: { readonly chip?: boolean | undefined } = {},
+) => {
+  const pr = d?.ref?.match(/^refs\/pull\/(\d+)\//)?.[1];
+  const branch = d?.ref?.replace(/^refs\/heads\//, '');
+  if (pr === undefined && branch === undefined) return null;
+  return h.span
+    .class('ref-mark')
+    .attrs({
+      'data-chip': options.chip ? '' : undefined,
+      title: pr === undefined ? branch : `Pull request #${pr}`,
+    })
+    .children(
+      Icon(h, pr === undefined ? 'git-branch' : 'git-pull-request', 's'),
+      h.span.class('truncate').children(pr === undefined ? branch : `#${pr}`),
     );
 };
 

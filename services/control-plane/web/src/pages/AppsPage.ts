@@ -1,8 +1,10 @@
 /**
- * Every app at a glance, trouble first: health, traffic, errors, latency,
- * alerts, cost and last deploy, with a lock on those whose prod is protected.
- * With apps in more than one org, each app's org, and the list narrows to one
- * org (`?org=`). A column's header sorts by it; a row opens the app.
+ * Every app at a glance, trouble first: their prod stages together (how many
+ * are up, traffic, errors, cost), then each app's health, traffic, errors,
+ * latency, cost and last deploy, with a lock on those whose prod is protected.
+ * With apps in more than one org, they're grouped by org, and the list narrows
+ * to one org (`?org=`). A column's header sorts each org's apps by it; a row
+ * opens the app.
  */
 import {
   type AppSummary,
@@ -17,7 +19,7 @@ import { Command, Head, Router, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { failureMessage, failureOf } from '#domain/errors';
 import { fmtMs, fmtNum, fmtPct, fmtUsd, relTime, type Tone } from '#domain/format';
-import { isProtected, statusTone } from '#domain/status';
+import { groupByOrg, isProtected, statusTone } from '#domain/status';
 import { resolutionOf } from '#domain/view';
 import { settled, Sparkline } from '../charts/Sparkline.ts';
 import { hereOf, orgHref, pageHref } from '../links.ts';
@@ -26,10 +28,11 @@ import { GetView } from '../queries/observe.ts';
 import { windowArgs } from '../queries/window.ts';
 import { AppRoute } from '../routes.ts';
 import { ConsoleKey } from '../shell/ConsoleKey.ts';
+import { AppMark } from '../ui/AppMark.ts';
 import { Icon } from '../ui/Icon.ts';
 import { MenuButton } from '../ui/MenuButton.ts';
 import { Page } from '../ui/Page.ts';
-import { EmptyState, PageHeader, Panel, Skeleton, Stat, StatusChip } from '../ui/parts.ts';
+import { Badge, EmptyState, PageHeader, Panel, Skeleton, StatusChip } from '../ui/parts.ts';
 import { nextSort, Sort, SortHeader, sortedBy } from '../ui/table.ts';
 
 const AppsRoute = AppRoute.subset(['Apps']);
@@ -150,27 +153,73 @@ export const AppsPage = Html.component({
     const { route } = h.props;
     const here = hereOf(route);
     const org = route.search.org;
+    const result = h.queries.apps;
+    const every = AsyncResult.isSuccess(result) ? result.value : [];
+    const orgs = [
+      ...new Set([...every.map((s) => s.app.org), ...(org === undefined ? [] : [org])]),
+    ].toSorted();
     const header = PageHeader(h, {
       title: 'Apps',
-      description: "Each app's production stage over the last hour, and its last 24 hours of traffic.",
+      actions: [
+        h.div.class('ctl-wrap w-64 max-sm:w-full').children(
+          Icon(h, 'search', 's'),
+          h.input
+            .class('ctl')
+            .attrs({
+              type: 'search',
+              'aria-label': 'Filter apps',
+              placeholder: 'Filter by name or repo',
+              autocomplete: 'off',
+            })
+            .value(model.filter)
+            .on('input', ({ value }) => AppsMessage.EditedFilter({ value })),
+        ),
+        orgs.length > 1
+          ? MenuButton(h, {
+              key: 'org',
+              props: {
+                entries: [
+                  { value: ALL_ORGS, label: 'All orgs', selected: org === undefined },
+                  ...orgs.map((o) => ({ value: o, label: o, selected: o === org })),
+                ],
+                text: org ?? 'All orgs',
+                label: 'Org filter',
+                look: 'picker',
+                align: 'end',
+              },
+              onEmit: { Picked: ({ value }) => AppsMessage.PickedOrg({ value }) },
+            })
+          : null,
+      ],
     });
-    const result = h.queries.apps;
     if (AsyncResult.isInitial(result)) {
       return Page(h, {
         children: [
           header,
-          h.div
-            .class('stats')
-            .attr('aria-busy', 'true')
-            .children(
-              Array.from({ length: 4 }, (_, i) =>
-                h.div
-                  .key(String(i))
-                  .class('panel stat')
-                  .children(Skeleton(h, 'h-4 w-20'), Skeleton(h, 'h-7 w-24')),
-              ),
-            ),
-          Panel(h, { label: 'Apps', children: [Skeleton(h, 'h-48 w-full')] }),
+          summaryLoading(h),
+          Panel(h, {
+            label: 'Apps',
+            flush: true,
+            children: [
+              h.div
+                .class('grid gap-px')
+                .attr('aria-busy', 'true')
+                .children(
+                  ['w-28', 'w-20', 'w-32', 'w-24'].map((w) =>
+                    h.div
+                      .key(w)
+                      .class('apps-skeleton-row')
+                      .children(
+                        Skeleton(h, 'h-7 w-7 rounded-lg'),
+                        h.div
+                          .class('grid gap-1.5')
+                          .children(Skeleton(h, `h-3.5 ${w}`), Skeleton(h, 'h-3 w-64 max-w-full')),
+                        Skeleton(h, 'h-3.5 w-20 max-sm:hidden'),
+                      ),
+                  ),
+                ),
+            ],
+          }),
         ],
       });
     }
@@ -191,7 +240,6 @@ export const AppsPage = Html.component({
         ],
       });
     }
-    const every = result.value;
     if (every.length === 0) {
       return Page(h, {
         children: [
@@ -214,12 +262,7 @@ export const AppsPage = Html.component({
         ],
       });
     }
-    const orgs = [
-      ...new Set([...every.map((s) => s.app.org), ...(org === undefined ? [] : [org])]),
-    ].toSorted();
     const apps = org === undefined ? every : every.filter((s) => s.app.org === org);
-    // Each app's org is worth a column only when the list holds more than one org's apps.
-    const showOrg = orgs.length > 1 && org === undefined;
     const days = new Map(
       h.queries.days.map((entry): [string, Day] => {
         const r = entry.result;
@@ -268,8 +311,6 @@ export const AppsPage = Html.component({
       switch (key) {
         case 'app':
           return s.app.name;
-        case 'org':
-          return s.app.org;
         case 'status':
           return appHealth(s).rank;
         case 'traffic':
@@ -284,26 +325,8 @@ export const AppsPage = Html.component({
           return s.lastDeployment?.createdAt ?? '';
       }
     });
-
-    const firing = apps.reduce((n, s) => n + (s.alerts?.alarm ?? 0), 0);
-    const withProd = apps.filter((s) => s.health).length;
-    const down = apps.filter((s) => s.health?.up === false).length;
-    const up = apps.filter((s) => s.health?.up === true).length;
-    // How many serve, and whether they're up: "4 up", "3 with a prod stage, 1 down".
-    const appsNote = [
-      withProd < apps.length ? `${withProd} with a prod stage` : '',
-      down > 0
-        ? `${down} down`
-        : up > 0 && up === withProd
-          ? withProd === apps.length
-            ? `${up} up`
-            : 'all up'
-          : '',
-    ]
-      .filter((part) => part !== '')
-      .join(', ');
-    const reqPerMin = apps.reduce((n, s) => n + (s.health?.reqPerMin ?? 0), 0);
-    const cost = apps.reduce((n, s) => n + (s.costMonthToDateUsd ?? 0), 0);
+    // Apps by org when the list holds more than one org's; the sort orders each org's apps.
+    const groups = org === undefined ? groupByOrg(shown) : [{ org: undefined, apps: shown }];
     const sortHeader = (label: string, key: string, numeric = false) =>
       SortHeader(h, {
         label,
@@ -312,95 +335,39 @@ export const AppsPage = Html.component({
         onSort: AppsMessage.ClickedSort({ key, numeric }),
         numeric,
       });
+    const title = `${shown.length} ${shown.length === 1 ? 'app' : 'apps'}${org === undefined ? '' : ` in ${org}`}`;
 
     return Page(h, {
       children: [
         header,
-        h.div.class('stats').children(
-          h.div.class('panel').children(
-            Stat(h, {
-              label: 'Apps',
-              value: String(apps.length),
-              note: appsNote === '' ? undefined : appsNote,
-            }),
-          ),
-          h.div.class('panel').children(
-            Stat(h, {
-              label: 'Firing alerts',
-              value: String(firing),
-              tone: firing > 0 ? 'bad' : undefined,
-              note: firing > 0 ? 'across prod stages' : 'none firing',
-            }),
-          ),
-          h.div.class('panel').children(
-            Stat(h, {
-              label: 'Requests',
-              value: `${fmtNum(reqPerMin)}/min`,
-              note: 'all prod stages, last hour',
-            }),
-          ),
-          h.div
-            .class('panel')
-            .children(Stat(h, { label: 'Cost, month to date', value: fmtUsd(cost), note: 'tagged to apps' })),
-        ),
+        summary(h, apps),
         Panel(h, {
-          title: `${shown.length} ${shown.length === 1 ? 'app' : 'apps'}${org === undefined ? '' : ` in ${org}`}`,
+          label: title,
           flush: true,
-          actions: [
-            orgs.length > 1
-              ? MenuButton(h, {
-                  key: 'org',
-                  props: {
-                    entries: [
-                      { value: ALL_ORGS, label: 'All orgs', selected: org === undefined },
-                      ...orgs.map((o) => ({ value: o, label: o, selected: o === org })),
-                    ],
-                    text: org ?? 'All orgs',
-                    label: 'Org filter',
-                    look: 'picker',
-                    align: 'end',
-                  },
-                  onEmit: { Picked: ({ value }) => AppsMessage.PickedOrg({ value }) },
-                })
-              : null,
-            h.div.class('ctl-wrap w-64 max-sm:w-full').children(
-              Icon(h, 'search', 's'),
-              h.input
-                .class('ctl')
-                .attrs({
-                  type: 'search',
-                  'aria-label': 'Filter apps',
-                  placeholder: 'Filter by name or repo',
-                  autocomplete: 'off',
-                })
-                .value(model.filter)
-                .on('input', ({ value }) => AppsMessage.EditedFilter({ value })),
-            ),
-          ],
           children: [
             shown.length === 0
               ? EmptyState(h, { title: 'No app matches', children: ['Try another name.'] })
-              : h.div
-                  .class('apps-table')
-                  .children(
-                    h.table
-                      .class('tbl')
-                      .children(
-                        h.thead.children(
-                          h.tr.children(
-                            sortHeader('App', 'app'),
-                            showOrg ? sortHeader('Org', 'org') : null,
-                            sortHeader('Status', 'status'),
-                            sortHeader('Requests, 24h', 'traffic', true),
-                            sortHeader('5xx, 1h', 'errors', true),
-                            sortHeader('p95, 1h', 'p95', true),
-                            sortHeader('Cost, MTD', 'cost', true),
-                            sortHeader('Last deploy', 'deployed'),
-                          ),
-                        ),
-                        h.tbody.children(shown.map((s) => appRow(h, s, dayOf(s), showOrg, here))),
+              : h.div.class('apps-table').children(
+                  h.table.class('tbl').children(
+                    h.thead.children(
+                      h.tr.children(
+                        sortHeader('App', 'app'),
+                        sortHeader('Status', 'status'),
+                        sortHeader('Requests · 24h', 'traffic', true),
+                        sortHeader('5xx · 1h', 'errors', true),
+                        sortHeader('p95 · 1h', 'p95', true),
+                        sortHeader('Cost · MTD', 'cost', true),
+                        sortHeader('Last deploy', 'deployed', true),
                       ),
+                    ),
+                    groups.map((g) =>
+                      h.tbody.key(g.org ?? ':all').children(
+                        g.org === undefined ? null : groupRow(h, g.org, g.apps.length, here),
+                        g.apps.map((s) => appRow(h, s, dayOf(s), here)),
+                      ),
+                    ),
                   ),
+                ),
           ],
         }),
       ],
@@ -410,13 +377,82 @@ export const AppsPage = Html.component({
 
 type Msg = typeof AppsMessage.Type;
 
-const appRow = (
-  h: Html.H<Msg>,
-  s: AppSummary,
-  day: Day,
-  showOrg: boolean,
-  here: ReturnType<typeof hereOf>,
-) => {
+/** How many serve, and whether they're up: "3 up · 1 alerting", "2 with a prod stage · 1 down". */
+const appsNote = (apps: ReadonlyArray<AppSummary>): string => {
+  const withProd = apps.filter((s) => s.health).length;
+  const down = apps.filter((s) => s.health?.up === false).length;
+  const up = apps.filter((s) => s.health?.up === true).length;
+  const alerting = apps.filter((s) => (s.alerts?.alarm ?? 0) > 0).length;
+  return [
+    withProd < apps.length ? `${withProd} with a prod stage` : '',
+    up > 0 ? `${up} up` : '',
+    down > 0 ? `${down} down` : '',
+    alerting > 0 ? `${alerting} alerting` : '',
+  ]
+    .filter((part) => part !== '')
+    .join(' · ');
+};
+
+/** The apps' prod stages together: how many, their traffic and errors over the last hour, and their cost. */
+const summary = (h: Html.H<Msg>, apps: ReadonlyArray<AppSummary>) => {
+  const reqPerMin = apps.reduce((n, s) => n + (s.health?.reqPerMin ?? 0), 0);
+  // Each app's 5xx share weighed by its traffic: the share of all their requests.
+  const failing = apps.reduce((n, s) => n + (s.health ? s.health.errorRate * s.health.reqPerMin : 0), 0);
+  const rate = reqPerMin > 0 ? failing / reqPerMin : null;
+  const cost = apps.reduce((n, s) => n + (s.costMonthToDateUsd ?? 0), 0);
+  const cell = (label: string, value: string, note: string, tone?: 'bad') =>
+    h.div
+      .key(label)
+      .class('summary-cell')
+      .children(
+        h.div.class('summary-label').children(label),
+        h.div
+          .class('summary-figure')
+          .children(
+            h.span.class('summary-value').attr('data-tone', tone).children(value),
+            h.span.class('summary-note').children(note),
+          ),
+      );
+  return h.div.class('summary-strip').children(
+    cell('Apps', String(apps.length), appsNote(apps)),
+    cell('Requests', `${fmtNum(reqPerMin)}/min`, 'prod stages, last hour'),
+    // Red past 1%, as an app's own 5xx cell is; a firing alert is the Apps cell's to say.
+    cell(
+      '5xx rate',
+      rate === null ? '—' : fmtPct(rate),
+      'of those requests',
+      (rate ?? 0) > 0.01 ? 'bad' : undefined,
+    ),
+    cell('Cost', fmtUsd(cost), 'month to date'),
+  );
+};
+
+const summaryLoading = (h: Html.H<Msg>) =>
+  h.div
+    .class('summary-strip')
+    .attr('aria-busy', 'true')
+    .children(
+      ['apps', 'requests', 'errors', 'cost'].map((k) =>
+        h.div.key(k).class('summary-cell').children(Skeleton(h, 'h-4 w-16'), Skeleton(h, 'mt-1 h-6 w-28')),
+      ),
+    );
+
+/** An org's heading row in the list: its name, to its page, and how many of its apps are listed. */
+const groupRow = (h: Html.H<Msg>, org: string, count: number, here: ReturnType<typeof hereOf>) =>
+  h.tr.class('apps-group').children(
+    h.th.attrs({ colspan: '7', scope: 'rowgroup' }).children(
+      h.span.class('flex items-center gap-2').children(
+        h.span.class('apps-group-mark').attr('aria-hidden', 'true').children(org.slice(0, 1)),
+        h.a
+          .class('link font-medium')
+          .attrs({ href: orgHref(here, org), 'data-plain': '' })
+          .children(org),
+        h.span.class('t-secondary font-normal').children(count === 1 ? '1 app' : `${count} apps`),
+      ),
+    ),
+  );
+
+const appRow = (h: Html.H<Msg>, s: AppSummary, day: Day, here: ReturnType<typeof hereOf>) => {
   const health = appHealth(s);
   const name = appNameOf(s.app.name);
   const rate = s.health?.errorRate;
@@ -427,33 +463,36 @@ const appRow = (
     .on('click', AppsMessage.ClickedRow({ app: s.app.name }))
     .children(
       h.td.attr('data-cell', 'app').children(
-        h.span.class('flex items-center gap-1.5').children(
-          name === undefined
-            ? h.span.class('font-medium').children(s.app.name)
-            : h.a
-                .class('link font-medium')
-                .attrs({ href: pageHref(name, 'Overview', { time: here.time }), 'data-plain': '' })
-                .children(s.app.name),
-          isProtected(s.app, 'prod')
-            ? h.span
-                .attr('title', 'Prod is protected')
-                .children(Icon(h, 'lock-private', 's'), h.span.class('sr-only').children('Prod is protected'))
-            : null,
+        // The mark is drawn first but comes last: a row reads from the app's name.
+        h.div.class('apps-app').children(
+          h.span.class('apps-app-name').children(
+            name === undefined
+              ? h.span.class('font-medium').children(s.app.name)
+              : h.a
+                  .class('link font-medium')
+                  .attrs({ href: pageHref(name, 'Overview', { time: here.time }), 'data-plain': '' })
+                  .children(s.app.name),
+            isProtected(s.app, 'prod')
+              ? h.span
+                  .class('inline-flex t-secondary')
+                  .attr('title', 'Prod is protected')
+                  .children(
+                    Icon(h, 'lock-private', 's'),
+                    h.span.class('sr-only').children('Prod is protected'),
+                  )
+              : null,
+          ),
+          h.span.class('apps-app-blurb').attr('title', blurbOf(s)).children(blurbOf(s)),
+          AppMark(h, s.app.name, 'm'),
         ),
-        h.div
-          .class('t-small t-secondary truncate')
-          .attr('title', blurbOf(s))
-          .children(showOrg ? h.span.class('apps-card-org').children(`${s.app.org} · `) : null, blurbOf(s)),
       ),
-      showOrg
-        ? h.td.attr('data-cell', 'org').children(
-            h.a
-              .class('link t-secondary whitespace-nowrap')
-              .attrs({ href: orgHref(here, s.app.org), 'data-plain': '' })
-              .children(s.app.org),
-          )
-        : null,
-      h.td.attr('data-cell', 'status').children(StatusChip(h, health.tone, health.label)),
+      h.td
+        .attr('data-cell', 'status')
+        .children(
+          health.tone === 'bad' && (s.alerts?.alarm ?? 0) > 0
+            ? Badge(h, health.label, 'bad')
+            : StatusChip(h, health.tone, health.label),
+        ),
       h.td
         .attr('data-cell', 'traffic')
         .children(
@@ -461,13 +500,13 @@ const appRow = (
             ? h.div
                 .class('flex h-[22px] items-center gap-3')
                 .attr('aria-busy', 'true')
-                .children(Skeleton(h, 'h-3.5 w-20'), Skeleton(h, 'h-3 w-8'))
+                .children(Skeleton(h, 'h-3.5 w-24'), Skeleton(h, 'h-3 w-8'))
             : h.div
                 .class('flex items-center gap-3')
                 .children(
-                  Sparkline(h, day.trend, { width: 80, height: 22 }),
+                  Sparkline(h, day.trend, { width: 96, height: 24 }),
                   h.span
-                    .class('t-small t-secondary tabular')
+                    .class('apps-figure tabular')
                     .children(day.total === undefined ? '—' : fmtNum(day.total)),
                 ),
         ),
@@ -480,11 +519,11 @@ const appRow = (
         .children(rate === undefined ? '—' : fmtPct(rate)),
       h.td.attrs({ 'data-numeric': '', 'data-cell': 'p95' }).children(fmtMs(s.health?.p95)),
       h.td.attrs({ 'data-numeric': '', 'data-cell': 'cost' }).children(fmtUsd(s.costMonthToDateUsd)),
-      h.td.attr('data-cell', 'deployed').children(
+      h.td.attrs({ 'data-numeric': '', 'data-cell': 'deployed' }).children(
         d === undefined
-          ? h.span.class('t-secondary').children('Never deployed')
-          : h.div.class('flex items-center gap-2 whitespace-nowrap').children(
-              h.span.class('status-dot').attrs({
+          ? h.span.class('t-secondary').children('Never')
+          : h.span.class('inline-flex items-center justify-end gap-2 whitespace-nowrap').children(
+              h.span.class('dot').attrs({
                 'data-tone': statusTone(d.status),
                 title: d.status,
                 'aria-label': d.status,

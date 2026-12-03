@@ -73,7 +73,7 @@ export const DeadLettersPanel = <M>(
       data === undefined
         ? AsyncResult.isFailure(result)
           ? h.p
-              .class('t-secondary px-5 pb-4')
+              .class('t-secondary px-4 pb-4')
               .attr('role', 'alert')
               .children(
                 failureOf(result) === undefined
@@ -81,7 +81,7 @@ export const DeadLettersPanel = <M>(
                   : failureMessage(failureOf(result)!),
               )
           : h.div
-              .class('grid gap-3 px-5 pb-4')
+              .class('grid gap-3 px-4 pb-4')
               .attr('aria-busy', 'true')
               .children(Skeleton(h, 'h-5 w-full').key('a'), Skeleton(h, 'h-5 w-3/4').key('b'))
         : data.items.length === 0
@@ -165,7 +165,7 @@ const lettersTable = <M>(
                 })
                 .children(l.failedAt === null ? '—' : relTime(l.failedAt)),
               h.td
-                .class('w-0 whitespace-nowrap text-right max-sm:hidden')
+                .class('w-0 py-0 whitespace-nowrap text-right max-sm:hidden')
                 .children(
                   h.div
                     .class('flex justify-end gap-1')

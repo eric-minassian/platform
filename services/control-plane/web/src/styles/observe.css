@@ -1,4 +1,5 @@
 /* The Traces, Trace, Metrics, Errors, Alerts and Vitals pages' own styles. */
+
 @layer components {
   /* A route or job's name: its method or kind quiet before the path. */
   .route-label {
@@ -21,18 +22,125 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     font-family: var(--font-code);
+    font-size: 12.5px;
+  }
+
+  /* A filter row over a page's card: segmented groups, pickers and fields on one wrapping line. */
+  .filter-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .filter-row-end {
+    margin-left: auto;
+  }
+
+  /* ── An inspector's parts: the log line, the span, the error group ──── */
+  .detail {
+    display: grid;
+    gap: 18px;
+  }
+  .detail-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    margin-bottom: -6px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  /* What happened, in code type on a block of its own: tinted when it went wrong. */
+  .detail-message {
+    margin: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--code-border);
+    border-radius: var(--radius-control);
+    background: var(--code);
+    font: 400 12px/1.6 var(--font-code);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--heading);
+  }
+  .detail-message[data-tone='bad'] {
+    border-color: var(--bad-flash-border);
+    background: var(--bad-flash);
+  }
+  .detail-message[data-tone='warn'] {
+    border-color: var(--warn-flash-border);
+    background: var(--warn-flash);
+  }
+  .detail-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: -6px;
+  }
+  .detail-section {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+  .detail-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 500;
+    color: var(--text-2);
+  }
+  .detail-title > .detail-title-end {
+    margin-left: auto;
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+  }
+  /* Facts as rows: a quiet label column, the value beside it, a hairline between. */
+  .kv.detail-facts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .kv.detail-facts > div {
+    grid-template-columns: 112px minmax(0, 1fr);
+    align-items: baseline;
+    column-gap: 12px;
+    min-height: 34px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .kv.detail-facts dt {
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+  .kv.detail-facts dd {
     font-size: 13px;
   }
 
+  /* ── Traces ─────────────────────────────────────────────────────────── */
   /* A trace's duration against the longest listed. */
   .trace-bar {
     display: inline-block;
+    flex: none;
     height: 6px;
     border-radius: 3px;
     background: var(--chart-1);
   }
   .trace-bar[data-failed] {
     background: var(--bad-mark);
+  }
+  .trace-dur {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    width: 100%;
+  }
+  .trace-dur > .tabular {
+    width: 52px;
+    flex: none;
+    text-align: right;
   }
 
   /* A number field with its unit at its end. */
@@ -82,9 +190,26 @@
     font-size: 15px;
     color: var(--text-2);
   }
+  /* The trace's facts in one card, split by hairlines. */
+  .stats.trace-facts {
+    gap: 0;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+    overflow: hidden;
+  }
+  /* Each fact's hairlines sit off its top and left: the card's edge clips those of the first row and column. */
+  .trace-facts > .stat {
+    padding: 12px 16px;
+    box-shadow:
+      -1px 0 0 var(--divider),
+      0 -1px 0 var(--divider);
+  }
   .trace-facts .stat-value {
-    font-size: 16px;
-    line-height: 24px;
+    font-size: 15px;
+    line-height: 22px;
+    font-weight: 500;
+    letter-spacing: 0;
   }
 
   /* The waterfall: a name column, a duration, and a track on one time axis. */
@@ -102,13 +227,14 @@
     grid-template-columns: var(--wf-columns);
     align-items: center;
     column-gap: 12px;
-    padding: 0 20px;
+    padding: 0 16px;
   }
   .wf-head {
-    height: 32px;
+    height: 30px;
     border-bottom: 1px solid var(--divider);
-    color: var(--label);
-    font-size: 12px;
+    color: var(--text-2);
+    font-size: 11.5px;
+    font-weight: 500;
   }
   .wf-axis {
     position: relative;
@@ -121,6 +247,7 @@
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
     font-size: 11px;
+    font-weight: 400;
   }
   .wf-tick[data-edge='start'] {
     translate: 0 -50%;
@@ -137,21 +264,33 @@
     box-shadow: inset 0 0 0 2px var(--focus);
   }
   .wf-row {
+    position: relative;
     height: 32px;
+    border-bottom: 1px solid var(--divider-2);
     cursor: default;
+  }
+  .wf-rows > .wf-row:last-child {
+    border-bottom: 0;
   }
   .wf-row:hover {
     background: var(--hover);
   }
   .wf-row[aria-selected='true'] {
     background: var(--selected);
-    box-shadow: inset 2px 0 0 var(--selected-border);
+  }
+  .wf-row[aria-selected='true']::before {
+    content: '';
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 2px;
+    background: var(--selected-border);
   }
   .wf-name {
     display: flex;
     align-items: center;
     gap: 4px;
     min-width: 0;
+    height: 100%;
   }
   .wf-toggle {
     display: grid;
@@ -159,7 +298,7 @@
     place-items: center;
     width: 20px;
     height: 20px;
-    border-radius: var(--radius-control);
+    border-radius: var(--radius-row);
     color: var(--text-2);
   }
   .wf-toggle:has(> .icon) {
@@ -177,20 +316,21 @@
   }
   .wf-label {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 6px;
     min-width: 0;
     height: 100%;
-    align-items: center;
+    font-family: var(--font-code);
+    font-size: 12px;
   }
   .wf-op {
     flex: none;
-    font-family: var(--font-code);
-    font-size: 11.5px;
+    font-size: 11px;
     color: var(--text-2);
   }
-  .wf-row[aria-level='1'] .wf-op {
-    color: var(--text);
+  .wf-row[aria-level='1'] .wf-label {
+    color: var(--heading);
+    font-weight: 500;
   }
   .wf-row[data-failed] .wf-op {
     color: var(--bad);
@@ -213,13 +353,10 @@
   }
   .wf-bar {
     position: absolute;
-    top: 9px;
-    bottom: 9px;
+    top: 10px;
+    bottom: 10px;
     border-radius: 3px;
     background: var(--chart-1);
-  }
-  .wf-row[data-failed] .wf-bar {
-    background: var(--bad-mark);
   }
   .wf-mark {
     position: absolute;
@@ -229,17 +366,58 @@
     background: color-mix(in srgb, var(--bad-mark) 70%, transparent);
     pointer-events: none;
   }
+  .wf-skeleton {
+    border-bottom: 1px solid var(--divider-2);
+  }
   .wf-skeleton .wf-track {
     background-image: none;
+  }
+  .wf-skeleton .wf-bar {
+    top: 10px;
+    bottom: 10px;
+    height: auto;
+    border-radius: 3px;
+  }
+  .wf-legend {
+    flex-wrap: nowrap;
+    margin-right: 4px;
+  }
+  .wf-legend .legend-swatch {
+    border-radius: 2px;
+  }
+
+  /* The selected span: where it sits in the trace, on the trace's own axis. */
+  .span-timeline {
+    display: grid;
+    gap: 4px;
+  }
+  .span-timeline-track {
+    position: relative;
+    height: 20px;
+    border-radius: var(--radius-row);
+    background: var(--subtle);
+    box-shadow: inset 0 0 0 1px var(--divider-2);
+  }
+  .span-timeline-bar {
+    position: absolute;
+    top: 6px;
+    bottom: 6px;
+    min-width: 2px;
+    border-radius: 2px;
+  }
+  .span-timeline-ends {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
   }
 
   /* The selected span's attributes and errors. */
   .span-attrs {
     display: grid;
-    grid-template-columns: minmax(6rem, auto) minmax(0, 1fr);
+    grid-template-columns: minmax(64px, 112px) minmax(0, 1fr);
     margin: 0;
-    border: 1px solid var(--divider);
-    border-radius: var(--radius-container);
     font: 400 12px/18px var(--font-code);
   }
   .span-attrs > div {
@@ -247,37 +425,38 @@
     grid-column: 1 / -1;
     grid-template-columns: subgrid;
     column-gap: 12px;
-    padding: 5px 10px;
+    padding: 8px 0;
     border-bottom: 1px solid var(--divider-2);
-  }
-  .span-attrs > div:last-child {
-    border-bottom: 0;
   }
   .span-attrs dt {
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
     color: var(--text-2);
   }
   .span-attrs dd {
     margin: 0;
     overflow-wrap: anywhere;
+    color: var(--heading);
   }
   .span-error {
     overflow: hidden;
-    border: 1px solid var(--divider);
-    border-left: 2px solid var(--bad-edge);
-    border-radius: var(--radius-container);
+    border: 1px solid var(--bad-flash-border);
+    border-radius: var(--radius-control);
   }
   .span-error-message {
     margin: 0;
-    padding: 8px 12px;
+    padding: 10px 12px;
     background: var(--bad-flash);
     color: var(--flash-text);
+    font: 400 12px/1.6 var(--font-code);
     overflow-wrap: anywhere;
   }
   .span-error-stack {
     margin: 0;
-    padding: 8px 12px;
+    padding: 10px 12px;
+    border-top: 1px solid var(--bad-flash-border);
     background: var(--code);
     font: 400 11.5px/1.6 var(--font-code);
     white-space: pre-wrap;
@@ -291,7 +470,7 @@
     color: var(--text);
   }
 
-  /* The trace's log lines. */
+  /* The trace's log lines, as the Logs page lists them. */
   .trace-lines {
     margin: 0;
     padding: 0;
@@ -300,31 +479,55 @@
   }
   .trace-line {
     display: grid;
-    grid-template-columns: 5rem 3.5rem minmax(0, 1fr);
+    grid-template-columns: 4.5rem 4.5rem minmax(0, 1fr);
+    align-items: baseline;
     column-gap: 12px;
-    padding: 6px 20px;
+    padding: 6px 16px;
     border-bottom: 1px solid var(--divider-2);
   }
   .trace-line:last-child {
     border-bottom: 0;
   }
-  .trace-line > [data-tone='bad'] {
+  .trace-line-at {
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .trace-line-level {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-2);
+  }
+  .trace-line-level > .log-swatch {
+    align-self: center;
+  }
+  .trace-line[data-tone='bad'] .trace-line-level,
+  .trace-line[data-tone='bad'] .trace-line-text {
     color: var(--bad);
   }
-  .trace-line > [data-tone='warn'] {
+  .trace-line[data-tone='warn'] .trace-line-level,
+  .trace-line[data-tone='warn'] .trace-line-text {
     color: var(--warn);
   }
-  .trace-line > [data-tone='info'] {
-    color: var(--info);
+  .trace-line[data-tone='bad'] {
+    background: color-mix(in srgb, var(--bad-flash) 80%, transparent);
+  }
+  .trace-line-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    color: var(--heading);
   }
   .trace-line-owner {
     display: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     text-align: right;
     color: var(--text-2);
   }
   @media (width >= 40rem) {
     .trace-line {
-      grid-template-columns: 5rem 3.5rem minmax(0, 1fr) minmax(0, 14rem);
+      grid-template-columns: 4.5rem 4.5rem minmax(0, 1fr) minmax(0, 14rem);
     }
     .trace-line-owner {
       display: block;
@@ -334,46 +537,70 @@
   /* ── The Metrics explorer ─────────────────────────────────────────────── */
   .query-editor {
     display: grid;
+    overflow: hidden;
   }
   .query-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    padding: 10px 16px;
-    border-top: 1px solid var(--divider);
+    min-height: 52px;
+    padding: 10px 12px 10px 14px;
+    border-top: 1px solid var(--divider-2);
   }
   .query-row:first-child {
     border-top: 0;
   }
   .query-row[data-hidden] > :not(:last-child) {
-    opacity: 0.6;
+    opacity: 0.55;
   }
   /* A query's or expression's letter, as expressions refer to it. */
   .query-id {
     display: grid;
     flex: none;
     place-items: center;
-    min-width: 24px;
-    height: 24px;
+    min-width: 22px;
+    height: 22px;
     padding: 0 6px;
-    border-radius: var(--radius-control);
-    background: var(--cell-shaded);
-    color: var(--text-2);
-    font: 500 12px/1 var(--font-code);
+    border-radius: var(--radius-row);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font: 600 11.5px/1 var(--font-code);
   }
   .query-id[data-expression] {
     border: 1px dashed var(--input-border);
     background: none;
+    color: var(--text-2);
   }
   .query-editor-footer {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    padding: 10px 16px;
+    padding: 8px 12px;
     border-top: 1px solid var(--divider);
-    background: var(--cell-shaded);
+    background: var(--subtle);
+  }
+  .query-editor-footer > .t-small {
+    margin-left: 4px;
+  }
+  /* The chart's own bar: what it draws as, its scale, and its buckets. */
+  .chart-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px 10px 16px;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .chart-toolbar-note {
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .chart-body {
+    padding: 14px 16px 12px;
   }
   .summary-swatch {
     flex: none;
@@ -387,8 +614,8 @@
     align-items: flex-start;
     gap: 8px;
     min-width: 0;
-    padding: 10px 10px 10px 16px;
-    border: 1px solid var(--divider);
+    padding: 8px 8px 8px 14px;
+    border: 1px solid var(--code-border);
     border-radius: var(--radius-container);
     background: var(--code);
   }
@@ -396,17 +623,39 @@
     flex: 1;
     min-width: 0;
     margin: 0;
-    padding: 4px 0;
+    padding: 5px 0;
     overflow-x: auto;
     font: 400 12px/1.6 var(--font-code);
     color: var(--text-2);
   }
 
-  /* ── An error group ───────────────────────────────────────────────────── */
-  .error-message {
-    margin: 0;
+  /* ── Errors ───────────────────────────────────────────────────────────── */
+  .error-name {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+  }
+  .error-name > .mono {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--heading);
+  }
+  .error-name > .badge {
+    flex: none;
+    height: 18px;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+  .error-summary {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
     color: var(--text-2);
-    overflow-wrap: anywhere;
   }
   .error-revs {
     margin: 0;
@@ -419,11 +668,11 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    height: 32px;
-    border-top: 1px solid var(--divider-2);
+    min-height: 34px;
+    border-bottom: 1px solid var(--divider-2);
   }
-  .error-revs > li:first-child {
-    border-top: 0;
+  .error-revs > li > .t-secondary {
+    font-size: 12.5px;
   }
 
   /* ── Alerts ───────────────────────────────────────────────────────────── */
@@ -439,23 +688,65 @@
       grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
     }
   }
+  .rule-note {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--divider-2);
+    font-size: 12px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  /* State changes as an event log: when, then what, then the rule and its value. */
   .alert-history {
     max-height: 420px;
     margin: 0;
-    padding: 0;
+    padding: 4px 0;
     overflow-y: auto;
     list-style: none;
   }
   .alert-history > li {
     display: grid;
-    grid-template-columns: 7.5rem minmax(0, 1fr) auto;
+    grid-template-columns: 6.5rem 6.5rem minmax(0, 1fr);
     align-items: baseline;
     column-gap: 12px;
-    padding: 10px 20px;
+    padding: 9px 16px;
     border-bottom: 1px solid var(--divider-2);
   }
   .alert-history > li:last-child {
     border-bottom: 0;
+  }
+  .alert-history time {
+    font: 400 12px/18px var(--font-code);
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .alert-history-rule {
+    display: grid;
+    gap: 1px;
+    min-width: 0;
+  }
+  .alert-history-rule > :first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--heading);
+  }
+  .alert-history-rule > :last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  @media (max-width: 767px) {
+    .alert-history > li {
+      grid-template-columns: auto minmax(0, 1fr);
+      row-gap: 4px;
+    }
+    .alert-history-rule {
+      grid-column: 1 / -1;
+    }
   }
   .rule-watch {
     border: 1px solid var(--divider);
@@ -484,6 +775,30 @@
     margin: 0;
     padding: 10px 16px;
     border-top: 1px solid var(--divider);
-    background: var(--cell-shaded);
+    border-radius: 0 0 calc(var(--radius-container) - 1px) calc(var(--radius-container) - 1px);
+    background: var(--subtle);
+    font-size: 12.5px;
+  }
+
+  /* ── Skeletons shaped like the rows they stand for ────────────────────── */
+  .row-skeleton {
+    display: grid;
+    align-items: center;
+    column-gap: 16px;
+    min-height: 52px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .row-skeleton:last-child {
+    border-bottom: 0;
+  }
+  .row-skeleton .skeleton {
+    height: 10px;
+    border-radius: 3px;
+  }
+  .row-skeleton-lines {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
   }
 }
