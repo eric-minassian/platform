@@ -1,5 +1,5 @@
 /* The Storage and Database pages' own styles. */
-@layer components {
+@layer pages {
   /* ── Storage: the prefix as a path ──────────────────────────────────── */
   .prefix-path {
     display: flex;

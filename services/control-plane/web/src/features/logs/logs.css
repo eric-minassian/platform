@@ -3,7 +3,7 @@
  * column at the left, and beside them the search row, the volume (or the live
  * bar) and a dense list of 28px rows; the open line is in the inspector.
  */
-@layer components {
+@layer pages {
   /* The workspace takes the page's whole panel: no frame of padding and no cap on its width. */
   .page[data-fill]:has(> .logs) {
     max-width: none;

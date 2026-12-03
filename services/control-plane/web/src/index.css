@@ -1,3 +1,6 @@
+/* Pages' own styles sit in a layer of their own, after the components they adjust and before
+   utilities: a page's rule wins over a component's without out-specifying it. */
+@layer theme, base, components, pages, utilities;
 @import 'tailwindcss';
 @import '@fontsource-variable/geist';
 @import '@fontsource-variable/geist-mono';

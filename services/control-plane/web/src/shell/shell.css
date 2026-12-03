@@ -520,6 +520,9 @@
     display: grid;
     gap: 20px;
     align-content: start;
+    /* Full width up to the cap, also in a grid (a page still loading sits in the content's grid,
+       where auto margins alone would shrink it to its widest skeleton). */
+    width: 100%;
     max-width: 1400px;
     margin: 0 auto;
     padding: 24px 28px 48px;

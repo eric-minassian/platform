@@ -1,6 +1,6 @@
 /* The Traces, Trace, Metrics, Errors, Alerts and Vitals pages' own styles. */
 
-@layer components {
+@layer pages {
   /* A route or job's name: its method or kind quiet before the path. */
   .route-label {
     display: inline-flex;
