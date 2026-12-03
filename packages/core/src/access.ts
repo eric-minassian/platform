@@ -43,8 +43,6 @@ export function emailAllowed(list: ReadonlyArray<string>, email: string): boolea
 export const ACCESS_PATH = '/__platform/access';
 /** The router clears the cookie here, then sends the viewer to the console's sign-out. */
 export const ACCESS_SIGNOUT_PATH = '/__platform/access/signout';
-/** The edge's proof of access, on the app's host alone (`__Host-`), signed with the stage's key. */
-export const ACCESS_COOKIE = '__Host-plat-access';
 /** How long a grant is good for: the redirect from the console to the app's host. */
 export const ACCESS_GRANT_SECONDS = 120;
 /** How long the cookie lasts. A new key ends it sooner. */

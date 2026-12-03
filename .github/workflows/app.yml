@@ -426,6 +426,14 @@ jobs:
       # With PLATFORM_DEPLOYMENT_HEADER from `plat deploy` when it returned on the pin. Not while the
       # platform says the name is answered elsewhere (an adopted app before its DNS moves here): the
       # tests would run against whatever answers it.
+      # As in `e2e`: a protected prod admits the smoke check by its access cookie, when the deploy
+      # left no pin.
+      - name: Open a protected stage
+        if: env.E2E == 'true' && steps.deploy.outputs.served != 'false'
+        run: |
+          if pnpm exec plat access token --help | grep -q -- --export; then
+            pnpm exec plat access token --stage prod --export
+          fi
       - name: Browser tests (smoke check)
         if: env.E2E == 'true' && steps.deploy.outputs.served != 'false'
         env:
@@ -594,6 +602,15 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.chromium.outputs.cache-primary-key }}
+      # A protected stage admits the tests by its access cookie, or a pin; a deploy whose route
+      # changed more than its build (a preview's first) has no pin. `--export` masks the token into
+      # PLATFORM_ACCESS_TOKEN, which `deploymentState()` sends. Nothing for an open stage, or with a
+      # CLI from before `--export`.
+      - name: Open a protected stage
+        run: |
+          if pnpm exec plat access token --help | grep -q -- --export; then
+            pnpm exec plat access token --stage "pr-${{ github.event.pull_request.number }}" --export
+          fi
       - name: Browser tests
         env:
           BASE_URL: ${{ needs.deploy-preview.outputs.url }}

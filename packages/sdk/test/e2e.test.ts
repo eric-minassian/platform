@@ -48,6 +48,22 @@ describe('deploymentState', () => {
     });
   });
 
+  it('sends a protected stage’s access token as its cookie, with or without a pin', () => {
+    const token = '1764470500.c2lnbmF0dXJl';
+    const accessCookie = {
+      ...pinCookie,
+      name: '__Host-plat-access',
+      value: token,
+      expires: 1764470500,
+    };
+    const base = { BASE_URL: env.BASE_URL, PLATFORM_ACCESS_TOKEN: token };
+    expect(deploymentState(undefined, { env: base })).toEqual({ cookies: [accessCookie], origins: [] });
+    expect(deploymentState(signedIn, { env: { ...env, PLATFORM_ACCESS_TOKEN: token } })).toEqual({
+      cookies: [signedIn.cookies[0], pinCookie, accessCookie],
+      origins: signedIn.origins,
+    });
+  });
+
   it('reads a state file once it is there, and leaves one not yet written to Playwright', () => {
     const dir = mkdtempSync(join(tmpdir(), 'plat-e2e-'));
     const file = join(dir, 'user.json');

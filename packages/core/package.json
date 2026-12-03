@@ -1,6 +1,6 @@
 {
   "name": "@ericminassian/platform-core",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Shared contracts for the platform: naming, manifest schema, bindings, telemetry, routing.",
   "license": "MIT",
   "repository": {

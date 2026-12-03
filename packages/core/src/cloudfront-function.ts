@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs';
 import {
-  ACCESS_COOKIE,
   ACCESS_COOKIE_SECONDS,
   ACCESS_GRANT_SECONDS,
   ACCESS_PATH,
@@ -16,6 +15,7 @@ import {
   ANALYTICS_STAGE_HEADER,
 } from './analytics.ts';
 import {
+  ACCESS_COOKIE,
   DEPLOYMENT_COOKIE,
   DEPLOYMENT_HEADER,
   HEALTH_PATH,
