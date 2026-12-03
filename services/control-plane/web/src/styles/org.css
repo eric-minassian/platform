@@ -1,5 +1,5 @@
 /* The Apps, Orgs, Org, Platform and Deployments pages' own styles. */
-@layer components {
+@layer pages {
   /* ── Deployments: a card for each stage over its deployments ───────────── */
   .deploy-toolbar {
     display: flex;

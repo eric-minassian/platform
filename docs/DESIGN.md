@@ -1287,10 +1287,11 @@ writing any instrumentation:
     (where it runs, its source, who deployed it, compute mode; its logs and a
     rollback to the one before), health figures against the previous period
     with their trend, one chart with a switch between requests, latency, 5xx,
-    page views and job runs, what needs attention (firing alerts, open error
-    groups, dead letters), the busiest routes, the stage's previews, its
-    resources (and, for parts it hasn't declared, the `plat.config.ts` change
-    that adds them) and recent deployments.
+    page views and job runs, what needs attention (firing alerts, a failed
+    deploy, dead letters, failing jobs, open error groups, poor vitals), the
+    busiest routes, custom metrics and rate limits, the stage's previews, its
+    speed, its resources (and, for parts it hasn't declared, the
+    `plat.config.ts` change that adds them) and recent deployments.
   - **Metrics:** the explorer. Up to 8 queries (metric, statistic, filters,
     group by) over the rollups, expressions over them (`100 * b / a`), as a
     line, area, bar or heatmap. Each unit gets its own chart,

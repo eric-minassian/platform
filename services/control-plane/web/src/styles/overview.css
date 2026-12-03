@@ -1,5 +1,5 @@
 /* The overview: the app's cockpit (its live deployment, health, one chart, what needs attention). */
-@layer components {
+@layer pages {
   /* ── The header: the app's mark, name and status, its repository and a visit ── */
   .overview-header {
     display: grid;

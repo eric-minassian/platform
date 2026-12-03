@@ -1,5 +1,5 @@
 /* The Secrets, Settings, Orgs, Org, Platform, sign-in and not-found pages' own styles. */
-@layer components {
+@layer pages {
   /* ── Secrets: a value's field, with the button that shows it at its end ── */
   .ctl-wrap.secret-value > .ctl {
     padding-left: 10px;

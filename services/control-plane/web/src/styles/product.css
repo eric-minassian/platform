@@ -1,5 +1,5 @@
 /* The Analytics, Vitals, Events, Sessions, Session and Flags pages' own styles. */
-@layer components {
+@layer pages {
   /* ── A select's trigger (`SelectField`): a picker, its chevron turning while open ── */
   .picker.select-field[data-size='s'] {
     height: var(--control-height-s);
