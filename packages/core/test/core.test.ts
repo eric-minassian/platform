@@ -7,6 +7,7 @@ import {
   checkManifest,
   ACCESS_COOKIE,
   ACCESS_COOKIE_SECONDS,
+  ACCESS_TOKEN_MAX_SECONDS,
   ACCESS_EMAIL_PATTERN,
   ACCESS_PATH,
   ACCESS_SIGNOUT_PATH,
@@ -1037,6 +1038,11 @@ describe('router decide', () => {
       // Through an alias of its host too.
       expect(
         (await request('alias.example.com', '/api/notes', {}, { cookies: await cookie() })).statusCode,
+      ).toBeUndefined();
+      // An access token for a script, which outlasts the cookie a sign-in sets.
+      const token = await cookie(now() + ACCESS_TOKEN_MAX_SECONDS);
+      expect(
+        (await request('shop--pr-3.example.com', '/api/notes', {}, { cookies: token })).statusCode,
       ).toBeUndefined();
       // Expired, signed with another key, or forged.
       for (const cookies of [

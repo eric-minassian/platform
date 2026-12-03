@@ -76,9 +76,11 @@ plat access                          # which stages are protected, and who gets 
 plat access protect previews         # every stage but prod; `all` includes prod, `none` opens them again
 plat access allow <who>...           # a platform member's GitHub username, an email address, or @<domain>
 plat access deny <who>...
+plat access token [--stage pr-3] [--for 1h]   # a stage's access cookie for a script, up to 30d
+plat access rotate                   # ends every cookie and token: everyone signs in again
 ```
 
-The app's org's members and platform admins always get in. Other visitors sign in at the web console, platform members with GitHub and anyone else with email, and are sent back. Every change signs everyone out of the protected stages until they sign in again. CI's browser tests keep running against protected stages: the deployment pin their Playwright config carries (`storageState: deploymentState()`, as in the template) passes the check. `/__platform/health` stays open to anyone, and a protected prod is left out of the public directory.
+The app's org's members and platform admins always get in. Other visitors sign in at the web console, platform members with GitHub and anyone else with email, and are sent back. Every change signs everyone out of the protected stages until they sign in again. A script that can't sign in (publishing from another machine) sends `plat access token`'s output as its `Cookie` header (`curl -b "$(plat access token)" …`); anyone holding it gets in until it expires or `plat access rotate`. CI's browser tests keep running against protected stages: the deployment pin their Playwright config carries (`storageState: deploymentState()`, as in the template) passes the check. `/__platform/health` stays open to anyone, and a protected prod is left out of the public directory.
 
 ## Observe and operate
 

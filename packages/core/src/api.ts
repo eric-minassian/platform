@@ -8,7 +8,7 @@
  * possibly-missing values encodes; JSON drops them either way.
  */
 import { Schema, SchemaGetter } from 'effect';
-import { ACCESS_EMAIL_PATTERN, ACCESS_PROTECT } from './access.ts';
+import { ACCESS_EMAIL_PATTERN, ACCESS_PROTECT, ACCESS_TOKEN_MAX_SECONDS } from './access.ts';
 import { MemberRole } from './config.ts';
 import { QueryResolution } from './explore.ts';
 import { ResolvedManifest, STAGE_FEATURES } from './manifest.ts';
@@ -332,6 +332,30 @@ export const SetAppAccessRequest = Schema.Struct({
   emails: Schema.Array(AccessEmail),
 });
 export type SetAppAccessRequest = typeof SetAppAccessRequest.Type;
+
+/** An access token for a protected stage: `seconds` it lasts, `ACCESS_TOKEN_SECONDS` unless given. */
+export const CreateAccessTokenRequest = Schema.Struct({
+  seconds: optional(Schema.Int.check(Schema.isBetween({ minimum: 60, maximum: ACCESS_TOKEN_MAX_SECONDS }))),
+});
+export type CreateAccessTokenRequest = typeof CreateAccessTokenRequest.Type;
+
+/**
+ * A protected stage's access cookie, for a script that can't sign in at the
+ * console: send `cookie` as the `Cookie` header to `url`. Anyone holding it
+ * gets in until `expiresAt`, or until the stage's key changes
+ * (`plat access rotate`, a changed policy).
+ */
+export const AccessToken = Schema.Struct({
+  app: Schema.String,
+  stage: Schema.String,
+  url: Schema.String,
+  /** `__Host-plat-access=<value>`. */
+  cookie: Schema.String,
+  value: Schema.String,
+  /** ISO 8601. */
+  expiresAt: Schema.String,
+});
+export type AccessToken = typeof AccessToken.Type;
 
 export const CreateOrgRequest = Schema.Struct({
   /** Checked against the naming rules by the server (`validateOrgName`). */

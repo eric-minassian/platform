@@ -1,5 +1,7 @@
 /** Registering apps, and the summaries the console's home and `plat apps` show. */
 import {
+  ACCESS_COOKIE,
+  ACCESS_TOKEN_SECONDS,
   type AlertRule,
   type AppAccess,
   type AppRecord,
@@ -11,8 +13,10 @@ import {
   personalOrgName,
   platformNames,
   PROD_STAGE,
+  signAccessCookie,
   stageFeatures,
   stageHost,
+  stageProtected,
   validateAppName,
 } from '@ericminassian/platform-core';
 import {
@@ -25,7 +29,7 @@ import {
   PlatformApi,
   CurrentMember,
 } from '@ericminassian/platform-core/platform-api';
-import { DateTime, Effect, Option } from 'effect';
+import { Clock, DateTime, Effect, Option } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
 import { StageAccess } from '../access.ts';
 import {
@@ -48,7 +52,7 @@ import { Orgs } from '../repos/orgs.ts';
 import { Stages } from '../repos/stages.ts';
 import type { Patch } from '../repos/state.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
-import { Access, appRecordOf, publicStage, publicSummary } from './access.ts';
+import { Access, appRecordOf, publicStage, publicSummary, stageOf } from './access.ts';
 import { newOrg } from './orgs.ts';
 
 /** Telemetry a view shows if it can read it; the view is still useful without. */
@@ -343,6 +347,46 @@ export const AppsLive = HttpApiBuilder.group(
           : yield* appRepo.update(app.name, { access: next, accessEpoch: (app.accessEpoch ?? 0) + 1 });
         yield* stageAccess.converge(updated).pipe(Effect.orDie);
         return next;
+      }),
+
+      createAccessToken: Effect.fn('apps.createAccessToken')(function* ({ params, query, payload }) {
+        const { app, member } = yield* access.memberApp(params.app);
+        const stage = stageOf(query.stage);
+        if (!stageProtected(app.access?.protect, stage)) {
+          return yield* new Conflict({
+            code: 'not_protected',
+            message: `${app.name}'s ${stage} is open to anyone: it needs no token`,
+          });
+        }
+        const live = Option.getOrUndefined(yield* stageRepo.get(app.name, stage));
+        if (!live?.route || live.status === 'destroying' || live.status === 'destroyed')
+          return yield* NotFound.of(`stage ${stage} of ${app.name}`);
+        // Signed with the key the route carries and will keep: one it's about to lose would end the
+        // token within minutes, and one it doesn't carry yet wouldn't open the stage until it did.
+        const key = yield* stageAccess.keyFor(app, stage);
+        if (!key || live.route.g !== key) {
+          return yield* new Conflict({
+            code: 'changed',
+            message: `${app.name}'s ${stage} is taking a new access key; try again in a minute`,
+          });
+        }
+        const now = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+        const expires = now + (payload.seconds ?? ACCESS_TOKEN_SECONDS);
+        const value = yield* Effect.promise(() => signAccessCookie(key, expires));
+        const expiresAt = new Date(expires * 1000).toISOString();
+        // Nothing else records a token: it is the router's cookie, checked against the key alone.
+        yield* Effect.logInfo('access token issued').pipe(
+          Effect.annotateLogs({ app: app.name, stage, by: member.github, expiresAt }),
+        );
+        return { app: app.name, stage, url: live.url, cookie: `${ACCESS_COOKIE}=${value}`, value, expiresAt };
+      }),
+
+      rotateAccess: Effect.fn('apps.rotateAccess')(function* ({ params }) {
+        const { app, member } = yield* access.memberApp(params.app);
+        yield* stageAccess.renew(app.name).pipe(Effect.orDie);
+        yield* Effect.logInfo('access keys rotated').pipe(
+          Effect.annotateLogs({ app: app.name, by: member.github }),
+        );
       }),
 
       remove: Effect.fn('apps.remove')(function* ({ params }) {
