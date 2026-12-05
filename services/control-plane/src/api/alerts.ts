@@ -2,6 +2,7 @@
 import {
   type AlertRule,
   type AlertRuleInput,
+  checkAlertThreshold,
   checkSeriesQuery,
   MAX_ALERT_RULES_PER_APP,
   newId,
@@ -42,10 +43,15 @@ export const AlertsLive = HttpApiBuilder.group(
     const rules = yield* AlertRules;
     const stageRepo = yield* Stages;
 
-    /** A rule's settings, checked: a valid stage name and a query a rule can watch. */
+    /**
+     * A rule's settings, checked: a valid stage name, a query a rule can watch, and a threshold its
+     * unit can take (the CLI and API skip the console's editor, which holds the same range).
+     */
     const checked = Effect.fnUntraced(function* (input: AlertRuleInput) {
       const stage = yield* stageIn(input.stage);
-      const problem = checkSeriesQuery(input.query, { alert: true });
+      const problem =
+        checkSeriesQuery(input.query, { alert: true }) ??
+        checkAlertThreshold(input.query, input.condition.threshold);
       if (problem) return yield* BadRequest.of(problem);
       return { ...input, stage };
     });

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AlertRuleInput,
   autoQueryResolution,
+  checkAlertThreshold,
   checkSeriesQuery,
   describeQuery,
   isSampled,
@@ -12,6 +13,7 @@ import {
   type QueryResolution,
   sampledResolution,
   type SeriesQuery,
+  thresholdRange,
   widerSampledNote,
 } from '../src/index.ts';
 
@@ -153,6 +155,34 @@ describe('checkSeriesQuery', () => {
       /grouped by status/,
     );
     expect(describeQuery({ metric: 'page_views', stat: 'count' })).toBe('page views');
+  });
+});
+
+describe('checkAlertThreshold', () => {
+  const errors: SeriesQuery = { metric: 'requests', stat: 'percent', filter: { status: ['5xx'] } };
+
+  it('keeps a threshold within what its unit can measure', () => {
+    expect(thresholdRange(errors)).toEqual({ min: 0, max: 100 });
+    expect(thresholdRange({ metric: 'latency', stat: 'p95' })).toEqual({ min: 0 });
+    expect(thresholdRange({ metric: 'requests', stat: 'count' })).toEqual({ min: 0 });
+    // An app's own metric can go below zero (a balance, a temperature).
+    expect(thresholdRange({ metric: 'custom', stat: 'sum', filter: { names: ['delta'] } })).toEqual({});
+  });
+
+  it('accepts the ends of the range and names what is wrong outside it', () => {
+    expect(checkAlertThreshold(errors, 0)).toBeUndefined();
+    expect(checkAlertThreshold(errors, 100)).toBeUndefined();
+    expect(checkAlertThreshold(errors, 500)).toBe('a percentage threshold is between 0 and 100, not 500');
+    expect(checkAlertThreshold(errors, -1)).toBe('a percentage threshold is between 0 and 100, not -1');
+    expect(checkAlertThreshold({ metric: 'latency', stat: 'p95' }, -5)).toBe(
+      'a duration threshold is 0 or more, not -5',
+    );
+    expect(checkAlertThreshold({ metric: 'requests', stat: 'rate' }, -0.5)).toBe(
+      'a rate threshold is 0 or more, not -0.5',
+    );
+    expect(
+      checkAlertThreshold({ metric: 'custom', stat: 'sum', filter: { names: ['delta'] } }, -40),
+    ).toBeUndefined();
   });
 });
 

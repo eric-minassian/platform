@@ -80,6 +80,7 @@ describe('alert decisions', () => {
       to: 'alarm',
       value: 3.4166,
       threshold: 2,
+      unit: 'percent',
     });
     expect(d.notification).toEqual({
       subject: '[ALARM] atlas/prod: 5xx rate above 2% over 5 min',
@@ -496,6 +497,36 @@ describe('alerts API', () => {
         ),
         /can't watch realtime/,
       );
+      // A threshold its unit can't reach would never fire (or always would).
+      assert.deepStrictEqual(
+        yield* refusal(create(input({ condition: { op: 'above', threshold: 500, minutes: 5 } }))),
+        ['BadRequest', 'bad_request'],
+      );
+      assert.strictEqual(
+        yield* message(create(input({ condition: { op: 'above', threshold: 500, minutes: 5 } }))),
+        'a percentage threshold is between 0 and 100, not 500',
+      );
+      assert.strictEqual(
+        yield* message(
+          create(
+            input({
+              query: { metric: 'latency', stat: 'p95' },
+              condition: { op: 'below', threshold: -5, minutes: 5 },
+            }),
+          ),
+        ),
+        'a duration threshold is 0 or more, not -5',
+      );
+      const made = yield* create(input({ condition: { op: 'above', threshold: 100, minutes: 5 } }));
+      assert.match(
+        yield* message(
+          bob.alerts.update({
+            params: { app: AppName.make('atlas'), id: made.id },
+            payload: input({ condition: { op: 'above', threshold: 101, minutes: 5 } }),
+          }),
+        ),
+        /between 0 and 100, not 101/,
+      );
 
       // Another member's app is one bob can't see; admins see every app.
       assert.deepStrictEqual(yield* refusal(create(input(), bob, 'blog')), ['NotFound', 'not_found']);
@@ -530,6 +561,11 @@ describe('alerts API', () => {
         (yield* post({ ...input(), condition: { op: 'above', threshold: 1, minutes: 7 } })).status,
         400,
       );
+      const outOfRange = yield* post(input({ condition: { op: 'above', threshold: 500, minutes: 5 } }));
+      assert.strictEqual(outOfRange.status, 400);
+      assert.deepStrictEqual(yield* json(outOfRange), {
+        error: { code: 'bad_request', message: 'a percentage threshold is between 0 and 100, not 500' },
+      });
     }),
   );
 

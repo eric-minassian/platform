@@ -10,6 +10,7 @@ import {
   type AlertRule,
   type AppAccess,
   type DeploymentEventEntry,
+  seriesUnit,
   telemetryKeys,
 } from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
@@ -181,6 +182,7 @@ function evaluated(r: AlertRule, now: number): { readonly rule: AlertRule; reado
       to: c.to,
       value: c.value,
       threshold: r.condition.threshold,
+      unit: seriesUnit(r.query),
     })),
   };
 }

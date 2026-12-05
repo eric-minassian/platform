@@ -41,6 +41,7 @@ export const AlertEventRow = Schema.Struct({
   /** Null when the window had no data. */
   value: Schema.optional(Schema.NullOr(Schema.Finite)),
   threshold: Counter,
+  unit: Schema.optional(Schema.String),
 });
 export type AlertEventRow = typeof AlertEventRow.Type;
 
@@ -55,6 +56,7 @@ export function toAlertEvent(row: AlertEventRow): AlertEvent {
     to: row.to,
     value: row.value ?? null,
     threshold: row.threshold,
+    ...(row.unit === undefined ? {} : { unit: row.unit }),
   };
 }
 
