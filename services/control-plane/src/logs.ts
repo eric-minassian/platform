@@ -13,6 +13,7 @@ import type {
 import {
   autoQueryResolution,
   type ErrorOccurrencesResponse,
+  type ErrorsOccurrencesResponse,
   type InsightsResponse,
   type LogContextResponse,
   type LogFilters,
@@ -46,10 +47,13 @@ import {
   contextLines,
   decodeInsightsCursor,
   encodeInsightsCursor,
+  errorsOccurrencesOf,
+  errorsOccurrencesQuery,
   FINGERPRINT_PATTERN,
   fetchCount,
   filtersBut,
   hasStructuredFilters,
+  INSIGHTS_MAX_ROWS,
   insightsTime,
   logStatsOf,
   matchesLogFilters,
@@ -327,26 +331,136 @@ const NEXT_POLLS = Schedule.min([Schedule.exponential('150 millis', 1.5), Schedu
  * waits and asks again.
  */
 const THROTTLED_POLL_RETRIES = 6;
+
+/** When an error group was first and last seen (epoch ms), as its row in the telemetry table says. */
+export interface Seen {
+  readonly first: number;
+  readonly last: number;
+}
+
+interface Span {
+  readonly from: number;
+  readonly to: number;
+}
+
 /**
- * The part of `from`..`to` an error group's occurrences can be in: from a
- * little before its first to a little after its last, which the processor
- * records within seconds of the line. Up to the end of a window that reaches
- * the present, as the newest may not be recorded yet. None when they can't
- * be in the range at all (pure).
+ * The parts of `from`..`to` an error group's occurrences can be in, oldest
+ * first: from a little before its first to a little after its last, which the
+ * processor records within seconds of the line, and in a window that reaches
+ * the present its last minutes too, as the newest may not be recorded yet.
+ * The whole range when its sightings aren't known (pure).
  */
+export function occurrenceSpans(from: number, to: number, seen: Seen | undefined, now: number): Span[] {
+  if (!seen) return [{ from, to }];
+  const start = Math.max(from, seen.first - SEEN_MARGIN_MS);
+  const recorded = { from: start, to: Math.min(to, seen.last + SEEN_MARGIN_MS) };
+  const live = to >= now - LIVE_EDGE_MS ? { from: Math.max(start, now - LIVE_EDGE_MS), to } : undefined;
+  const spans =
+    live && live.from <= recorded.to ? [{ from: start, to }] : [recorded, ...(live ? [live] : [])];
+  return spans.filter((s) => s.from < s.to);
+}
+
+/** The part of `from`..`to` one read of an error group's occurrences covers (`occurrenceSpans`), if any (pure). */
 export function occurrenceWindow(
   from: number,
   to: number,
-  seen: { readonly first: number; readonly last: number } | undefined,
+  seen: Seen | undefined,
   now: number,
-): { readonly from: number; readonly to: number } | undefined {
-  if (!seen) return { from, to };
-  const start = Math.max(from, seen.first - SEEN_MARGIN_MS);
-  const end = to >= now - LIVE_EDGE_MS ? to : Math.min(to, seen.last + SEEN_MARGIN_MS);
-  return start < end ? { from: start, to: end } : undefined;
+): Span | undefined {
+  const spans = occurrenceSpans(from, to, seen, now);
+  const first = spans[0];
+  const last = spans.at(-1);
+  return first && last ? { from: first.from, to: last.to } : undefined;
+}
+
+/**
+ * How every error group's occurrences over `from`..`to` are read (pure): in
+ * buckets of `res`, or the first wider ones at which a row for each group and
+ * bucket its lines can be in (`occurrenceSpans`) comes to at most `maxRows`,
+ * over the part of the range from where the first group's lines can be to
+ * where the last's can. One part, unless even daily buckets don't fit: then
+ * runs of days that each do, which together scan no more of the logs than
+ * one part would. No parts when no group's lines can be in the range;
+ * undefined when a single day could have more groups than `maxRows`.
+ */
+export function occurrencesPlan(o: {
+  readonly from: number;
+  readonly to: number;
+  readonly now: number;
+  readonly res: QueryResolution;
+  readonly seen: ReadonlyArray<Seen | undefined>;
+  readonly maxRows: number;
+}): { readonly res: QueryResolution; readonly parts: ReadonlyArray<Span> } | undefined {
+  const groups = o.seen.map((seen) => occurrenceSpans(o.from, o.to, seen, o.now));
+  const all = groups.flat();
+  if (all.length === 0) return { res: o.res, parts: [] };
+  const scan = {
+    from: all.reduce((m, s) => Math.min(m, s.from), Number.POSITIVE_INFINITY),
+    to: all.reduce((m, s) => Math.max(m, s.to), Number.NEGATIVE_INFINITY),
+  };
+  /** The most rows each bucket of `res` over the scan can have: the groups whose lines can be in it. */
+  const rowsPerBucket = (res: QueryResolution) => {
+    const step = QUERY_RESOLUTION_MS[res];
+    const first = Math.floor(scan.from / step);
+    const diff = Array.from({ length: Math.floor(scan.to / step) - first + 2 }, () => 0);
+    for (const spans of groups) {
+      // A group's spans can share a bucket: it has one row there.
+      let next = 0;
+      for (const s of spans) {
+        const a = Math.max(Math.floor(s.from / step) - first, next);
+        const b = Math.floor(s.to / step) - first;
+        if (a > b) continue;
+        diff[a]! += 1;
+        diff[b + 1]! -= 1;
+        next = b + 1;
+      }
+    }
+    let run = 0;
+    return { start: first * step, step, rows: diff.slice(0, -1).map((d) => (run += d)) };
+  };
+  const ladder = (Object.keys(QUERY_RESOLUTION_MS) as QueryResolution[])
+    .filter((r) => QUERY_RESOLUTION_MS[r] >= QUERY_RESOLUTION_MS[o.res])
+    .toSorted((a, b) => QUERY_RESOLUTION_MS[a] - QUERY_RESOLUTION_MS[b]);
+  for (const res of ladder)
+    if (rowsPerBucket(res).rows.reduce((n, r) => n + r, 0) <= o.maxRows) return { res, parts: [scan] };
+  const days = rowsPerBucket('1d');
+  if (days.rows.some((n) => n > o.maxRows)) return undefined;
+  const parts: Span[] = [];
+  let begin = scan.from;
+  let rows = 0;
+  days.rows.forEach((n, i) => {
+    if (rows + n > o.maxRows) {
+      // Query bounds take both ends: a part ends a millisecond before the next begins.
+      const cut = days.start + i * days.step;
+      parts.push({ from: begin, to: cut - 1 });
+      begin = cut;
+      rows = 0;
+    }
+    rows += n;
+  });
+  parts.push({ from: begin, to: scan.to });
+  return { res: '1d', parts };
 }
 const SEEN_MARGIN_MS = 5 * 60_000;
 const LIVE_EDGE_MS = 15 * 60_000;
+
+/**
+ * The rows `occurrencesPlan` lets an answer have: a tenth short of what one
+ * holds, for groups whose first lines are too new to be in the table, which
+ * no bound foresees.
+ */
+const OCCURRENCE_ROWS = INSIGHTS_MAX_ROWS * 0.9;
+
+/** An error group's occurrences' buckets: `res` when it is wider than the range's own, never finer (pure). */
+const occurrencesResolution = (
+  from: number,
+  to: number,
+  now: number,
+  res: QueryResolution | undefined,
+): QueryResolution => {
+  const auto = autoQueryResolution(from, to, now, Number.POSITIVE_INFINITY);
+  return res && QUERY_RESOLUTION_MS[res] > QUERY_RESOLUTION_MS[auto] ? res : auto;
+};
 
 /** A stage's log groups appear with its first deploy and rarely change after. */
 const LOG_GROUPS_TTL = '1 minute';
@@ -432,8 +546,23 @@ export class Logs extends Context.Service<
       readonly to: number;
       readonly res?: QueryResolution | undefined;
       /** The group's first and last occurrence (epoch ms): only that part of the range is read. */
-      readonly seen?: { readonly first: number; readonly last: number } | undefined;
+      readonly seen?: Seen | undefined;
     }): Effect.Effect<ErrorOccurrencesResponse, BadRequest>;
+    /**
+     * Every error group's `err` lines per bucket (Logs Insights), read only
+     * where the stage's groups' lines can be: in one query, in wider buckets
+     * than `res` when a row for each group's in those wouldn't fit in one
+     * answer (`occurrencesPlan`). Refused rather than answered short.
+     */
+    errorsOccurrences(options: {
+      readonly app: string;
+      readonly stage: string;
+      readonly from: number;
+      readonly to: number;
+      readonly res?: QueryResolution | undefined;
+      /** Each of the stage's groups' first and last occurrence (epoch ms), or undefined when unknown. */
+      readonly seen: ReadonlyArray<Seen | undefined>;
+    }): Effect.Effect<ErrorsOccurrencesResponse, BadRequest>;
     /**
      * The rows of a Logs Insights query the control plane built from
      * validated values (never a member's text), over the stage's log groups
@@ -985,10 +1114,8 @@ export class Logs extends Context.Service<
             return yield* BadRequest.of('invalid fingerprint');
           const { from, to } = options;
           const now = yield* Clock.currentTimeMillis;
-          const auto = autoQueryResolution(from, to, now, Number.POSITIVE_INFINITY);
           // A narrow chart asks for wider buckets; finer ones than the range's would only multiply them.
-          const res =
-            options.res && QUERY_RESOLUTION_MS[options.res] > QUERY_RESOLUTION_MS[auto] ? options.res : auto;
+          const res = occurrencesResolution(from, to, now, options.res);
           const scan = occurrenceWindow(from, to, options.seen, now);
           if (!scan) return occurrencesOf({ res, from, to, buckets: [], revs: [] });
           const groups = yield* existingGroups(options.app, options.stage, undefined);
@@ -1000,6 +1127,48 @@ export class Logs extends Context.Service<
             Effect.timeoutOrElse({ duration: QUERY_TIMEOUT, orElse: timedOut('the error’s occurrences') }),
           );
           return occurrencesOf({ res, from, to, buckets, revs });
+        },
+        Effect.catchTag('AwsError', (e) => BadRequest.of(e.message)),
+      );
+
+      const errorsOccurrences = Effect.fn('Logs.errorsOccurrences')(
+        function* (options: {
+          readonly app: string;
+          readonly stage: string;
+          readonly from: number;
+          readonly to: number;
+          readonly res?: QueryResolution | undefined;
+          readonly seen: ReadonlyArray<Seen | undefined>;
+        }) {
+          const { from, to } = options;
+          const now = yield* Clock.currentTimeMillis;
+          const tooMany = () =>
+            BadRequest.of('too many errors in this range to count each one’s events; narrow the range');
+          const plan = occurrencesPlan({
+            from,
+            to,
+            now,
+            res: occurrencesResolution(from, to, now, options.res),
+            seen: options.seen,
+            maxRows: OCCURRENCE_ROWS,
+          });
+          if (!plan) return yield* tooMany();
+          const groups = plan.parts.length
+            ? yield* existingGroups(options.app, options.stage, undefined)
+            : [];
+          const parts = yield* Effect.forEach(
+            plan.parts,
+            (part) =>
+              Effect.map(
+                runQuery({ groups, ...part, query: errorsOccurrencesQuery({ ...part, res: plan.res }) }),
+                rowsOf,
+              ),
+            // More than one part only past a row per group and day; two at a time leaves the
+            // account's other queries room.
+            { concurrency: 2 },
+          ).pipe(Effect.timeoutOrElse({ duration: QUERY_TIMEOUT, orElse: timedOut('the errors’ counts') }));
+          const answer = errorsOccurrencesOf({ res: plan.res, from, to, parts });
+          return answer ?? (yield* tooMany());
         },
         Effect.catchTag('AwsError', (e) => BadRequest.of(e.message)),
       );
@@ -1026,7 +1195,18 @@ export class Logs extends Context.Service<
         Effect.catchTag('AwsError', (e) => BadRequest.of(e.message)),
       );
 
-      return Logs.of({ search, stats, context, tail, trace, traces, insights, errorOccurrences, rows });
+      return Logs.of({
+        search,
+        stats,
+        context,
+        tail,
+        trace,
+        traces,
+        insights,
+        errorOccurrences,
+        errorsOccurrences,
+        rows,
+      });
     }),
   );
 }

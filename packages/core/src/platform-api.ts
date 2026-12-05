@@ -75,6 +75,7 @@ import {
   EmailStatsResponse,
   ErrorGroup,
   ErrorOccurrencesResponse,
+  ErrorsOccurrencesResponse,
   ErrorStatus,
   InsightsRequest,
   InsightsResponse,
@@ -774,6 +775,17 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       params: { ...app, fingerprint: Schema.String },
       query: rangeQuery,
       success: ErrorOccurrencesResponse,
+      error: NotFoundError,
+    }),
+    /**
+     * Every error group's events over the range, from one Logs Insights query: what a list of
+     * groups counts. In wider buckets than `res` (the answer's `res` says which) when every
+     * group's at `res` would be more rows than one query answers with.
+     */
+    HttpApiEndpoint.get('errorsOccurrences', '/apps/:app/errors/occurrences', {
+      params: app,
+      query: rangeQuery,
+      success: ErrorsOccurrencesResponse,
       error: NotFoundError,
     }),
   )

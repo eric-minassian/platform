@@ -931,6 +931,17 @@ export const ErrorOccurrencesResponse = Schema.Struct({
 });
 export type ErrorOccurrencesResponse = typeof ErrorOccurrencesResponse.Type;
 
+/**
+ * Every error group's events per bucket over a range, from one Logs Insights read: the groups
+ * that had any, each with a count per timestamp. A group that isn't here had none.
+ */
+export const ErrorsOccurrencesResponse = Schema.Struct({
+  res: QueryResolution,
+  timestamps: Schema.Array(Schema.String),
+  groups: Schema.Array(Schema.Struct({ fingerprint: Schema.String, counts: Schema.Array(Schema.Finite) })),
+});
+export type ErrorsOccurrencesResponse = typeof ErrorsOccurrencesResponse.Type;
+
 /** One line of a series answer: a group's values (key `all` when ungrouped), one per timestamp. */
 export const SeriesLine = Schema.Struct({
   key: Schema.String,
