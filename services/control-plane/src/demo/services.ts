@@ -273,7 +273,7 @@ const errorTimes = (app: DemoApp, stage: string, w: Window) =>
   new Map(
     [...errorGroups(app, stage), ...browserErrorGroups(app, stage)].map((g) => [
       g.fingerprint,
-      errorEventTimes(g).filter((t) => t >= w.from && t <= w.to),
+      errorEventTimes(g).filter((t) => t >= w.from && t < w.to),
     ]),
   );
 

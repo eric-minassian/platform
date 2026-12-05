@@ -370,11 +370,14 @@ export function insightsTime(value: string | undefined): number {
   return value ? Date.parse(`${value.trim().replace(' ', 'T')}Z`) : Number.NaN;
 }
 
-/** Bucket start times from `from`'s bucket to `to`'s, as the series endpoints count them. */
+/**
+ * Bucket start times from `from`'s bucket to the last before `to`, as the series endpoints count
+ * them (`seriesBuckets`): none starts at a fixed window's end.
+ */
 export function bucketTimes(from: number, to: number, res: QueryResolution): number[] {
   const step = QUERY_RESOLUTION_MS[res];
   const out: number[] = [];
-  for (let t = Math.floor(from / step) * step; t <= to && out.length < 2_000; t += step) out.push(t);
+  for (let t = Math.floor(from / step) * step; t < to && out.length < 2_000; t += step) out.push(t);
   return out;
 }
 

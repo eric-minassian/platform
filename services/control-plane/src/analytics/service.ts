@@ -287,7 +287,8 @@ export class Analytics extends Context.Service<
           family,
           family.key(app, stage, plan.stored),
           telemetryKeys.time(first),
-          `${telemetryKeys.time(plan.range.to)}￿`,
+          // Up to the range's end, not a row starting there (`seriesBuckets`).
+          `${telemetryKeys.time(plan.range.to - 1)}￿`,
         );
         return { plan, first, items };
       });
