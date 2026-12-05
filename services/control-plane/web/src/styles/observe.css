@@ -22,7 +22,12 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     font-family: var(--font-code);
-    font-size: 12.5px;
+    font-size: 12px;
+  }
+
+  /* A list's moment (`Moment`): its time, after an earlier day's date. */
+  .moment {
+    white-space: nowrap;
   }
 
   /* A filter row over a page's card: segmented groups, pickers and fields on one wrapping line. */
@@ -111,7 +116,7 @@
     border-bottom: 1px solid var(--divider-2);
   }
   .kv.detail-facts dt {
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--text-2);
   }
   .kv.detail-facts dd {
@@ -141,6 +146,16 @@
     width: 52px;
     flex: none;
     text-align: right;
+  }
+  /* A trace whose spans were kept: its waterfall can be opened, unlike most. */
+  .trace-kept {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text);
+  }
+  .trace-kept > svg {
+    color: var(--text-2);
   }
 
   /* A number field with its unit at its end. */
@@ -190,13 +205,39 @@
     font-size: 15px;
     color: var(--text-2);
   }
-  /* The trace's facts in one card, split by hairlines. */
+  .trace-title > .trace-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* On a phone the route is all that names the trace: it takes a second line before it's cut. */
+  @media (max-width: 767px) {
+    .trace-title > .trace-name {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
+  /* The trace's facts in one card, split by hairlines: four in a row where each fits whole (the
+     moment with its milliseconds is the widest), else two by two. */
+  .trace-facts-room {
+    container-type: inline-size;
+  }
   .stats.trace-facts {
+    grid-template-columns: repeat(4, minmax(max-content, 1fr));
     gap: 0;
     border: 1px solid var(--divider);
     border-radius: var(--radius-container);
     background: var(--surface);
     overflow: hidden;
+  }
+  @container (width < 36rem) {
+    .stats.trace-facts {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
   }
   /* Each fact's hairlines sit off its top and left: the card's edge clips those of the first row and column. */
   .trace-facts > .stat {
@@ -205,20 +246,26 @@
       -1px 0 0 var(--divider),
       0 -1px 0 var(--divider);
   }
+  /* One line of 22px whatever it holds: a chip or a code-type link would stretch a line box. */
   .trace-facts .stat-value {
+    display: flex;
+    align-items: center;
+    height: 22px;
     font-size: 15px;
     line-height: 22px;
     font-weight: 500;
     letter-spacing: 0;
+    font-variant-numeric: tabular-nums;
   }
 
-  /* The waterfall: a name column, a duration, and a track on one time axis. */
+  /* The waterfall: a name column, a duration, and a track on one time axis, as wide as its panel.
+     The names keep room for about 24 characters and the bars take what's left; only an inspector
+     dragged wider than the page allows for leaves too little, and then the rows scroll sideways. */
   .wf-scroll {
     overflow-x: auto;
   }
   .wf {
-    --wf-columns: minmax(13rem, 2fr) 4.5rem minmax(0, 3fr);
-    min-width: 40rem;
+    --wf-columns: minmax(13rem, 2fr) 4.5rem minmax(6rem, 3fr);
     font-size: 13px;
   }
   .wf-head,
@@ -233,7 +280,7 @@
     height: 30px;
     border-bottom: 1px solid var(--divider);
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
   }
   .wf-axis {
@@ -263,11 +310,12 @@
   .wf-viewport:focus-visible {
     box-shadow: inset 0 0 0 2px var(--focus);
   }
+  /* The whole row picks its span (the toggle opens or closes it). */
   .wf-row {
     position: relative;
     height: 32px;
     border-bottom: 1px solid var(--divider-2);
-    cursor: default;
+    cursor: pointer;
   }
   .wf-rows > .wf-row:last-child {
     border-bottom: 0;
@@ -285,12 +333,14 @@
     width: 2px;
     background: var(--selected-border);
   }
+  /* Indented by its depth under the trace's root. */
   .wf-name {
     display: flex;
     align-items: center;
     gap: 4px;
     min-width: 0;
     height: 100%;
+    padding-left: calc(var(--depth, 0) * 1rem);
   }
   .wf-toggle {
     display: grid;
@@ -316,6 +366,7 @@
   }
   .wf-label {
     display: flex;
+    flex: 1;
     align-items: center;
     gap: 6px;
     min-width: 0;
@@ -341,14 +392,14 @@
     font-size: 12px;
     color: var(--text-2);
   }
-  /* Gridlines at the axis's even intervals, under the bars. */
+  /* Gridlines at the axis's round steps (`--wf-step`, a share of the track), under the bars. */
   .wf-track {
     position: relative;
     height: 100%;
     background-image: repeating-linear-gradient(
       to right,
       var(--chart-grid) 0 1px,
-      transparent 1px calc(100% / var(--wf-intervals, 4))
+      transparent 1px calc(100% * var(--wf-step, 0.25))
     );
   }
   .wf-bar {
@@ -368,22 +419,164 @@
   }
   .wf-skeleton {
     border-bottom: 1px solid var(--divider-2);
+    cursor: default;
   }
   .wf-skeleton .wf-track {
     background-image: none;
   }
+  /* A bar still to come shimmers like any skeleton, not in the root's colour. */
   .wf-skeleton .wf-bar {
     top: 10px;
     bottom: 10px;
     height: auto;
     border-radius: 3px;
+    background: linear-gradient(90deg, var(--divider-2) 0%, var(--hover) 50%, var(--divider-2) 100%);
+    background-size: 200% 100%;
+  }
+  /*
+   * The Spans header keeps one line: its title as wide as its words, and the legend in the room the
+   * buttons leave, whole or not at all. The legend is the room's second flex item after an empty
+   * one a line tall, so where it doesn't fit it wraps to a second line, which the room hides.
+   */
+  .panel-header:has(.wf-legend-room) {
+    flex-wrap: nowrap;
+  }
+  .panel-header:has(.wf-legend-room) > .panel-heading {
+    flex: none;
+  }
+  .panel-header > :has(> .wf-legend-room) {
+    flex: 1 1 0;
+    min-width: 0;
+    justify-content: flex-end;
+  }
+  .wf-legend-room {
+    display: flex;
+    flex: 1 1 0;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    min-width: 0;
+    height: 16px;
+    overflow: hidden;
+  }
+  .wf-legend-room::before {
+    content: '';
+    height: 16px;
   }
   .wf-legend {
+    flex: none;
     flex-wrap: nowrap;
     margin-right: 4px;
   }
   .wf-legend .legend-swatch {
     border-radius: 2px;
+  }
+
+  /* On a phone a span takes two lines: its name and duration, over its bar the screen's width under
+     an axis as wide. The rows' height is `SPAN_ROW_PHONE` (`Waterfall.ts`). */
+  @media (max-width: 767px) {
+    .wf {
+      --wf-columns: minmax(0, 1fr) auto;
+    }
+    .wf-head {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .wf-head > :not(.wf-axis) {
+      display: none;
+    }
+    .wf-row {
+      grid-template-rows: 20px 12px;
+      align-content: center;
+      row-gap: 4px;
+      height: 48px;
+    }
+    .wf-name {
+      height: 20px;
+      padding-left: calc(var(--depth, 0) * 12px);
+    }
+    .wf-row > .wf-track {
+      grid-column: 1 / -1;
+      height: 12px;
+    }
+    .wf-row .wf-bar {
+      top: 0;
+      bottom: 0;
+    }
+  }
+
+  /*
+   * The trace's span panel sits beside the waterfall from a 1024px frame: as wide as leaves the
+   * waterfall its 600px (the page's padding and scrollbar aside), between 340px and 440px. The
+   * frame's width, not the window's, so a folded sidebar counts; but a window under 1280px keeps
+   * 340px, so the panel never narrows as the window widens (at 1199 the sidebar folds, and the
+   * frame is wider than at 1280). Narrower, it comes over the waterfall for a span picked, as on
+   * any narrow window. The frame's container is only a tablet's or wider, as a phone's panel is a
+   * sheet fixed to the screen.
+   */
+  @media (min-width: 768px) {
+    .frame:has(> .frame-body .trace-facts-room) {
+      container: trace-frame / inline-size;
+    }
+    @container trace-frame (width >= 1024px) {
+      .frame > .split {
+        width: var(--split-size, clamp(340px, 100cqw - 672px, 440px));
+      }
+    }
+    @media (max-width: 1279px) {
+      @container trace-frame (width >= 1024px) {
+        .frame > .split {
+          width: var(--split-size, 340px);
+        }
+      }
+    }
+    @container trace-frame (width < 1024px) {
+      .frame > .split {
+        position: absolute;
+        z-index: 8;
+        inset: 0 0 0 auto;
+        width: min(var(--split-size, 440px), calc(100% - 40px));
+        box-shadow: var(--shadow-inspector);
+      }
+      .frame > .split[data-placeholder] {
+        display: none;
+      }
+    }
+  }
+  /*
+   * Over the waterfall, the panel leaves as it came: it slides back and fades, its span in it, for as
+   * long as it took to come (`PANEL_EXIT_MS`, `TracePage.ts`), and only then folds away. Beside the
+   * waterfall it never leaves (the root takes its place), and the page marks no exit.
+   */
+  .frame:has(> .frame-body [data-span-closing]) > .split {
+    opacity: 0;
+    translate: 8px 0;
+    pointer-events: none;
+    transition:
+      opacity var(--motion-slow) var(--ease-responsive),
+      translate var(--motion-slow) var(--ease-responsive);
+  }
+  /* On a phone the span's facts are a sheet as tall as they are, up to most of the screen, over the
+     spans; it leaves as it came, down. */
+  @media (max-width: 767px) {
+    .frame:has(> .frame-body .trace-facts-room) > .split {
+      top: auto;
+      max-height: 90dvh;
+    }
+    .frame:has(> .frame-body .trace-facts-room) > .split > .split-body {
+      padding-bottom: calc(20px + env(safe-area-inset-bottom));
+    }
+    /* Room under the page for the sheet while it's open (`SpanAboveSheet`), so the last row can sit
+       above it. */
+    .frame-body > .page:has(.trace-facts-room) {
+      padding-bottom: max(104px, calc(var(--span-sheet, 0px) + 16px));
+    }
+    .frame:has(> .frame-body [data-span-closing]) > .split {
+      translate: 0 24px;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .frame:has(> .frame-body [data-span-closing]) > .split {
+      transition: none;
+    }
   }
 
   /* The selected span: where it sits in the trace, on the trace's own axis. */
@@ -432,7 +625,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--text-2);
   }
   .span-attrs dd {
@@ -458,7 +651,7 @@
     padding: 10px 12px;
     border-top: 1px solid var(--bad-flash-border);
     background: var(--code);
-    font: 400 11.5px/1.6 var(--font-code);
+    font: 400 12px/18px var(--font-code);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     color: var(--text-2);
@@ -554,7 +747,7 @@
   .query-row[data-hidden] > :not(:last-child) {
     opacity: 0.55;
   }
-  /* A query's or expression's letter, as expressions refer to it. */
+  /* A query's or expression's letter, as expressions refer to it: a name, so neutral like a badge. */
   .query-id {
     display: grid;
     flex: none;
@@ -563,9 +756,9 @@
     height: 22px;
     padding: 0 6px;
     border-radius: var(--radius-row);
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    font: 600 11.5px/1 var(--font-code);
+    background: var(--badge-grey);
+    color: var(--badge-grey-text);
+    font: 600 11px/1 var(--font-code);
   }
   .query-id[data-expression] {
     border: 1px dashed var(--input-border);
@@ -581,8 +774,11 @@
     border-top: 1px solid var(--divider);
     background: var(--subtle);
   }
+  /* The hint's line is as tall as a failed read's row that takes its place, so on a phone, where it
+     wraps under the buttons, the chart below doesn't move when a read fails. */
   .query-editor-footer > .t-small {
     margin-left: 4px;
+    line-height: 20px;
   }
   /* The chart's own bar: what it draws as, its scale, and its buckets. */
   .chart-toolbar {
@@ -640,7 +836,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 500;
     color: var(--heading);
   }
@@ -654,8 +850,57 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--text-2);
+  }
+  /* Counts of another range (or the last refresh) while this one's are read: shown, faded, as a
+     dimmed panel's body is. A list's names stay: they don't depend on the range. A cell's contents
+     fade, not the cell, whose background is its row's: a selected row's tint stays one piece. */
+  .tbl [data-stale]:not(td),
+  .tbl td[data-stale] > *,
+  .detail-section[data-stale] > :not(.detail-title),
+  .detail-section[data-stale] .detail-title-end {
+    opacity: 0.55;
+    transition: opacity var(--motion-slow);
+  }
+  /* On a phone, the columns' facts as a line under the message. */
+  .error-facts {
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--text-2);
+  }
+  /* The inspector with nothing picked: the listed errors by their events in the range, each a way in. */
+  .errors-ranked {
+    display: grid;
+    margin: 0 -8px;
+    padding: 0;
+    list-style: none;
+  }
+  .errors-ranked-item {
+    display: grid;
+    grid-template-columns: 8px minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 10px;
+    width: 100%;
+    min-height: 48px;
+    padding: 6px 8px;
+    border-radius: var(--radius-control);
+    text-align: left;
+    font-size: 12px;
+    transition: background-color var(--motion-fast) var(--ease-responsive);
+  }
+  .errors-ranked-item:hover,
+  .errors-ranked-item[data-active] {
+    background: var(--hover);
+  }
+  .errors-ranked-item:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  .errors-ranked-swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
   }
   .error-revs {
     margin: 0;
@@ -672,7 +917,7 @@
     border-bottom: 1px solid var(--divider-2);
   }
   .error-revs > li > .t-secondary {
-    font-size: 12.5px;
+    font-size: 12px;
   }
 
   /* ── Alerts ───────────────────────────────────────────────────────────── */
@@ -716,9 +961,25 @@
     border-bottom: 0;
   }
   .alert-history time {
-    font: 400 12px/18px var(--font-code);
+    font-size: 12px;
+    line-height: 18px;
     color: var(--text-2);
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
+  }
+  /* A day's row over its changes, as Logs has: stuck at the list's top while they scroll under it. */
+  .alert-history > .alert-history-day {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: block;
+    padding: 4px 16px;
+    background: var(--surface);
+    font-size: 12px;
+    line-height: 18px;
+    font-weight: 500;
+    color: var(--heading);
+    font-variant-numeric: tabular-nums;
   }
   .alert-history-rule {
     display: grid;
@@ -748,39 +1009,17 @@
       grid-column: 1 / -1;
     }
   }
-  .rule-watch {
-    border: 1px solid var(--divider);
-    border-radius: var(--radius-container);
-  }
-  .rule-condition {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
-  }
-  @media (width >= 40rem) {
-    .rule-condition {
-      grid-template-columns: 8rem minmax(0, 1fr) 10rem;
-    }
-  }
-  .rule-preview {
-    border: 1px solid var(--divider);
-    border-radius: var(--radius-container);
-  }
-  .rule-preview-body {
-    display: grid;
-    gap: 8px;
-    padding: 12px 16px 16px;
-  }
-  .rule-preview-note {
-    margin: 0;
-    padding: 10px 16px;
-    border-top: 1px solid var(--divider);
-    border-radius: 0 0 calc(var(--radius-container) - 1px) calc(var(--radius-container) - 1px);
-    background: var(--subtle);
-    font-size: 12.5px;
-  }
-
   /* ── Skeletons shaped like the rows they stand for ────────────────────── */
+  /*
+   * A row's words while it's read are shimmers (`SkeletonText`) in the elements the loaded row
+   * draws. Where one is cut short, the ellipsis is its element's, in that element's colour: hidden
+   * with the words.
+   */
+  .truncate:has(> .skeleton-text),
+  .error-summary:has(> .skeleton-text),
+  .error-name > .mono:has(> .skeleton-text) {
+    color: transparent;
+  }
   .row-skeleton {
     display: grid;
     align-items: center;

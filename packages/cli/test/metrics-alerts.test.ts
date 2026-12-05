@@ -208,6 +208,24 @@ describe('alert rules from flags', () => {
         ]),
       ).split('\n')[1],
     ).toBe('2026-11-16 14:03:00Z  prod   Errors  ok → alarm  3.42   2        ');
+    // A change that carries its unit reads in it.
+    expect(
+      plain(
+        formatAlertHistory([
+          {
+            ts: '2026-11-16T14:03:00.000Z',
+            rule: 'a01',
+            name: 'Errors',
+            stage: 'prod',
+            from: 'ok',
+            to: 'alarm',
+            value: 3.417,
+            threshold: 2,
+            unit: 'percent',
+          },
+        ]),
+      ).split('\n')[1],
+    ).toBe('2026-11-16 14:03:00Z  prod   Errors  ok → alarm  3.42%  2%       ');
   });
 });
 

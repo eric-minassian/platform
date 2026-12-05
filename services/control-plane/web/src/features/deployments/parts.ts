@@ -51,15 +51,18 @@ export const actorLabel = (actor: string) => {
 /** Who deployed, in a word: the member, else "CI" or "Platform". */
 export const actorShort = (actor: string) => deployerOf(actor) ?? (actor === 'platform' ? 'Platform' : 'CI');
 
-/** Who deployed, as a face: the member's photo, or a mark for CI or the platform. Decorative. */
-export const ActorMark = <M>(h: Html.H<M>, actor: string) => {
+/**
+ * Who deployed, as a face: the member's photo, else in the photo's box the word "CI" or the
+ * platform's mark, plain rather than squeezed into a circle. Decorative.
+ */
+export const ActorMark = <M>(h: Html.H<M>, actor: string, key: string) => {
   const login = deployerOf(actor);
   return login === undefined
     ? h.span
         .class('actor-mark')
         .attrs({ 'aria-hidden': 'true', title: actorLabel(actor) })
-        .children(actor === 'platform' ? 'P' : 'CI')
-    : MemberAvatar(h, login).attr('title', actorLabel(actor));
+        .children(actor === 'platform' ? Icon(h, 'mark') : 'CI')
+    : MemberAvatar(h, login, { key: `actor:${key}`, title: actorLabel(actor) });
 };
 
 /** A deployment by the id every list shows (not its commit, which several deployments can share). */

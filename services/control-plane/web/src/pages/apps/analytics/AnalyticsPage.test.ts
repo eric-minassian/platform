@@ -87,7 +87,7 @@ describe('analytics', () => {
     ),
   );
 
-  it.live('the Overview’s visitors and Core Web Vitals’ p75 link to their pages', () =>
+  it.live("the Overview's visitors and Core Web Vitals' p75 link to their pages", () =>
     withConsole('/apps/atlas', (play) =>
       Effect.gen(function* () {
         yield* play

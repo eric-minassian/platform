@@ -30,7 +30,7 @@ export const SettingCard = <M, C extends View.Children<M>, N extends View.Childr
     .on('submit', () => (options.changed && !options.invalid && !options.saving ? options.onSave : undefined))
     .children(
       h.div
-        .class('grid gap-1 px-5 pt-4 pb-4')
+        .class('setting-card-body')
         .children(
           h.h2.class('t-heading-s').children(options.title),
           h.p.class('t-secondary text-pretty').children(options.description),

@@ -105,10 +105,10 @@ export function coarseResolution(from: number, to: number, now: number): '1h' | 
   return to - from <= 3 * 86_400_000 && from >= now - storedHorizonMs('1h') ? '1h' : '1d';
 }
 
-/** The bucket range a coarse read covers: the buckets holding `from` through `to`. */
+/** The bucket range a coarse read covers: the buckets holding `from` up to `to`, which is exclusive. */
 export function coarseBounds(from: number, to: number, res: Resolution): [string, string] {
   const step = RESOLUTION_MS[res];
-  return [telemetryKeys.time(Math.floor(from / step) * step), `${telemetryKeys.time(to)}￿`];
+  return [telemetryKeys.time(Math.floor(from / step) * step), `${telemetryKeys.time(to - 1)}￿`];
 }
 
 const byVisitors = (a: BreakdownRow, b: BreakdownRow) =>

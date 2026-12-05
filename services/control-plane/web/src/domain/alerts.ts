@@ -12,7 +12,9 @@ import {
   type QueryResolution,
   type SeriesQuery,
   seriesUnit,
+  thresholdRange,
 } from '@ericminassian/platform-core';
+import { exactLabel } from '../charts/axis.ts';
 import type { Tone } from './format.ts';
 import { formatterFor } from './series.ts';
 
@@ -47,9 +49,10 @@ export function describeCondition(rule: {
   readonly query: SeriesQuery;
   readonly condition: AlertCondition;
 }): string {
-  const f = formatterFor(seriesUnit(rule.query));
   const c = rule.condition;
-  return `${c.op} ${f(c.threshold)} over ${c.minutes === 60 ? 'an hour' : windowLabel(c.minutes)}`;
+  // The threshold as it was set, as the chart's legend names it ("2%", "99.5%"), not as a column rounds it.
+  const threshold = exactLabel(formatterFor(seriesUnit(rule.query)), c.threshold);
+  return `${c.op} ${threshold} over ${c.minutes === 60 ? 'an hour' : windowLabel(c.minutes)}`;
 }
 
 /** A rule's value at its last check, in its unit. */
@@ -60,13 +63,22 @@ export const valueOf = (r: AlertRule): string =>
 export const stateRank = (r: AlertRule): number =>
   !r.enabled ? 3 : r.state === 'alarm' ? 0 : r.state === 'no_data' ? 1 : 2;
 
-/** Where the app's rules are when none are on `stage`: "prod has 3", "prod has 3 and pr-12 has 1". */
-export function rulesElsewhere(rules: ReadonlyArray<AlertRule>, stage: string): string {
+/**
+ * Where the app's rules are when none are on `stage`, in parts: "prod has 3", "prod has 3 and pr-12
+ * has 1", each stage's part naming it (`stage`, to link to it); past two stages, how many have them.
+ */
+export function rulesElsewhere(
+  rules: ReadonlyArray<AlertRule>,
+  stage: string,
+): ReadonlyArray<{ readonly text: string; readonly stage?: string }> {
   const counts = new Map<string, number>();
   for (const r of rules) if (r.stage !== stage) counts.set(r.stage, (counts.get(r.stage) ?? 0) + 1);
   const stages = [...counts].toSorted(([a, x], [b, y]) => (a === 'prod' ? -1 : b === 'prod' ? 1 : y - x));
-  if (stages.length > 2) return `${stages.length} other stages have ${rules.length}`;
-  return stages.map(([s, n]) => `${s} has ${n}`).join(' and ');
+  if (stages.length > 2) return [{ text: `${stages.length} other stages have ${rules.length}` }];
+  return stages.flatMap(([s, n], i) => [
+    ...(i === 0 ? [] : [{ text: ' and ' }]),
+    { text: `${s} has ${n}`, stage: s },
+  ]);
 }
 
 /** A rule's settings, as the API takes them to save it again. */
@@ -80,26 +92,46 @@ export const inputOf = (r: AlertRule): AlertRuleInput => ({
   enabled: r.enabled,
 });
 
-/** What a threshold is in, and how finely it steps. */
+/**
+ * What a threshold is in, how finely it steps, and the values it can take (`range` says them, as a
+ * field's error does when one is outside them): a share is 0 to 100, a duration, rate, count or
+ * score is never below 0, a custom metric's value can be anything.
+ */
 export function thresholdUnit(query: SeriesQuery): {
   readonly hint: string;
   readonly step: number;
   readonly min?: number;
   readonly max?: number;
+  readonly range?: string;
 } {
+  // The range is the API's too (`thresholdRange`): what the editor lets through, the API takes.
+  const { min, max } = thresholdRange(query);
+  const range =
+    max !== undefined ? `Between ${min ?? 0} and ${max}` : min !== undefined ? `${min} or more` : undefined;
+  const bounds = {
+    ...(min === undefined ? {} : { min }),
+    ...(max === undefined ? {} : { max }),
+    ...(range === undefined ? {} : { range }),
+  };
   switch (seriesUnit(query)) {
     case 'percent':
-      return { hint: 'Percent, 0 to 100', step: 0.1, min: 0, max: 100 };
+      return { hint: 'Percent, 0 to 100', step: 0.1, ...bounds };
     case 'ms':
-      return { hint: 'Milliseconds', step: 1, min: 0 };
+      return { hint: 'Milliseconds', step: 1, ...bounds };
     case 'per_second':
-      return { hint: 'Per second', step: 0.01, min: 0 };
+      return { hint: 'Per second', step: 0.01, ...bounds };
+    case 'score':
+      return { hint: 'Score, like 0.1', step: 0.01, ...bounds };
     default:
       return query.metric === 'custom'
-        ? { hint: 'In the metric’s own unit', step: 0.01 }
-        : { hint: 'Count', step: 1, min: 0 };
+        ? { hint: "In the metric's own unit", step: 0.01, ...bounds }
+        : { hint: 'Count', step: 1, ...bounds };
   }
 }
+
+/** Whether a threshold is one its unit can take. */
+export const inRange = (value: number, unit: ReturnType<typeof thresholdUnit>): boolean =>
+  (unit.min === undefined || value >= unit.min) && (unit.max === undefined || value <= unit.max);
 
 /**
  * Each `step` bucket's worst window for the rule, `windows` being the rule's

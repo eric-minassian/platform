@@ -12,6 +12,7 @@ import {
 import { Effect, Option, Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Command } from 'effect/ui';
+import { type ApiFailure, failureOf } from '#domain/errors';
 import { type AppNavTag, pagesOf } from '#domain/nav';
 import { stageOf } from '../links.ts';
 import { type AppRoute, isAppPage } from '../routes.ts';
@@ -132,3 +133,12 @@ export const liveArgs = (
   const id = summary.value.stages.find((s) => s.stage === stageOf(route))?.currentDeployment;
   return id === undefined ? undefined : { id };
 };
+
+/**
+ * The route names an app there's no such app of (`/apps/nope`): the shell then draws the platform's
+ * navigation, a neutral switcher and no time controls around the page's "No app nope".
+ */
+export const isUnknownApp = (
+  route: AppRoute,
+  summary: AsyncResult.AsyncResult<AppSummary, ApiFailure>,
+): boolean => isAppPage(route) && AsyncResult.isFailure(summary) && failureOf(summary)?.kind === 'not_found';

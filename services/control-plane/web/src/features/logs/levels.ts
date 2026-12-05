@@ -15,7 +15,9 @@ export const LEVEL_COLORS: Record<string, string> = {
   warn: 'var(--s4xx)',
   info: 'color-mix(in srgb, var(--text-2) 60%, transparent)',
   debug: 'color-mix(in srgb, var(--text-2) 35%, transparent)',
-  system: 'var(--divider)',
+  // The platform's own lines (a function's REPORT): a quiet blue-grey apart from info's grey, which
+  // still shows on a black canvas.
+  system: 'var(--chart-slate)',
 };
 
 export const LEVEL_TONE: Record<string, Tone> = {

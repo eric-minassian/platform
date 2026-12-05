@@ -18,7 +18,7 @@ import {
 } from '@ericminassian/platform-core';
 import type { Tone } from './format.ts';
 import { fmtNum, fmtPct } from './format.ts';
-import type { AtLeast } from './time.ts';
+import type { TimeSearch } from './time.ts';
 
 export const DIMENSION_LABELS: Record<AnalyticsDimension, string> = {
   page: 'Page',
@@ -95,6 +95,14 @@ export function resMs(res: string): number {
   if (!m) return 3_600_000;
   return Number(m[1]) * { m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2] as 'm' | 'h' | 'd'];
 }
+
+/**
+ * When an answer over `time` was read, as its chart's now: a moving window's `to`, the server's
+ * clock as it read; a fixed window's `to` is only the window's end, so the console's clock as the
+ * answer `arrived`. A window that ended before then cut its last bucket short, not still counting.
+ */
+export const answeredAt = (time: TimeSearch, to: string, arrived: number): number =>
+  time.from !== undefined && time.to !== undefined ? arrived : Date.parse(to);
 
 /** `hour` for `1h`: a bucket in words, for "per hour". */
 export function bucketWord(res: string): string {
@@ -203,13 +211,10 @@ export function stepOf(key: string): AnalyticsStep | undefined {
 export const stepLabel = (s: AnalyticsStep): string => (s.kind === 'event' ? s.name : `Viewed ${s.route}`);
 
 /**
- * The least a retention view reads (the API's own defaults: a day's window
- * holds one weekly cohort), and the spans the time picker offers it.
+ * The window a retention view reads, as a relative range (the API's own
+ * defaults: a day's window holds one weekly cohort).
  */
-export const RETENTION_SPANS: Record<RetentionPeriod, AtLeast> = {
-  week: { range: '56d', presets: ['56d', '84d'], reason: 'Retention reads at least 8 weeks.' },
-  day: { range: '14d', presets: ['14d', '30d'], reason: 'Daily retention reads at least 14 days.' },
-};
+export const RETENTION_SPANS: Record<RetentionPeriod, string> = { week: '56d', day: '14d' };
 
 // ---------------------------------------------------------------------------
 // Places

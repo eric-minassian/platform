@@ -509,8 +509,8 @@ describe('edge floor', () => {
         [
           ['2026-11-16T07:00:00.000Z', 0, 0],
           ['2026-11-16T08:00:00.000Z', 0, 900],
+          // Not the hour starting at the range's end: it's exclusive.
           ['2026-11-16T09:00:00.000Z', 42, 1000],
-          ['2026-11-16T10:00:00.000Z', 0, 0],
         ],
       );
       assert.deepStrictEqual(s.samples, [

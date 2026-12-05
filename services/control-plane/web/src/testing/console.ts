@@ -7,11 +7,13 @@ import { resolve } from 'node:path';
 import { Effect, Layer, Option } from 'effect';
 import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http';
 import { Router } from 'effect/ui';
+import { HtmlSubscription } from 'effect/ui/html';
 import { HtmlLocator, HtmlPlay } from 'effect/ui/html/testing';
 import { Locator, TestHost } from 'effect/ui/testing';
 import { DEFAULT_PREFS, type Prefs } from '#domain/prefs';
 import { App } from '../App.ts';
 import { AppRoute } from '../routes.ts';
+import { viewportFrom } from '../shell/viewport.ts';
 
 // Server code, type-checked with the server's settings: a computed path, so this project doesn't follow it.
 const demoModule = resolve(import.meta.dirname, '../../../src/demo/fetch.ts');
@@ -32,6 +34,9 @@ const ORIGIN = 'http://console.test';
 /** Every URL the console asked the API for since it mounted, in order: what a page reads, and what it doesn't. */
 export const requested: Array<string> = [];
 
+/** Reads whose path and query this matches answer 500, as a platform that ran into a problem does. */
+let failing: RegExp | undefined;
+
 /**
  * The entry's HTTP client, answered by the demo API. The console asks for same-origin paths, which
  * resolve against the page's location in a browser; here they get the demo's origin.
@@ -45,7 +50,10 @@ const DemoHttp = Layer.effect(
     Layer.succeed(FetchHttpClient.Fetch, (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
       requested.push(request.url);
-      return demo.demoFetch(request);
+      const { pathname, search } = new URL(request.url);
+      return failing?.test(pathname + search) === true
+        ? Promise.resolve(Response.json({}, { status: 500 }))
+        : demo.demoFetch(request);
     }),
   ),
 );
@@ -61,6 +69,8 @@ export interface ConsoleOptions {
   readonly prefs?: Partial<Prefs> | undefined;
   /** Another demo member to be (`jo-marsh`, `sam-ferris`); the demo's admin when absent. */
   readonly as?: string | undefined;
+  /** Reads that fail with a 500: those whose path and query this matches. */
+  readonly failing?: RegExp | undefined;
 }
 
 /**
@@ -72,14 +82,21 @@ export const mountConsole = (options: ConsoleOptions = {}) =>
     resetDemo();
     if (options.as !== undefined) signInAs(options.as);
     requested.length = 0;
+    failing = options.failing;
     const prefs = options.prefs ?? {};
     return HtmlPlay.make(
       App,
-      Effect.map(Router.props(AppRoute), ({ route }) => ({
-        route,
-        prefs: { ...DEFAULT_PREFS, ...prefs },
-        pages: {},
-      })),
+      Effect.gen(function* () {
+        const { route } = yield* Router.props(AppRoute);
+        // As the entry reads the window: here `TestMediaQueries` answers, as a test set it before mounting.
+        const media = yield* HtmlSubscription.MediaQueries;
+        return {
+          route,
+          prefs: { ...DEFAULT_PREFS, ...prefs },
+          pages: {},
+          viewport: viewportFrom((query) => media.matches(query)),
+        };
+      }),
     );
   });
 

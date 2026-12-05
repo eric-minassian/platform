@@ -52,7 +52,7 @@
     min-width: 0;
   }
   .log-search {
-    font-size: 12.5px;
+    font-size: 13px;
   }
   .log-search::placeholder {
     font-family: var(--font-ui);
@@ -78,8 +78,12 @@
     border-right: 1px solid var(--divider);
     scrollbar-width: thin;
   }
+  /* One column the rail's width, in the rail and in each group: a long route ellipsizes (its
+     option's title has it whole) rather than widening the column to the route's whole length and
+     pushing the counts out of view. */
   .facets {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     align-content: start;
     gap: 6px;
     padding: 6px 8px 24px;
@@ -105,6 +109,7 @@
   }
   .facet-group {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     min-width: 0;
     margin: 0;
     padding: 0;
@@ -184,7 +189,7 @@
   }
   .facet-count {
     flex: none;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--text-2);
     font-variant-numeric: tabular-nums;
   }
@@ -213,7 +218,7 @@
   }
   p.log-volume {
     padding-block: 12px;
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .log-volume-head {
     display: flex;
@@ -224,7 +229,7 @@
   }
   .log-volume-total {
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .log-volume-total > strong {
     color: var(--heading);
@@ -281,9 +286,6 @@
     grid-template-rows: auto minmax(0, 1fr);
     min-height: 0;
   }
-  .log-list[data-date] {
-    --log-cols: 152px 64px 64px minmax(0, 1fr);
-  }
   .log-head,
   .log-row {
     display: grid;
@@ -295,7 +297,7 @@
   .log-head {
     height: 30px;
     border-bottom: 1px solid var(--divider-2);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     color: var(--text-2);
   }
@@ -304,7 +306,12 @@
     overflow: auto;
     outline: none;
     scrollbar-gutter: stable;
-    transition: opacity var(--motion-fast);
+    transition: opacity var(--motion-slow);
+  }
+  /* A new search or range is on its way: the lines shown are the last answer's, faded as a panel's
+     are while it reads anew. */
+  .log-viewport[aria-busy='true'] {
+    opacity: 0.55;
   }
   .log-viewport:focus-visible {
     box-shadow: inset 0 0 0 2px var(--focus);
@@ -340,6 +347,30 @@
   }
   .log-viewport:focus-visible .log-row[data-active] {
     box-shadow: inset 0 0 0 1px var(--focus);
+  }
+  /* The day of the lines under it, where the loaded lines cross midnight or aren't today's. The
+     held one stays under the column heads while its lines scroll, over the rows; the next day's row
+     pushes it up and out as it arrives (`PushHeldDay`), and then it takes that day. */
+  .log-day {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    padding: 0 16px;
+    border-block: 1px solid var(--divider-2);
+    background: var(--surface);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--heading);
+    font-variant-numeric: tabular-nums;
+  }
+  .log-day-held {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    box-sizing: border-box;
+    height: 26px;
+    margin-bottom: -26px;
   }
   .log-time {
     color: var(--text-2);
@@ -466,7 +497,7 @@
   .log-field > dt {
     padding: 8px 0;
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: 12px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -537,10 +568,9 @@
     overflow-y: auto;
     padding: 20px 24px 32px;
   }
+  /* The ring alone: beside a dark theme's `--shadow-container: none` the list would be invalid. */
   .insights-editor:focus-within {
-    box-shadow:
-      var(--shadow-container),
-      0 0 0 2px var(--focus);
+    box-shadow: 0 0 0 2px var(--focus);
   }
   .insights-query {
     display: block;
@@ -551,7 +581,7 @@
     border-radius: var(--radius-container) var(--radius-container) 0 0;
     background: transparent;
     color: var(--heading);
-    font: 400 12.5px/20px var(--font-code);
+    font: 400 12px/20px var(--font-code);
     resize: vertical;
     outline: none;
   }
@@ -638,17 +668,22 @@
     }
     .log-row .log-level {
       grid-area: level;
-      font-size: 11.5px;
+      font-size: 11px;
     }
     .log-row .log-stream {
       grid-area: stream;
       justify-self: end;
-      font-size: 11.5px;
+      font-size: 11px;
     }
     .log-row .log-message {
       grid-area: message;
       white-space: pre-wrap;
       overflow-wrap: anywhere;
+    }
+    .log-day {
+      box-sizing: border-box;
+      min-height: 26px;
+      padding-inline: 14px;
     }
     .log-skeleton-row {
       grid-template-columns: auto auto minmax(0, 1fr);

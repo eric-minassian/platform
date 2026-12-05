@@ -75,6 +75,7 @@ import {
   EmailStatsResponse,
   ErrorGroup,
   ErrorOccurrencesResponse,
+  ErrorsOccurrencesResponse,
   ErrorStatus,
   InsightsRequest,
   InsightsResponse,
@@ -524,7 +525,10 @@ export class StagesApi extends HttpApiGroup.make('stages')
       success: Schema.Array(StageRecord),
       error: NotFoundError,
     }).middleware(MemberOnly),
-    /** 202 while destroying; 200 when there was nothing left. Prod needs `?confirm=<app>`. */
+    /**
+     * 202 while destroying; 200 when there was nothing left. Prod needs `?confirm=<app>`. 409 `demo`
+     * from the demo API, which destroys nothing.
+     */
     HttpApiEndpoint.delete('destroy', '/apps/:app/stages/:stage', {
       params: appStage,
       query: { confirm: Schema.optional(Schema.String) },
@@ -532,7 +536,7 @@ export class StagesApi extends HttpApiGroup.make('stages')
         StageDestroying.pipe(HttpApiSchema.status(202)),
         StageDestroyed.pipe(HttpApiSchema.status(200)),
       ],
-      error: NotFoundError,
+      error: [NotFoundError, ConflictError],
     }),
     HttpApiEndpoint.post('rollback', '/apps/:app/stages/:stage/rollback', {
       params: appStage,
@@ -774,6 +778,17 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       params: { ...app, fingerprint: Schema.String },
       query: rangeQuery,
       success: ErrorOccurrencesResponse,
+      error: NotFoundError,
+    }),
+    /**
+     * Every error group's events over the range, from one Logs Insights query: what a list of
+     * groups counts. In wider buckets than `res` (the answer's `res` says which) when every
+     * group's at `res` would be more rows than one query answers with.
+     */
+    HttpApiEndpoint.get('errorsOccurrences', '/apps/:app/errors/occurrences', {
+      params: app,
+      query: rangeQuery,
+      success: ErrorsOccurrencesResponse,
       error: NotFoundError,
     }),
   )

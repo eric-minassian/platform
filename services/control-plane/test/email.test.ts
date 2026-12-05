@@ -195,7 +195,7 @@ describe('email stats', () => {
           'shop',
           'prod',
           { name: 'Shop', dailyLimit: 300 },
-          { from: t0, to: t0 + 2 * hour, res: '1h' },
+          { from: t0, to: t0 + 3 * hour, res: '1h' },
         ),
       ).pipe(
         Effect.provide(service({ sesv2: () => ses.client, cloudwatch: () => cloudwatch, ddb: () => ddb })),
@@ -259,7 +259,7 @@ describe('email stats', () => {
       const off = yield* stats(undefined);
       assert.strictEqual(off.enabled, false);
       assert.strictEqual(off.from, undefined);
-      assert.strictEqual(off.points.length, 2);
+      assert.strictEqual(off.points.length, 1);
       assert.deepStrictEqual(off.totals, { sends: 0, deliveries: 0, bounces: 0, complaints: 0 });
       // A platform without a mail domain can't have sent any.
       assert.strictEqual((yield* stats({ dailyLimit: 200 }, 'prod', runtime)).enabled, false);

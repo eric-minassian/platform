@@ -1245,7 +1245,8 @@ describe('realtime', () => {
         { Id: 'm1', Timestamps: [at(9)], Values: [99] },
         { Id: 'm99', Timestamps: [at(1)], Values: [5] },
       ],
-      { from: t0, to: t0 + 2 * hour, res: '1h' },
+      // Hours 0 to 2: the range's end is exclusive.
+      { from: t0, to: t0 + 3 * hour, res: '1h' },
     );
     expect(points).toEqual([
       { ts: at(0).toISOString(), events: 0, publishes: 0, subscribes: 4, errors: 0 },
@@ -1294,7 +1295,7 @@ describe('realtime', () => {
       // A platform without an Event API has no namespace to read.
       const off = yield* stats(runtime);
       assert.strictEqual(off.enabled, false);
-      assert.strictEqual(off.points.length, 2);
+      assert.strictEqual(off.points.length, 1);
       assert.strictEqual(sent.length, 1);
     }),
   );

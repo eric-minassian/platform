@@ -36,7 +36,7 @@ const LINKS = [
 ];
 
 describe('prefetch', () => {
-  it.live('pointing at any page’s link prefetches it without a problem', () =>
+  it.live("pointing at any page's link prefetches it without a problem", () =>
     withConsole('/apps/atlas/settings', () =>
       Effect.gen(function* () {
         const router = yield* Router.Router;

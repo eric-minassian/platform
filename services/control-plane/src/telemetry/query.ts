@@ -132,13 +132,12 @@ export function parseRange(
   return { from, to, res };
 }
 
-/** Dense series: one point per bucket in range, zero-filled. */
+/** Dense series: one point per bucket in range (its end exclusive, as `seriesBuckets`), zero-filled. */
 export function toMetricsPoints(items: readonly StageRow[], range: TimeRange): MetricsPoint[] {
   const byTs = new Map(items.map((i) => [i.sk, i]));
   const step = RESOLUTION_MS[range.res];
   const points: MetricsPoint[] = [];
-  const end = bucketStart(range.to, range.res);
-  for (let t = bucketStart(range.from, range.res); t <= end && points.length < 2000; t += step) {
+  for (let t = bucketStart(range.from, range.res); t < range.to && points.length < 2000; t += step) {
     const ts = telemetryKeys.time(t);
     const i = byTs.get(ts);
     const hist = i ? histogramOf(i) : Array.from({ length: HIST_LEN }, () => 0);
@@ -319,9 +318,8 @@ function byName<R extends { readonly sk: string; readonly name?: string | undefi
 /** The bucket start times of `range`, as the telemetry table's ISO keys. */
 function bucketTimes(range: TimeRange): string[] {
   const step = RESOLUTION_MS[range.res];
-  const end = bucketStart(range.to, range.res);
   const times: string[] = [];
-  for (let t = bucketStart(range.from, range.res); t <= end && times.length < 2000; t += step)
+  for (let t = bucketStart(range.from, range.res); t < range.to && times.length < 2000; t += step)
     times.push(telemetryKeys.time(t));
   return times;
 }
@@ -457,12 +455,16 @@ export function parseSeriesRange(
   return { from, to, res: res ?? autoQueryResolution(from, to, now, minuteHorizonMs) };
 }
 
-/** A series range's bucket starts, oldest first (at most 2,000), and each one's index. */
+/**
+ * A series range's bucket starts, oldest first (at most 2,000), and each one's index. A range's
+ * end is exclusive: a fixed window ending on a bucket's edge (06:00) has no bucket starting there,
+ * which would hold a minute of data at most and read as a drop. One ending mid-bucket ends with
+ * that bucket, cut short like the one a moving window's now falls in.
+ */
 export function seriesBuckets(range: SeriesRange) {
   const step = QUERY_RESOLUTION_MS[range.res];
   const times: number[] = [];
-  const end = Math.floor(range.to / step) * step;
-  for (let t = Math.floor(range.from / step) * step; t <= end && times.length < 2000; t += step)
+  for (let t = Math.floor(range.from / step) * step; t < range.to && times.length < 2000; t += step)
     times.push(t);
   return { step, times, slot: new Map(times.map((t, i) => [t, i])) };
 }
@@ -1064,9 +1066,10 @@ export function windowValue(
 
 // ------------------------------------------------------------------ I/O
 
+/** The sort keys of a range's rows: from its first bucket's start up to, not including, its end. */
 const isoRange = (r: TimeRange): [string, string] => [
   telemetryKeys.time(bucketStart(r.from, r.res)),
-  `${telemetryKeys.time(r.to)}\uffff`,
+  `${telemetryKeys.time(r.to - 1)}\uffff`,
 ];
 
 /**
@@ -1211,7 +1214,7 @@ export class TelemetryQuery extends Context.Service<
           seriesRow(query, family),
           FAMILY_KEY[family](app, stage, plan.stored),
           telemetryKeys.time(Math.floor(plan.range.from / step) * step),
-          `${telemetryKeys.time(plan.range.to)}\uffff`,
+          `${telemetryKeys.time(plan.range.to - 1)}\uffff`,
           { limit: SERIES_MAX_ROWS, attributes: seriesAttributes(query) },
         );
         const cut =

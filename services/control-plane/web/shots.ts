@@ -58,11 +58,14 @@ const PAGES: Record<string, string> = {
   org: '/orgs/kestrel',
   platform: '/platform',
   login: '/login',
+  // An app nobody has: the platform's navigation around the not-found page.
+  'app-not-found': '/apps/nope',
   // States beyond a page's first look.
   'logs-line': '/apps/atlas/logs',
   'logs-insights': `/apps/atlas/logs?insights=${encodeURIComponent('stats count(*) by bin(1h), status')}`,
   'deployment-panel': '/apps/atlas/deployments',
   palette: '/apps/atlas',
+  'palette-actions': '/apps/atlas/logs',
   'time-picker': '/apps/atlas',
   'drawer-alerts': '/apps/atlas',
   'drawer-help': '/apps/atlas',
@@ -93,7 +96,18 @@ const LOOKUPS: Record<string, (api: string) => Promise<string>> = {
     const s = sessions[0];
     return s ? `/apps/atlas/sessions/${s.sid}?at=${Date.parse(s.start)}` : '/apps/atlas/sessions';
   },
+  /** On a phone, a window of its own, as a shared link or a zoom leaves it: the bar holds the trigger alone. */
+  'phone-custom-range': async () => `/apps/atlas?${customWindow()}`,
+  /** Its sheet, with zoom out and back to 24 hours over the presets. */
+  'phone-time-sheet': async () => `/apps/atlas/errors?${customWindow()}`,
 };
+
+/** `from` and `to` for a window of the demo's last day, on whole half hours. */
+function customWindow() {
+  const halfHour = 30 * 60_000;
+  const to = Math.floor(Date.now() / halfHour) * halfHour - 4 * halfHour;
+  return `from=${to - 36 * halfHour}&to=${to}`;
+}
 
 /** What to do on a page once it has loaded, before its picture: open a popup, say. */
 const STEPS: Record<string, (page: import('playwright').Page) => Promise<void>> = {
@@ -113,7 +127,7 @@ const STEPS: Record<string, (page: import('playwright').Page) => Promise<void>> 
   },
   'deployment-panel': async (page) => {
     await page
-      .getByRole('button', { name: /^Open / })
+      .getByRole('link', { name: /^Open [0-9a-z]{8}$/ })
       .nth(1)
       .click();
     await page
@@ -125,20 +139,32 @@ const STEPS: Record<string, (page: import('playwright').Page) => Promise<void>> 
     await page.keyboard.press('ControlOrMeta+k');
     await page.getByRole('combobox', { name: 'Search pages, apps, traces and sessions' }).fill('lo');
   },
+  'palette-actions': async (page) => {
+    await page.keyboard.press('ControlOrMeta+k');
+    await page.getByRole('combobox', { name: 'Search pages, apps, traces and sessions' }).fill('new');
+  },
   'time-picker': async (page) => {
     await page.getByRole('button', { name: /^Time range:/ }).click();
     await page.getByRole('listbox', { name: 'Time range' }).waitFor();
   },
   'drawer-alerts': async (page) => {
     await page.getByRole('button', { name: /^Alerts/ }).click();
-    await page.getByRole('complementary', { name: 'Alerts' }).waitFor();
+    await page.getByRole('dialog', { name: 'Alerts' }).waitFor();
   },
   'drawer-help': async (page) => {
     await page.getByRole('button', { name: 'Help' }).click();
-    await page.getByRole('complementary', { name: 'Help' }).waitFor();
+    await page.getByRole('dialog', { name: 'Help' }).waitFor();
   },
   'phone-nav': async (page) => {
     await page.getByRole('navigation', { name: 'Sections' }).getByRole('button', { name: 'More' }).click();
+    await page.waitForTimeout(400);
+  },
+  'phone-time-sheet': async (page) => {
+    await page.getByRole('button', { name: /^Time range:/ }).click();
+    await page
+      .getByRole('dialog', { name: 'Time range' })
+      .getByRole('button', { name: 'Zoom out' })
+      .waitFor();
     await page.waitForTimeout(400);
   },
 };
@@ -222,11 +248,13 @@ const AT_WINDOW = new Set([
   'trace',
   'deployment-panel',
   'palette',
+  'palette-actions',
   'time-picker',
   'drawer-alerts',
   'drawer-help',
   'switcher',
   'phone-nav',
+  'phone-time-sheet',
 ]);
 
 const apiPort = await freePort();

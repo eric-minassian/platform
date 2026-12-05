@@ -12,7 +12,7 @@ const valueField = HtmlLocator.label('Value').pipe(Locator.inside(addForm));
 const save = inAdd(button('Save'));
 
 describe('secrets', () => {
-  it.live('the add form, the missing secret, and each row’s actions', () =>
+  it.live("the add form, the missing secret, and each row's actions", () =>
     withConsole('/apps/atlas/secrets', (play) =>
       Effect.gen(function* () {
         yield* play.expect(button('Set RANKING_KEY')).toExist();
@@ -31,11 +31,11 @@ describe('secrets', () => {
         // A value is typed masked, and Save waits for a name and a value.
         yield* play.expect(valueField).toHaveAttribute('type', 'password');
         yield* play.expect(save).toHaveAttribute('aria-disabled', 'true');
-        // The declared secret nobody set is named above the form, and listed as missing.
+        // The declared secret nobody set says so in its own row: missing, and where it's declared.
         yield* play
-          .expect(Locator.text("prod declares a secret in plat.config.ts that isn't set: RANKING_KEY."))
-          .toExist();
-        yield* play.expect(HtmlLocator.role('row', { name: /RANKING_KEY/ })).toHaveText(/Missing/);
+          .expect(HtmlLocator.role('row', { name: /RANKING_KEY/ }))
+          .toHaveText(/RANKING_KEY\s*Declared in plat\.config\.ts.*Missing/);
+        yield* play.expect(Locator.text('declares a secret')).toBeAbsent();
         yield* play
           .expect(HtmlLocator.role('row', { name: /SENTRY_DSN/ }))
           .toHaveText(/Not declared.*All stages/);

@@ -8,8 +8,11 @@ import {
   contextLines,
   decodeInsightsCursor,
   encodeInsightsCursor,
+  errorsOccurrencesOf,
+  errorsOccurrencesQuery,
   filterConditions,
   hasStructuredFilters,
+  INSIGHTS_MAX_ROWS,
   insightsTime,
   LEVEL_CONDITIONS,
   levelOfRow,
@@ -425,8 +428,9 @@ describe('stats', () => {
     });
     const stats = logStatsOf({
       res: '5m',
+      // 10:00 to 10:10's bucket: the end is exclusive.
       from: t0,
-      to: t0 + 10 * 60_000,
+      to: t0 + 15 * 60_000,
       levels: [
         level('2026-11-16 10:00:00.000', 3, {}),
         level('2026-11-16 10:05:00.000', 2, { sclass: '5' }),
@@ -491,7 +495,7 @@ describe('stats', () => {
     const stats = logStatsOf({
       res: '5m',
       from: t0,
-      to: t0 + 5 * 60_000,
+      to: t0 + 10 * 60_000,
       picked: ['error'],
       levels: [row(3, '2'), row(2, '5'), { ...row(4, '0'), tele: '0', tkind: '' }],
       streams: [],
@@ -667,7 +671,7 @@ describe('error occurrences', () => {
     const res = occurrencesOf({
       res: '1h',
       from: t0,
-      to: t0 + 2 * 3_600_000,
+      to: t0 + 3 * 3_600_000,
       buckets: [{ bucket: '2026-11-16 01:00:00.000', n: '4' }],
       revs: [
         { rev: 'd2', n: '1' },
@@ -679,6 +683,61 @@ describe('error occurrences', () => {
       { value: 'd1', count: 3 },
       { value: 'd2', count: 1 },
     ]);
+  });
+});
+
+describe('every error group’s occurrences', () => {
+  const t0 = Date.parse('2026-11-16T00:00:00Z');
+  const H = 3_600_000;
+
+  it('counts every group’s err lines by bucket, as many rows as an answer holds', () => {
+    assert.strictEqual(
+      errorsOccurrencesQuery({ from: t0, to: t0 + H, res: '5m' }),
+      [
+        `filter toMillis(@timestamp) >= ${t0} and toMillis(@timestamp) <= ${t0 + H} and \`_p\` = 1 and t = "err"`,
+        'stats count(*) as n by fingerprint, bin(5m) as bucket',
+        'limit 10000',
+      ].join('\n| '),
+    );
+  });
+
+  it('gathers each group’s buckets across the parts it was read in, leaving out what isn’t one', () => {
+    const res = errorsOccurrencesOf({
+      res: '1h',
+      from: t0,
+      to: t0 + 3 * H,
+      parts: [
+        [
+          { fingerprint: '0a1b2c3d', bucket: '2026-11-16 01:00:00.000', n: '4' },
+          { fingerprint: 'ffff0000', bucket: '2026-11-16 00:00:00.000', n: '1' },
+          // Not a group's fingerprint, and a line without one.
+          { fingerprint: 'nope', bucket: '2026-11-16 00:00:00.000', n: '9' },
+          { bucket: '2026-11-16 00:00:00.000', n: '9' },
+        ],
+        [{ fingerprint: '0a1b2c3d', bucket: '2026-11-16 02:00:00.000', n: '2' }],
+      ],
+    });
+    assert.deepStrictEqual(res, {
+      res: '1h',
+      timestamps: ['2026-11-16T00:00:00.000Z', '2026-11-16T01:00:00.000Z', '2026-11-16T02:00:00.000Z'],
+      groups: [
+        { fingerprint: '0a1b2c3d', counts: [0, 4, 2] },
+        { fingerprint: 'ffff0000', counts: [1, 0, 0] },
+      ],
+    });
+  });
+
+  it('won’t pass a full answer off as whole counts', () => {
+    const full = Array.from({ length: INSIGHTS_MAX_ROWS }, (_, i) => ({
+      fingerprint: i.toString(16).padStart(8, '0'),
+      bucket: '2026-11-16 00:00:00.000',
+      n: '1',
+    }));
+    assert.isUndefined(errorsOccurrencesOf({ res: '1h', from: t0, to: t0 + H, parts: [[], full] }));
+    assert.strictEqual(
+      errorsOccurrencesOf({ res: '1h', from: t0, to: t0 + H, parts: [full.slice(1)] })?.groups.length,
+      INSIGHTS_MAX_ROWS - 1,
+    );
   });
 });
 

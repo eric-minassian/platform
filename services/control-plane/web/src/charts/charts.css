@@ -28,6 +28,23 @@
     position: absolute;
     inset: 0;
   }
+  /* Holds the hatches' patterns: drawn nowhere, but not display: none, or nothing could paint with them. */
+  .chart-defs {
+    position: absolute;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+  }
+  /* The plot takes focus so the arrow keys can step through its points: a ring for the keyboard,
+     none for a press or a drag. */
+  .chart-host .ts-chart:focus {
+    outline: none;
+  }
+  .chart-host .ts-chart:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
 
   /* The tooltip floats on glass. TanStack writes its title, rows and swatches' look inline, so
      the few overrides that change them need !important. */
@@ -86,7 +103,7 @@
     border-radius: 5px;
     background: var(--surface);
     color: var(--text-2);
-    font: 500 10.5px/1 var(--font-code);
+    font: 500 11px/1 var(--font-code);
     letter-spacing: -0.01em;
     white-space: nowrap;
     pointer-events: auto;
@@ -99,16 +116,37 @@
     border-color: var(--input-border);
     color: var(--heading);
   }
-  .chart-reference-label {
+  /* A y axis label's style, where `measureLabels` measures one. */
+  .chart-measure {
     position: absolute;
-    padding: 0 4px;
-    border-radius: 3px;
-    background: color-mix(in srgb, var(--surface) 85%, transparent);
-    color: var(--text-2);
-    font-size: 10.5px;
+    font-size: 11px;
     line-height: 16px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
+  }
+  /* A span of the y axis in a tone, faint under the plot: where a vital needs improvement, or is poor. */
+  .chart-band {
+    position: absolute;
+  }
+  .chart-band[data-tone='warn'] {
+    background: var(--warn-flash);
+  }
+  .chart-band[data-tone='bad'] {
+    background: var(--bad-flash);
+  }
+  /* A band's key in the legend: a square of its wash, edged. */
+  .legend-swatch[data-mark='band'] {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+  }
+  /* A reference line's key: three of its dashes, 4px on and 3px off as the plot draws them
+     (`REFERENCE_DASH`), in its colour (the entry's `color`). */
+  .legend-swatch[data-mark='reference'] {
+    width: 18px;
+    height: 1px;
+    border-radius: 0;
+    background: repeating-linear-gradient(to right, currentColor 0 4px, transparent 4px 7px);
   }
   .chart-selection {
     position: absolute;
@@ -116,12 +154,14 @@
     background: color-mix(in srgb, var(--focus) 12%, transparent);
   }
 
-  /* No data: the plot's gridlines, empty, with what's missing in their middle. */
+  /* No data: the plot's gridlines, empty, with what's missing in their middle (`ChartEmpty`: one
+     block, so its words and code wrap as a sentence). */
   .chart-empty {
     display: grid;
     place-items: center;
+    padding: 0 16px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: 12px;
     border-bottom: 1px solid var(--chart-axis);
     background-image: repeating-linear-gradient(
       to bottom,
@@ -129,6 +169,20 @@
       transparent 1px calc(100% / 3)
     );
     background-position: 0 6px;
+  }
+  .chart-empty-message {
+    max-width: 30rem;
+    line-height: 18px;
+    text-align: center;
+    text-wrap: pretty;
+  }
+  /* Code in a message: on the plot's surface, so it reads over the gridline it may cross. */
+  .chart-empty-message code {
+    padding: 0 3px;
+    border-radius: 3px;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 11px;
   }
 
   /* Loading: the axes' labels as stubs either side of the gridlines. */

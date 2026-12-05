@@ -69,6 +69,13 @@ export class Unsuppress extends Command.Service<Unsuppress>()('console/email/Uns
   success: Schema.Void,
   error: ApiFailure,
   invalidates: () => [SuppressedTag],
+  // The row leaves the list as Remove is confirmed; a failure drops the patch, and it's back.
+  optimistic: ({ app, stage, address }) => [
+    ListSuppressed.patch({ app, stage }, (page) => ({
+      ...page,
+      items: page.items.filter((r) => r.address !== address),
+    })),
+  ],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(

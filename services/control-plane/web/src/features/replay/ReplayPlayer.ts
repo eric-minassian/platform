@@ -1,8 +1,8 @@
 /**
  * A recorded session, played with rrweb's own replayer (loaded only when a
  * session has a recording), scaled to the panel or at its recorded size
- * (scrolling), in place or full screen, with the session's moments marked on
- * its scrubber. A moment picked outside (`seek`) plays from there; as it
+ * (scrolling), in place, in a sheet or full screen, with the session's
+ * moments marked on its scrubber. A moment picked outside (`seek`) plays from there; as it
  * plays, it reports the moment on screen (`Time`), so a timeline follows it.
  *
  * Chunks are JSON arrays of rrweb events. The replay bucket stores them with
@@ -23,6 +23,8 @@ import { HttpClient, HttpClientResponse } from 'effect/http';
 import { Mount, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { fmtOffset } from '#domain/analytics';
+import { ApiFailure } from '#domain/errors';
+import { ErrorState } from '../../ui/ErrorState.ts';
 import { Icon } from '../../ui/Icon.ts';
 import { MenuButton } from '../../ui/MenuButton.ts';
 import { IconButton } from '../../ui/parts.ts';
@@ -85,7 +87,8 @@ const Control = Schema.Struct({ play: Schema.Boolean, at: Schema.Finite, nonce: 
 export const Report = UiSchema.TaggedEnum({
   Loaded: { loaded: Schema.Finite },
   Ready: { start: Schema.Finite, total: Schema.Finite, width: Schema.Finite, height: Schema.Finite },
-  Failed: { reason: Schema.String },
+  /** `failure`: a part that couldn't be fetched, worth asking again; else what's wrong with the recording. */
+  Failed: { reason: Schema.String, failure: Schema.optional(ApiFailure) },
   /** Its clock, as it plays: ms into the recording. */
   Ticked: { at: Schema.Finite },
   /** It reached the end. */
@@ -101,7 +104,21 @@ const chunkEvents = (http: HttpClient.HttpClient, chunk: ReplayChunk) =>
   http.get(chunk.url).pipe(
     Effect.flatMap(HttpClientResponse.filterStatusOk),
     Effect.flatMap((response) => response.arrayBuffer),
-    Effect.mapError(() => `Couldn't load part ${chunk.seq} of the recording.`),
+    // A part that couldn't be fetched is a read that failed, said as any is; one that came but can't
+    // be played (below) is the recording's own problem, which reading it again won't change.
+    Effect.mapError((error) => {
+      const status = error.response?.status;
+      return status === undefined || status < 400
+        ? new ApiFailure({
+            kind: 'unreachable',
+            message: `Couldn't load part ${chunk.seq} of the recording`,
+          })
+        : new ApiFailure({
+            kind: status >= 500 ? 'server' : 'refused',
+            status,
+            message: `Part ${chunk.seq} of the recording was refused.`,
+          });
+    }),
     Effect.flatMap((buffer) => {
       const bytes = new Uint8Array(buffer);
       const gzipped = bytes[0] === 0x1f && bytes[1] === 0x8b;
@@ -129,7 +146,7 @@ const chunkEvents = (http: HttpClient.HttpClient, chunk: ReplayChunk) =>
 /**
  * Plays the recording in the element. Its args carry what the player asks for: the speed, whether
  * idle time is skipped, a play or pause at a moment (`control`), and a moment picked outside
- * (`seek`), each acted on once per `nonce`.
+ * (`seek`), each acted on once per `nonce`, while the player is in sight (`shown`).
  */
 export const PlayRecording = Mount.makeStream(
   'PlayRecording',
@@ -140,6 +157,7 @@ export const PlayRecording = Mount.makeStream(
       skipIdle: Schema.Boolean,
       control: Schema.NullOr(Control),
       seek: Schema.NullOr(ReplaySeek),
+      shown: Schema.Boolean,
     },
   },
   (root: HTMLElement, initial, changes) =>
@@ -190,6 +208,11 @@ export const PlayRecording = Mount.makeStream(
             const apply = () => {
               if (replayer === null) return;
               replayer.setConfig({ speed: latest.speed, skipInactive: latest.skipIdle });
+              // Out of sight (a sheet that closed), it rests where it was; a pick waits until it's shown.
+              if (!latest.shown) {
+                if (playing) move(replayer.getCurrentTime(), false);
+                return;
+              }
               const { control, seek } = latest;
               if (control !== null && control.nonce !== handledControl) {
                 handledControl = control.nonce;
@@ -252,8 +275,14 @@ export const PlayRecording = Mount.makeStream(
                   ({ r }) => Effect.sync(() => r.destroy()),
                 );
               }),
-              Effect.catch((reason: string) =>
-                Effect.sync(() => report(Report.Failed({ reason }))).pipe(Effect.as(null)),
+              Effect.catch((reason: string | ApiFailure) =>
+                Effect.sync(() =>
+                  report(
+                    typeof reason === 'string'
+                      ? Report.Failed({ reason })
+                      : Report.Failed({ reason: reason.message, failure: reason }),
+                  ),
+                ).pipe(Effect.as(null)),
               ),
             );
             if (built === null) return yield* Effect.never;
@@ -283,37 +312,88 @@ export const PlayRecording = Mount.makeStream(
 );
 
 /**
- * How big the recording may be drawn: the frame's width, and in place the room below the frame's
- * top in the page's scroller (less the controls under it), so a session opens with the whole player
- * in view, Play included; at least 240px, where little fits (a phone), and the page scrolls.
+ * The room the recording may be drawn in, in place: below the frame's top in the page's scroller,
+ * less the controls under it, so a session opens with the whole player in view, Play included; at
+ * least 240px, where little fits (a phone), and the page scrolls.
+ */
+const roomOf = (frame: HTMLElement) => {
+  const scroller = frame.closest<HTMLElement>('.frame-body');
+  const view = scroller?.clientHeight ?? window.innerHeight;
+  const top = layoutTop(frame) - (scroller === null ? 0 : layoutTop(scroller));
+  const player = frame.parentElement;
+  const controls = player === null ? 56 : player.offsetHeight - frame.offsetHeight;
+  return Math.max(240, view - top - controls - 24);
+};
+
+/**
+ * A box's top in the document as laid out, which no scrolling or transform moves: a place measured
+ * while the page slides in (its entrance) is as far down as the player measured once it's in.
+ */
+const layoutTop = (node: HTMLElement) => {
+  let top = 0;
+  for (let n: Element | null = node; n instanceof HTMLElement; n = n.offsetParent) {
+    top += n.offsetTop + (n.offsetParent?.clientTop ?? 0);
+  }
+  return top;
+};
+
+/** The room, where the frame's style reads it (`frameStyle`) before the player has measured. */
+const holdRoom = (frame: HTMLElement, room: number) => frame.style.setProperty('--replay-room', `${room}px`);
+
+/**
+ * How big the recording may be drawn: the frame's width, and in place its room (`roomOf`). The
+ * first measure is in the commit that draws the frame, so its first paint is as tall as the player
+ * will draw it.
  */
 const FitFrame = Mount.makeStream('FitFrame', { args: {} }, (frame: HTMLElement) =>
   Stream.callback<{ readonly width: number; readonly height: number; readonly room: number }>((queue) =>
     Effect.gen(function* () {
       const measure = () => {
-        const scroller = frame.closest<HTMLElement>('.frame-body');
-        const view = scroller?.clientHeight ?? window.innerHeight;
-        const top =
-          frame.getBoundingClientRect().top -
-          (scroller?.getBoundingClientRect().top ?? 0) +
-          (scroller?.scrollTop ?? 0);
-        const player = frame.parentElement;
-        const controls = player === null ? 56 : player.offsetHeight - frame.offsetHeight;
-        Queue.offerUnsafe(queue, {
-          width: frame.clientWidth,
-          height: frame.clientHeight,
-          room: Math.max(240, view - top - controls - 24),
-        });
+        const room = roomOf(frame);
+        holdRoom(frame, room);
+        Queue.offerUnsafe(queue, { width: frame.clientWidth, height: frame.clientHeight, room });
       };
       measure();
-      const observer = new ResizeObserver(measure);
+      // Measures in the next frame: what it reports resizes the frame, and a size changed in the
+      // observer's own callback is a "ResizeObserver loop" the browser reports as an error.
+      let pending = 0;
+      const observer = new ResizeObserver(() => {
+        if (pending !== 0) return;
+        pending = requestAnimationFrame(() => {
+          pending = 0;
+          measure();
+        });
+      });
       observer.observe(frame);
       // A taller or shorter window changes the room, not the frame's width.
       window.addEventListener('resize', measure);
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           observer.disconnect();
+          cancelAnimationFrame(pending);
           window.removeEventListener('resize', measure);
+        }),
+      );
+    }),
+  ),
+);
+
+/** Where the pointer is along the scrubber, as a share of it; -1 once it leaves. */
+const TrackPointer = Mount.makeStream('TrackPointer', { args: {} }, (scrubber: HTMLElement) =>
+  Stream.callback<number>((queue) =>
+    Effect.gen(function* () {
+      const onMove = (event: PointerEvent) => {
+        const rect = scrubber.getBoundingClientRect();
+        if (rect.width > 0)
+          Queue.offerUnsafe(queue, Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)));
+      };
+      const onLeave = () => Queue.offerUnsafe(queue, -1);
+      scrubber.addEventListener('pointermove', onMove);
+      scrubber.addEventListener('pointerleave', onLeave);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          scrubber.removeEventListener('pointermove', onMove);
+          scrubber.removeEventListener('pointerleave', onLeave);
         }),
       );
     }),
@@ -358,11 +438,12 @@ const FullScreen = Mount.makeStream(
 const Status = UiSchema.TaggedEnum({
   Loading: { loaded: Schema.Finite },
   Ready: {},
-  Failed: { reason: Schema.String },
+  Failed: { reason: Schema.String, failure: Schema.optional(ApiFailure) },
 });
 
 const ReplayPlayerMessage = UiSchema.TaggedEnum({
   Reported: { report: Report },
+  ClickedRetry: {},
   ClickedPlay: {},
   ScrubbedTo: { at: Schema.Finite },
   PickedSpeed: { speed: Schema.String },
@@ -372,13 +453,62 @@ const ReplayPlayerMessage = UiSchema.TaggedEnum({
   ClickedFullScreen: {},
   MeasuredFrame: { width: Schema.Finite, height: Schema.Finite, room: Schema.Finite },
   ChangedFullScreen: { supported: Schema.Boolean, full: Schema.Boolean },
+  PointedScrubber: { share: Schema.NullOr(Schema.Finite) },
 });
 type ReplayPlayerMessage = typeof ReplayPlayerMessage.Type;
 
 export const ReplayPlayerEvents = UiSchema.TaggedEnum({
   /** The moment on screen (epoch ms), as it plays or after a jump. */
   Time: { ts: Schema.Finite },
+  /** The recorded page's size, once the recording is read: what its place is drawn at next time. */
+  Recorded: { width: Schema.Finite, height: Schema.Finite },
 });
+
+/** A recorded page's size. */
+export const RecordedSize = Schema.Struct({ width: Schema.Finite, height: Schema.Finite });
+export type RecordedSize = typeof RecordedSize.Type;
+
+/** A recording's size until it's read: the one remembered, else the most usual (a laptop's). */
+const sizeOf = (recorded: RecordedSize | null) => recorded ?? { width: 1280, height: 800 };
+
+/**
+ * The frame's style while the recording is read, for its place before there's a player and the
+ * player's before it measures: the recorded page's proportions (remembered, else a laptop's),
+ * never drawn larger than it was, and up to its room (`HoldRoom`), as the player draws it.
+ */
+export const frameStyle = (recorded: RecordedSize | null) => {
+  const size = sizeOf(recorded);
+  return {
+    aspectRatio: `${size.width} / ${size.height}`,
+    minHeight: '0',
+    maxHeight: `min(var(--replay-room, 62vh), ${size.height}px)`,
+  };
+};
+
+/**
+ * The frame's style in a sheet: the recorded page's proportions (as read, remembered, else guessed)
+ * at the sheet's width, so the sheet is as tall as the page drawn across it, up to the screen,
+ * rather than a band in a screen of empty frame (`.replay[data-fill]`).
+ */
+export const fillStyle = (recorded: RecordedSize | null) => {
+  const size = sizeOf(recorded);
+  return { aspectRatio: `${size.width} / ${size.height}` };
+};
+
+/**
+ * A place for the player, drawn before it: its room, measured as the player will measure it, set
+ * in the commit that draws it (so before it's painted), and again when the window's size changes.
+ */
+export const HoldRoom = Mount.make('HoldReplayRoom', { args: {} }, (frame: HTMLElement) =>
+  Effect.gen(function* () {
+    const hold = () => holdRoom(frame, roomOf(frame));
+    hold();
+    window.addEventListener('resize', hold);
+    yield* Effect.addFinalizer(() => Effect.sync(() => window.removeEventListener('resize', hold)));
+    // It holds the room for as long as the place is drawn; its Scope closes with the element.
+    return yield* Effect.never;
+  }),
+);
 
 export const ReplayPlayer = Html.component({
   name: 'ReplayPlayer',
@@ -388,6 +518,12 @@ export const ReplayPlayer = Html.component({
     /** The session's first and last moments (epoch ms): the clock's start and end. */
     span: Schema.Struct({ start: Schema.Finite, end: Schema.Finite }),
     seek: Schema.NullOr(ReplaySeek),
+    /** The recorded page's size as this browser last read it, drawn until this read measures it. */
+    recorded: Schema.NullOr(RecordedSize),
+    /** In a sheet: the frame has the recording's proportions (`fillStyle`), up to the room the sheet has. */
+    fill: Schema.optional(Schema.Boolean),
+    /** Off while it's out of sight, kept for later (a sheet that closed): it pauses. */
+    shown: Schema.optional(Schema.Boolean),
   }),
   model: Schema.Struct({
     status: Status,
@@ -404,15 +540,19 @@ export const ReplayPlayer = Html.component({
     canFull: Schema.Boolean,
     fullRequest: Schema.Finite,
     control: Schema.NullOr(Control),
+    /** Where the pointer is along the scrubber (a share of it), while it's there. */
+    pointed: Schema.NullOr(Schema.Finite),
+    /** The recording's loads so far: Retry loads it again, in a new player. */
+    attempt: Schema.Finite,
   }),
   message: ReplayPlayerMessage,
   events: ReplayPlayerEvents,
   restore: false,
 }).make({
-  init: () => ({
+  init: ({ props }) => ({
     status: Status.Loading({ loaded: 0 }),
     meta: { start: 0, total: 0 },
-    size: { width: 1280, height: 800 },
+    size: sizeOf(props.recorded),
     frame: { width: 0, height: 0, room: 240 },
     playing: false,
     current: 0,
@@ -423,6 +563,8 @@ export const ReplayPlayer = Html.component({
     canFull: false,
     fullRequest: 0,
     control: null,
+    pointed: null,
+    attempt: 0,
   }),
   update: ($, message) => {
     const m = $.model;
@@ -437,8 +579,9 @@ export const ReplayPlayer = Html.component({
               status: Status.Ready(),
               meta: { start: r.start, total: r.total },
               size: { width: r.width, height: r.height },
-            }),
-          Failed: ({ reason }) => $.evolve({ status: Status.Failed({ reason }) }),
+            }).emit(ReplayPlayerEvents.Recorded({ width: r.width, height: r.height })),
+          Failed: ({ reason, failure }) =>
+            $.evolve({ status: Status.Failed({ reason, ...(failure === undefined ? {} : { failure }) }) }),
           Ticked: ({ at }) =>
             $.evolve({ current: at }).emit(ReplayPlayerEvents.Time({ ts: m.meta.start + at })),
           Finished: () => $.evolve({ playing: false, current: m.meta.total }),
@@ -446,6 +589,10 @@ export const ReplayPlayer = Html.component({
             $.evolve({ playing, current: at }).emit(ReplayPlayerEvents.Time({ ts: m.meta.start + at })),
           Resized: ({ width, height }) => $.evolve({ size: { width, height } }),
         }),
+      ClickedRetry: () =>
+        m.status._tag === 'Failed'
+          ? $.evolve({ status: Status.Loading({ loaded: 0 }), attempt: (n) => n + 1 })
+          : $.model,
       ClickedPlay: () => {
         if (m.status._tag !== 'Ready') return $.model;
         return m.playing ? ask(false, m.current) : ask(true, m.current >= m.meta.total ? 0 : m.current);
@@ -475,11 +622,15 @@ export const ReplayPlayer = Html.component({
       ClickedFullScreen: () => $.evolve({ fullRequest: (n) => n + 1 }),
       MeasuredFrame: (msg) => $.evolve({ frame: { width: msg.width, height: msg.height, room: msg.room } }),
       ChangedFullScreen: (msg) => $.evolve({ full: msg.full, canFull: msg.supported }),
+      PointedScrubber: (msg) => $.evolve({ pointed: msg.share }),
     });
   },
   view: (h, model) => {
     const { chunks, markers, span } = h.props;
     const { meta, size, frame, status } = model;
+    // Full screen, the frame takes the height the controls leave; in a sheet, the recording's
+    // proportions up to the sheet's room: the page fits the frame's height as well as its width.
+    const filled = model.full || h.props.fill === true;
     const ready = status._tag === 'Ready';
     const ended = ready && !model.playing && meta.total > 0 && model.current >= meta.total;
     // The clock, in ms from `origin`: the session's start, or the recording's should it start first.
@@ -490,25 +641,30 @@ export const ReplayPlayer = Html.component({
     // Whole seconds, as the header rounds the session's duration; at the end the clock reads it too.
     const lengthShown = Math.round(length / 1000) * 1000;
     const clock = ended ? length : lead + model.current;
-    // Fit the recorded page into the frame's width and its room below, never enlarged in place;
-    // full screen, into the screen above the controls, enlarged to fill it.
+    // Fit the recorded page into the frame's width and its room below, never enlarged in place or in
+    // a sheet; full screen, into the screen above the controls, enlarged to fill it.
     const fitScale =
       frame.width === 0
         ? 0
         : Math.min(
             frame.width / size.width,
-            (model.full ? frame.height : frame.room) / size.height,
+            (filled ? frame.height : frame.room) / size.height,
             model.full ? MAX_FULL_SCALE : 1,
           );
     const scale = model.zoom === 'actual' ? 1 : fitScale;
     const drawn = scale || 0.0001;
     // In place, the frame is as tall as the page it shows, up to its share of the window.
-    const height = model.full || fitScale === 0 ? undefined : Math.min(size.height * scale, frame.room);
+    const height = filled || fitScale === 0 ? undefined : Math.min(size.height * scale, frame.room);
     const share = length > 0 ? Math.min(1, clock / length) : 0;
     const playLabel = model.playing ? 'Pause' : ended ? 'Replay from the start' : 'Play';
     return h.section
       .class('replay')
-      .attrs({ id: 'replay', 'aria-label': 'Replay', 'data-full': model.full ? '' : undefined })
+      .attrs({
+        id: 'replay',
+        'aria-label': 'Replay',
+        'data-full': model.full ? '' : undefined,
+        'data-fill': h.props.fill === true ? '' : undefined,
+      })
       .onMount(
         FullScreen({ request: model.fullRequest }).pipe(
           Mount.map(({ supported, full }) => ReplayPlayerMessage.ChangedFullScreen({ supported, full })),
@@ -518,10 +674,15 @@ export const ReplayPlayer = Html.component({
         h.div
           .class('replay-frame')
           .attr('data-zoom', model.zoom)
-          .style({
-            height: height === undefined ? undefined : `${height}px`,
-            aspectRatio: model.full || fitScale !== 0 ? undefined : `${size.width} / ${size.height}`,
-          })
+          .style(
+            model.full
+              ? {}
+              : h.props.fill === true
+                ? fillStyle(size)
+                : fitScale === 0
+                  ? frameStyle(size)
+                  : { height: height === undefined ? undefined : `${height}px` },
+          )
           .onMount(
             FitFrame({}).pipe(
               Mount.map(({ width, height: h2, room }) =>
@@ -538,6 +699,8 @@ export const ReplayPlayer = Html.component({
                 // Inert: the recorded page is a picture to watch, so its frame (and any link in it) takes
                 // no focus, which would land on nothing the keyboard can see or use.
                 h.div
+                  // Keyed by the attempt: Retry mounts a new player, which loads the parts again.
+                  .key(`root:${model.attempt}`)
                   .class('replay-root')
                   .attrs({ 'aria-hidden': 'true', inert: '' })
                   .style({
@@ -552,6 +715,7 @@ export const ReplayPlayer = Html.component({
                       skipIdle: model.skipIdle,
                       control: model.control,
                       seek: h.props.seek,
+                      shown: h.props.shown ?? true,
                     }).pipe(Mount.map((report: Report) => ReplayPlayerMessage.Reported({ report }))),
                   ),
               ),
@@ -567,9 +731,20 @@ export const ReplayPlayer = Html.component({
                 )
               : status._tag === 'Failed'
                 ? // A recording that can't be read is a failed read, not a failed action: quiet, in its place.
-                  h.div
-                    .class('replay-cover')
-                    .children(h.p.class('t-secondary').attr('role', 'alert').children(status.reason))
+                  h.div.class('replay-cover').children(
+                    status.failure === undefined
+                      ? h.p.class('t-secondary').attr('role', 'alert').children(status.reason)
+                      : ErrorState(h, {
+                          key: 'error',
+                          props: {
+                            title: "Couldn't load the recording",
+                            inline: true,
+                            own: true,
+                            failure: status.failure,
+                          },
+                          onEmit: { Retried: () => ReplayPlayerMessage.ClickedRetry() },
+                        }),
+                  )
                 : null,
           ),
         h.div.class('replay-controls').children(
@@ -582,7 +757,7 @@ export const ReplayPlayer = Html.component({
           h.span
             .class('replay-clock mono t-small t-secondary tabular')
             .children(`${fmtOffset(ended ? lengthShown : clock)} / ${fmtOffset(lengthShown)}`),
-          scrubber(h, { clock, length, origin, share, markers, ready }),
+          scrubber(h, { clock, length, origin, share, markers, ready, pointed: model.pointed }),
           // Speed, Skip idle and Zoom sit in the bar where it has room for them; in the "…" menu where
           // they'd wrap it to a second row (the player beside the timeline, a phone).
           h.div.class('replay-wide-controls').children(
@@ -665,7 +840,8 @@ export const ReplayPlayer = Html.component({
 /**
  * The playhead over the recording, with the session's moments marked. A range input underneath
  * takes the pointer and the keyboard (arrows step a second, Page Up and Down ten); the track and
- * marks above it are drawn.
+ * marks above it are drawn. The input covers the marks, so a tip over the pointer says when it
+ * points at, and which moment, when one is that close.
  */
 const scrubber = (
   h: Html.H<ReplayPlayerMessage>,
@@ -676,13 +852,43 @@ const scrubber = (
     readonly share: number;
     readonly markers: ReadonlyArray<ReplayMarker>;
     readonly ready: boolean;
+    readonly pointed: number | null;
   },
 ) => {
-  const { clock, length, origin, share, ready } = options;
+  const { clock, length, origin, share, ready, pointed } = options;
+  const near =
+    pointed === null || length <= 0
+      ? undefined
+      : options.markers
+          .map((m) => ({ m, d: Math.abs((m.ts - origin) / length - pointed) }))
+          // Within a hundredth of the track: a few pixels at any width the player has.
+          .filter((c) => c.d <= 0.01)
+          .toSorted((a, b) => a.d - b.d)[0]?.m;
+  const tip =
+    pointed === null || !ready || length <= 0
+      ? null
+      : h.span
+          .class(
+            'tip pointer-events-none absolute bottom-[calc(100%+6px)] -translate-x-1/2 whitespace-nowrap tabular',
+          )
+          .attr('aria-hidden', 'true')
+          // Kept inside the track's ends, so a tip at either one isn't cut off by the player's edge.
+          .style({ left: `clamp(48px, ${pointed * 100}%, calc(100% - 48px))` })
+          .children(
+            near === undefined
+              ? fmtOffset(pointed * length)
+              : `${fmtOffset(near.ts - origin)} · ${near.label}`,
+          );
   return h.div
     .class('scrubber')
     .attr('data-disabled', ready ? undefined : '')
+    .onMount(
+      TrackPointer().pipe(
+        Mount.map((at: number) => ReplayPlayerMessage.PointedScrubber({ share: at < 0 ? null : at })),
+      ),
+    )
     .children(
+      tip,
       h.div
         .class('scrubber-track')
         .attr('aria-hidden', 'true')

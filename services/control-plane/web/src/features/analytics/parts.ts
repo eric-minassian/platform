@@ -1,56 +1,32 @@
 /**
- * What the analytics pages draw alike: a figure's change from the period
- * before, a segmented choice, a dimension's value as it reads, the filters
- * narrowing a page as chips (with how its answer was read), the visitors on
- * the site now, and figures' places while they load.
+ * What the analytics pages draw alike: a segmented choice, a dimension's
+ * value as it reads, the filters narrowing a page as chips (with how its
+ * answer was read), the visitors on the site now, and figures' places while
+ * they load.
  */
 import type { AnalyticsDimension, AnalyticsFilters } from '@ericminassian/platform-core';
 import type { Html } from 'effect/ui/html';
 import { countOf, countryFlag, countryName, DIMENSION_LABELS, sourceNote } from '#domain/analytics';
-import { fmtPct, type Tone } from '#domain/format';
+import { Unread } from '../../ui/ErrorState.ts';
 import { Icon } from '../../ui/Icon.ts';
-import { Button, IconButton, Skeleton } from '../../ui/parts.ts';
+import { Button, IconButton, Skeleton, SkeletonText } from '../../ui/parts.ts';
 
 /**
- * A figure's change from the previous period, coloured only when it's news: a direction that
- * matters, 3% and up. `points` reads a change of shares (0–1) in percentage points, since "+12%"
- * of a rate is ambiguous; whether it's news is still judged relative to the earlier share.
+ * One of a few choices, as an outlined chip on the chosen one; the group is named by `label`. A
+ * choice that isn't there yet (its data is loading, or the stage has none) keeps its place,
+ * disabled, saying why in its `note`, so the row never grows or shrinks under the pointer.
  */
-export const Delta = <M>(
-  h: Html.H<M>,
-  now: number | null,
-  before: number | null,
-  better: 'up' | 'down' | 'none',
-  points = false,
-) => {
-  if (now === null || before === null || (before === 0 && !points)) return h.span('no earlier data');
-  const change = before === 0 ? (now === 0 ? 0 : Infinity) : (now - before) / before;
-  const pts = (now - before) * 100;
-  if (points ? Math.abs(pts) < 0.05 : Math.abs(change) < 0.005)
-    return h.span.class('whitespace-nowrap').children('no change');
-  const good = better === 'none' || Math.abs(change) < 0.03 ? undefined : change > 0 === (better === 'up');
-  const size = points
-    ? `${Math.abs(pts) < 10 ? Math.abs(pts).toFixed(1) : Math.abs(pts).toFixed(0)} pts`
-    : fmtPct(Math.abs(change));
-  const tone: Tone | undefined = good === undefined ? undefined : good ? 'ok' : 'bad';
-  // One line in a narrow figure; it may wrap between the change and its phrase, not inside either.
-  return h.span.children(
-    h.span
-      .class('delta whitespace-nowrap')
-      .attr('data-tone', tone)
-      .children(`${(points ? pts : change) > 0 ? '+' : '−'}${size}`),
-    ' ',
-    h.span.class('whitespace-nowrap').children('vs previous'),
-  );
-};
-
-/** One of a few choices, as an outlined chip on the chosen one; the group is named by `label`. */
 export const Segmented = <M, V extends string>(
   h: Html.H<M>,
   options: {
     readonly label: string;
     readonly value: V;
-    readonly options: ReadonlyArray<{ readonly value: V; readonly label: string }>;
+    readonly options: ReadonlyArray<{
+      readonly value: V;
+      readonly label: string;
+      readonly disabled?: boolean | undefined;
+      readonly note?: string | undefined;
+    }>;
     readonly onPick: (value: V) => M;
   },
 ) =>
@@ -62,8 +38,13 @@ export const Segmented = <M, V extends string>(
         h.button
           .key(o.value)
           .class('seg-item')
-          .attrs({ type: 'button', 'aria-pressed': o.value === options.value ? 'true' : 'false' })
-          .on('click', options.onPick(o.value))
+          .attrs({
+            type: 'button',
+            'aria-pressed': o.value === options.value ? 'true' : 'false',
+            'aria-disabled': o.disabled ? 'true' : undefined,
+            title: o.note,
+          })
+          .on('click', () => (o.disabled ? undefined : options.onPick(o.value)))
           .children(o.label),
       ),
     );
@@ -157,28 +138,60 @@ export const FilterBar = <M>(
   );
 };
 
-/** Visitors on the site now: a page view in the last five minutes. */
-export const LiveCount = <M>(h: Html.H<M>, count: number) =>
+/**
+ * Visitors on the site now: a page view in the last five minutes. A count whose read failed is
+ * "—", as any figure is (`Unread`), with what failed in `unread`.
+ */
+export const LiveCount = <M>(h: Html.H<M>, count: number | { readonly unread: string }) =>
   h.span
     .class('live-count')
-    .attr('title', 'Visitors with a page view in the last 5 minutes')
+    .attr('title', typeof count === 'number' ? 'Visitors with a page view in the last 5 minutes' : undefined)
     .children(
-      h.span
-        .class('live-count-dot')
-        .attrs({ 'aria-hidden': 'true', 'data-live': count > 0 ? '' : undefined }),
-      `${countOf(count, 'visitor', 'visitors')} online`,
+      h.span.class('live-count-dot').attrs({
+        'aria-hidden': 'true',
+        'data-live': typeof count === 'number' && count > 0 ? '' : undefined,
+      }),
+      typeof count === 'number'
+        ? `${countOf(count, 'visitor', 'visitors')} online`
+        : [Unread(h, count.unread, 'online'), ' visitors online'],
     );
 
-/** Figures' places while they load: as many as there will be, their size. */
-export const StatsLoading = <M>(h: Html.H<M>, count: number) =>
+/**
+ * Figures while they're read, drawn as they will be: each one's label (a shimmer where it's not known
+ * yet, `null`), its value's line and its note's, so the cards are their loaded height. The note is a
+ * `change` (an arrow and a share, whose line is a touch taller) or `words`; `noted` says which
+ * figures have one, where some won't (all do when it's left out).
+ */
+export const StatsLoading = <M>(
+  h: Html.H<M>,
+  labels: ReadonlyArray<string | null>,
+  note: 'change' | 'words' = 'change',
+  noted?: ReadonlyArray<boolean>,
+) =>
   h.div
     .class('stats')
     .attr('aria-busy', 'true')
     .children(
-      Array.from({ length: count }, (_, i) =>
+      labels.map((label, i) =>
         h.div
-          .key(String(i))
-          .class('panel stat')
-          .children(Skeleton(h, 'h-4 w-20'), Skeleton(h, 'h-7 w-24'), Skeleton(h, 'h-3 w-28')),
+          .key(label ?? `figure:${i}`)
+          .class('panel')
+          .children(
+            h.div.class('stat').children(
+              h.div.class('stat-label').children(label ?? SkeletonText(h, 'variant')),
+              h.div.class('stat-value').children(SkeletonText(h, '1,234')),
+              noted?.[i] === false
+                ? null
+                : h.div.class('stat-note').children(
+                    note === 'words'
+                      ? SkeletonText(h, '50% of all')
+                      : // Its arrow and its words, as a change is drawn, so the line sits on them alike.
+                        h.span
+                          .class('delta')
+                          .attr('aria-hidden', 'true')
+                          .children(Skeleton(h, 'size-3'), SkeletonText(h, '2.0%')),
+                  ),
+            ),
+          ),
       ),
     );

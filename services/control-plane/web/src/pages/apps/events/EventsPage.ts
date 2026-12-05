@@ -57,7 +57,7 @@ const EventsMessage = UiSchema.TaggedEnum({
   PickedProp: { prop: Schema.String },
   ChangedSteps: { steps: Schema.Array(AnalyticsStep) },
   PickedWithin: { within: FunnelWithin },
-  PickedPeriod: { period: RetentionPeriod, range: Schema.optional(Schema.String) },
+  PickedPeriod: { period: RetentionPeriod },
   PickedStart: { start: Schema.optional(AnalyticsStep) },
   PickedReturn: { step: Schema.optional(AnalyticsStep) },
   ZoomedChart: { from: Schema.Finite, to: Schema.Finite },
@@ -116,11 +116,7 @@ export const EventsPage = Html.component({
       PickedProp: (msg) => patch({ prop: msg.prop }),
       ChangedSteps: (msg) => patch({ steps: msg.steps }),
       PickedWithin: (msg) => patch({ within: msg.within === 'session' ? undefined : msg.within }),
-      PickedPeriod: (msg) =>
-        patch({
-          period: msg.period === 'week' ? undefined : msg.period,
-          ...(msg.range === undefined ? {} : { range: msg.range, from: undefined, to: undefined }),
-        }),
+      PickedPeriod: (msg) => patch({ period: msg.period === 'week' ? undefined : msg.period }),
       PickedStart: (msg) => patch({ start: msg.start }),
       PickedReturn: (msg) => patch({ return: msg.step }),
       ZoomedChart: (msg) => patch(zoomTo(msg.from, msg.to), 'push'),
@@ -195,15 +191,13 @@ export const EventsPage = Html.component({
                 props: {
                   app,
                   stage,
-                  time,
                   period: search.period ?? 'week',
                   options,
                   ...(search.start === undefined ? {} : { start: search.start }),
                   ...(search.return === undefined ? {} : { return: search.return }),
                 },
                 onEmit: {
-                  PickedPeriod: ({ period, range }) =>
-                    EventsMessage.PickedPeriod({ period, ...(range === undefined ? {} : { range }) }),
+                  PickedPeriod: ({ period }) => EventsMessage.PickedPeriod({ period }),
                   PickedStart: ({ start }) => EventsMessage.PickedStart(start === undefined ? {} : { start }),
                   PickedReturn: ({ step }) => EventsMessage.PickedReturn(step === undefined ? {} : { step }),
                 },

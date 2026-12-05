@@ -43,6 +43,8 @@ const appSearch = { stage: optional(StageName), ...timeSearch };
 
 export const ErrorStatus = Schema.Literals(['open', 'resolved', 'ignored', 'all']);
 export const ErrorSource = Schema.Literals(['server', 'browser']);
+/** What started a trace: a request, a job, or a page view. */
+export const TraceKind = Schema.Literals(['req', 'job', 'view']);
 export const EventsTab = Schema.Literals(['trends', 'funnels', 'retention']);
 export const SettingsTab = Schema.Literals(['general', 'access']);
 
@@ -51,12 +53,17 @@ export const AppRoute = Route.union({
   Login: Route.make('/login', { search: { redirect: optional(UrlString), denied: optional(UrlString) } }),
   /** `org`: the one org whose apps are listed. */
   Apps: Route.make('/', { search: { org: optional(UrlString), ...timeSearch } }),
-  Orgs: Route.make('/orgs', { search: timeSearch }),
+  /** `new`: the New org dialog open (⌘K's "New org"). */
+  Orgs: Route.make('/orgs', { search: { ...timeSearch, new: optional(UrlBoolean) } }),
   Org: Route.make('/orgs/:org', { params: { org: Schema.String }, search: timeSearch }),
   Platform: Route.make('/platform', { search: timeSearch }),
 
   Overview: Route.make('/apps/:app', { params: app, search: appSearch }),
-  Deployments: Route.make('/apps/:app/deployments', { params: app, search: appSearch }),
+  /** `deployment`: the one open in the split panel. */
+  Deployments: Route.make('/apps/:app/deployments', {
+    params: app,
+    search: { ...appSearch, deployment: optional(UrlString) },
+  }),
   Deployment: Route.make('/apps/:app/deployments/:deployment', {
     params: { ...app, deployment: Schema.String },
     search: appSearch,
@@ -75,10 +82,15 @@ export const AppRoute = Route.union({
     params: app,
     search: { ...appSearch, f: optional(UrlJson(TraceFilters)) },
   }),
-  /** `at`: a moment of the trace (epoch ms), so it's read from the half hour either side, not a week. */
+  /**
+   * `at`: a moment of the trace (epoch ms), so it's read from the half hour either side, not a week.
+   * `kept`: whether its spans were kept, from a link that knew, so its page draws the waterfall (or
+   * the note that they weren't) before the trace is read. `kind`: what started it, from a link that
+   * knew, so a page view's facts have their places from the first frame.
+   */
   Trace: Route.make('/apps/:app/traces/:trace', {
     params: { ...app, trace: Schema.String },
-    search: { ...appSearch, at: optional(UrlNumber) },
+    search: { ...appSearch, at: optional(UrlNumber), kept: optional(UrlBoolean), kind: optional(TraceKind) },
   }),
   Metrics: Route.make('/apps/:app/metrics', {
     params: app,
@@ -94,10 +106,15 @@ export const AppRoute = Route.union({
       fp: optional(UrlString),
     },
   }),
-  /** `draft`: a query to start a new rule from ("Create alert" on a chart). */
+  /** `draft`: a query to start a new rule from ("Create alert" on a chart); `new`: a blank one (⌘K). */
   Alerts: Route.make('/apps/:app/alerts', {
     params: app,
-    search: { ...appSearch, rule: optional(UrlString), draft: optional(UrlJson(SeriesQuery)) },
+    search: {
+      ...appSearch,
+      rule: optional(UrlString),
+      draft: optional(UrlJson(SeriesQuery)),
+      new: optional(UrlBoolean),
+    },
   }),
   /** `vital`: the one charted and listed by page; `elements`: whose poor values are explained. */
   Vitals: Route.make('/apps/:app/vitals', {
@@ -143,16 +160,34 @@ export const AppRoute = Route.union({
     params: app,
     search: { ...appSearch, f: optional(UrlJson(SessionFilters)) },
   }),
-  /** `at`: a moment of the session (epoch ms, its start), so its lines are read from the day around it. */
+  /**
+   * `at`: a moment of the session (epoch ms, its start), so its lines are read from the day around it.
+   * `replay`: whether it was recorded, from a link that knew, so its page holds the player's place
+   * (or none) before the session is read.
+   */
   Session: Route.make('/apps/:app/sessions/:sid', {
     params: { ...app, sid: Schema.String },
-    search: { ...appSearch, at: optional(UrlNumber) },
+    search: { ...appSearch, at: optional(UrlNumber), replay: optional(UrlBoolean) },
   }),
   Flags: Route.make('/apps/:app/flags', { params: app, search: appSearch }),
-  /** `experiment`: whose results are shown (the running one by default). */
+  /**
+   * `experiment`: whose results are shown (the running one by default). The rest are the flag's
+   * shape, from a link that knew it (the flags list), so its page draws its cards as they'll be even
+   * where nothing of it is remembered: `variants` (comma-separated; none for an on/off flag), `held`
+   * (the running experiment that sets its rollout), `declared` (false once its code dropped it),
+   * `pins` (its pinned users) and `exposed` (false when nothing read it in the last day).
+   */
   Flag: Route.make('/apps/:app/flags/:flag', {
     params: { ...app, flag: Schema.String },
-    search: { ...appSearch, experiment: optional(UrlString) },
+    search: {
+      ...appSearch,
+      experiment: optional(UrlString),
+      variants: optional(UrlString),
+      held: optional(UrlString),
+      declared: optional(UrlBoolean),
+      pins: optional(UrlNumber),
+      exposed: optional(UrlBoolean),
+    },
   }),
   Jobs: Route.make('/apps/:app/jobs', { params: app, search: appSearch }),
   Email: Route.make('/apps/:app/email', { params: app, search: appSearch }),

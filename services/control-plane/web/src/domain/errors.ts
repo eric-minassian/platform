@@ -101,18 +101,19 @@ export function toApiFailure(error: unknown): ApiFailure {
       return new ApiFailure({
         kind,
         status,
+        // Plain words for a person; the status stays in `status`, for a tooltip.
         message:
           reason.description ??
           (status >= 500
-            ? `The platform's API failed to answer (${status}).`
-            : `The platform's API refused the request (${status}).`),
+            ? 'The platform ran into a problem. Try again in a moment.'
+            : 'The platform refused the request.'),
       });
     }
     // The browser says only "Failed to fetch" (or its own wording) when nothing answered.
     if (reason._tag === 'TransportError') {
       return new ApiFailure({
         kind: 'unreachable',
-        message: "Couldn't reach the platform's API. Check your connection.",
+        message: "Couldn't reach the platform. Check your connection.",
       });
     }
     return new ApiFailure({ kind: 'invalid', message: error.message });

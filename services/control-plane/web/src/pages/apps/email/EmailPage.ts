@@ -11,31 +11,36 @@ import {
   QUERY_RESOLUTION_MS,
   type SuppressedAddress,
 } from '@ericminassian/platform-core';
-import { absurd, Schema } from 'effect';
+import { absurd, Effect, Schema, Stream } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Command, Head, UiSchema } from 'effect/ui';
-import { Html } from 'effect/ui/html';
+import { Command, Head, Subscription, UiSchema } from 'effect/ui';
+import { Html, HtmlCommand } from 'effect/ui/html';
 import { ToastProvider } from 'effect/ui/kit';
-import { failureMessage, failureOf } from '#domain/errors';
+import { type ApiFailure, failureMessage, failureOf } from '#domain/errors';
 import { fmtDateTime, fmtNum, fmtPct, relTime, type Tone } from '#domain/format';
 import { drawnWindow } from '#domain/view';
 import { ChartSkeleton, LEGEND_SLOT_PX } from '../../../charts/Legend.ts';
 import { PointsChart, type PointSeries } from '../../../charts/PointsChart.ts';
 import { pageTitle, stageOf, timeOf } from '../../../links.ts';
 import { GetEmail, ListSuppressed, ResumeEmail, Unsuppress } from '../../../queries/email.ts';
+import { stageMemory } from '../../../queries/remembered.ts';
 import { windowArgs } from '../../../queries/window.ts';
 import { AppRoute } from '../../../routes.ts';
 import { ConsoleKey } from '../../../shell/ConsoleKey.ts';
 import { ConfirmDialog } from '../../../ui/Confirm.ts';
+import { ErrorState } from '../../../ui/ErrorState.ts';
 import { Page } from '../../../ui/Page.ts';
 import {
   Button,
+  EmptyLoading,
   EmptyState,
   Flash,
+  Ghost,
   PageHeader,
   Panel,
-  Skeleton,
+  SkeletonText,
   Stat,
+  StatLoading,
   StatusChip,
 } from '../../../ui/parts.ts';
 
@@ -81,25 +86,57 @@ const outcomes = (points: ReadonlyArray<EmailPoint>) =>
   });
 
 /** The chart's height; the loading page keeps its frame at this size. */
+/** The figures over the chart, in order. */
+const FIGURES = ['Sending', 'Today', 'Messages sent', 'Bounce rate', 'Complaint rate'];
+
 const DELIVERY_HEIGHT = 200;
 const DELIVERY_TITLE = 'Delivery';
 const DELIVERY_DESCRIPTION = 'Mail sent, by what SES did with it';
 
+/**
+ * What the suppression list showed last time, by stage: its rows (the first page's at most, as a
+ * load reads) and whether there were more. Its next load draws that many, and on a page still
+ * reading whether the stage sends at all, the list's card, as it had one.
+ */
+const Listed = Schema.Struct({ rows: Schema.Finite, more: Schema.Boolean });
+type Listed = typeof Listed.Type;
+const listedMemory = stageMemory('suppressed', Listed);
+const listedKey = (route: typeof EmailRoute.Type) => `${route.params.app}/${stageOf(route)}`;
+/** The addresses one read lists (the API's page). */
+const SUPPRESSED_PAGE = 100;
+
+const RememberListed = Command.make(
+  'RememberSuppressed',
+  { args: { key: Schema.String, listed: Listed } },
+  ({ key, listed }) => listedMemory.write(key, listed),
+);
+
 const EmailMessage = UiSchema.TaggedEnum({
   ClickedResume: {},
-  ClickedRemove: { address: Schema.String },
+  /** `after`: the address listed after it (else before it), which focus goes on to once it's removed. */
+  ClickedRemove: { address: Schema.String, after: Schema.NullOr(Schema.String) },
   ClickedConfirmRemove: {},
   ClosedRemove: {},
   ClickedMore: {},
   Done: { toast: Schema.String },
-  Failed: { reason: Schema.String, where: Schema.Literals(['toast', 'remove']) },
+  Failed: { title: Schema.String, reason: Schema.optional(Schema.String) },
+  ReadRemembered: { key: Schema.String, listed: Schema.NullOr(Listed) },
+  ChangedSuppressed: {},
 });
 type Msg = typeof EmailMessage.Type;
 
 export const EmailPage = Html.component({
   name: 'EmailPage',
   props: Schema.Struct({ route: EmailRoute }),
-  model: Schema.Struct({ removing: Schema.NullOr(Schema.String), removeError: Schema.NullOr(Schema.String) }),
+  model: Schema.Struct({
+    /** The address the dialog asks about, kept while it closes. */
+    removing: Schema.NullOr(Schema.String),
+    open: Schema.Boolean,
+    /** `ClickedRemove`'s `after`. */
+    after: Schema.NullOr(Schema.String),
+    /** What this browser remembers the suppression list showing (`key`: its stage). */
+    remembered: Schema.NullOr(Schema.Struct({ key: Schema.String, listed: Listed })),
+  }),
   message: EmailMessage,
   reads: { prefs: ConsoleKey },
   queries: {
@@ -118,11 +155,24 @@ export const EmailPage = Html.component({
         AsyncResult.isSuccess(queries.stats) && queries.stats.value.sending !== undefined
           ? { app: props.route.params.app, stage: stageOf(props.route) }
           : undefined,
+      onChange: () => EmailMessage.ChangedSuppressed(),
     },
   },
-  restore: () => ({ removing: null, removeError: null }),
+  restore: (model) => ({ ...model, removing: null, open: false, after: null }),
 }).make({
-  init: () => ({ removing: null, removeError: null }),
+  // What the list showed last time, read before the first paint so its loading state holds it.
+  init: ({ props }) => {
+    const key = listedKey(props.route);
+    const listed = listedMemory.read(key);
+    return { removing: null, open: false, after: null, remembered: listed === null ? null : { key, listed } };
+  },
+  subscriptions: ({ props }) => [
+    Subscription.make('remembered', listedKey(props.route), (key) =>
+      Stream.fromEffect(
+        Effect.sync(() => EmailMessage.ReadRemembered({ key, listed: listedMemory.read(key) })),
+      ),
+    ),
+  ],
   update: ($, message) => {
     const app = $.props.route.params.app;
     const stage = stageOf($.props.route);
@@ -132,43 +182,78 @@ export const EmailPage = Html.component({
           ResumeEmail.make({ app, stage }).pipe(
             Command.match({
               onSuccess: () => EmailMessage.Done({ toast: `Sending resumed on ${stage}` }),
-              onFailure: (failure) =>
-                EmailMessage.Failed({ reason: failureMessage(failure), where: 'toast' }),
+              onFailure: (failure) => EmailMessage.Failed({ title: failureMessage(failure) }),
             }),
           ),
         );
       case 'ClickedRemove':
-        return $.evolve({ removing: message.address, removeError: null });
+        return $.evolve({ removing: message.address, open: true, after: message.after });
       case 'ClosedRemove':
-        return $.evolve({ removing: null, removeError: null });
+        return $.evolve({ open: false });
       case 'ClickedConfirmRemove': {
         const address = $.model.removing;
-        if (address === null) return $.model;
-        return $.evolve({ removeError: null }).run(
-          Unsuppress.make({ app, stage, address }).pipe(
-            Command.match({
-              onSuccess: () =>
-                EmailMessage.Done({ toast: `${address} can receive mail from ${stage} again` }),
-              onFailure: (failure) =>
-                EmailMessage.Failed({ reason: failureMessage(failure), where: 'remove' }),
-            }),
-          ),
-        );
+        if (address === null || !$.model.open) return $.model;
+        // The dialog closes and the row goes at once (`Unsuppress`'s optimistic patch); a failure
+        // puts the row back and says why in a toast. The Remove pressed goes with its row, and focus
+        // goes on to the next address's, or the card once none are left.
+        const after = $.model.after;
+        return $.evolve({ open: false })
+          .run(
+            Unsuppress.make({ app, stage, address }).pipe(
+              Command.match({
+                onSuccess: () =>
+                  EmailMessage.Done({ toast: `${address} can receive mail from ${stage} again` }),
+                onFailure: (failure) =>
+                  EmailMessage.Failed({
+                    title: `Couldn't remove ${address}`,
+                    reason: failureMessage(failure),
+                  }),
+              }),
+            ),
+          )
+          .run(
+            HtmlCommand.Focus.make({ ref: after === null ? SuppressedPanel : RemoveButton.at(after) }).pipe(
+              Command.asNoop,
+            ),
+          );
       }
       case 'ClickedMore':
         return $.loadMore('suppressed');
       case 'Done':
-        return $.evolve({ removing: null }).send(ToastProvider, {
+        return $.send(ToastProvider, {
           _tag: 'RequestedAdd',
           toast: { id: `email:${message.toast}`, title: message.toast, type: 'success' },
         });
       case 'Failed':
-        return message.where === 'remove'
-          ? $.evolve({ removeError: message.reason })
-          : $.send(ToastProvider, {
-              _tag: 'RequestedAdd',
-              toast: { id: `email-failed:${message.reason}`, title: message.reason, type: 'error' },
-            });
+        return $.send(ToastProvider, {
+          _tag: 'RequestedAdd',
+          toast: {
+            id: `email-failed:${message.title}`,
+            title: message.title,
+            ...(message.reason === undefined ? {} : { description: message.reason }),
+            type: 'error',
+          },
+        });
+      case 'ReadRemembered':
+        return message.listed === null || $.model.remembered?.key === message.key
+          ? $.model
+          : $.evolve({ remembered: { key: message.key, listed: message.listed } });
+      case 'ChangedSuppressed': {
+        const result = $.queries.suppressed;
+        if (!AsyncResult.isSuccess(result) || result.waiting) return $.model;
+        const key = listedKey($.props.route);
+        const n = result.value.items.length;
+        const listed = {
+          rows: Math.min(n, SUPPRESSED_PAGE),
+          more: n > SUPPRESSED_PAGE || result.value.more._tag !== 'End',
+        };
+        const was = $.model.remembered;
+        return was?.key === key && was.listed.rows === listed.rows && was.listed.more === listed.more
+          ? $.model
+          : $.evolve({ remembered: { key, listed } }).run(
+              RememberListed.make({ key, listed }).pipe(Command.asNoop),
+            );
+      }
       default:
         return absurd<never>(message);
     }
@@ -179,47 +264,56 @@ export const EmailPage = Html.component({
     const stage = stageOf(route);
     const time = timeOf(route);
     const result = h.queries.stats;
+    const remembered = model.remembered?.key === listedKey(route) ? model.remembered.listed : null;
+    // The header's line in every state, so it's as tall as it loaded: its sender once that's known.
+    const about = [`SES activity of ${stage}'s mail.`];
     if (AsyncResult.isInitial(result)) {
       // The loaded page's shape: the sender line, the figures, the chart's frame and the list.
       return Page(h, {
         children: [
-          h.header
-            .class('grid gap-1')
-            .children(h.h1.class('t-heading-xl').children('Email'), Skeleton(h, 'h-4 w-72 max-w-full')),
+          PageHeader(h, {
+            title: 'Email',
+            about: [
+              h.span
+                .class('flex h-5 items-center')
+                .children(h.span.class('skeleton block h-3.5 w-72 max-w-full').attr('aria-hidden', 'true')),
+            ],
+          }),
           h.div
             .class('stats')
             .attr('aria-busy', 'true')
             .children(
-              Array.from({ length: 5 }, (_, i) =>
-                h.div
-                  .key(String(i))
-                  .class('panel stat')
-                  .children(Skeleton(h, 'h-4 w-20'), Skeleton(h, 'h-7 w-24')),
-              ),
+              FIGURES.map((label) => h.div.key(label).class('panel').children(StatLoading(h, label))),
             ),
           Panel(h, {
             title: DELIVERY_TITLE,
             description: DELIVERY_DESCRIPTION,
             children: [ChartSkeleton(h, DELIVERY_HEIGHT + LEGEND_SLOT_PX)],
           }),
+          // A stage that had a list has a sender: its card is there from the first paint.
+          remembered === null ? null : suppressionList(h, AsyncResult.initial(), remembered),
         ],
       });
     }
     if (!AsyncResult.isSuccess(result)) {
-      // The page keeps its header; the failure is a framed card where the figures would be.
+      // The page keeps its header; the failure is a framed card where the figures would be, keyed so
+      // it mounts there rather than moving one of the loading cards into place.
       const failure = failureOf(result);
       return Page(h, {
         children: [
-          PageHeader(h, { title: 'Email' }),
+          PageHeader(h, { title: 'Email', about }),
           Panel(h, {
             label: 'Email',
             children: [
-              h.p
-                .class('t-secondary')
-                .attr('role', 'alert')
-                .children(failure === undefined ? "Email couldn't be read." : failureMessage(failure)),
+              ErrorState(h, {
+                key: 'error',
+                props: {
+                  title: "Couldn't load the email activity",
+                  ...(failure === undefined ? {} : { failure }),
+                },
+              }),
             ],
-          }),
+          }).key('failed'),
         ],
       });
     }
@@ -227,11 +321,12 @@ export const EmailPage = Html.component({
     if (!s.enabled) {
       return Page(h, {
         children: [
-          PageHeader(h, { title: 'Email' }),
+          PageHeader(h, { title: 'Email', about }),
           Panel(h, {
             label: 'Email',
             children: [
               EmptyState(h, {
+                icon: 'envelope',
                 title: `No email on ${stage}`,
                 children: [
                   'Set ',
@@ -242,7 +337,7 @@ export const EmailPage = Html.component({
                 ],
               }),
             ],
-          }),
+          }).key('disabled'),
         ],
       });
     }
@@ -255,14 +350,19 @@ export const EmailPage = Html.component({
     // "No outcome yet" only when some mail has none: otherwise every bar is settled.
     const series = OUTCOMES.filter((o) => o.key !== 'pending' || delivery.some((p) => p.pending > 0));
     const step = QUERY_RESOLUTION_MS[s.res];
-    const now = (s.points.length === 0 ? 0 : Date.parse(s.points.at(-1)!.ts)) + step;
+    // Now, as the answer came (it doesn't say when it was read): the last bucket still counting is
+    // hatched and the axis ends here, unless the window ended before its last bucket did.
+    const now = Math.min(
+      result.timestamp,
+      (s.points.length === 0 ? 0 : Date.parse(s.points.at(-1)!.ts)) + step,
+    );
     return Page(h, {
       children: [
         PageHeader(h, {
           title: 'Email',
           about:
             s.from === undefined
-              ? undefined
+              ? about
               : ['Sends from ', h.span.class('text-[var(--heading)]').children(s.from)],
         }),
         s.sending !== undefined && paused ? pausedNotice(h, s.sending, h.isRunning(ResumeEmail)) : null,
@@ -342,7 +442,6 @@ export const EmailPage = Html.component({
               kind: 'bar',
               unit: 'count',
               height: DELIVERY_HEIGHT,
-              totalLabel: 'Sent',
               empty: 'No mail sent in this range',
               ariaLabel: 'Emails sent, by whether they were delivered, bounced or reported as spam',
               time,
@@ -352,18 +451,17 @@ export const EmailPage = Html.component({
             }),
           ],
         }),
-        s.sending === undefined ? null : suppressionList(h, h.queries.suppressed),
+        s.sending === undefined ? null : suppressionList(h, h.queries.suppressed, remembered),
         model.removing === null
           ? null
           : ConfirmDialog(h, {
               key: `remove:${model.removing}`,
-              open: true,
+              open: model.open,
               title: `Remove ${model.removing}?`,
               description: `SES sends mail from ${stage} to this address again.`,
               confirmLabel: 'Remove address',
               danger: true,
-              running: h.isRunning(Unsuppress),
-              error: model.removeError,
+              running: false,
               onConfirm: EmailMessage.ClickedConfirmRemove(),
               onClose: EmailMessage.ClosedRemove(),
             }),
@@ -398,75 +496,170 @@ const pausedNotice = (h: Html.H<Msg>, sending: EmailSending, running: boolean) =
   });
 };
 
+const LOADING_ADDRESSES = ['jo.marsh@example.com', 'billing@acme.co', 'noreply@mailer.dev'];
+
+/**
+ * The list while it's read: its table, headings and all, with rows in the elements loaded ones
+ * draw (shimmers for their words, the reason's chip and Remove unseen under theirs), as many as it
+ * showed last time, and Load more's bar when there was more.
+ */
+const listLoading = (h: Html.H<Msg>, listed: Listed) =>
+  h.div
+    .attr('aria-busy', 'true')
+    .children(
+      h.table
+        .class('tbl')
+        .children(
+          h.thead.children(
+            h.tr.children(
+              h.th.attr('scope', 'col').children('Address'),
+              h.th.attr('scope', 'col').children('Reason'),
+              h.th.class('max-sm:hidden').attr('scope', 'col').children('Since'),
+              h.th.attr('scope', 'col').children(h.span.class('sr-only').children('Actions')),
+            ),
+          ),
+          h.tbody.children(
+            Array.from({ length: Math.min(listed.rows, SUPPRESSED_PAGE) }, (_, i) =>
+              h.tr
+                .key(String(i))
+                .children(
+                  h.td
+                    .class('w-full max-w-0')
+                    .children(
+                      h.span
+                        .class('mono block truncate')
+                        .children(SkeletonText(h, LOADING_ADDRESSES[i % LOADING_ADDRESSES.length]!)),
+                    ),
+                  h.td.children(Ghost(h, 'rounded-full', [StatusChip(h, 'warn', 'Bounce')])),
+                  h.td
+                    .class('t-secondary whitespace-nowrap max-sm:hidden')
+                    .children(SkeletonText(h, '3 days ago')),
+                  h.td
+                    .class('w-0 py-0 text-right')
+                    .children(
+                      Ghost(h, 'rounded-(--radius-control)', [Button(h, { size: 's' }).children('Remove')]),
+                    ),
+                ),
+            ),
+          ),
+        ),
+      listed.more
+        ? h.div
+            .class('border-t border-[var(--divider-2)] px-4 py-2.5')
+            .children(
+              Ghost(h, 'rounded-(--radius-control)', [Button(h, { size: 's' }).children('Load more')]),
+            )
+        : null,
+    );
+
+/** The list's head and a row, px (`.tbl`), and its empty state's room (`.empty`). */
+const HEAD_PX = 34;
+const ROW_PX = 34.6;
+const EMPTY_PX = 140;
+
+/**
+ * The room a failed read keeps for the list: what its loading state drew (its empty state's, or as
+ * many rows as last time, as far as a first visit's three), so the card doesn't change size around
+ * its failure, nor stay as long as a long list for one line.
+ */
+const failedRoom = (remembered: Listed | null): number => {
+  const rows = Math.min(remembered?.rows ?? 3, 3);
+  return rows === 0 ? EMPTY_PX : Math.round(HEAD_PX + rows * ROW_PX);
+};
+
+/** What focus goes on to once an address is removed: the next one's Remove, or the card. */
+const RemoveButton = Html.ref('SuppressedRemove', 'button');
+const SuppressedPanel = Html.ref('Suppressed', 'section');
+
 const suppressionList = (
   h: Html.H<Msg>,
   result: AsyncResult.AsyncResult<
     { readonly items: ReadonlyArray<SuppressedAddress>; readonly more: { readonly _tag: string } },
-    unknown
+    ApiFailure
   >,
+  remembered: Listed | null,
 ) => {
   const rows = AsyncResult.isSuccess(result) ? result.value.items : [];
   const more = AsyncResult.isSuccess(result) ? result.value.more : undefined;
   const hasMore = more !== undefined && more._tag !== 'End';
   const tone = (reason: SuppressedAddress['reason']): Tone => (reason === 'complaint' ? 'bad' : 'warn');
-  return Panel(h, {
-    title: 'Suppression list',
-    description: 'Addresses SES no longer sends to from this stage, after a bounce or a complaint',
-    flush: true,
-    children: [
-      AsyncResult.isFailure(result) && rows.length === 0
-        ? h.p.class('t-secondary px-4 pb-4').attr('role', 'alert').children("The list couldn't be read.")
-        : null,
-      AsyncResult.isInitial(result)
-        ? h.div
-            .class('grid gap-3 p-4')
-            .attr('aria-busy', 'true')
-            .children(Array.from({ length: 3 }, (_, i) => Skeleton(h, 'h-5 w-full').key(String(i))))
-        : rows.length === 0
-          ? EmptyState(h, { title: 'No suppressed addresses' })
-          : h.table
-              .class('tbl')
-              .attr('aria-label', 'Suppressed addresses')
-              .children(
-                h.thead.children(
-                  h.tr.children(
-                    h.th.attr('scope', 'col').children('Address'),
-                    h.th.attr('scope', 'col').children('Reason'),
-                    h.th.class('max-sm:hidden').attr('scope', 'col').children('Since'),
-                    h.th.attr('scope', 'col').children(h.span.class('sr-only').children('Actions')),
-                  ),
-                ),
-                h.tbody.children(
-                  rows.map((r) =>
-                    h.tr.key(r.address).children(
-                      // Takes the room the other columns leave, and truncates there rather than widening the table.
-                      h.td
-                        .class('w-full max-w-0')
-                        .children(h.span.class('mono block truncate').children(r.address)),
-                      h.td.children(
-                        StatusChip(h, tone(r.reason), r.reason === 'complaint' ? 'Complaint' : 'Bounce'),
+  return (
+    Panel(h, {
+      title: 'Suppression list',
+      description: 'Addresses SES no longer sends to from this stage, after a bounce or a complaint',
+      flush: true,
+      children: [
+        AsyncResult.isInitial(result)
+          ? remembered?.rows === 0
+            ? EmptyLoading(h)
+            : listLoading(h, remembered ?? { rows: 3, more: false })
+          : // A list that couldn't be read isn't known to be empty: its failure, not its empty state.
+            AsyncResult.isFailure(result) && rows.length === 0
+            ? ErrorState(h, {
+                key: 'error:suppressed',
+                props: {
+                  title: "Couldn't load the suppression list",
+                  inline: true,
+                  height: failedRoom(remembered),
+                  ...(failureOf(result) === undefined ? {} : { failure: failureOf(result)! }),
+                },
+              })
+            : rows.length === 0
+              ? EmptyState(h, { icon: 'envelope', title: 'No suppressed addresses' })
+              : h.table
+                  .class('tbl')
+                  .attr('aria-label', 'Suppressed addresses')
+                  .children(
+                    h.thead.children(
+                      h.tr.children(
+                        h.th.attr('scope', 'col').children('Address'),
+                        h.th.attr('scope', 'col').children('Reason'),
+                        h.th.class('max-sm:hidden').attr('scope', 'col').children('Since'),
+                        h.th.attr('scope', 'col').children(h.span.class('sr-only').children('Actions')),
                       ),
-                      h.td
-                        .class('t-secondary whitespace-nowrap max-sm:hidden')
-                        .attr('title', fmtDateTime(r.since))
-                        .children(relTime(r.since)),
-                      h.td.class('w-0 py-0 text-right').children(
-                        Button(h, { size: 's' })
-                          .attr('aria-label', `Remove ${r.address}`)
-                          .on('click', EmailMessage.ClickedRemove({ address: r.address }))
-                          .children('Remove'),
+                    ),
+                    h.tbody.children(
+                      rows.map((r, at) =>
+                        h.tr.key(r.address).children(
+                          // Takes the room the other columns leave, and truncates there rather than widening the table.
+                          h.td
+                            .class('w-full max-w-0')
+                            .children(h.span.class('mono block truncate').children(r.address)),
+                          h.td.children(
+                            StatusChip(h, tone(r.reason), r.reason === 'complaint' ? 'Complaint' : 'Bounce'),
+                          ),
+                          h.td
+                            .class('t-secondary whitespace-nowrap max-sm:hidden')
+                            .attr('title', fmtDateTime(r.since))
+                            .children(relTime(r.since)),
+                          h.td.class('w-0 py-0 text-right').children(
+                            Button(h, { size: 's' })
+                              .ref(RemoveButton.at(r.address))
+                              .attr('aria-label', `Remove ${r.address}`)
+                              .on(
+                                'click',
+                                EmailMessage.ClickedRemove({
+                                  address: r.address,
+                                  after: (rows[at + 1] ?? rows[at - 1])?.address ?? null,
+                                }),
+                              )
+                              .children('Remove'),
+                          ),
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ),
-      hasMore
-        ? h.div.class('border-t border-[var(--divider-2)] px-4 py-2.5').children(
-            Button(h, { size: 's', disabled: more?._tag === 'Loading' })
-              .on('click', EmailMessage.ClickedMore())
-              .children(more?._tag === 'Loading' ? 'Loading…' : 'Load more'),
-          )
-        : null,
-    ],
-  });
+        hasMore
+          ? h.div.class('border-t border-[var(--divider-2)] px-4 py-2.5').children(
+              Button(h, { size: 's', disabled: more?._tag === 'Loading' })
+                .on('click', EmailMessage.ClickedMore())
+                .children(more?._tag === 'Loading' ? 'Loading…' : 'Load more'),
+            )
+          : null,
+      ],
+    })
+      // Where focus goes once the last address is removed, and its row with it.
+      .ref(SuppressedPanel)
+      .attr('tabindex', '-1')
+  );
 };

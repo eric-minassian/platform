@@ -1,11 +1,13 @@
 /**
- * Cost per day from Cost Explorer, as bars with their legend. Its days are UTC
+ * Cost per day from Cost Explorer, as bars. Its days are UTC
  * dates, so the chart reads them in UTC whatever the viewer's time zone (a day
  * drawn in local time would start the evening before), and it draws no
- * deployment markers, which mean nothing at a day's scale.
+ * deployment markers, which mean nothing at a day's scale. The latest day is
+ * partial, and drawn so. One series (an app's cost) is named by its panel's
+ * title: no legend, and no line kept for one.
  */
 import type { Html } from 'effect/ui/html';
-import { ChartLegend, LEGEND_SLOT_PX } from './Legend.ts';
+import { ChartEmpty, ChartLegend, LEGEND_SLOT_PX } from './Legend.ts';
 import { TimeChart } from './TimeChart.ts';
 
 const DAY = 86_400_000;
@@ -38,17 +40,20 @@ export const DailyCostChart = <M>(
       values: dates.map((d) => byDate.get(d) ?? null),
     };
   });
+  const legend = series.length > 1;
   if (timestamps.length === 0) {
-    return h.div
-      .class('chart-empty')
-      .style({ height: `${height + LEGEND_SLOT_PX}px` })
-      .children('No cost recorded yet');
+    return ChartEmpty(h, {
+      height: height + (legend ? LEGEND_SLOT_PX : 0),
+      message: 'No cost recorded yet',
+    });
   }
   return h.div.class('flex min-w-0 flex-col').children(
-    ChartLegend(h, {
-      items: series.map((s) => ({ id: s.key, label: s.label, color: s.color })),
-      line: false,
-    }),
+    legend
+      ? ChartLegend(h, {
+          items: series.map((s) => ({ id: s.key, label: s.label, color: s.color })),
+          line: false,
+        })
+      : null,
     TimeChart(
       h,
       {
@@ -62,7 +67,9 @@ export const DailyCostChart = <M>(
         ariaLabel: options.ariaLabel,
         markers: [],
         utc: true,
-        now: (timestamps.at(-1) ?? 0) + DAY,
+        // The latest day is still being counted (Cost Explorer's figures for it are partial): its bar
+        // is hatched and its tooltip says "so far", as every chart's last bucket does.
+        now: (timestamps.at(-1) ?? 0) + DAY / 2,
         zoomable: false,
       },
       { empty: 'No cost recorded yet' },

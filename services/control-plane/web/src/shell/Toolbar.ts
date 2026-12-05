@@ -3,32 +3,37 @@
  * app (Observability / Traces), then the page's controls, the time window with
  * its auto-refresh only on pages that read one, and the alerts and help
  * drawers. On a phone the app and stage take the breadcrumb's place, and a
- * section's pages sit in tabs under the bar. When the API stops answering it
- * says so here, once, with Retry.
+ * section's pages sit in tabs under the bar. When reads fail it says so here,
+ * once, in the bar's own row (`ReadsNotice`), with which and a Retry.
  */
 import type { AppSummary, DeploymentRecord } from '@ericminassian/platform-core';
 import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
-import { shortId } from '#domain/format';
+import { DialogTrigger } from 'effect/ui/kit';
+import { failureOf } from '#domain/errors';
+import { shortId, shortTraceId } from '#domain/format';
 import { ACCESS_ITEM, listedPages, navItemOf, navTagOf, sectionOf } from '#domain/nav';
 import { REFRESH_INTERVALS } from '#domain/prefs';
-import { timeFormat } from '#domain/time';
 import { ApiStatus } from '../api/ApiActivity.ts';
 import { appsHref, hereOf, orgsHref, pageHref, settingsHref, stageOf, timeOf } from '../links.ts';
 import { ListAlertRules } from '../queries/alerts.ts';
 import { GetAppSummary, ListApps } from '../queries/apps.ts';
 import { GetDeployment } from '../queries/deployments.ts';
-import { RefreshWindow, RetryReads } from '../queries/refresh.ts';
+import { RefreshWindow } from '../queries/refresh.ts';
+import { GetTrace } from '../queries/traces.ts';
 import { AppRoute, type AppPageRoute, isAppPage, isTimed } from '../routes.ts';
 import { Icon } from '../ui/Icon.ts';
 import { MenuButton, type MenuEntry } from '../ui/MenuButton.ts';
-import { Button, CountBadge, IconButton } from '../ui/parts.ts';
+import { Button, CountBadge, IconButton, Skeleton } from '../ui/parts.ts';
+import { withMod } from '../ui/shortcut.ts';
 import { ConsoleKey, ConsoleMessage } from './ConsoleKey.ts';
+import { drawerId } from './Drawers.ts';
+import { ReadsNotice } from './ReadsNotice.ts';
 import { ScopeSwitcher } from './ScopeSwitcher.ts';
-import { liveArgs, stagePages } from './stagePages.ts';
-import { AtLeastSchema, TimePicker } from './TimePicker.ts';
+import { isUnknownApp, liveArgs, Remembered, stagePages } from './stagePages.ts';
+import { TimePicker } from './TimePicker.ts';
 
 export const Drawer = Schema.Literals(['alerts', 'help']);
 export type Drawer = typeof Drawer.Type;
@@ -38,7 +43,6 @@ const ToolbarMessage = UiSchema.TaggedEnum({
   ClickedSearch: {},
   ClickedDrawer: { drawer: Drawer },
   ClickedRefresh: {},
-  ClickedRetry: {},
   PickedRefreshInterval: { value: Schema.String },
 });
 
@@ -56,7 +60,8 @@ export const Toolbar = Html.component({
     status: ApiStatus,
     /** The page reads the time window: the picker shows. */
     timed: Schema.Boolean,
-    atLeast: Schema.optional(AtLeastSchema),
+    /** The pages this browser remembered of each app/stage when the console loaded. */
+    pages: Remembered,
   }),
   model: Schema.Null,
   message: ToolbarMessage,
@@ -74,6 +79,17 @@ export const Toolbar = Html.component({
       args: ({ props }) => (isAppPage(props.route) ? { app: props.route.params.app } : undefined),
     },
     live: { query: GetDeployment, args: ({ props, queries }) => liveArgs(props.route, queries.summary) },
+    // The trace page's own read (the same arguments, so the same request): whether its id is found.
+    trace: {
+      query: GetTrace,
+      args: ({ props }) => {
+        const route = props.route;
+        if (route._tag !== 'Trace') return undefined;
+        const { app, trace } = route.params;
+        const at = route.search.at;
+        return { app, stage: stageOf(route), trace, ...(at === undefined ? {} : { at }) };
+      },
+    },
   },
 }).make({
   init: () => null,
@@ -82,7 +98,6 @@ export const Toolbar = Html.component({
     ClickedSearch: ($) => $.emit(ToolbarEvents.RequestedSearch()),
     ClickedDrawer: ($, { drawer }) => $.emit(ToolbarEvents.RequestedDrawer({ drawer })),
     ClickedRefresh: ($) => $.run(RefreshWindow.make()),
-    ClickedRetry: ($) => $.run(RetryReads.make()),
     PickedRefreshInterval: ($, { value }) => {
       const refreshMs = REFRESH_INTERVALS.find((r) => String(r.value) === value)?.value;
       return refreshMs === undefined
@@ -105,12 +120,22 @@ export const Toolbar = Html.component({
       ...(r.value === prefs.refreshMs ? { selected: true } : {}),
     }));
     const interval = REFRESH_INTERVALS.find((r) => r.value === prefs.refreshMs)?.label ?? 'Off';
-    const crumbs = crumbsOf(route);
+    // An app that doesn't exist has no window to pick or sections to list: its page says it's not found.
+    const unknown = isUnknownApp(route, h.queries.summary);
+    // A trace that isn't found is named as it was typed, as its page names it: its short form
+    // could be any trace's.
+    const trace = h.queries.trace;
+    const missing = AsyncResult.isSuccess(trace)
+      ? trace.value.events.length === 0
+      : AsyncResult.isFailure(trace) && failureOf(trace)?.kind === 'not_found';
+    const crumbs = unknown
+      ? [{ label: 'Apps', href: appsHref(hereOf(route)) }, { label: 'Not found' }]
+      : crumbsOf(route, missing);
     return h.div.class('topbar-wrap').children(
       h.header.class('topbar').children(
         IconButton(h, { icon: 'side-bar', label: 'Navigation' })
           .class('topbar-desk')
-          .attr('aria-keyshortcuts', 'Meta+B Control+B')
+          .attrs({ title: `Navigation (${withMod('B')})`, 'aria-keyshortcuts': 'Meta+B Control+B' })
           .on('click', ToolbarMessage.ClickedNavToggle()),
         h.span.class('topbar-sep topbar-desk').attr('aria-hidden', 'true'),
         breadcrumbs(h, crumbs),
@@ -120,14 +145,11 @@ export const Toolbar = Html.component({
             props: { route, look: 'bar' },
           }),
         ),
-        h.span.class('flex-1'),
-        status.failing === null ? null : apiNotice(h, status, prefs.utc),
-        h.props.timed && isTimed(route)
+        // The bar's spacer: the notice appears at its right end, in room that was already free.
+        ReadsNotice(h, { key: 'reads', props: { status } }),
+        h.props.timed && !unknown && isTimed(route)
           ? [
-              TimePicker(h, {
-                key: 'time',
-                props: { route, ...(h.props.atLeast === undefined ? {} : { atLeast: h.props.atLeast }) },
-              }),
+              TimePicker(h, { key: 'time', props: { route } }),
               live
                 ? h.div
                     .key('refresh')
@@ -161,42 +183,51 @@ export const Toolbar = Html.component({
           : null,
         Button(h, { variant: 'icon', icon: 'search' })
           .class('topbar-phone')
-          .attrs({ 'aria-label': 'Search', title: 'Search (⌘K)' })
+          .attrs({ 'aria-label': 'Search', title: `Search (${withMod('K')})` })
           .on('click', ToolbarMessage.ClickedSearch()),
-        h.button
-          .class('btn relative')
-          .attrs({
-            type: 'button',
+        // The drawers' triggers: a press on one isn't a press outside its drawer, and focus comes back to it.
+        DialogTrigger(h, {
+          element: h.button.class('btn relative').attrs({
             'data-variant': 'icon',
             'aria-label': firing > 0 ? `Alerts, ${firing} firing` : 'Alerts',
             title: 'Alerts',
-            'aria-expanded': drawer === 'alerts' ? 'true' : 'false',
-          })
-          .on('click', ToolbarMessage.ClickedDrawer({ drawer: 'alerts' }))
-          .children(
-            Icon(h, 'notification'),
-            firing > 0
-              ? h.span.class('absolute -top-0.5 -right-0.5').children(CountBadge(h, firing, 'firing'))
-              : null,
-          ),
-        IconButton(h, { icon: 'support', label: 'Help' })
-          .attr('aria-expanded', drawer === 'help' ? 'true' : 'false')
-          .on('click', ToolbarMessage.ClickedDrawer({ drawer: 'help' })),
+          }),
+          props: { open: drawer === 'alerts', popupId: drawerId('alerts') },
+          onPress: ToolbarMessage.ClickedDrawer({ drawer: 'alerts' }),
+        }).children(
+          Icon(h, 'notification'),
+          firing > 0
+            ? h.span.class('absolute -top-0.5 -right-0.5').children(CountBadge(h, firing, 'firing'))
+            : null,
+        ),
+        DialogTrigger(h, {
+          element: h.button
+            .class('btn topbar-help')
+            .attrs({ 'data-variant': 'icon', 'aria-label': 'Help', title: 'Help' }),
+          props: { open: drawer === 'help', popupId: drawerId('help') },
+          onPress: ToolbarMessage.ClickedDrawer({ drawer: 'help' }),
+        }).children(Icon(h, 'support')),
       ),
-      isAppPage(route) ? sectionTabs(h, route, h.queries) : null,
+      isAppPage(route) && !unknown ? sectionTabs(h, route, h.queries, h.props.pages) : null,
     );
   },
 });
 
-/** The one thing of a list a page shows, as its list names it: a short id, a flag's name. */
-const thingOf = (route: AppRoute): string =>
-  // A trace id's random part leads (W3C); `shortId` keeps an id's end.
+/**
+ * The one thing of a list a page shows, as its page's title names it: an id, a flag's name; one
+ * that's `missing`, whole, as the not-found page shows it.
+ */
+const thingOf = (route: AppRoute, missing: boolean): string =>
+  // As the trace's page titles it (`shortTraceId`).
   route._tag === 'Trace'
-    ? route.params.trace.slice(0, 8)
+    ? missing
+      ? route.params.trace
+      : shortTraceId(route.params.trace)
     : route._tag === 'Deployment'
       ? shortId(route.params.deployment)
-      : route._tag === 'Session'
-        ? shortId(route.params.sid)
+      : // Sixteen characters, whole on the session's page too.
+        route._tag === 'Session'
+        ? route.params.sid
         : route._tag === 'Flag'
           ? route.params.flag
           : '';
@@ -207,7 +238,7 @@ interface Crumb {
 }
 
 /** Where you are in the app (the scope switcher says which app): its section, its page, the one thing. */
-const crumbsOf = (route: AppRoute): readonly Crumb[] => {
+const crumbsOf = (route: AppRoute, missing: boolean): readonly Crumb[] => {
   const here = hereOf(route);
   if (isAppPage(route)) {
     const app = route.params.app;
@@ -221,7 +252,11 @@ const crumbsOf = (route: AppRoute): readonly Crumb[] => {
       return [...head, { label: route.search.tab === 'access' ? ACCESS_ITEM.label : item.label }];
     }
     if (item.tag !== route._tag) {
-      return [...head, { label: item.label, href: pageHref(app, item.tag, here) }, { label: thingOf(route) }];
+      return [
+        ...head,
+        { label: item.label, href: pageHref(app, item.tag, here) },
+        { label: thingOf(route, missing) },
+      ];
     }
     return [...head, { label: item.label }];
   }
@@ -261,12 +296,25 @@ const sectionTabs = (
     readonly apps: AsyncResult.AsyncResult<ReadonlyArray<AppSummary>, unknown>;
     readonly live: AsyncResult.AsyncResult<DeploymentRecord, unknown>;
   },
+  remembered: Remembered,
 ) => {
   const current = navTagOf(route._tag);
-  const section = listedPages(stagePages(route, queries, {}).shown, current).find((s) =>
-    s.items.some((item) => item.tag === current),
-  );
-  if (section === undefined || section.items.length < 2) return null;
+  const shown = stagePages(route, queries, remembered).shown;
+  const section = listedPages(shown, current).find((s) => s.items.some((item) => item.tag === current));
+  if (section === undefined) return null;
+  // Its other pages wait on the stage's parts (Resources): the row holds its place with shimmers,
+  // so the page under it doesn't move down when they land.
+  if (shown === undefined && section.items.length < (sectionOf(route._tag)?.items.length ?? 0)) {
+    return h.div
+      .class('section-tabs tabs topbar-phone')
+      .attr('aria-hidden', 'true')
+      .children(
+        ['a', 'b', 'c'].map((k) =>
+          h.span.key(`pending:${k}`).class('tab').children(Skeleton(h, 'my-1 h-3 w-14')),
+        ),
+      );
+  }
+  if (section.items.length < 2) return null;
   const here = hereOf(route);
   const app = route.params.app;
   const tab = route._tag === 'Settings' ? (route.search.tab ?? 'general') : undefined;
@@ -296,19 +344,3 @@ const sectionTabs = (
       ),
     );
 };
-
-/** The API stopped answering: what's on screen is as of when it last did. */
-const apiNotice = (h: Html.H<typeof ToolbarMessage.Type>, status: ApiStatus, utc: boolean) =>
-  h.div
-    .class('api-notice')
-    .attr('role', 'status')
-    .children(
-      Icon(h, 'status-warning', 's'),
-      h.span.children(
-        status.failing === 'offline' ? "Can't reach the API" : 'Some reads failed',
-        status.dataFrom === null
-          ? null
-          : ` · as of ${timeFormat(utc, { hour: '2-digit', minute: '2-digit' })(status.dataFrom)}`,
-      ),
-      Button(h, { size: 's' }).on('click', ToolbarMessage.ClickedRetry()).children('Retry'),
-    );

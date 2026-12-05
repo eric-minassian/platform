@@ -18,8 +18,9 @@
       :root[data-color-scheme='dark'] {
         color-scheme: dark;
       }
+      /* The canvas tokens' colours (src/ui/tokens.css), so nothing changes colour as it loads. */
       html {
-        background: light-dark(#f9f9f9, #100f0d);
+        background: light-dark(#f4f4f5, #000000);
       }
       @media (scripting: enabled) {
         #app > [data-static] {
@@ -39,6 +40,7 @@
   </head>
   <body>
     <div id="app"><!--agent-guide--></div>
+    <script type="module" src="/src/preload.ts"></script>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

@@ -5,6 +5,7 @@
  */
 import {
   checkSeriesQuery,
+  type ErrorGroup,
   type JobStats,
   REALTIME_MEASURES,
   type StageCompute,
@@ -16,7 +17,7 @@ import { AppEmail } from '../email.ts';
 import { checkLogFilters } from '../insights.ts';
 import { AppQueues } from '../jobs/queues.ts';
 import { AppRealtime } from '../jobs/realtime.ts';
-import { Logs, logGroupOf, STREAM_MESSAGE } from '../logs.ts';
+import { Logs, logGroupOf, STREAM_MESSAGE, type Seen } from '../logs.ts';
 import { type DeploymentWithManifest, type StageItem, stageCompute } from '../records.ts';
 import { Deployments } from '../repos/deployments.ts';
 import { Stages } from '../repos/stages.ts';
@@ -35,6 +36,13 @@ const rangeOf = (query: RangeQuery, defaultRange?: string) =>
   Effect.map(Clock.currentTimeMillis, (now) =>
     parseRange({ from: query.from, to: query.to, range: query.range ?? defaultRange, res: query.res }, now),
   );
+
+/** When an error group was first and last seen (epoch ms), unless its row's times don't read as times. */
+const seenOf = (g: ErrorGroup): Seen | undefined => {
+  const first = Date.parse(g.firstSeen);
+  const last = Date.parse(g.lastSeen);
+  return Number.isFinite(first) && Number.isFinite(last) ? { first, last } : undefined;
+};
 
 const isRealtimeMeasure = (m: string | undefined): m is (typeof REALTIME_MEASURES)[number] =>
   REALTIME_MEASURES.some((x) => x === m);
@@ -343,13 +351,7 @@ export const ObserveLive = HttpApiBuilder.group(
               ),
             ),
           );
-        const seen = Option.flatMap(group, (g) => {
-          const first = Date.parse(g.firstSeen);
-          const last = Date.parse(g.lastSeen);
-          return Number.isFinite(first) && Number.isFinite(last)
-            ? Option.some({ first, last })
-            : Option.none();
-        });
+        const seen = Option.isSome(group) ? seenOf(group.value) : undefined;
         return yield* logs.errorOccurrences({
           app,
           stage,
@@ -357,7 +359,22 @@ export const ObserveLive = HttpApiBuilder.group(
           from: range.from,
           to: range.to,
           res: query.res,
-          ...(Option.isSome(seen) ? { seen: seen.value } : {}),
+          ...(seen ? { seen } : {}),
+        });
+      }),
+
+      errorsOccurrences: Effect.fn('observe.errorsOccurrences')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const range = yield* rangeOf(query, '7d');
+        // The groups' first and last occurrences bound the read, and how many rows it can have.
+        const groups = yield* telemetry.errors(app, stage);
+        return yield* logs.errorsOccurrences({
+          app,
+          stage,
+          from: range.from,
+          to: range.to,
+          res: query.res,
+          seen: groups.map(seenOf),
         });
       }),
     });

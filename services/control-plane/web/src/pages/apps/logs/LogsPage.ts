@@ -10,7 +10,7 @@ import { AsyncResult } from 'effect/reactivity';
 import { Command, Head, Router, UiSchema } from 'effect/ui';
 import { Html, HtmlCommand, HtmlSubscription } from 'effect/ui/html';
 import { fmtNum } from '#domain/format';
-import { DEFAULT_RANGE, rangeMs, zoomTo } from '#domain/time';
+import { zoomTo } from '#domain/time';
 import { Facets, filterCount, Volume } from '../../../features/logs/Facets.ts';
 import { Insights } from '../../../features/logs/Insights.ts';
 import { LogDetail } from '../../../features/logs/LogDetail.ts';
@@ -117,7 +117,7 @@ const SearchBox = Html.component({
                     SearchBoxMessage.ClickedClear(),
                   )
                 : model.draft === ''
-                  ? h.span.class('mr-1').attr('aria-hidden', 'true').children(Kbd(h, '/'))
+                  ? h.span.class('mr-1 key-hint').attr('aria-hidden', 'true').children(Kbd(h, '/'))
                   : null,
             ),
         ),
@@ -251,10 +251,6 @@ export const LogsPage = Html.component({
     const f = route.search.f ?? {};
     const window = windowArgs(time, h.reads.prefs.refreshMs);
     const live = AsyncResult.isSuccess(h.queries.live) ? h.queries.live.value : undefined;
-    const span =
-      time.from !== undefined && time.to !== undefined
-        ? time.to - time.from
-        : (rangeMs(time.range ?? DEFAULT_RANGE) ?? 0);
     const scoped = {
       ...(q === undefined ? {} : { q }),
       ...(hasFilters(f) ? { f } : {}),
@@ -409,7 +405,6 @@ export const LogsPage = Html.component({
                   props: {
                     source,
                     open: model.open?.key ?? null,
-                    withDate: mode === 'search' && span > 86_400_000,
                     // Filtered to one level, every row would carry the same tint.
                     tinted: f.levels?.length !== 1,
                     label: mode === 'live' ? 'Live log lines' : 'Log lines',

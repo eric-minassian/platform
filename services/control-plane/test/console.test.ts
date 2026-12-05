@@ -283,7 +283,7 @@ describe('explorer views', () => {
     expect(
       resolveView(view, [{ ...quiet, series: [{ key: 'all', values: [12, 30, 9], samples: [40, 400, 30] }] }])
         .notes,
-    ).toEqual(['too few requests for a line: each bucket is a dot']);
+    ).toEqual(['too few requests for a line']);
   });
 
   it('names a job without its kind unless another kind shares the name', () => {

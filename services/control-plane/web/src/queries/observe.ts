@@ -1,8 +1,9 @@
 /**
  * Reads of a stage's telemetry over a window: series, uptime, routes, custom
- * metrics, rate limits and errors. Each answer over a moving window keeps the
- * moment it was read (`at`), which is "now" for what it shows: the axis ends
- * there, and the bucket it falls in is still counting.
+ * metrics, rate limits and errors. Each answer over a window keeps when it was
+ * read (`now`) and the moment it runs to (`at`, `shownUntil`): now, or a fixed
+ * window's end once that's past. The axis ends at `at`, and the bucket it falls
+ * in is still counting when `at` is now, or cut short by a window that ended.
  */
 import {
   CustomMetricsResponse,
@@ -20,21 +21,25 @@ import { Clock, Effect, Schema } from 'effect';
 import { Query } from 'effect/ui';
 import { ApiFailure, toApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
-import { apiWindow, ConsoleTag, followLive, WindowArgs, WindowTag } from './window.ts';
+import { apiWindow, ConsoleTag, followLive, shownUntil, WindowArgs, WindowTag } from './window.ts';
 
-/** An answer, with when it was read (epoch ms). */
+/** An answer, with when it was read and the moment it runs to (epoch ms). */
 const Read = <S extends Schema.Top & { readonly DecodingServices: never; readonly EncodingServices: never }>(
   value: S,
-) => Schema.Struct({ at: Schema.Finite, value });
+) => Schema.Struct({ at: Schema.Finite, now: Schema.Finite, value });
 
 export const SeriesRead = Read(SeriesResponse);
 export type SeriesRead = typeof SeriesRead.Type;
 
 const stageWindow = { app: AppName, stage: StageName, window: WindowArgs };
 
-/** Reads `effect` and notes the moment it asked. */
-const timed = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  Effect.zipWith(Clock.currentTimeMillis, effect, (at, value) => ({ at, value }));
+/** Reads `effect` over `window` and notes when, and the moment its answer runs to. */
+const timed = <A, E, R>(window: WindowArgs, effect: Effect.Effect<A, E, R>) =>
+  Effect.zipWith(Clock.currentTimeMillis, effect, (now, value) => ({
+    at: shownUntil(window, now),
+    now,
+    value,
+  }));
 
 export const ErrorsTag = Query.Tag('errors');
 
@@ -56,6 +61,7 @@ export class GetSeries extends Query.Service<GetSeries>()('console/observe/GetSe
       ({ api, call }) =>
         ({ app, stage, window, res, query }) =>
           timed(
+            window,
             call(
               api.observe.series({
                 params: { app },
@@ -67,7 +73,11 @@ export class GetSeries extends Query.Service<GetSeries>()('console/observe/GetSe
   );
 }
 
-export const ViewRead = Schema.Struct({ at: Schema.Finite, responses: Schema.Array(SeriesResponse) });
+export const ViewRead = Schema.Struct({
+  at: Schema.Finite,
+  now: Schema.Finite,
+  responses: Schema.Array(SeriesResponse),
+});
 export type ViewRead = typeof ViewRead.Type;
 
 /**
@@ -97,7 +107,11 @@ export class GetView extends Query.Service<GetView>()('console/observe/GetView',
           ),
         { concurrency: 'unbounded' },
       ),
-      (reads) => ({ at: Math.min(...reads.map((r) => r.at)), responses: reads.map((r) => r.value) }),
+      (reads) => ({
+        at: Math.min(...reads.map((r) => r.at)),
+        now: Math.min(...reads.map((r) => r.now)),
+        responses: reads.map((r) => r.value),
+      }),
     ),
   );
 }
@@ -135,7 +149,10 @@ export class GetRoutes extends Query.Service<GetRoutes>()('console/observe/GetRo
       ConsoleClient,
       ({ api, call }) =>
         ({ app, stage, window }) =>
-          timed(call(api.observe.routes({ params: { app }, query: { stage, ...apiWindow(window) } }))),
+          timed(
+            window,
+            call(api.observe.routes({ params: { app }, query: { stage, ...apiWindow(window) } })),
+          ),
     ),
   );
 }
@@ -154,7 +171,10 @@ export class GetCustomMetrics extends Query.Service<GetCustomMetrics>()('console
       ConsoleClient,
       ({ api, call }) =>
         ({ app, stage, window }) =>
-          timed(call(api.observe.customMetrics({ params: { app }, query: { stage, ...apiWindow(window) } }))),
+          timed(
+            window,
+            call(api.observe.customMetrics({ params: { app }, query: { stage, ...apiWindow(window) } })),
+          ),
     ),
   );
 }
@@ -173,7 +193,10 @@ export class GetLimits extends Query.Service<GetLimits>()('console/observe/GetLi
       ConsoleClient,
       ({ api, call }) =>
         ({ app, stage, window }) =>
-          timed(call(api.observe.limits({ params: { app }, query: { stage, ...apiWindow(window) } }))),
+          timed(
+            window,
+            call(api.observe.limits({ params: { app }, query: { stage, ...apiWindow(window) } })),
+          ),
     ),
   );
 }

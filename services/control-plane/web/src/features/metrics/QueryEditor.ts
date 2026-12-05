@@ -27,35 +27,18 @@ import { AsyncResult } from 'effect/reactivity';
 import { UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { VITAL_LABELS } from '#domain/analytics';
+import { type ApiFailure, failureOf } from '#domain/errors';
 import { parseExpr } from '#domain/expr';
 import { fmtNum } from '#domain/format';
+import { METRIC_LABELS } from '#domain/series';
 import { ListEventNames } from '../../queries/metrics.ts';
 import { GetCustomMetrics, GetLimits, GetRoutes } from '../../queries/observe.ts';
 import { ListJobStats } from '../../queries/traces.ts';
 import { WindowArgs } from '../../queries/window.ts';
+import { ErrorState } from '../../ui/ErrorState.ts';
 import { Button, IconButton } from '../../ui/parts.ts';
 import { SelectField } from '../../ui/SelectField.ts';
 import { type PickerOption, ValuePicker } from './ValuePicker.ts';
-
-export const METRIC_LABELS: Record<SeriesMetric, string> = {
-  requests: 'Requests',
-  page_views: 'Page views',
-  edge_requests: 'Edge requests',
-  latency: 'Latency',
-  cold_starts: 'Cold starts',
-  jobs: 'Job runs',
-  job_duration: 'Job duration',
-  custom: 'Custom metric',
-  rate_limit: 'Rate limit checks',
-  realtime: 'Realtime',
-  visitors: 'Visitors',
-  sessions: 'Sessions',
-  browser_views: 'Browser page views',
-  browser_errors: 'Browser errors',
-  failed_calls: 'Failed calls',
-  vitals: 'Web vitals',
-  events: 'Events',
-};
 
 export const STAT_LABELS: Record<SeriesStat, string> = {
   count: 'count',
@@ -117,6 +100,18 @@ export function withFilter(q: NamedSeriesQuery, patch: Partial<SeriesFilter>): N
 }
 
 type KnownKind = 'routes' | 'jobs' | 'custom' | 'limits' | 'events';
+
+/** Each kind's read, as one type: what any of them answered matters only as far as it failed. */
+const readsOf = (q: Record<KnownKind, AsyncResult.AsyncResult<unknown, ApiFailure>>) => q;
+
+/** What each kind's read lists, in a failure's words ("Couldn't load the routes"). */
+const KNOWN_NAMES: Record<KnownKind, string> = {
+  routes: 'routes',
+  jobs: 'jobs',
+  custom: 'custom metrics',
+  limits: 'rate limits',
+  events: 'events',
+};
 
 /** Where each metric's filter values come from. */
 const KNOWN_KIND: Partial<Record<SeriesMetric, KnownKind>> = {
@@ -217,6 +212,12 @@ export const QueryRow = Html.component({
               : KNOWN_KIND[query.metric] === 'events' && AsyncResult.isSuccess(q.events)
                 ? q.events.value.events.map((e) => ({ value: e.name, hint: fmtNum(e.count) }))
                 : [];
+    const kind = KNOWN_KIND[query.metric];
+    // Its values' read failed: the pickers say so where the values would be listed.
+    const unread =
+      kind !== undefined && AsyncResult.isFailure(readsOf(q)[kind])
+        ? `Couldn't load the ${KNOWN_NAMES[kind]}`
+        : undefined;
     const problem = checkSeriesQuery(query, { alert: !grouping });
     const groups = METRIC_GROUP_BY[query.metric];
     const outcomes: ReadonlyArray<NonNullable<SeriesFilter['outcome']>> =
@@ -248,7 +249,7 @@ export const QueryRow = Html.component({
     ) =>
       ValuePicker(h, {
         key,
-        props,
+        props: props.options === known && unread !== undefined ? { ...props, unread } : props,
         onEmit: { Changed: ({ values }) => pick(values) },
       });
     return h.div
@@ -566,12 +567,35 @@ export const QueryEditorEvents = UiSchema.TaggedEnum({ Changed: { view: MetricsV
 
 const changed = (view: MetricsView) => QueryEditorEvents.Changed({ view });
 
+/** The values a kind's read lists for the view's first query of that kind: its rows' read, shared. */
+const knownArgs = (
+  props: {
+    readonly view: MetricsView;
+    readonly app: AppName;
+    readonly stage: StageName;
+    readonly window: WindowArgs;
+  },
+  kind: KnownKind,
+) => {
+  const query = props.view.queries.find((q) => KNOWN_KIND[q.metric] === kind);
+  return query === undefined ? undefined : scopeOf({ ...props, query });
+};
+
 export const QueryEditor = Html.component({
   name: 'QueryEditor',
   props: Schema.Struct({ view: MetricsView, app: AppName, stage: StageName, window: WindowArgs }),
   model: Schema.Null,
   message: QueryEditorMessage,
   events: QueryEditorEvents,
+  // The reads its rows' pickers list values from (the same requests): one that failed is said once,
+  // with Retry, in the editor's own line, where it's on the first screen.
+  queries: {
+    routes: { query: GetRoutes, args: ({ props }) => knownArgs(props, 'routes') },
+    jobs: { query: ListJobStats, args: ({ props }) => knownArgs(props, 'jobs') },
+    custom: { query: GetCustomMetrics, args: ({ props }) => knownArgs(props, 'custom') },
+    limits: { query: GetLimits, args: ({ props }) => knownArgs(props, 'limits') },
+    events: { query: ListEventNames, args: ({ props }) => knownArgs(props, 'events') },
+  },
 }).make({
   init: () => null,
   update: {
@@ -619,6 +643,9 @@ export const QueryEditor = Html.component({
   view: (h) => {
     const { view, app, stage, window } = h.props;
     const expressions = view.expressions ?? [];
+    const reads = readsOf(h.queries);
+    const unread = (Object.keys(KNOWN_NAMES) as KnownKind[]).filter((k) => AsyncResult.isFailure(reads[k]));
+    const failure = unread.length === 0 ? undefined : failureOf(reads[unread[0]!]);
     return h.section
       .class('panel query-editor')
       .attr('aria-label', 'Queries')
@@ -659,14 +686,29 @@ export const QueryEditor = Html.component({
           Button(h, { size: 's', icon: 'add-plus', disabled: expressions.length >= 8 })
             .on('click', QueryEditorMessage.ClickedAddExpression())
             .children('Expression'),
-          h.span
-            .class('t-small t-secondary')
-            .children(
-              'Math on the queries by letter, e.g. ',
-              h.code.class('mono').children('100 * b / a'),
-              '.',
-            ),
+          // A failed read of the pickers' values in the hint's place, on its line: nothing moves.
+          unread.length > 0
+            ? ErrorState(h, {
+                key: 'unread',
+                props: {
+                  title: `Couldn't load the ${listOf(unread.map((k) => KNOWN_NAMES[k]))}`,
+                  inline: true,
+                  flush: true,
+                  ...(failure === undefined ? {} : { failure }),
+                },
+              })
+            : h.span
+                .class('t-small t-secondary')
+                .children(
+                  'Math on the queries by letter, e.g. ',
+                  h.code.class('mono').children('100 * b / a'),
+                  '.',
+                ),
         ),
       );
   },
 });
+
+/** Names in a sentence: "routes", "routes and jobs", "routes, jobs and events". */
+const listOf = (names: ReadonlyArray<string>): string =>
+  names.length <= 1 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;

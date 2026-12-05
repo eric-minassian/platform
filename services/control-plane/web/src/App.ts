@@ -51,11 +51,14 @@ import { AppRoute, type AppPageRoute, isAppPage, type ShellRoute } from './route
 import { AppShell } from './shell/AppShell.ts';
 import { ConsoleProvider } from './shell/ConsoleProvider.ts';
 import { Remembered } from './shell/stagePages.ts';
-import { Toasts } from './shell/Toasts.ts';
+import { PressUndo, ToastActions, Toasts } from './shell/Toasts.ts';
+import { Viewport } from './shell/viewport.ts';
 import { PageLoading } from './ui/PageLoading.ts';
 
 export const AppMessage = UiSchema.TaggedEnum({
   ChangedRoute: { route: AppRoute },
+  /** A toast's Undo was pressed: its id, without `undo:`. */
+  ClickedUndo: { id: Schema.String },
 });
 
 /**
@@ -67,6 +70,7 @@ const RootLive = QueriesLive.pipe(
   Layer.provideMerge(ApiActivity.layer),
   Layer.provideMerge(Query.layer().pipe(Layer.provide(PresenceLive))),
   Layer.provideMerge(Toaster.layer),
+  Layer.provideMerge(PressUndo.layer.pipe(Layer.provideMerge(ToastActions.layer))),
   Layer.provideMerge(ChartFrames.layer),
 );
 
@@ -159,13 +163,17 @@ const shellPage = (h: Html.H<typeof AppMessage.Type>, route: ShellRoute) => {
 export const App = Html.component({
   name: 'App',
   // The root's route arrives as a seed; each later one comes from the Router subscription.
-  props: Schema.Struct({ route: AppRoute, prefs: Prefs, pages: Remembered }),
+  // `viewport`: the window's breakpoints as the entry mounted the console, for the shell's first frame.
+  props: Schema.Struct({ route: AppRoute, prefs: Prefs, pages: Remembered, viewport: Viewport }),
   model: Schema.Struct({ route: AppRoute }),
   message: AppMessage,
 })
   .make({
     init: ($) => ({ route: $.props.route }),
-    update: (_, { route }) => ({ route }),
+    update: {
+      ChangedRoute: ($, { route }) => $.evolve({ route }),
+      ClickedUndo: ($, { id }) => $.run(PressUndo.make({ id })),
+    },
     subscriptions: ({ model }) => [
       Router.subscription(AppRoute, model.route, (route) => AppMessage.ChangedRoute({ route })),
     ],
@@ -183,9 +191,10 @@ export const App = Html.component({
                 h,
                 AppShell(h, {
                   key: 'shell',
-                  props: { route, pages: h.props.pages },
+                  props: { route, pages: h.props.pages, viewport: h.props.viewport },
                   slots: { page: shellPage(h, route) },
                 }),
+                (id) => AppMessage.ClickedUndo({ id }),
               ),
       }),
   })

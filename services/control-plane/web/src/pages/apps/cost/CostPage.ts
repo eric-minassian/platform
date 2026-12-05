@@ -6,18 +6,20 @@
 import type { StageCompute } from '@ericminassian/platform-core';
 import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Head } from 'effect/ui';
+import { Head, type View } from 'effect/ui';
 import { Html } from 'effect/ui/html';
-import { failureMessage, failureOf } from '#domain/errors';
+import { failureOf } from '#domain/errors';
 import { fmtNum, fmtUsd, fmtUsdEstimate, relTime } from '#domain/format';
 import { DailyCostChart } from '../../../charts/DailyCostChart.ts';
-import { ChartSkeleton, LEGEND_SLOT_PX } from '../../../charts/Legend.ts';
+import { ChartSkeleton } from '../../../charts/Legend.ts';
 import { COMPUTE_LABEL } from '../../../features/deployments/parts.ts';
 import { pageTitle } from '../../../links.ts';
 import { GetCost } from '../../../queries/cost.ts';
 import { AppRoute } from '../../../routes.ts';
+import { ErrorState } from '../../../ui/ErrorState.ts';
 import { Page } from '../../../ui/Page.ts';
-import { Badge, PageHeader, Panel, Skeleton, Stat } from '../../../ui/parts.ts';
+import { Badge, PageHeader, Panel, Stat, StatLoading } from '../../../ui/parts.ts';
+import { Term } from '../../../ui/Term.ts';
 
 const CostRoute = AppRoute.subset(['Cost']);
 
@@ -38,6 +40,8 @@ export const CostPage = Html.component({
       title: 'Cost',
       description: "Cost Explorer's figures for resources tagged to this app, refreshed daily.",
     });
+    // While it's read, the page in its loaded shape: the figures' labels and fixed notes around
+    // shimmers, and the chart's card with its subtitle, a chart's height and its footer.
     if (AsyncResult.isInitial(result)) {
       return Page(h, {
         children: [
@@ -46,14 +50,14 @@ export const CostPage = Html.component({
             .class('stats')
             .attr('aria-busy', 'true')
             .children(
-              Array.from({ length: 3 }, (_, i) =>
+              Object.values<Figure>(FIGURES).map(({ label, note }) =>
                 h.div
-                  .key(String(i))
-                  .class('panel stat')
-                  .children(Skeleton(h, 'h-4 w-20'), Skeleton(h, 'h-7 w-24')),
+                  .key(label)
+                  .class('panel')
+                  .children(StatLoading(h, label, note)),
               ),
             ),
-          Panel(h, { title: 'Cost per day', children: [ChartSkeleton(h, 200 + LEGEND_SLOT_PX)] }),
+          dailyPanel(h, ChartSkeleton(h, CHART_HEIGHT)),
         ],
       });
     }
@@ -62,15 +66,17 @@ export const CostPage = Html.component({
       return Page(h, {
         children: [
           header,
+          // A card of its own (keyed): mounted in place under the header, not the loading state's
+          // chart card slid up into the figures' row.
           Panel(h, {
             label: 'Cost',
             children: [
-              h.p
-                .class('t-secondary')
-                .attr('role', 'alert')
-                .children(failure === undefined ? "The cost couldn't be read." : failureMessage(failure)),
+              ErrorState(h, {
+                key: 'error',
+                props: { title: "Couldn't load the cost", ...(failure === undefined ? {} : { failure }) },
+              }),
             ],
-          }),
+          }).key('failed'),
         ],
       });
     }
@@ -80,47 +86,60 @@ export const CostPage = Html.component({
     return Page(h, {
       children: [
         header,
-        h.div.class('stats').children(
-          h.div.class('panel').children(
-            Stat(h, {
-              label: 'Month to date',
-              value: fmtUsd(c.monthToDateUsd),
-              note: 'this calendar month, UTC',
-            }),
+        h.div
+          .class('stats')
+          .children(
+            figure(h, FIGURES.month, fmtUsd(c.monthToDateUsd)),
+            figure(h, FIGURES.week, fmtUsd(last7)),
+            figure(h, FIGURES.average, fmtUsd(average), `over ${c.days.length} days`),
           ),
-          h.div.class('panel').children(
-            Stat(h, {
-              label: 'Last 7 days',
-              value: fmtUsd(last7),
-              note: 'the latest day may be partial',
-            }),
-          ),
-          h.div.class('panel').children(
-            Stat(h, {
-              label: 'Daily average',
-              value: fmtUsd(average),
-              note: `over ${c.days.length} days`,
-            }),
-          ),
+        dailyPanel(
+          h,
+          DailyCostChart(h, {
+            series: [{ key: 'usd', label: 'Cost', color: 'var(--chart-1)', days: c.days }],
+            ariaLabel: `${app} cost per day`,
+            height: CHART_HEIGHT,
+          }),
         ),
-        Panel(h, {
-          title: 'Cost per day',
-          description: 'Resources tagged to the app',
-          children: [
-            DailyCostChart(h, {
-              series: [{ key: 'usd', label: 'Cost', color: 'var(--chart-1)', days: c.days }],
-              ariaLabel: `${app} cost per day`,
-            }),
-            h.footer
-              .class('panel-footer t-small t-secondary -mx-4 -mb-4 mt-4')
-              .children('Shared platform resources (router, tables, buckets) count under Platform.'),
-          ],
-        }),
         c.compute === undefined || c.compute.length === 0 ? null : computePanel(h, c.compute),
       ],
     });
   },
 });
+
+interface Figure {
+  readonly label: string;
+  /** A note that doesn't wait on the answer, drawn while it's read too. */
+  readonly note?: string;
+}
+
+/** The figures over the chart. */
+const FIGURES = {
+  month: { label: 'Month to date', note: 'this calendar month, UTC' },
+  week: { label: 'Last 7 days', note: 'the latest day may be partial' },
+  average: { label: 'Daily average' },
+} satisfies Record<string, Figure>;
+
+const figure = <M>(h: Html.H<M>, f: Figure, value: string, note?: string) =>
+  h.div
+    .key(f.label)
+    .class('panel')
+    .children(Stat(h, { label: f.label, value, note: f.note ?? note }));
+
+const CHART_HEIGHT = 200;
+
+/** Cost per day, around its chart (or the chart's skeleton). */
+const dailyPanel = <M, R>(h: Html.H<M>, chart: View.Content<M, R>) =>
+  Panel(h, {
+    title: 'Cost per day',
+    description: 'Resources tagged to the app',
+    children: [
+      chart,
+      h.footer
+        .class('panel-footer t-small t-secondary -mx-4 -mb-4 mt-4')
+        .children('Shared platform resources (router, tables, buckets) count under Platform.'),
+    ],
+  });
 
 /** A mode's estimate; the cheaper of the two says so in a badge, not in a coloured figure. */
 const estimate = <M>(h: Html.H<M>, usd: number, cheaper: boolean, detail: string) =>
@@ -146,8 +165,12 @@ const computePanel = <M>(h: Html.H<M>, stages: ReadonlyArray<StageCompute>) =>
               h.th.attr('scope', 'col').children('Stage'),
               h.th.attr('scope', 'col').children('Runs in'),
               h.th.attr('scope', 'col').children(h.span.class('mono t-small').children('web.compute')),
-              h.th.attrs({ scope: 'col', 'data-numeric': '' }).children('Request mode'),
-              h.th.attrs({ scope: 'col', 'data-numeric': '' }).children('Instance mode'),
+              h.th
+                .attrs({ scope: 'col', 'data-numeric': '' })
+                .children(Term(h, { key: 'request', props: { term: 'request' } })),
+              h.th
+                .attrs({ scope: 'col', 'data-numeric': '' })
+                .children(Term(h, { key: 'instance', props: { term: 'instance' } })),
               h.th.attrs({ scope: 'col', 'data-numeric': '' }).children('Requests a month'),
             ),
           ),

@@ -939,6 +939,56 @@ describe('logs, traces and Logs Insights', () => {
   );
 });
 
+describe('every error group’s occurrences', () => {
+  it.effect('reads where the stage’s groups were seen, over a week unless asked', () =>
+    Effect.gen(function* () {
+      const group = {
+        fingerprint: '0a1b2c3d',
+        stage: 'prod',
+        name: 'TypeError',
+        message: 'x is undefined',
+        source: 'http',
+        count: 3,
+        firstSeen: '2026-11-15T09:00:00.000Z',
+        lastSeen: '2026-11-15T10:00:00.000Z',
+        status: 'open' as const,
+        sample: {},
+      };
+      const seen: unknown[] = [];
+      const bob = (yield* setup({
+        store: memoryState({ apps: [shop] }),
+        telemetry: {
+          errors: (_app, stage) =>
+            Effect.succeed(
+              stage === 'prod' ? [group, { ...group, fingerprint: 'ffff0000', lastSeen: 'garbled' }] : [],
+            ),
+        },
+        logs: {
+          errorsOccurrences: ({ stage, from, to, res, seen: sightings }) =>
+            Effect.sync(
+              () => (
+                seen.push({ stage, span: to - from, res, sightings }),
+                { res: '1h' as const, timestamps: [], groups: [] }
+              ),
+            ),
+        },
+      }))('bob');
+      yield* bob.observe.errorsOccurrences({ ...shopParams, query: {} });
+      yield* bob.observe.errorsOccurrences({ ...shopParams, query: { range: '24h', res: '30m' } });
+      // A group whose times don't read could be anywhere in the range.
+      const sightings = [{ first: Date.parse(group.firstSeen), last: Date.parse(group.lastSeen) }, undefined];
+      assert.deepStrictEqual(seen, [
+        { stage: 'prod', span: 7 * 86_400_000, res: undefined, sightings },
+        { stage: 'prod', span: 86_400_000, res: '30m', sightings },
+      ]);
+      assert.deepStrictEqual(
+        yield* refusal(bob.observe.errorsOccurrences({ params: { app: AppName.make('ops') }, query: {} })),
+        ['NotFound', 'not_found'],
+      );
+    }),
+  );
+});
+
 describe('manage', () => {
   it.effect('lists secrets against the live manifest and sets them', () =>
     Effect.gen(function* () {

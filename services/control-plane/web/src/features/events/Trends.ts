@@ -6,27 +6,41 @@
  */
 import { type EventsResponse, QueryResolution } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Schema } from 'effect';
+import { Effect, Schema, Stream } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { UiSchema } from 'effect/ui';
+import { Command, Subscription, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
-import { bucketWord, resMs, sourceNote } from '#domain/analytics';
-import { failureMessage, failureOf } from '#domain/errors';
-import { fmtNum, fmtPct } from '#domain/format';
+import { answeredAt, bucketWord, resMs, sourceNote } from '#domain/analytics';
+import { failureOf } from '#domain/errors';
+import { fmtNum } from '#domain/format';
 import { markersOf } from '#domain/markers';
 import { CATEGORICAL } from '#domain/series';
 import type { TimeSearch } from '#domain/time';
 import { drawnWindow } from '#domain/view';
 import { mergeBuckets } from '../../charts/axis.ts';
-import { ChartLegend, ChartSkeleton, LEGEND_SLOT_PX } from '../../charts/Legend.ts';
+import { ChartEmpty, ChartFailed, ChartLegend, ChartSkeleton, LEGEND_SLOT_PX } from '../../charts/Legend.ts';
 import type { ChartMarker } from '../../charts/overlay.ts';
 import { settled, Sparkline, SPARKLINE_POINTS } from '../../charts/Sparkline.ts';
 import { TimeChart } from '../../charts/TimeChart.ts';
 import { ListDeployments } from '../../queries/deployments.ts';
 import { GetEventPropNames, GetEventProps, ListEvents } from '../../queries/events.ts';
+import { stageMemory } from '../../queries/remembered.ts';
 import { WindowArgs } from '../../queries/window.ts';
 import { ConsoleKey } from '../../shell/ConsoleKey.ts';
-import { Badge, EmptyState, IconButton, Panel, Skeleton } from '../../ui/parts.ts';
+import { ErrorState } from '../../ui/ErrorState.ts';
+import {
+  Badge,
+  Delta,
+  EmptyLoading,
+  EmptyState,
+  FailedRoom,
+  IconButton,
+  Panel,
+  previousPeriod,
+  Skeleton,
+  SkeletonText,
+} from '../../ui/parts.ts';
+import { Row } from '../../ui/rows.ts';
 import { SelectField } from '../../ui/SelectField.ts';
 import { nextSort, Sort, SortHeader, sortedBy } from '../../ui/table.ts';
 import { Segmented } from '../analytics/parts.ts';
@@ -62,7 +76,18 @@ const TimeSearchSchema = Schema.Struct({
   to: Schema.optional(Schema.Finite),
 });
 
+/** The events a stage's table listed last time: its next load holds as many rows. */
+const rowsMemory = stageMemory('event-rows', Schema.Finite);
+
+const RememberRows = Command.make(
+  'RememberEventRows',
+  { args: { key: Schema.String, rows: Schema.Finite } },
+  ({ key, rows }) => rowsMemory.write(key, rows),
+);
+
 const TrendsMessage = UiSchema.TaggedEnum({
+  ReadRemembered: { rows: Schema.NullOr(Schema.Finite) },
+  ChangedEvents: {},
   PickedScale: { scale: Schema.Literals(['log', 'linear']) },
   ClickedHeader: { column: Schema.String, numeric: Schema.Boolean },
   ClickedEvent: { name: Schema.String },
@@ -92,7 +117,12 @@ export const Trends = Html.component({
     event: Schema.optional(Schema.String),
     prop: Schema.optional(Schema.String),
   }),
-  model: Schema.Struct({ scale: Schema.Literals(['log', 'linear']), sort: Schema.NullOr(Sort) }),
+  model: Schema.Struct({
+    scale: Schema.Literals(['log', 'linear']),
+    sort: Schema.NullOr(Sort),
+    /** The rows the stage's table listed last time; null before it's read, or on a first visit. */
+    remembered: Schema.NullOr(Schema.Finite),
+  }),
   message: TrendsMessage,
   events: TrendsEvents,
   reads: { prefs: ConsoleKey },
@@ -100,14 +130,31 @@ export const Trends = Html.component({
     events: {
       query: ListEvents,
       args: ({ props }) => ({ app: props.app, stage: props.stage, window: props.window, res: props.res }),
+      onChange: () => TrendsMessage.ChangedEvents(),
     },
     deployments: { query: ListDeployments, args: ({ props }) => ({ app: props.app, stage: props.stage }) },
   },
 }).make({
   // Events' counts run orders of magnitude apart: on a log scale the quiet ones aren't flat lines at 0.
-  init: () => ({ scale: 'log' as const, sort: null }),
+  init: () => ({ scale: 'log' as const, sort: null, remembered: null }),
+  subscriptions: ({ props }) => [
+    Subscription.make('remembered', `${props.app}/${props.stage}`, (key) =>
+      Stream.fromEffect(Effect.sync(() => TrendsMessage.ReadRemembered({ rows: rowsMemory.read(key) }))),
+    ),
+  ],
   update: ($, message) => {
     return TrendsMessage.match(message, {
+      ReadRemembered: (msg) => ($.model.remembered === null ? $.evolve({ remembered: msg.rows }) : $.model),
+      ChangedEvents: () => {
+        const result = $.queries.events;
+        if (!AsyncResult.isSuccess(result)) return $.model;
+        const rows = result.value.events.length;
+        return rows === $.model.remembered
+          ? $.model
+          : $.evolve({ remembered: rows }).run(
+              RememberRows.make({ key: `${$.props.app}/${$.props.stage}`, rows }).pipe(Command.asNoop),
+            );
+      },
       PickedScale: (msg) => $.evolve({ scale: msg.scale }),
       ClickedHeader: (msg) =>
         $.evolve({ sort: (sort) => nextSort(sort ?? BY_COUNT, msg.column, msg.numeric) }),
@@ -147,14 +194,17 @@ export const Trends = Html.component({
                 log: model.scale === 'log',
                 highlight: selected?.name,
                 time: h.props.time,
+                arrived: AsyncResult.isSuccess(result) ? result.timestamp : Date.parse(data.to),
                 utc: h.reads.prefs.utc,
                 markers,
               })
             : failure !== undefined
-              ? h.div
-                  .class('grid place-items-center')
-                  .style({ height: `${TREND_HEIGHT + LEGEND_SLOT_PX}px` })
-                  .children(h.p.class('t-secondary').attr('role', 'alert').children(failureMessage(failure)))
+              ? // The events' read, said once, first on screen, with Retry: the table under it keeps its room quietly.
+                ChartFailed(h, {
+                  height: TREND_HEIGHT + LEGEND_SLOT_PX,
+                  title: "Couldn't load the events",
+                  failure,
+                })
               : ChartSkeleton(h, TREND_HEIGHT + LEGEND_SLOT_PX),
         ],
       }),
@@ -166,13 +216,25 @@ export const Trends = Html.component({
         .children(
           Panel(h, {
             title: 'Events',
-            description: 'Declared in plat.config.ts, and the platform’s own',
+            description: "Declared in plat.config.ts, and the platform's own",
             flush: true,
             dimmed: AsyncResult.isSuccess(result) && result.waiting,
             children: [
               failure !== undefined && data === undefined
-                ? h.p.class('t-secondary px-4 py-6').attr('role', 'alert').children(failureMessage(failure))
-                : eventsTable(h, data, colors, model.sort ?? BY_COUNT, selected?.name),
+                ? // The room the table took while it was read, so the cards under it stay put; the
+                  // chart above says the read failed.
+                  FailedRoom(h, tableRoom(model.remembered ?? HELD_ROWS))
+                : data === undefined && model.remembered === 0
+                  ? EmptyLoading(h)
+                  : eventsTable(
+                      h,
+                      data,
+                      colors,
+                      model.sort ?? BY_COUNT,
+                      selected?.name,
+                      previousPeriod(h.props.time),
+                      model.remembered ?? HELD_ROWS,
+                    ),
             ],
           }),
           selected === undefined
@@ -206,6 +268,8 @@ const trendChart = (
     /** The table's open event, brought forward. */
     readonly highlight: string | undefined;
     readonly time: TimeSearch;
+    /** When the answer arrived, by the console's clock (`answeredAt`). */
+    readonly arrived: number;
     readonly utc: boolean;
     readonly markers: ReadonlyArray<ChartMarker>;
   },
@@ -214,16 +278,16 @@ const trendChart = (
     .slice(0, CHARTED)
     .map((e) => e.name);
   if (names.length === 0) {
-    return h.div
-      .class('chart-empty')
-      .style({ height: `${TREND_HEIGHT + LEGEND_SLOT_PX}px` })
-      .children(
+    return ChartEmpty(h, {
+      height: TREND_HEIGHT + LEGEND_SLOT_PX,
+      message: [
         'No events in this range. Track them with ',
-        h.code.class('mono').children('track()'),
+        h.code.children('track()'),
         ' from ',
-        h.code.class('mono').children('@ericminassian/platform/client'),
+        h.code.children('@ericminassian/platform/client'),
         '.',
-      );
+      ],
+    });
   }
   const lines = names.map((name) => ({
     key: name,
@@ -236,7 +300,7 @@ const trendChart = (
   }));
   const forward =
     options.highlight !== undefined && colors.has(options.highlight) ? options.highlight : undefined;
-  const now = Date.parse(data.to);
+  const now = answeredAt(options.time, data.to, options.arrived);
   return h.div.class('min-w-0').children(
     ChartLegend(h, { items: lines, line: true, highlight: forward }),
     TimeChart(
@@ -263,13 +327,19 @@ const trendChart = (
   );
 };
 
-/** An event's change from the period before; one decimal down the column, so its figures line up. */
-const change = (now: number, before: number): string => {
-  if (!before) return now ? 'new' : '—';
-  const c = (now - before) / before;
-  if (Math.abs(c) < 0.0005) return '0.0%';
-  return `${c > 0 ? '+' : '−'}${fmtPct(Math.abs(c), 1)}`;
-};
+/** The rows the table holds while it's read on a first visit. */
+const HELD_ROWS = 5;
+
+/**
+ * The room the table takes while it's read, px: its head (34) and as many rows as it holds, each
+ * as tall as its sparkline (37; 36 where the trend's column drops out), the last without its
+ * hairline; or its empty state's (140).
+ */
+const tableRoom = (rows: number) =>
+  rows === 0 ? { wide: 140, narrow: 140 } : { wide: 34 + rows * 37 - 1, narrow: 34 + rows * 36 - 1 };
+
+/** Event names' shapes while they're read. */
+const EVENTS_LIKE = ['$pageview', 'item.saved', 'source.added', 'search.run', 'digest.sent'];
 
 const eventsTable = (
   h: Html.H<typeof TrendsMessage.Type>,
@@ -277,9 +347,12 @@ const eventsTable = (
   colors: ReadonlyMap<string, string>,
   sort: Sort,
   selected: string | undefined,
+  against: string,
+  /** The rows held while the events are read. */
+  held: number,
 ) => {
   if (data !== undefined && data.events.length === 0)
-    return EmptyState(h, { title: 'No events in this range' });
+    return EmptyState(h, { icon: 'activity', title: 'No events in this range' });
   const header = (column: string, label: string, numeric: boolean) =>
     SortHeader(h, {
       key: column,
@@ -324,36 +397,51 @@ const eventsTable = (
         h.tr.children(
           header('name', 'Event', false),
           header('count', 'Count', true).class('w-24'),
-          header('change', 'vs previous', true).class('w-28'),
+          header('change', 'Change', true).class('w-28').attr('title', `vs ${against}`),
           h.th.class('w-32 max-sm:hidden').children('Trend'),
         ),
       ),
       h.tbody.children(
         data === undefined
-          ? Array.from({ length: 5 }, (_, i) =>
+          ? // Each cell's words in its element and the sparkline's height, so a row is as tall as it will be.
+            Array.from({ length: held }, (_, i) =>
               h.tr
                 .key(String(i))
                 .attr('aria-busy', 'true')
                 .children(
-                  h.td.children(Skeleton(h, 'h-3.5').style({ width: `${[50, 35, 60, 25, 40][i]}%` })),
-                  h.td.children(Skeleton(h, 'ml-auto h-3.5 w-10')),
-                  h.td.children(Skeleton(h, 'ml-auto h-3.5 w-12')),
-                  h.td.class('max-sm:hidden').children(Skeleton(h, 'h-3.5 w-24')),
+                  h.td
+                    .attr('data-truncate', '')
+                    .children(
+                      h.span
+                        .class('flex min-w-0 items-center gap-2')
+                        .children(
+                          h.span.class('legend-swatch shrink-0').attr('aria-hidden', 'true'),
+                          h.span
+                            .class('mono event-text truncate')
+                            .children(SkeletonText(h, EVENTS_LIKE[i % EVENTS_LIKE.length]!)),
+                        ),
+                    ),
+                  h.td.attr('data-numeric', '').children(SkeletonText(h, '1.2K')),
+                  // Its arrow and its words, as a change is drawn: its line is a touch taller than words.
+                  h.td
+                    .attr('data-numeric', '')
+                    .children(
+                      h.span
+                        .class('delta')
+                        .attr('aria-hidden', 'true')
+                        .children(Skeleton(h, 'size-3'), SkeletonText(h, '12%')),
+                    ),
+                  h.td
+                    .class('max-sm:hidden')
+                    .children(h.span.class('flex h-5 items-center').children(Skeleton(h, 'h-3.5 w-24'))),
                 ),
             )
           : sorted.map((e) => {
-              const open = TrendsMessage.ClickedEvent({ name: e.name });
-              return h.tr
+              return Row(h, {
+                open: TrendsMessage.ClickedEvent({ name: e.name }),
+                selected: e.name === selected,
+              })
                 .key(e.name)
-                .attrs({
-                  'data-clickable': '',
-                  tabindex: '0',
-                  'aria-selected': e.name === selected ? 'true' : 'false',
-                })
-                .on('click', open)
-                .on('keydown', ({ key }) => (key === 'Enter' || key === ' ' ? open : undefined), {
-                  preventDefault: true,
-                })
                 .children(
                   h.td.attr('data-truncate', '').children(
                     h.span.class('flex min-w-0 items-center gap-2').children(
@@ -368,8 +456,8 @@ const eventsTable = (
                   ),
                   h.td.attr('data-numeric', '').children(fmtNum(e.count)),
                   h.td
-                    .attrs({ 'data-numeric': '', 'data-secondary': '' })
-                    .children(change(e.count, e.previous)),
+                    .attr('data-numeric', '')
+                    .children(Delta(h, { now: e.count, before: e.previous, better: 'none', against })),
                   h.td
                     .class('max-sm:hidden')
                     .children(Sparkline(h, e.trend, { width: 96, color: e.color ?? 'var(--chart-neutral)' })),
@@ -467,18 +555,28 @@ const EventProps = Html.component({
         h.div.class('panel-body flex min-h-0 flex-1 flex-col gap-4').children(
           known === undefined
             ? namesFailure !== undefined
-              ? h.p.class('t-secondary').attr('role', 'alert').children(failureMessage(namesFailure))
+              ? ErrorState(h, {
+                  key: 'names-error',
+                  props: {
+                    title: "Couldn't load its props",
+                    inline: true,
+                    // The picker's and the values' room while they were read.
+                    height: PICKER_PX + 16 + VALUES_PX,
+                    failure: namesFailure,
+                  },
+                })
               : h.div
                   .class('flex flex-col gap-4')
                   .attr('aria-busy', 'true')
                   .children(Skeleton(h, 'h-7 w-full'), valuesLoading(h))
             : shown === undefined
               ? EmptyState(h, {
+                  icon: 'list-view',
                   title: `No props on ${name} in this range`,
                   children: [
                     'The app passes them to ',
                     h.code.class('mono').children('track()'),
-                    ' after the event’s name.',
+                    " after the event's name.",
                   ],
                 })
               : h.div.class('flex min-h-0 flex-1 flex-col gap-4').children(
@@ -498,24 +596,31 @@ const EventProps = Html.component({
                     },
                     onEmit: { Picked: ({ value }) => PropsMessage.PickedProp({ prop: value }) },
                   }),
-                  h.div
-                    .class('event-prop-values scrollbar-thin')
-                    .children(
-                      AsyncResult.isSuccess(values)
-                        ? propValues(h, values.value.rows, name, shown, values.waiting)
-                        : valuesFailure !== undefined
-                          ? h.p
-                              .class('t-secondary')
-                              .attr('role', 'alert')
-                              .children(failureMessage(valuesFailure))
-                          : valuesLoading(h),
-                    ),
+                  h.div.class('event-prop-values scrollbar-thin').children(
+                    AsyncResult.isSuccess(values)
+                      ? propValues(h, values.value.rows, name, shown, values.waiting)
+                      : valuesFailure !== undefined
+                        ? ErrorState(h, {
+                            key: 'values-error',
+                            props: {
+                              title: "Couldn't load the values",
+                              inline: true,
+                              height: VALUES_PX,
+                              failure: valuesFailure,
+                            },
+                          })
+                        : valuesLoading(h),
+                  ),
                 ),
         ),
         note === '' ? null : h.footer.class('panel-footer t-small t-secondary').children(note),
       );
   },
 });
+
+/** The prop's picker, and the four rows of values held while they're read, px. */
+const PICKER_PX = 28;
+const VALUES_PX = 4 * 32;
 
 const valuesLoading = <M>(h: Html.H<M>) =>
   h.div
@@ -537,7 +642,8 @@ const propValues = <M>(
   prop: string,
   waiting: boolean,
 ) => {
-  if (rows.length === 0) return EmptyState(h, { title: `No ${prop} on ${name} in this range` });
+  if (rows.length === 0)
+    return EmptyState(h, { icon: 'list-view', title: `No ${prop} on ${name} in this range` });
   const max = Math.max(1, ...rows.map((r) => r.count));
   return h.ul
     .class('flex flex-col transition-opacity', waiting && 'opacity-60')

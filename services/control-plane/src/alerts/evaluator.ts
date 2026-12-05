@@ -140,6 +140,7 @@ export function decideAlert(
           to: state,
           value,
           threshold: rule.condition.threshold,
+          unit: seriesUnit(rule.query),
         }
       : undefined,
     notification:

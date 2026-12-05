@@ -11,6 +11,7 @@
  */
 import {
   type ErrorOccurrencesResponse,
+  type ErrorsOccurrencesResponse,
   type FacetCount,
   fingerprint,
   JobKind,
@@ -66,6 +67,9 @@ export function literalRegex(text: string): string {
   }
   return `/${out}/`;
 }
+
+/** The most rows a Logs Insights query answers with (`limit` at most). */
+export const INSIGHTS_MAX_ROWS = 10_000;
 
 /** A finite number as a query literal (no exponent notation). */
 const num = (n: number) => String(Math.round(Math.min(Math.max(n, -1e12), 1e15) * 1000) / 1000);
@@ -287,7 +291,7 @@ export function searchQuery(o: {
     `filter ${searchFilter(o)}`,
     'fields @timestamp, @message, @log, @logStream',
     'sort @timestamp desc',
-    `limit ${Math.min(Math.max(1, Math.floor(o.limit)), 10_000)}`,
+    `limit ${Math.min(Math.max(1, Math.floor(o.limit)), INSIGHTS_MAX_ROWS)}`,
   ].join('\n| ');
 }
 
@@ -366,11 +370,14 @@ export function insightsTime(value: string | undefined): number {
   return value ? Date.parse(`${value.trim().replace(' ', 'T')}Z`) : Number.NaN;
 }
 
-/** Bucket start times from `from`'s bucket to `to`'s, as the series endpoints count them. */
+/**
+ * Bucket start times from `from`'s bucket to the last before `to`, as the series endpoints count
+ * them (`seriesBuckets`): none starts at a fixed window's end.
+ */
 export function bucketTimes(from: number, to: number, res: QueryResolution): number[] {
   const step = QUERY_RESOLUTION_MS[res];
   const out: number[] = [];
-  for (let t = Math.floor(from / step) * step; t <= to && out.length < 2_000; t += step) out.push(t);
+  for (let t = Math.floor(from / step) * step; t < to && out.length < 2_000; t += step) out.push(t);
   return out;
 }
 
@@ -500,7 +507,7 @@ export interface SearchRow {
  * dropped, and one more to tell whether there are more.
  */
 export const fetchCount = (limit: number, cursor: InsightsCursor | undefined) =>
-  Math.min(limit + (cursor?.s.length ?? 0) + 1, 10_000);
+  Math.min(limit + (cursor?.s.length ?? 0) + 1, INSIGHTS_MAX_ROWS);
 
 /** One page of rows (newest first) after `cursor`, and the cursor after it. */
 export function pageRows<R extends SearchRow>(
@@ -606,7 +613,7 @@ export function tracesQuery(o: {
     `filter ${conds.join(' and ')}`,
     'fields @timestamp, @message',
     'sort @timestamp desc',
-    `limit ${Math.min(Math.max(1, Math.floor(o.limit)), 10_000)}`,
+    `limit ${Math.min(Math.max(1, Math.floor(o.limit)), INSIGHTS_MAX_ROWS)}`,
   ].join('\n| ');
 }
 
@@ -752,6 +759,55 @@ export function occurrencesOf(o: {
       tally(o.revs, (r) => r.rev),
       50,
     ),
+  };
+}
+
+/**
+ * Every error group's `err` lines per bucket: a row for each group and bucket that had any, as
+ * many as a query answers with (`errorsOccurrencesOf` tells a full answer from a whole one).
+ */
+export function errorsOccurrencesQuery(o: {
+  readonly from: number;
+  readonly to: number;
+  readonly res: QueryResolution;
+}): string {
+  return [
+    `filter ${timeBounds(o.from, o.to)} and ${TELEMETRY} and t = "err"`,
+    `stats count(*) as n by fingerprint, ${insightsBin(o.res)} as bucket`,
+    `limit ${INSIGHTS_MAX_ROWS}`,
+  ].join('\n| ');
+}
+
+/**
+ * Every error group's occurrences from the rows of its `errorsOccurrencesQuery` (one per part of
+ * the range it was read in): the groups with any, by fingerprint. Undefined when a part's answer
+ * is full, as it may be missing rows: counts short of some would pass for whole ones.
+ */
+export function errorsOccurrencesOf(o: {
+  readonly res: QueryResolution;
+  readonly from: number;
+  readonly to: number;
+  readonly parts: ReadonlyArray<ReadonlyArray<Row>>;
+}): ErrorsOccurrencesResponse | undefined {
+  if (o.parts.some((rows) => rows.length >= INSIGHTS_MAX_ROWS)) return undefined;
+  const times = bucketTimes(o.from, o.to, o.res);
+  const indexOf = bucketIndex(times, o.res);
+  const groups = new Map<string, number[]>();
+  for (const r of o.parts.flat()) {
+    const i = indexOf(r.bucket);
+    const fp = r.fingerprint;
+    if (i === undefined || fp === undefined || !FINGERPRINT_PATTERN.test(fp)) continue;
+    const counts = groups.get(fp) ?? times.map(() => 0);
+    counts[i]! += count(r);
+    groups.set(fp, counts);
+  }
+  return {
+    res: o.res,
+    timestamps: times.map((t) => new Date(t).toISOString()),
+    groups: [...groups]
+      .filter(([, counts]) => counts.some((n) => n > 0))
+      .toSorted(([a], [b]) => a.localeCompare(b))
+      .map(([fp, counts]) => ({ fingerprint: fp, counts })),
   };
 }
 

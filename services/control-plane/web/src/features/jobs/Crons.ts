@@ -13,13 +13,14 @@ import { AsyncResult } from 'effect/reactivity';
 import { Command, Subscription, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { ToastProvider } from 'effect/ui/kit';
-import { failureMessage, failureOf } from '#domain/errors';
+import { failureMessage } from '#domain/errors';
 import { fmtDateTime, relTime } from '#domain/format';
 import { RefreshJobs, RunCron } from '../../queries/jobs.ts';
 import { ListJobStats } from '../../queries/traces.ts';
 import { WindowArgs } from '../../queries/window.ts';
+import { UnreadCell } from '../../ui/ErrorState.ts';
 import { Icon } from '../../ui/Icon.ts';
-import { Button, EmptyState, Panel, Skeleton } from '../../ui/parts.ts';
+import { Button, EmptyLoading, EmptyState, Panel, Skeleton } from '../../ui/parts.ts';
 
 /** How often the runs are read again while a run started here hasn't shown up, and for how long at most. */
 const STARTED_POLL = Duration.seconds(5);
@@ -53,7 +54,13 @@ const CronsMessage = UiSchema.TaggedEnum({
 
 export const Crons = Html.component({
   name: 'Crons',
-  props: Schema.Struct({ app: AppName, stage: StageName, window: WindowArgs }),
+  props: Schema.Struct({
+    app: AppName,
+    stage: StageName,
+    window: WindowArgs,
+    /** The rows it listed last time, held while it's read (none: its empty state's room). */
+    rows: Schema.Finite,
+  }),
   model: Schema.Struct({ started: Schema.Array(Started), next: Schema.Finite }),
   message: CronsMessage,
   queries: {
@@ -136,67 +143,117 @@ export const Crons = Html.component({
       children: [
         jobs === undefined
           ? AsyncResult.isFailure(result)
-            ? h.p
-                .class('t-secondary px-4 pb-4')
-                .attr('role', 'alert')
-                .children(
-                  failureOf(result) === undefined
-                    ? "The crons couldn't be read."
-                    : failureMessage(failureOf(result)!),
-                )
-            : h.div
-                .class('grid gap-3 px-4 pb-4')
-                .attr('aria-busy', 'true')
-                .children(Skeleton(h, 'h-5 w-full').key('a'), Skeleton(h, 'h-5 w-2/3').key('b'))
-          : jobs.crons.length === 0
-            ? EmptyState(h, { title: 'No crons on this stage' })
-            : h.table
-                .class('tbl')
-                .attr('aria-label', 'Crons')
-                .children(
-                  h.thead.children(
-                    h.tr.children(
-                      h.th.attr('scope', 'col').children('Cron'),
-                      h.th.attr('scope', 'col').children('Schedule, UTC'),
-                      h.th.attrs({ scope: 'col', 'data-numeric': '' }).children('Last run'),
-                      h.th.attr('scope', 'col').children(h.span.class('sr-only').children('Actions')),
-                    ),
-                  ),
-                  h.tbody.children(
-                    jobs.crons.map((c) => {
-                      const isRunning = running.includes(c.name);
-                      const last = lastRunOf(jobs, c.name);
-                      return h.tr.key(c.name).children(
-                        h.td.attr('data-truncate', '').children(h.span.class('mono').children(c.name)),
-                        h.td.class('mono t-secondary whitespace-nowrap').children(c.schedule),
-                        h.td
-                          .attr('data-numeric', '')
-                          .children(
-                            isRunning
-                              ? h.span
-                                  .class('t-secondary inline-flex items-center gap-1.5')
-                                  .children(
-                                    h.span
-                                      .class('spin inline-flex')
-                                      .children(Icon(h, 'status-in-progress', 's')),
-                                    'Running…',
-                                  )
-                              : h.span
-                                  .attr('title', last === null ? undefined : fmtDateTime(last))
-                                  .children(last === null ? 'never' : relTime(last)),
-                          ),
-                        h.td.class('w-0 py-0 whitespace-nowrap text-right').children(
-                          // Only the icon on a phone, where the words would push the table past its card.
-                          Button(h, { size: 's', icon: 'play', disabled: busy || isRunning })
-                            .attr('aria-label', `Run ${c.name} now`)
-                            .on('click', CronsMessage.ClickedRun({ name: c.name }))
-                            .children(h.span.class('max-sm:sr-only').children('Run now')),
-                        ),
-                      );
-                    }),
+            ? // The jobs' read: the Jobs card says why, once, with Retry. Its rows keep their places,
+              // as many as it held while it was read, each value "—"; a card that held none (it
+              // comes in once the read answers, on a first visit) is one row, not an empty state's room.
+              cronsHead(h).children(
+                h.caption.class('sr-only').children(UNREAD),
+                h.tbody.children(
+                  Array.from({ length: Math.max(1, h.props.rows) }, (_, i) =>
+                    h.tr
+                      .key(String(i))
+                      .attr('aria-hidden', 'true')
+                      .children(
+                        h.td.children(unread(h)),
+                        h.td.children(unread(h)),
+                        h.td.children(unread(h, 'justify-end')),
+                        h.td.class('w-0'),
+                      ),
                   ),
                 ),
+              )
+            : loading(h, h.props.rows)
+          : jobs.crons.length === 0
+            ? EmptyState(h, { icon: 'calendar', title: 'No crons on this stage' })
+            : cronsHead(h).children(
+                h.tbody.children(
+                  jobs.crons.map((c) => {
+                    const isRunning = running.includes(c.name);
+                    const last = lastRunOf(jobs, c.name);
+                    return h.tr.key(c.name).children(
+                      h.td.attr('data-truncate', '').children(h.span.class('mono').children(c.name)),
+                      h.td.class('mono t-secondary whitespace-nowrap').children(c.schedule),
+                      h.td
+                        .attr('data-numeric', '')
+                        .children(
+                          isRunning
+                            ? h.span
+                                .class('t-secondary inline-flex items-center gap-1.5')
+                                .children(
+                                  h.span
+                                    .class('spin inline-flex')
+                                    .children(Icon(h, 'status-in-progress', 's')),
+                                  'Running…',
+                                )
+                            : h.span
+                                .attr('title', last === null ? undefined : fmtDateTime(last))
+                                .children(last === null ? 'never' : relTime(last)),
+                        ),
+                      h.td.class('w-0 py-0 whitespace-nowrap text-right').children(
+                        // Only the icon on a phone, where the words would push the table past its card.
+                        Button(h, { size: 's', icon: 'play', disabled: busy || isRunning })
+                          .attr('aria-label', `Run ${c.name} now`)
+                          .on('click', CronsMessage.ClickedRun({ name: c.name }))
+                          .children(h.span.class('max-sm:sr-only').children('Run now')),
+                      ),
+                    );
+                  }),
+                ),
+              ),
       ],
     });
   },
 });
+
+const cronsHead = <M>(h: Html.H<M>) =>
+  h.table
+    .class('tbl')
+    .attr('aria-label', 'Crons')
+    .children(
+      h.thead.children(
+        h.tr.children(
+          h.th.attr('scope', 'col').children('Cron'),
+          // At least the room these columns' cells take, so they sit where they will while it's read.
+          h.th.class('min-w-32 max-sm:min-w-24').attr('scope', 'col').children('Schedule, UTC'),
+          h.th
+            .class('min-w-24 max-sm:min-w-20')
+            .attrs({ scope: 'col', 'data-numeric': '' })
+            .children('Last run'),
+          h.th
+            .class('min-w-32 max-sm:min-w-16')
+            .attr('scope', 'col')
+            .children(h.span.class('sr-only').children('Actions')),
+        ),
+      ),
+    );
+
+/** A line of a row while it's read: a shimmer in a line of the table's height. */
+const line = <M>(h: Html.H<M>, width: string) =>
+  h.div.class('flex h-[18px] items-center').children(Skeleton(h, `h-3 ${width}`));
+
+/** What the crons' read (the jobs') failing says, on each of their values' "—". */
+const UNREAD = "Couldn't load the jobs";
+
+/** A value whose read failed, in a line of the table's height. */
+const unread = <M>(h: Html.H<M>, align = '') =>
+  h.div.class('flex h-[18px] items-center t-secondary', align).children(UnreadCell(h, UNREAD));
+
+/** The crons while they're read: as many rows as last time (none: its empty state's room). */
+const loading = <M>(h: Html.H<M>, rows: number) =>
+  rows === 0
+    ? EmptyLoading(h)
+    : cronsHead(h).children(
+        h.tbody.children(
+          Array.from({ length: rows }, (_, i) =>
+            h.tr
+              .key(String(i))
+              .attr('aria-busy', 'true')
+              .children(
+                h.td.attr('data-truncate', '').children(line(h, ['w-24', 'w-16', 'w-20'][i % 3]!)),
+                h.td.children(line(h, 'w-20')),
+                h.td.children(line(h, 'ml-auto w-14')),
+                h.td.class('w-0').children(line(h, 'ml-auto w-6 sm:w-20')),
+              ),
+          ),
+        ),
+      );

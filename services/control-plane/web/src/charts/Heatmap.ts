@@ -24,7 +24,8 @@ import { bucketFormat } from '#domain/time';
 import { CHART_THEME, timeAxis, timeDomain, valueAxis } from './axis.ts';
 import { ChartFrames } from './ChartFrames.ts';
 import { ChartGroup } from './ChartGroup.ts';
-import { MARKER_STRIP_PX, markersWithin } from './overlay.ts';
+import { ChartEmpty } from './Legend.ts';
+import { PLOT_TOP_PX } from './overlay.ts';
 import { hostPlot } from './plot.ts';
 
 /** Bin labels: each bin's upper bound, then the overflow. */
@@ -52,6 +53,8 @@ export const HeatmapArgs = Schema.Struct({
   markers: Schema.Array(Schema.Struct({ ts: Schema.Finite, label: Schema.String, detail: Schema.String })),
   /** The page's window, epoch ms. */
   window: Schema.optional(Schema.Struct({ from: Schema.Finite, to: Schema.Finite })),
+  /** The window moves with now: the axis ends on now's label. */
+  moving: Schema.optional(Schema.Boolean),
   zoomable: Schema.Boolean,
 });
 export type HeatmapArgs = typeof HeatmapArgs.Type;
@@ -115,8 +118,8 @@ function definitionOf(
   const { cells, bins } = heatmapCells(args);
   const first = timestamps[0] ?? 0;
   const last = (timestamps.at(-1) ?? first) + stepMs;
-  const bucket = bucketFormat(last - first, utc);
   const domain = timeDomain([first, last], stepMs, args.window);
+  const bucket = bucketFormat(domain[0], domain[1], utc);
   const x = (utc ? scaleUtc() : scaleTime()).domain(domain.map((t) => new Date(t)));
   return defineChart({
     marks: [
@@ -126,7 +129,15 @@ function definitionOf(
     scales: {
       x: {
         scale: x,
-        axis: timeAxis({ domain, stepMs, window: args.window, width, utc, ticks: (count) => x.ticks(count) }),
+        axis: timeAxis({
+          domain,
+          stepMs,
+          window: args.window,
+          width,
+          utc,
+          ticks: (count) => x.ticks(count),
+          moving: args.moving ?? false,
+        }),
       },
       y: {
         scale: scaleLinear().domain([0, bins.length]),
@@ -139,9 +150,8 @@ function definitionOf(
         }),
       },
     },
-    ...(markersWithin(args.markers, domain[0], domain[1]).length > 0
-      ? { margin: { top: MARKER_STRIP_PX } }
-      : {}),
+    // The top's room is fixed: a deployment's label sits across the plot's top edge, half in it.
+    margin: { top: PLOT_TOP_PX },
     color: { scale: () => scaleSequential(shareColor), domain: [0, 1] },
     theme: CHART_THEME,
     ...(cursor
@@ -207,11 +217,10 @@ export const Heatmap = <M>(
   options: { readonly empty: string; readonly onZoom?: ((from: number, to: number) => M) | undefined },
 ) =>
   args.histogram.every((counts) => counts.every((c) => c === 0))
-    ? h.div
-        .class('chart-empty')
-        .style({ height: `${args.height}px` })
-        .children(options.empty)
+    ? // Keyed apart from the chart's element: one reused would have the plot's teardown empty it.
+      ChartEmpty(h, { key: 'empty', height: args.height, message: options.empty })
     : h.div
+        .key('chart')
         .class('chart-host')
         .style({ height: `${args.height}px` })
         .attrs({ role: 'img', 'aria-label': args.ariaLabel })
