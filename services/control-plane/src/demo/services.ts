@@ -268,16 +268,25 @@ function insights(o: Parameters<LogsService['insights']>[0], now: number) {
   });
 }
 
+/** The stage's error groups' event times in the window, by fingerprint. */
+const errorTimes = (app: DemoApp, stage: string, w: Window) =>
+  new Map(
+    [...errorGroups(app, stage), ...browserErrorGroups(app, stage)].map((g) => [
+      g.fingerprint,
+      errorEventTimes(g).filter((t) => t >= w.from && t <= w.to),
+    ]),
+  );
+
+/** Event times per bucket, from each bucket's start. */
+const perBucket = (times: ReadonlyArray<number>, starts: ReadonlyArray<number>, res: QueryResolution) =>
+  starts.map((t) => times.filter((e) => e >= t && e < t + QUERY_RESOLUTION_MS[res]).length);
+
 /** An error group's occurrences per bucket and per deployment. */
 function errorOccurrences(o: Parameters<LogsService['errorOccurrences']>[0], now: number) {
   const app = appOf(o.app);
   const w = { from: o.from, to: o.to };
   const res = resOf(w, o.res, now);
-  const step = QUERY_RESOLUTION_MS[res];
-  const group = [...errorGroups(app, o.stage), ...browserErrorGroups(app, o.stage)].find(
-    (g) => g.fingerprint === o.fingerprint,
-  );
-  const times = group ? errorEventTimes(group).filter((t) => t >= w.from && t <= w.to) : [];
+  const times = errorTimes(app, o.stage, w).get(o.fingerprint) ?? [];
   const starts = buckets(w, res);
   const byRev = new Map<string, number>();
   for (const t of times) {
@@ -287,8 +296,22 @@ function errorOccurrences(o: Parameters<LogsService['errorOccurrences']>[0], now
   return {
     res,
     timestamps: starts.map(iso),
-    counts: starts.map((t) => times.filter((e) => e >= t && e < t + step).length),
+    counts: perBucket(times, starts, res),
     revs: [...byRev].map(([value, count]) => ({ value, count })).toSorted((x, y) => y.count - x.count),
+  };
+}
+
+/** Every error group's occurrences per bucket, each counted as its own read counts it. */
+function errorsOccurrences(o: Parameters<LogsService['errorsOccurrences']>[0], now: number) {
+  const w = { from: o.from, to: o.to };
+  const res = resOf(w, o.res, now);
+  const starts = buckets(w, res);
+  return {
+    res,
+    timestamps: starts.map(iso),
+    groups: [...errorTimes(appOf(o.app), o.stage, w)]
+      .filter(([, times]) => times.length > 0)
+      .map(([fingerprint, times]) => ({ fingerprint, counts: perBucket(times, starts, res) })),
   };
 }
 
@@ -361,6 +384,7 @@ export const DemoLogs: Layer.Layer<Logs> = Layer.succeed(
     traces: (o) => Effect.sync(() => traces(o)),
     insights: (o) => Effect.flatMap(Clock.currentTimeMillis, (now) => insights(o, now)),
     errorOccurrences: (o) => Effect.map(Clock.currentTimeMillis, (now) => errorOccurrences(o, now)),
+    errorsOccurrences: (o) => Effect.map(Clock.currentTimeMillis, (now) => errorsOccurrences(o, now)),
     // Only the AWS analytics read Insights rows; the demo's analytics are generated (`DemoAnalytics`).
     rows: (o) => Effect.die(new Error(`the demo reads no Insights rows (${o.what})`)),
   }),

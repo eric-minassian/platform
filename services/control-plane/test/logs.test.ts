@@ -3,11 +3,12 @@ import { assert, describe, it } from '@effect/vitest';
 import type { TelemetryEvent } from '@ericminassian/platform-core';
 import { Clock, type Duration, Effect, Fiber, Layer, Stream } from 'effect';
 import { TestClock } from 'effect/testing';
-import { decodeInsightsCursor } from '../src/insights.ts';
+import { decodeInsightsCursor, INSIGHTS_MAX_ROWS } from '../src/insights.ts';
 import {
   CONTEXT_READ_CAP,
   lastEventsBefore,
   Logs,
+  occurrencesPlan,
   occurrenceWindow,
   type TimedEvent,
   type WindowReader,
@@ -758,5 +759,165 @@ describe('error occurrences', () => {
       occurrenceWindow(now - 24 * H, now - 12 * H, { first: now - 90 * H, last: now - 80 * H }, now),
     );
     assert.deepStrictEqual(occurrenceWindow(week.from, week.to, undefined, now), week);
+    // Last seen days ago, in a window up to now: only the last minutes, where a new one may not be on it yet.
+    assert.deepStrictEqual(
+      occurrenceWindow(now - 24 * H, now, { first: now - 90 * H, last: now - 80 * H }, now),
+      { from: now - 900_000, to: now },
+    );
+  });
+
+  describe('every group’s, in one read', () => {
+    const DAY = 24 * H;
+    // A day in the past, on bucket boundaries.
+    const day = { from: Date.parse('2026-11-10T00:00:00Z'), to: Date.parse('2026-11-11T00:00:00Z') };
+    const throughout = { first: day.from - DAY, last: day.to + DAY };
+    const plan = (o: Partial<Parameters<typeof occurrencesPlan>[0]>) =>
+      occurrencesPlan({ ...day, now, res: '30m', seen: [], maxRows: 100, ...o });
+
+    it('reads in the asked buckets from where the first group’s lines can be to where the last’s can', () => {
+      assert.deepStrictEqual(
+        plan({
+          seen: [
+            { first: day.from + 2 * H, last: day.from + 3 * H },
+            { first: day.from + 5 * H, last: day.from + 6 * H },
+          ],
+        }),
+        { res: '30m', parts: [{ from: day.from + 2 * H - 300_000, to: day.from + 6 * H + 300_000 }] },
+      );
+      // A group not seen when or what its sightings are, all of it.
+      assert.deepStrictEqual(plan({ seen: [undefined] }), { res: '30m', parts: [day] });
+    });
+
+    it('reads nothing when no group’s lines can be in the range', () => {
+      assert.deepStrictEqual(plan({ seen: [{ first: day.from - 3 * DAY, last: day.from - 2 * DAY }] }), {
+        res: '30m',
+        parts: [],
+      });
+      assert.deepStrictEqual(plan({ seen: [] }), { res: '30m', parts: [] });
+    });
+
+    it('takes wider buckets when a row per group and bucket would be more than an answer holds', () => {
+      // Three groups all day: 49 half hours each is 147 rows; 25 hours, 75.
+      assert.deepStrictEqual(plan({ seen: [throughout, throughout, throughout] }), {
+        res: '1h',
+        parts: [day],
+      });
+      // A group seen from 4:00 to 6:00 has rows in six half hours at most, its margins' included.
+      const brief = { first: day.from + 4 * H, last: day.from + 6 * H };
+      assert.strictEqual(plan({ seen: [throughout, brief], maxRows: 55 })?.res, '30m');
+      assert.strictEqual(plan({ seen: [throughout, brief], maxRows: 54 })?.res, '1h');
+    });
+
+    it('counts a group long gone only in a live window’s last minutes', () => {
+      const old = { first: now - 300 * H, last: now - 200 * H };
+      assert.deepStrictEqual(
+        occurrencesPlan({
+          from: now - DAY,
+          to: now,
+          now,
+          res: '30m',
+          seen: Array.from({ length: 40 }, () => old),
+          maxRows: 100,
+        }),
+        { res: '30m', parts: [{ from: now - 900_000, to: now }] },
+      );
+    });
+
+    it('reads in runs of days when even daily buckets don’t fit, and refuses when one day can’t', () => {
+      const ten = { from: day.from, to: day.from + 10 * DAY };
+      const seen = [throughout, throughout, throughout].map(() => ({
+        first: ten.from - DAY,
+        last: ten.to + DAY,
+      }));
+      const split = occurrencesPlan({ ...ten, now, res: '3h', seen, maxRows: 10 });
+      // Eleven days of three rows each: three days a part, each ending a millisecond before the next.
+      assert.deepStrictEqual(split, {
+        res: '1d',
+        parts: [
+          { from: ten.from, to: ten.from + 3 * DAY - 1 },
+          { from: ten.from + 3 * DAY, to: ten.from + 6 * DAY - 1 },
+          { from: ten.from + 6 * DAY, to: ten.from + 9 * DAY - 1 },
+          { from: ten.from + 9 * DAY, to: ten.to },
+        ],
+      });
+      assert.isUndefined(occurrencesPlan({ ...ten, now, res: '3h', seen, maxRows: 2 }));
+    });
+  });
+
+  describe('Logs.errorsOccurrences', () => {
+    const DAY = 24 * H;
+    const group = { first: now - 6 * H, last: now - 2 * H };
+    const read = (logs: ReturnType<typeof logsWith>, seen: ReadonlyArray<{ first: number; last: number }>) =>
+      settle(
+        Effect.andThen(
+          TestClock.setTime(now),
+          logs.use((l) =>
+            l.errorsOccurrences({
+              app: 'shop',
+              stage: 'prod',
+              from: now - 2 * DAY,
+              to: now - H,
+              res: '1h',
+              seen,
+            }),
+          ),
+        ),
+      );
+
+    it.effect('answers every group from one query over where their lines can be', () =>
+      Effect.gen(function* () {
+        const bucket = insightsTime(now - 3 * H);
+        const logs = logsWith(
+          insights(() => [
+            { fingerprint: '0a1b2c3d', bucket, n: '3' },
+            { fingerprint: 'ffff0000', bucket, n: '1' },
+          ]),
+        );
+        const answer = yield* read(logs, [group, { first: now - 4 * H, last: now - 3 * H }]);
+        const started = logs.started();
+        assert.strictEqual(started.length, 1);
+        assert.deepStrictEqual(
+          [started[0]?.startTime, started[0]?.endTime],
+          [(now - 6 * H - 300_000) / 1000, (now - 2 * H + 300_000) / 1000],
+        );
+        assert.match(String(started[0]?.queryString), /by fingerprint, bin\(1h\) as bucket\n\| limit 10000$/);
+        assert.strictEqual(answer.res, '1h');
+        assert.strictEqual(answer.timestamps.length, 48);
+        assert.deepStrictEqual(
+          answer.groups.map((g) => [g.fingerprint, g.counts.reduce((n, c) => n + c, 0), g.counts.indexOf(3)]),
+          [
+            ['0a1b2c3d', 3, 45],
+            ['ffff0000', 1, -1],
+          ],
+        );
+      }),
+    );
+
+    it.effect('asks Logs Insights nothing when no group’s lines can be in the range', () =>
+      Effect.gen(function* () {
+        const logs = logsWith(insights(() => []));
+        const answer = yield* read(logs, [{ first: now - 9 * DAY, last: now - 8 * DAY }]);
+        assert.deepStrictEqual(logs.sent, []);
+        assert.strictEqual(answer.timestamps.length, 48);
+        assert.deepStrictEqual(answer.groups, []);
+      }),
+    );
+
+    it.effect('fails rather than answer with counts a full answer may be short of', () =>
+      Effect.gen(function* () {
+        const bucket = insightsTime(now - 3 * H);
+        const logs = logsWith(
+          insights(() =>
+            Array.from({ length: INSIGHTS_MAX_ROWS }, (_, i) => ({
+              fingerprint: i.toString(16).padStart(8, '0'),
+              bucket,
+              n: '1',
+            })),
+          ),
+        );
+        const error = yield* Effect.flip(read(logs, [group]));
+        assert.match(error.message, /too many errors in this range/);
+      }),
+    );
   });
 });
