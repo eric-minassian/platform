@@ -1,8 +1,31 @@
-import { describe, expect, it } from '@effect/vitest';
-import { Effect } from 'effect';
+import { afterEach, describe, expect, it } from '@effect/vitest';
+import { Effect, Schema } from 'effect';
 import { HtmlLocator } from 'effect/ui/html/testing';
 import { Locator } from 'effect/ui/testing';
+import { stageMemory } from '../queries/remembered.ts';
 import { currentRoute, unnamedControls, withConsole } from '../testing/console.ts';
+
+/** How many orgs the list had, read back as its next load does. */
+const rows = stageMemory('orgs-rows', Schema.Finite);
+
+/** A browser's storage, for the page to remember what it showed in. */
+const storage = () => {
+  const items: Record<string, string> = {};
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: {
+      getItem: (key: string) => items[key] ?? null,
+      setItem: (key: string, value: string) => {
+        items[key] = value;
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+};
+
+afterEach(() => {
+  Reflect.deleteProperty(globalThis, 'localStorage');
+});
 
 const rowText = (root: Locator.Node, name: string) =>
   Locator.textOf(
@@ -36,6 +59,17 @@ describe('orgs', () => {
     ),
   );
 
+  it.live('the list remembers how many orgs it had, so its next load holds as many rows', () => {
+    storage();
+    return withConsole('/orgs', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(HtmlLocator.role('link', { name: 'kestrel' })).toExist();
+        const orgs = Locator.all(play.root.container, HtmlLocator.role('row')).length - 1;
+        expect(rows.read('orgs')).toBe(orgs);
+      }),
+    );
+  });
+
   it.live('a member sees only the orgs they belong to', () =>
     withConsole(
       '/orgs',
@@ -63,6 +97,12 @@ describe('orgs', () => {
           .expect(Locator.text('starting and ending with a letter or digit').pipe(Locator.inside(dialog)))
           .toExist();
         yield* play.expect(create).toHaveAttribute('aria-disabled', 'true');
+        // Half typed isn't wrong yet: a trailing hyphen waits for more.
+        yield* play.type(HtmlLocator.role('textbox', { name: 'Name' }), 'acme-');
+        yield* play
+          .expect(Locator.text('starting and ending with a letter or digit').pipe(Locator.inside(dialog)))
+          .toBeAbsent();
+        yield* play.expect(create).toHaveAttribute('aria-disabled', 'true');
         // Lowercased as it's typed.
         yield* play.type(HtmlLocator.role('textbox', { name: 'Name' }), 'Acme');
         yield* play.expect(HtmlLocator.role('textbox', { name: 'Name' })).toHaveValue('acme');
@@ -78,14 +118,37 @@ describe('orgs', () => {
     ),
   );
 
-  it.live('a name taken is refused, and the dialog stays open to change it', () =>
+  it.live('Enter without a name goes to the name', () =>
     withConsole('/orgs', (play) =>
       Effect.gen(function* () {
         yield* play.click(HtmlLocator.role('button', { name: 'New org' }));
-        yield* play.type(HtmlLocator.role('textbox', { name: 'Name' }), 'kestrel');
-        yield* play.click(HtmlLocator.role('button', { name: 'Create org' }));
-        yield* play.expect(Locator.text('org kestrel already exists')).toExist();
+        const description = HtmlLocator.role('textbox', { name: 'Description (optional)' });
+        yield* play.focus(description);
+        yield* play.submit(description);
+        yield* play.expect(HtmlLocator.role('textbox', { name: 'Name' })).toBeFocused();
         yield* play.expect(HtmlLocator.role('dialog', { name: 'New org' })).toExist();
+      }),
+    ),
+  );
+
+  it.live('a name taken is said on the name, and the dialog stays open to change it', () =>
+    withConsole('/orgs', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(HtmlLocator.role('button', { name: 'New org' }));
+        const name = HtmlLocator.role('textbox', { name: 'Name' });
+        yield* play.type(name, 'kestrel');
+        yield* play.click(HtmlLocator.role('button', { name: 'Create org' }));
+        yield* play.expect(Locator.text("There's already an org named kestrel.")).toExist();
+        yield* play.expect(name).toHaveAttribute('aria-invalid', 'true');
+        yield* play.expect(name).toBeFocused();
+        yield* play
+          .expect(HtmlLocator.role('button', { name: 'Create org' }))
+          .toHaveAttribute('aria-disabled', 'true');
+        // No banner: the server's own sentence stays out of it.
+        yield* play.expect(Locator.text('org kestrel already exists')).toBeAbsent();
+        yield* play.expect(HtmlLocator.role('dialog', { name: 'New org' })).toExist();
+        yield* play.type(name, 'kestrel-2');
+        yield* play.expect(name).toHaveAttribute('aria-invalid', false);
       }),
     ),
   );

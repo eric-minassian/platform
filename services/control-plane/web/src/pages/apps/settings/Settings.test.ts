@@ -18,36 +18,44 @@ const moveTo = <E>(
     yield* play.click(inOrg(button('Move app')));
   });
 
-const tabs = HtmlLocator.role('navigation', { name: 'Settings tabs' });
-const tab = (name: string) => HtmlLocator.role('link', { name }).pipe(Locator.inside(tabs));
-
-describe('settings', () => {
-  it.live('General and Access are tabs of the page, each in the address with the stage and window kept', () =>
-    withConsole('/apps/atlas/settings?stage=pr-41&range=7d', (play) =>
-      Effect.gen(function* () {
-        yield* play.expect(HtmlLocator.role('heading', { name: 'Settings', level: 1 })).toExist();
-        yield* play.expect(tab('General')).toHaveAttribute('aria-current', 'page');
-        yield* play
-          .expect(tab('General'))
-          .toHaveAttribute('href', '/apps/atlas/settings?stage=pr-41&range=7d');
-        yield* play.expect(tab('Access')).toHaveAttribute('aria-current', false);
-        yield* play
-          .expect(tab('Access'))
-          .toHaveAttribute('href', '/apps/atlas/settings?stage=pr-41&range=7d&tab=access');
-        // General holds the record; who can open it is the other tab's.
-        yield* play.expect(HtmlLocator.role('textbox', { name: 'Repository' })).toExist();
-        yield* play.expect(HtmlLocator.role('form', { name: 'Access' })).toBeAbsent();
-      }),
-    ),
+/** The Settings section's pages are the sidebar's: General, Access and Secrets. */
+const page = (name: string) =>
+  HtmlLocator.role('link', { name }).pipe(
+    Locator.inside(HtmlLocator.role('navigation', { name: 'Navigation' })),
   );
 
-  it.live('the Access tab holds only who can open the stages', () =>
+describe('settings', () => {
+  it.live(
+    'General and Access are pages of the sidebar, each in the address with the stage and window kept',
+    () =>
+      withConsole('/apps/atlas/settings?stage=pr-41&range=7d', (play) =>
+        Effect.gen(function* () {
+          yield* play.expect(HtmlLocator.role('heading', { name: 'General', level: 1 })).toExist();
+          // The sidebar is the only way between them: no tab strip repeats it.
+          yield* play.expect(HtmlLocator.role('navigation', { name: 'Settings tabs' })).toBeAbsent();
+          yield* play.expect(page('General')).toHaveAttribute('aria-current', 'page');
+          yield* play
+            .expect(page('General'))
+            .toHaveAttribute('href', '/apps/atlas/settings?stage=pr-41&range=7d');
+          yield* play.expect(page('Access')).toHaveAttribute('aria-current', false);
+          yield* play
+            .expect(page('Access'))
+            .toHaveAttribute('href', '/apps/atlas/settings?stage=pr-41&range=7d&tab=access');
+          // General holds the record; who can open it is Access's.
+          yield* play.expect(HtmlLocator.role('textbox', { name: 'Repository' })).toExist();
+          yield* play.expect(HtmlLocator.role('form', { name: 'Access' })).toBeAbsent();
+        }),
+      ),
+  );
+
+  it.live('Access holds only who can open the stages', () =>
     withConsole('/apps/atlas/settings?tab=access', (play) =>
       Effect.gen(function* () {
+        yield* play.expect(HtmlLocator.role('heading', { name: 'Access', level: 1 })).toExist();
         yield* play.expect(HtmlLocator.role('form', { name: 'Access' })).toExist();
-        yield* play.expect(tab('Access')).toHaveAttribute('aria-current', 'page');
-        yield* play.expect(tab('General')).toHaveAttribute('aria-current', false);
-        yield* play.expect(tab('General')).toHaveAttribute('href', '/apps/atlas/settings');
+        yield* play.expect(page('Access')).toHaveAttribute('aria-current', 'page');
+        yield* play.expect(page('General')).toHaveAttribute('aria-current', false);
+        yield* play.expect(page('General')).toHaveAttribute('href', '/apps/atlas/settings');
         expect(unnamedControls(play.root.container)).toEqual([]);
         for (const name of ['Description', 'Repository']) {
           yield* play.expect(HtmlLocator.role('textbox', { name })).toBeAbsent();
@@ -79,7 +87,7 @@ describe('settings', () => {
         yield* play.expect(save).toHaveAttribute('aria-disabled', false);
         yield* play.expect(button('Save repository')).toHaveAttribute('aria-disabled', 'true');
         yield* play.click(save);
-        yield* play.expect(Locator.text("Saved atlas's description")).toExist();
+        yield* play.expect(Locator.text('Description saved')).toExist();
         // The record was read again: the field holds what's saved, and there's nothing new to save.
         yield* play
           .expect(HtmlLocator.role('textbox', { name: 'Description' }))
@@ -97,7 +105,7 @@ describe('settings', () => {
     ),
   );
 
-  it.live('a repository that isn’t owner/name says so, and Discard puts the saved one back', () =>
+  it.live("a repository that isn't owner/name says so, and Discard puts the saved one back", () =>
     withConsole('/apps/atlas/settings', (play) =>
       Effect.gen(function* () {
         const repo = HtmlLocator.role('textbox', { name: 'Repository' });
@@ -149,7 +157,7 @@ describe('settings', () => {
     ),
   );
 
-  it.live('an app with stages can’t be deleted; the card says what to destroy first', () =>
+  it.live("an app with stages can't be deleted; the card says what to destroy first", () =>
     withConsole('/apps/atlas/settings', (play) =>
       Effect.gen(function* () {
         const card = HtmlLocator.role('region', { name: 'Delete app' });

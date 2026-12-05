@@ -12,6 +12,7 @@ import {
   QUERY_RESOLUTION_MS,
 } from '@ericminassian/platform-core';
 import { Schema } from 'effect';
+import { AsyncResult } from 'effect/reactivity';
 import { Command, Head, Router, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { ToastProvider } from 'effect/ui/kit';
@@ -19,9 +20,10 @@ import { bucketLabel, cliCommand, DEFAULT_VIEW, sentenceCase } from '#domain/met
 import { zoomTo } from '#domain/time';
 import { plainQuery, resolutionOf } from '#domain/view';
 import { MetricSummary } from '../../../features/metrics/MetricSummary.ts';
-import { MetricView } from '../../../features/metrics/MetricView.ts';
+import { MetricView, viewArgs } from '../../../features/metrics/MetricView.ts';
 import { QueryEditor } from '../../../features/metrics/QueryEditor.ts';
 import { alertsHref, pageTitle, stageOf, timeOf } from '../../../links.ts';
+import { GetView } from '../../../queries/observe.ts';
 import { windowArgs } from '../../../queries/window.ts';
 import { AppRoute } from '../../../routes.ts';
 import { ConsoleKey } from '../../../shell/ConsoleKey.ts';
@@ -57,6 +59,20 @@ export const MetricsPage = Html.component({
   model: Schema.Null,
   message: MetricsMessage,
   reads: { prefs: ConsoleKey },
+  queries: {
+    // The chart's answer (the same request): its bucket note names what's drawn, not what's asked.
+    answer: {
+      query: GetView,
+      args: ({ props, reads }) =>
+        viewArgs({
+          app: props.route.params.app,
+          stage: stageOf(props.route),
+          time: timeOf(props.route),
+          view: props.route.search.view ?? DEFAULT_VIEW,
+          refreshMs: reads.prefs.refreshMs,
+        }),
+    },
+  },
 }).make({
   init: () => null,
   update: {
@@ -103,6 +119,10 @@ export const MetricsPage = Html.component({
       view.queries.length === 1 && (view.expressions?.length ?? 0) === 0 ? describeQuery(first) : undefined;
     const scaled = view.chart !== 'heatmap';
     const cli = cliLines(route);
+    // While a new window loads, the chart keeps the last answer, dimmed: so does the note, naming its buckets.
+    const answer = h.queries.answer;
+    const drawn = AsyncResult.isSuccess(answer) ? answer.value.responses[0]?.res : undefined;
+    const stale = AsyncResult.isSuccess(answer) && answer.waiting;
     const segmented = <V extends string>(
       label: string,
       current: V,
@@ -152,8 +172,8 @@ export const MetricsPage = Html.component({
                 ? segmented('Scale', view.scale ?? 'linear', SCALES, (scale) => change({ ...view, scale }))
                 : null,
               h.span
-                .class('chart-toolbar-note')
-                .children(bucketLabel(QUERY_RESOLUTION_MS[resolutionOf(time)])),
+                .class('chart-toolbar-note transition-opacity', stale && 'opacity-60')
+                .children(bucketLabel(QUERY_RESOLUTION_MS[drawn ?? resolutionOf(time)])),
             ),
             h.div.class('chart-body').children(
               MetricView(h, {

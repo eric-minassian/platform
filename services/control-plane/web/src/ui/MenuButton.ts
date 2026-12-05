@@ -63,6 +63,16 @@ export const MenuButton = Html.component({
     disabled: Schema.optional(Schema.Boolean),
     /** A short heading inside the popup. */
     heading: Schema.optional(Schema.String),
+    /**
+     * The trigger's id, for a dialog an entry opens to hand focus back to
+     * (`ConfirmDialog`'s `returnTo`): the entry that had it is gone by then.
+     */
+    id: Schema.optional(Schema.String),
+    /**
+     * The popup id of a dialog that focuses this trigger as it closes (the kit's
+     * `data-final-focus`): for a row the dialog itself added, which wasn't there to open it.
+     */
+    finalFocusOf: Schema.optional(Schema.String),
   }),
   model: Schema.Struct({ open: Schema.Boolean }),
   message: MenuButtonMessage,
@@ -105,6 +115,8 @@ export const MenuButton = Html.component({
           menu
             .trigger({
               element: h.button.class(triggerClass).attrs({
+                id: h.props.id,
+                'data-final-focus': h.props.finalFocusOf,
                 type: 'button',
                 'data-variant': variant,
                 'data-size': h.props.size,

@@ -1,14 +1,14 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 import { HtmlLocator } from 'effect/ui/html/testing';
-import { Locator } from 'effect/ui/testing';
+import { Locator, TestHost } from 'effect/ui/testing';
 import { currentRoute, unnamedControls, withConsole } from '../../../testing/console.ts';
 
 const chart = HtmlLocator.role('group', { name: 'Chart' });
 const viewOf = (view: object) => `/apps/atlas/metrics?view=${encodeURIComponent(JSON.stringify(view))}`;
 
 describe('metrics', () => {
-  it.live('the explorer’s controls, without number or table charts', () =>
+  it.live("the explorer's controls, without number or table charts", () =>
     withConsole('/apps/atlas/metrics', (play) =>
       Effect.gen(function* () {
         yield* play.expect(HtmlLocator.role('button', { name: 'Copy as CLI' })).toExist();
@@ -38,6 +38,24 @@ describe('metrics', () => {
         expect((yield* currentRoute).search).toMatchObject({ view: { chart: 'area' } });
       }),
     ),
+  );
+
+  it.live(
+    "routes that couldn't be read say so in the editor's line, and the route picker says why it's empty",
+    () =>
+      withConsole(
+        '/apps/atlas/metrics',
+        (play) =>
+          Effect.gen(function* () {
+            yield* play.expect(HtmlLocator.role('button', { name: 'Copy as CLI' })).toExist();
+            // Past the read's one retry, half a second on.
+            yield* Effect.sleep('700 millis');
+            yield* TestHost.settle;
+            yield* play.expect(Locator.text("Couldn't load the routes")).toExist();
+            expect(Locator.all(play.root.container, HtmlLocator.role('alert'))).toHaveLength(1);
+          }),
+        { failing: /\/routes\?/ },
+      ),
   );
 
   it.live('the CLI line asks for the same query, and an alertable one offers Create alert with it', () =>

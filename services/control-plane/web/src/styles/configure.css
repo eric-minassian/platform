@@ -6,11 +6,10 @@
     padding-right: 36px;
   }
 
-  /* ── Settings: General and Access; a phone's bar has them with Secrets and Cost ── */
-  @media (max-width: 767px) {
-    .settings-tabs {
-      display: none;
-    }
+  /* ── Settings: General, Access and Secrets read in one column ──────── */
+  .reading {
+    width: 100%;
+    max-width: 720px;
   }
 
   /* ── Settings: the people and addresses an app lets in ──────────────── */
@@ -72,10 +71,11 @@
     height: 40px;
     font-size: 14px;
   }
+  /* On the canvas, not a card: --text-2 there falls short of 4.5:1 in light. */
   .login-note {
     padding: 0 8px;
-    color: var(--text-2);
-    font-size: 12.5px;
+    color: var(--text);
+    font-size: 12px;
     line-height: 18px;
     text-align: center;
     text-wrap: pretty;

@@ -4,11 +4,12 @@
  * the caller owns what's chosen, hearing `Picked`. Options may be grouped
  * under headings (a step's events, then its pages).
  */
-import { Predicate, Schema } from 'effect';
-import { UiSchema } from 'effect/ui';
-import { Html } from 'effect/ui/html';
+import { Predicate, Schema, Stream } from 'effect';
+import { Command, Subscription, UiSchema } from 'effect/ui';
+import { Html, HtmlCommand } from 'effect/ui/html';
 import { Select } from 'effect/ui/kit';
 import { Icon } from './Icon.ts';
+import { MemberAvatar } from './members.ts';
 
 export const SelectOption = Schema.Struct({
   value: Schema.String,
@@ -24,10 +25,16 @@ export const SelectOption = Schema.Struct({
   detail: Schema.optional(Schema.String),
   /** What the option is, as its title. */
   title: Schema.optional(Schema.String),
+  /** A GitHub login whose photo leads the option: a platform member. */
+  avatar: Schema.optional(Schema.String),
 });
 export type SelectOption = typeof SelectOption.Type;
 
+const Trigger = Html.ref('SelectFieldTrigger', 'button');
+
 const SelectFieldMessage = UiSchema.TaggedEnum({
+  /** The caller asked for focus (`focus` changed). */
+  RequestedFocus: {},
   RequestedOpenList: {},
   RequestedCloseList: {},
   PickedOption: { value: Schema.String },
@@ -45,6 +52,11 @@ export const SelectField = Html.component({
     placeholder: Schema.optional(Schema.String),
     size: Schema.optional(Schema.Literals(['s'])),
     disabled: Schema.optional(Schema.Boolean),
+    /**
+     * A new number moves focus to the field: the caller's way to land focus here (a form submitted
+     * without its choice). Null asks nothing.
+     */
+    focus: Schema.optional(Schema.NullOr(Schema.Finite)),
   }),
   model: Schema.Struct({ open: Schema.Boolean }),
   message: SelectFieldMessage,
@@ -52,7 +64,13 @@ export const SelectField = Html.component({
   restore: false,
 }).make({
   init: () => ({ open: false }),
+  subscriptions: ({ props }) => [
+    props.focus !== undefined &&
+      props.focus !== null &&
+      Subscription.make('focus', props.focus, () => Stream.make(SelectFieldMessage.RequestedFocus())),
+  ],
   update: {
+    RequestedFocus: ($) => $.run(HtmlCommand.Focus.make({ ref: Trigger }).pipe(Command.asNoop)),
     RequestedOpenList: ($) => $.evolve({ open: true }),
     RequestedCloseList: ($) => $.evolve({ open: false }),
     PickedOption: ($, { value }) =>
@@ -90,6 +108,7 @@ export const SelectField = Html.component({
               value: o.value,
             })
             .children(
+              o.avatar === undefined ? null : MemberAvatar(h, o.avatar, { key: `option:${o.value}` }),
               select.itemText(h.div.class('min-w-0 flex-1 truncate')).children(optionText(h, o)),
               // The option is named by its label; what the end adds is its description.
               o.detail === undefined
@@ -107,6 +126,7 @@ export const SelectField = Html.component({
           select
             .trigger(
               h.button
+                .ref(Trigger)
                 .class('picker select-field')
                 .attrs({ type: 'button', 'aria-label': label, 'data-size': h.props.size }),
             )

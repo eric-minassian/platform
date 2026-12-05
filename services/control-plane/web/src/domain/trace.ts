@@ -217,3 +217,15 @@ export function layoutTrace(events: readonly TelemetryEvent[]): TraceLayout {
   );
   return { spans, byValue, root, lines, t0, total };
 }
+
+/**
+ * Whether the spans of the trace `event` is part of were kept, where the line can tell: a span, a page
+ * view (always written) or an error (it keeps its request's spans) says they were; a request or job
+ * names its own span only when they were, unless a page view leads its trace. A log line is written
+ * while its request runs, before that's decided: undefined.
+ */
+export function spansKept(event: TelemetryEvent | undefined): boolean | undefined {
+  if (event?.t === 'span' || event?.t === 'view' || event?.t === 'err') return true;
+  if (event?.t === 'req' || event?.t === 'job') return event.span !== undefined || event.parent !== undefined;
+  return undefined;
+}

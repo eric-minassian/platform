@@ -1,11 +1,12 @@
 /**
  * Reads and writes of a stage's error groups beyond the list (`ListErrors`):
- * one group's occurrences over a window, triaging a group, and the session a
- * page's error happened in.
+ * every group's events over a window, one group's occurrences, triaging a
+ * group, and the session a page's error happened in.
  */
 import {
   ErrorOccurrencesResponse,
   ErrorStatus,
+  ErrorsOccurrencesResponse,
   QueryResolution,
   SessionResponse,
 } from '@ericminassian/platform-core';
@@ -51,6 +52,44 @@ export class GetErrorOccurrences extends Query.Service<GetErrorOccurrences>()(
             call(
               api.observe.errorOccurrences({
                 params: { app, fingerprint },
+                query: { stage, ...apiWindow(window), ...(res === undefined ? {} : { res }) },
+              }),
+            ),
+            (at, value) => ({ at, value }),
+          ),
+    ),
+  );
+}
+
+export const ErrorsOccurrencesRead = Schema.Struct({ at: Schema.Finite, value: ErrorsOccurrencesResponse });
+export type ErrorsOccurrencesRead = typeof ErrorsOccurrencesRead.Type;
+
+/**
+ * Every error group's events over the window, by bucket, with when they were read: one Logs
+ * Insights query for the whole list, whichever groups it shows. Triage changes no count, so it
+ * doesn't read them again.
+ */
+export class ListErrorOccurrences extends Query.Service<ListErrorOccurrences>()(
+  'console/errors/ListErrorOccurrences',
+  {
+    args: { app: AppName, stage: StageName, window: WindowArgs, res: Schema.optional(QueryResolution) },
+    success: ErrorsOccurrencesRead,
+    error: ApiFailure,
+    staleTime: '1 minute',
+    refetchInterval: followLive,
+    tags: [ConsoleTag, WindowTag],
+  },
+) {
+  static readonly layer = this.toLayer(
+    Effect.map(
+      ConsoleClient,
+      ({ api, call }) =>
+        ({ app, stage, window, res }) =>
+          Effect.zipWith(
+            Clock.currentTimeMillis,
+            call(
+              api.observe.errorsOccurrences({
+                params: { app },
                 query: { stage, ...apiWindow(window), ...(res === undefined ? {} : { res }) },
               }),
             ),

@@ -14,13 +14,21 @@ export const Page = <M, C extends View.Children<M>, S extends View.Children<M> =
     readonly split?: S | undefined;
     readonly fill?: boolean | undefined;
     readonly label?: string | undefined;
+    /**
+     * A page drawn in place of the one in view, for the same address (an app that turned out not to
+     * exist): it doesn't rise in again, so what it shares with that page doesn't move.
+     */
+    readonly inPlace?: boolean | undefined;
   },
 ) =>
   h.div.class('frame').children(
     h.div.class('frame-body').children(
       h.div
         .class('page')
-        .attrs({ 'data-fill': options.fill ? '' : undefined })
+        .attrs({
+          'data-fill': options.fill ? '' : undefined,
+          'data-in-place': options.inPlace ? '' : undefined,
+        })
         .children(options.children),
     ),
     options.split === undefined ? null : options.split,

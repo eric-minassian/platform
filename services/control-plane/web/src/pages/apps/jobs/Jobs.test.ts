@@ -24,6 +24,13 @@ describe('jobs', () => {
         Effect.gen(function* () {
           yield* play.expect(button('Discard all')).toExist();
           expect(unnamedControls(play.root.container)).toEqual([]);
+          // Split by job, the failures name their job even when only one failed: a legend of it alone.
+          const failedByJob = Locator.make('the failed runs legend', (root) =>
+            Locator.all(root, HtmlLocator.role('list', { name: 'Legend' })).filter(
+              (n) => Locator.textOf(n).trim() === 'refresh',
+            ),
+          );
+          yield* play.expect(failedByJob).toExist();
           for (const name of [
             'Run digest now',
             'Redrive all',
@@ -38,7 +45,7 @@ describe('jobs', () => {
           yield* play.expect(dialog).toExist();
           yield* play.expect(button('Cancel').pipe(Locator.inside(dialog))).toExist();
           // The agreeing button is marked, so an agent stops there for a person.
-          yield* play.expect(confirmButton('Discard 1').pipe(Locator.inside(dialog))).toExist();
+          yield* play.expect(confirmButton('Discard 1 dead letter').pipe(Locator.inside(dialog))).toExist();
           yield* play.click(button('Cancel').pipe(Locator.inside(dialog)));
           yield* play.expect(dialog).toBeAbsent();
           expect(requested.some((url) => url.includes('/dead-letters/discard'))).toBe(false);
@@ -121,6 +128,20 @@ describe('jobs', () => {
     ),
   );
 
+  it.live('redriving all of one dead letter speaks of it, not of each', () =>
+    withConsole('/apps/atlas/jobs', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(button('Redrive all'));
+        const dialog = HtmlLocator.role('alertdialog', { name: 'Redrive 1 dead letter?' });
+        yield* play.expect(dialog).toExist();
+        yield* play
+          .expect(Locator.text('It runs again from its first attempt').pipe(Locator.inside(dialog)))
+          .toExist();
+        yield* play.expect(Locator.text('Each runs again')).toBeAbsent();
+      }),
+    ),
+  );
+
   it.live('discarding one asks first, naming its job', () =>
     withConsole('/apps/atlas/jobs', (play) =>
       Effect.gen(function* () {
@@ -131,6 +152,23 @@ describe('jobs', () => {
         yield* play.click(confirmButton('Discard dead letter'));
         yield* play.expect(Locator.text('Discarded 1 dead letter')).toExist();
         yield* play.expect(dialog).toBeAbsent();
+      }),
+    ),
+  );
+
+  it.live("a row's buttons keep their keys, and focus outlives the letters they act on", () =>
+    withConsole('/apps/atlas/jobs', (play) =>
+      Effect.gen(function* () {
+        const discard = button('Discard refresh');
+        // Enter on a row's button is the button's: it doesn't open the row's letter.
+        yield* play.keydown(discard, 'Enter');
+        yield* play.expectIgnored();
+        yield* play.expect(letterPanel).toBeAbsent();
+        yield* play.click(discard);
+        yield* play.click(confirmButton('Discard dead letter'));
+        yield* play.expect(Locator.text('Discarded 1 dead letter')).toExist();
+        // Agreed, the letter leaves the queue with the button pressed: with none beside it, the panel has focus.
+        yield* play.expect(HtmlLocator.role('region', { name: 'Dead letters' })).toBeFocused();
       }),
     ),
   );

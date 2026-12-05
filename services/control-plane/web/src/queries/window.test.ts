@@ -1,9 +1,9 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Duration } from 'effect';
-import { followLive, windowArgs } from './window.ts';
+import { followLive, shownUntil, windowArgs } from './window.ts';
 
 describe('the time window a read takes', () => {
-  it('a window that moves with now carries the viewer’s refresh pace, and refreshes on it', () => {
+  it("a window that moves with now carries the viewer's refresh pace, and refreshes on it", () => {
     const live = windowArgs({ range: '6h' }, 30_000);
     expect(live).toEqual({ range: '6h', live: 30_000 });
     expect(followLive(undefined, { window: live })).toEqual(Duration.millis(30_000));
@@ -16,5 +16,15 @@ describe('the time window a read takes', () => {
     expect(fixed).toEqual({ from: '1700000000000', to: '1700003600000', live: 0 });
     expect(followLive(undefined, { window: fixed })).toBeUndefined();
     expect(followLive(undefined, { window: windowArgs({ range: '1h' }, 0) })).toBeUndefined();
+  });
+
+  it("an answer runs to now, or to a fixed window's end once that has passed", () => {
+    const now = 1_700_010_000_000;
+    expect(shownUntil(windowArgs({ range: '6h' }, 30_000), now)).toBe(now);
+    expect(shownUntil(windowArgs({ from: 1_700_000_000_000, to: 1_700_003_600_000 }, 0), now)).toBe(
+      1_700_003_600_000,
+    );
+    // A window ending later than now (picked to run past it) is still counting.
+    expect(shownUntil(windowArgs({ from: 1_700_000_000_000, to: 1_700_020_000_000 }, 0), now)).toBe(now);
   });
 });

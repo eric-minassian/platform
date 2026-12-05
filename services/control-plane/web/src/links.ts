@@ -8,7 +8,7 @@ import { type AppName, StageName } from '@ericminassian/platform-core/platform-a
 import { Schema } from 'effect';
 import type { AppNavTag } from '#domain/nav';
 import type { TimeSearch } from '#domain/time';
-import { AppRoute, type AppPageRoute, isAppPage } from './routes.ts';
+import { AppRoute, type AppPageRoute, isAppPage, type TraceKind } from './routes.ts';
 
 /** What every link keeps: the window, and under an app, the stage (prod is left out). */
 export const Here = Schema.Struct({
@@ -82,17 +82,32 @@ export const tracesHref = (
   search: Omit<Extract<AppRoute, { _tag: 'Traces' }>['search'], 'stage' | 'range' | 'from' | 'to'> = {},
 ) => AppRoute.Traces.href({ params: { app }, search: { ...appSearch(here), ...search } });
 
-export const traceHref = (app: AppName, here: Here, trace: string, at?: number) =>
-  AppRoute.Trace.href({ params: { app, trace }, search: { ...appSearch(here), at } });
+export const traceHref = (
+  app: AppName,
+  here: Here,
+  trace: string,
+  at?: number,
+  kept?: boolean,
+  kind?: typeof TraceKind.Type,
+) => AppRoute.Trace.href({ params: { app, trace }, search: { ...appSearch(here), at, kept, kind } });
 
-export const sessionHref = (app: AppName, here: Here, sid: string, at?: number) =>
-  AppRoute.Session.href({ params: { app, sid }, search: { ...appSearch(here), at } });
+export const sessionHref = (app: AppName, here: Here, sid: string, at?: number, replay?: boolean) =>
+  AppRoute.Session.href({ params: { app, sid }, search: { ...appSearch(here), at, replay } });
 
 export const deploymentHref = (app: AppName, here: Here, deployment: string) =>
   AppRoute.Deployment.href({ params: { app, deployment }, search: appSearch(here) });
 
-export const flagHref = (app: AppName, here: Here, flag: string, experiment?: string) =>
-  AppRoute.Flag.href({ params: { app, flag }, search: { ...appSearch(here), experiment } });
+/** A flag's page; `shape`, from a link that knows the flag (`flagShapeOf`), draws it as it is from the first paint. */
+export const flagHref = (
+  app: AppName,
+  here: Here,
+  flag: string,
+  experiment?: string,
+  shape?: Omit<
+    Extract<AppRoute, { _tag: 'Flag' }>['search'],
+    'stage' | 'range' | 'from' | 'to' | 'experiment'
+  >,
+) => AppRoute.Flag.href({ params: { app, flag }, search: { ...appSearch(here), experiment, ...shape } });
 
 export const metricsHref = (
   app: AppName,

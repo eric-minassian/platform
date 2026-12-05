@@ -15,13 +15,13 @@ import {
   type ChartMarker,
   clusterMarkers,
   geometryOf,
-  MARKER_STRIP_PX,
+  markerLabelTop,
   markersWithin,
   type PlotGeometry,
 } from './overlay.ts';
 
-/** Pixels a pointer must travel before a press becomes a zoom drag. */
-const DRAG_MIN_PX = 6;
+/** Pixels a pointer must travel before a press is a drag (a zoom), not a click (a pick). */
+const DRAG_MIN_PX = 4;
 
 /** What the overlay and the drag read from the chart's current args. */
 export interface PlotOverlay {
@@ -62,7 +62,7 @@ function paintOverlay(
     }
     const label = el(
       'chart-marker-label',
-      { left: `${c.left}px`, width: `${c.width}px`, top: `${Math.max(plot.y - MARKER_STRIP_PX + 2, 0)}px` },
+      { left: `${c.left}px`, width: `${c.width}px`, top: `${markerLabelTop(plot.y)}px` },
       c.text,
     );
     const said = c.markers.map((m) => `${m.detail} · ${when(m.ts)}`).join('\n');
@@ -79,6 +79,123 @@ function paintOverlay(
     });
   }
   overlay.replaceChildren(...parts);
+}
+
+/**
+ * Drag-to-zoom over a plot in `node`, beside the chart's own pointer handling: a press in the plot
+ * that moves `DRAG_MIN_PX` across paints its selection (`select`), and its release reports the
+ * window it covered (`onZoom`), read through the x scale. A press that moved that far is a drag
+ * wherever it started: the click its release makes is swallowed before the chart sees it, so a
+ * drag never picks the dot under the pointer or pins its tooltip. Escape drops a drag. Returns the
+ * cleanup.
+ */
+export function dragToZoom(
+  node: HTMLElement,
+  plot: {
+    readonly geometry: () => PlotGeometry | undefined;
+    readonly zoomable: () => boolean;
+    readonly select: (selection: readonly [number, number] | null) => void;
+    readonly onZoom: (from: number, to: number) => void;
+  },
+): () => void {
+  const view = node.ownerDocument.defaultView ?? window;
+  // The press under way: where it started, whether it may zoom, and whether it has moved enough to
+  // be a drag.
+  let press: {
+    readonly x: number;
+    readonly y: number;
+    readonly pointer: number;
+    readonly zooms: boolean;
+    moved: boolean;
+  } | null = null;
+  // The press just released was a drag: the click that follows isn't a pick.
+  let swallow = false;
+  const local = (e: { readonly clientX: number; readonly clientY: number }) => {
+    const box = node.getBoundingClientRect();
+    return { x: e.clientX - box.left, y: e.clientY - box.top };
+  };
+  const clamp = (x: number) => {
+    const geometry = plot.geometry();
+    return geometry === undefined
+      ? x
+      : Math.min(Math.max(x, geometry.plot.x), geometry.plot.x + geometry.plot.width);
+  };
+  const end = () => {
+    if (press?.moved) plot.select(null);
+    press = null;
+    view.removeEventListener('keydown', onKey, true);
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || press === null) return;
+    // Escape drops the drag, and only the drag: the page's own Escape (closing a panel) waits.
+    e.stopPropagation();
+    if (press.moved) swallow = true;
+    end();
+  };
+  const onDown = (e: PointerEvent) => {
+    swallow = false;
+    if (e.button !== 0) return;
+    const at = local(e);
+    const geometry = plot.geometry();
+    const inPlot =
+      geometry !== undefined &&
+      at.x >= geometry.plot.x &&
+      at.x <= geometry.plot.x + geometry.plot.width &&
+      at.y >= geometry.plot.y &&
+      at.y <= geometry.plot.y + geometry.plot.height;
+    press = { ...at, pointer: e.pointerId, zooms: inPlot && plot.zoomable(), moved: false };
+    view.addEventListener('keydown', onKey, true);
+  };
+  const onMove = (e: PointerEvent) => {
+    if (press === null || press.pointer !== e.pointerId) return;
+    const at = local(e);
+    if (!press.moved && Math.hypot(at.x - press.x, at.y - press.y) < DRAG_MIN_PX) return;
+    if (!press.moved) {
+      press.moved = true;
+      // From here the release lands on the plot even past its edge, and the chart's hover stops.
+      node.setPointerCapture(e.pointerId);
+    }
+    if (!press.zooms) return;
+    const x = clamp(at.x);
+    plot.select([Math.min(press.x, x), Math.max(press.x, x)]);
+  };
+  const onUp = (e: PointerEvent) => {
+    const begin = press;
+    if (begin === null || begin.pointer !== e.pointerId) return;
+    swallow = begin.moved;
+    end();
+    const geometry = plot.geometry();
+    if (!begin.moved || !begin.zooms || geometry === undefined) return;
+    const x = clamp(local(e).x);
+    if (Math.abs(x - begin.x) < DRAG_MIN_PX) return;
+    const a = geometry.invert(Math.min(begin.x, x));
+    const b = geometry.invert(Math.max(begin.x, x));
+    if (Number.isFinite(a) && Number.isFinite(b) && b > a) plot.onZoom(a, b);
+  };
+  const onCancel = () => {
+    swallow = false;
+    end();
+  };
+  // Capture: it runs before the chart's own click handler, on the surface inside `node`.
+  const onClick = (e: MouseEvent) => {
+    if (!swallow) return;
+    swallow = false;
+    e.stopPropagation();
+    e.preventDefault();
+  };
+  node.addEventListener('pointerdown', onDown);
+  node.addEventListener('pointermove', onMove);
+  node.addEventListener('pointerup', onUp);
+  node.addEventListener('pointercancel', onCancel);
+  node.addEventListener('click', onClick, true);
+  return () => {
+    view.removeEventListener('keydown', onKey, true);
+    node.removeEventListener('pointerdown', onDown);
+    node.removeEventListener('pointermove', onMove);
+    node.removeEventListener('pointerup', onUp);
+    node.removeEventListener('pointercancel', onCancel);
+    node.removeEventListener('click', onClick, true);
+  };
 }
 
 /**
@@ -178,62 +295,22 @@ export const hostPlot = Effect.fnUntraced(function* <
     }
   });
 
-  // Drag-to-zoom: listens beside the chart's own pointer handling, converting pixels to times
-  // through its x scale.
-  let start: { readonly x: number; readonly pointer: number } | null = null;
-  const local = (e: PointerEvent) => e.clientX - node.getBoundingClientRect().left;
-  const clamp = (x: number) =>
-    geometry === undefined
-      ? x
-      : Math.min(Math.max(x, geometry.plot.x), geometry.plot.x + geometry.plot.width);
-  const onDown = (e: PointerEvent) => {
-    if (!args.zoomable || e.button !== 0 || geometry === undefined) return;
-    const x = local(e);
-    const y = e.clientY - node.getBoundingClientRect().top;
-    const { plot } = geometry;
-    if (x < plot.x || x > plot.x + plot.width || y < plot.y || y > plot.y + plot.height) return;
-    start = { x, pointer: e.pointerId };
-  };
-  const onMove = (e: PointerEvent) => {
-    if (start === null || start.pointer !== e.pointerId) return;
-    const x = clamp(local(e));
-    if (Math.abs(x - start.x) < DRAG_MIN_PX) return;
-    selection = [Math.min(start.x, x), Math.max(start.x, x)];
-    repaint();
-  };
-  const onUp = (e: PointerEvent) => {
-    const begin = start;
-    start = null;
-    if (selection !== null) {
-      selection = null;
+  const offDrag = dragToZoom(node, {
+    geometry: () => geometry,
+    zoomable: () => args.zoomable,
+    select: (next) => {
+      selection = next;
       repaint();
-    }
-    if (begin === null || begin.pointer !== e.pointerId || geometry === undefined) return;
-    const x = clamp(local(e));
-    if (Math.abs(x - begin.x) < DRAG_MIN_PX) return;
-    const a = geometry.invert(Math.min(begin.x, x));
-    const b = geometry.invert(Math.max(begin.x, x));
-    if (Number.isFinite(a) && Number.isFinite(b) && b > a) handlers.onZoom(a, b);
-  };
-  const onCancel = () => {
-    start = null;
-    selection = null;
-    repaint();
-  };
-  node.addEventListener('pointerdown', onDown);
-  node.addEventListener('pointermove', onMove);
-  node.addEventListener('pointerup', onUp);
-  node.addEventListener('pointercancel', onCancel);
+    },
+    onZoom: handlers.onZoom,
+  });
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       cancelAnimationFrame(pending);
       observer.disconnect();
       offMoves();
       offSettled();
-      node.removeEventListener('pointerdown', onDown);
-      node.removeEventListener('pointermove', onMove);
-      node.removeEventListener('pointerup', onUp);
-      node.removeEventListener('pointercancel', onCancel);
+      offDrag();
     }),
   );
   return {

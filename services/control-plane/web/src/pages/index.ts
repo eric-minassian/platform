@@ -1,88 +1,76 @@
 /**
  * Every page, loaded from a chunk of its own the first time it's shown (or its
- * link is pointed at: the shell declares them for `Router.prefetch`).
+ * link is pointed at: the shell declares them for `Router.prefetch`). The page
+ * the URL names starts loading before the console's code runs (`../preload.ts`).
  */
 import { Component } from 'effect/ui';
+import { PAGE_CODE } from './code.ts';
 
-export const LoginPage = Component.lazy('LoginPage', () => import('./LoginPage.ts').then((m) => m.LoginPage));
-export const AppsPage = Component.lazy('AppsPage', () => import('./AppsPage.ts').then((m) => m.AppsPage));
+export const LoginPage = Component.lazy('LoginPage', () => PAGE_CODE.Login.load().then((m) => m.LoginPage));
+export const AppsPage = Component.lazy('AppsPage', () => PAGE_CODE.Apps.load().then((m) => m.AppsPage));
 export const NotFoundPage = Component.lazy('NotFoundPage', () =>
-  import('./NotFoundPage.ts').then((m) => m.NotFoundPage),
+  PAGE_CODE.NotFound.load().then((m) => m.NotFoundPage),
 );
 export const OverviewPage = Component.lazy('OverviewPage', () =>
-  import('./apps/OverviewPage.ts').then((m) => m.OverviewPage),
+  PAGE_CODE.Overview.load().then((m) => m.OverviewPage),
 );
-export const LogsPage = Component.lazy('LogsPage', () =>
-  import('./apps/logs/LogsPage.ts').then((m) => m.LogsPage),
-);
+export const LogsPage = Component.lazy('LogsPage', () => PAGE_CODE.Logs.load().then((m) => m.LogsPage));
 export const DeploymentsPage = Component.lazy('DeploymentsPage', () =>
-  import('./apps/deployments/DeploymentsPage.ts').then((m) => m.DeploymentsPage),
+  PAGE_CODE.Deployments.load().then((m) => m.DeploymentsPage),
 );
 export const DeploymentPage = Component.lazy('DeploymentPage', () =>
-  import('./apps/deployments/DeploymentPage.ts').then((m) => m.DeploymentPage),
+  PAGE_CODE.Deployment.load().then((m) => m.DeploymentPage),
 );
 export const TracesPage = Component.lazy('TracesPage', () =>
-  import('./apps/traces/TracesPage.ts').then((m) => m.TracesPage),
+  PAGE_CODE.Traces.load().then((m) => m.TracesPage),
 );
-export const TracePage = Component.lazy('TracePage', () =>
-  import('./apps/traces/TracePage.ts').then((m) => m.TracePage),
-);
+export const TracePage = Component.lazy('TracePage', () => PAGE_CODE.Trace.load().then((m) => m.TracePage));
 export const MetricsPage = Component.lazy('MetricsPage', () =>
-  import('./apps/metrics/MetricsPage.ts').then((m) => m.MetricsPage),
+  PAGE_CODE.Metrics.load().then((m) => m.MetricsPage),
 );
 export const ErrorsPage = Component.lazy('ErrorsPage', () =>
-  import('./apps/errors/ErrorsPage.ts').then((m) => m.ErrorsPage),
+  PAGE_CODE.Errors.load().then((m) => m.ErrorsPage),
 );
 export const AlertsPage = Component.lazy('AlertsPage', () =>
-  import('./apps/alerts/AlertsPage.ts').then((m) => m.AlertsPage),
+  PAGE_CODE.Alerts.load().then((m) => m.AlertsPage),
 );
 export const VitalsPage = Component.lazy('VitalsPage', () =>
-  import('./apps/vitals/VitalsPage.ts').then((m) => m.VitalsPage),
+  PAGE_CODE.Vitals.load().then((m) => m.VitalsPage),
 );
 export const AnalyticsPage = Component.lazy('AnalyticsPage', () =>
-  import('./apps/analytics/AnalyticsPage.ts').then((m) => m.AnalyticsPage),
+  PAGE_CODE.Analytics.load().then((m) => m.AnalyticsPage),
 );
 export const EventsPage = Component.lazy('EventsPage', () =>
-  import('./apps/events/EventsPage.ts').then((m) => m.EventsPage),
+  PAGE_CODE.Events.load().then((m) => m.EventsPage),
 );
 export const SessionsPage = Component.lazy('SessionsPage', () =>
-  import('./apps/sessions/SessionsPage.ts').then((m) => m.SessionsPage),
+  PAGE_CODE.Sessions.load().then((m) => m.SessionsPage),
 );
 export const SessionPage = Component.lazy('SessionPage', () =>
-  import('./apps/sessions/SessionPage.ts').then((m) => m.SessionPage),
+  PAGE_CODE.Session.load().then((m) => m.SessionPage),
 );
-export const FlagsPage = Component.lazy('FlagsPage', () =>
-  import('./apps/flags/FlagsPage.ts').then((m) => m.FlagsPage),
-);
-export const FlagPage = Component.lazy('FlagPage', () =>
-  import('./apps/flags/FlagPage.ts').then((m) => m.FlagPage),
-);
-export const JobsPage = Component.lazy('JobsPage', () =>
-  import('./apps/jobs/JobsPage.ts').then((m) => m.JobsPage),
-);
-export const EmailPage = Component.lazy('EmailPage', () =>
-  import('./apps/email/EmailPage.ts').then((m) => m.EmailPage),
-);
+export const FlagsPage = Component.lazy('FlagsPage', () => PAGE_CODE.Flags.load().then((m) => m.FlagsPage));
+export const FlagPage = Component.lazy('FlagPage', () => PAGE_CODE.Flag.load().then((m) => m.FlagPage));
+export const JobsPage = Component.lazy('JobsPage', () => PAGE_CODE.Jobs.load().then((m) => m.JobsPage));
+export const EmailPage = Component.lazy('EmailPage', () => PAGE_CODE.Email.load().then((m) => m.EmailPage));
 export const RealtimePage = Component.lazy('RealtimePage', () =>
-  import('./apps/realtime/RealtimePage.ts').then((m) => m.RealtimePage),
+  PAGE_CODE.Realtime.load().then((m) => m.RealtimePage),
 );
 export const DatabasePage = Component.lazy('DatabasePage', () =>
-  import('./apps/database/DatabasePage.ts').then((m) => m.DatabasePage),
+  PAGE_CODE.Database.load().then((m) => m.DatabasePage),
 );
 export const StoragePage = Component.lazy('StoragePage', () =>
-  import('./apps/storage/StoragePage.ts').then((m) => m.StoragePage),
+  PAGE_CODE.Storage.load().then((m) => m.StoragePage),
 );
 export const SecretsPage = Component.lazy('SecretsPage', () =>
-  import('./apps/secrets/SecretsPage.ts').then((m) => m.SecretsPage),
+  PAGE_CODE.Secrets.load().then((m) => m.SecretsPage),
 );
-export const CostPage = Component.lazy('CostPage', () =>
-  import('./apps/cost/CostPage.ts').then((m) => m.CostPage),
-);
+export const CostPage = Component.lazy('CostPage', () => PAGE_CODE.Cost.load().then((m) => m.CostPage));
 export const SettingsPage = Component.lazy('SettingsPage', () =>
-  import('./apps/settings/SettingsPage.ts').then((m) => m.SettingsPage),
+  PAGE_CODE.Settings.load().then((m) => m.SettingsPage),
 );
-export const OrgsPage = Component.lazy('OrgsPage', () => import('./OrgsPage.ts').then((m) => m.OrgsPage));
-export const OrgPage = Component.lazy('OrgPage', () => import('./OrgPage.ts').then((m) => m.OrgPage));
+export const OrgsPage = Component.lazy('OrgsPage', () => PAGE_CODE.Orgs.load().then((m) => m.OrgsPage));
+export const OrgPage = Component.lazy('OrgPage', () => PAGE_CODE.Org.load().then((m) => m.OrgPage));
 export const PlatformPage = Component.lazy('PlatformPage', () =>
-  import('./PlatformPage.ts').then((m) => m.PlatformPage),
+  PAGE_CODE.Platform.load().then((m) => m.PlatformPage),
 );

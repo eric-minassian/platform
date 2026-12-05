@@ -113,7 +113,7 @@ describe('logs', () => {
     ),
   );
 
-  it.live('Insights takes a query of the stage’s own log groups, and a link that carries one runs it', () =>
+  it.live("Insights takes a query of the stage's own log groups, and a link that carries one runs it", () =>
     Effect.gen(function* () {
       yield* withConsole('/apps/atlas/logs', (play) =>
         Effect.gen(function* () {

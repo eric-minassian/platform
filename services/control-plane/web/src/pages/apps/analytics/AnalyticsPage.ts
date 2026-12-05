@@ -13,6 +13,7 @@ import { AsyncResult } from 'effect/reactivity';
 import { Command, Head, Router, UiSchema, type View } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import {
+  answeredAt,
   bounceRate,
   bucketWord,
   filterSearch,
@@ -22,23 +23,25 @@ import {
   toggleFilter,
   withoutFilter,
 } from '#domain/analytics';
-import { failureMessage, failureOf } from '#domain/errors';
+import { failureOf } from '#domain/errors';
 import { fmtNum, fmtPct } from '#domain/format';
 import { markersOf } from '#domain/markers';
 import { zoomTo } from '#domain/time';
 import { drawnWindow, resolutionOf } from '#domain/view';
-import { ChartLegend, ChartSkeleton, LEGEND_SLOT_PX } from '../../../charts/Legend.ts';
+import { ChartFailed, ChartSkeleton } from '../../../charts/Legend.ts';
 import { TimeChart } from '../../../charts/TimeChart.ts';
 import { BreakdownCard, DeviceSplit } from '../../../features/analytics/Breakdown.ts';
-import { Delta, FilterBar, LiveCount, Segmented, StatsLoading } from '../../../features/analytics/parts.ts';
+import { FilterBar, LiveCount, Segmented, StatsLoading } from '../../../features/analytics/parts.ts';
 import { pageTitle, stageOf, timeOf } from '../../../links.ts';
 import { filtersArg, GetAnalyticsSummary } from '../../../queries/analytics.ts';
 import { ListDeployments } from '../../../queries/deployments.ts';
 import { windowArgs } from '../../../queries/window.ts';
 import { AppRoute } from '../../../routes.ts';
 import { ConsoleKey } from '../../../shell/ConsoleKey.ts';
+import { Unread } from '../../../ui/ErrorState.ts';
+import { Icon } from '../../../ui/Icon.ts';
 import { Page } from '../../../ui/Page.ts';
-import { PageHeader, Panel, Skeleton, Stat } from '../../../ui/parts.ts';
+import { Delta, PageHeader, Panel, previousPeriod, Skeleton, Stat } from '../../../ui/parts.ts';
 import { SelectField } from '../../../ui/SelectField.ts';
 
 const AnalyticsRoute = AppRoute.subset(['Analytics']);
@@ -159,14 +162,14 @@ export const AnalyticsPage = Html.component({
       children: [
         PageHeader(h, {
           title: 'Traffic',
-          description: 'Visitors and page views, measured in the browsers that load this stage’s pages.',
+          description: "Visitors and page views, measured in the browsers that load this stage's pages.",
           actions: [
             summary !== undefined
               ? LiveCount(h, summary.live)
               : // Its place, while the count loads: on a phone the actions sit under the title.
                 AsyncResult.isInitial(result)
-                ? Skeleton(h, 'h-7 w-36')
-                : null,
+                ? Skeleton(h, 'h-(--control-height) w-36')
+                : LiveCount(h, { unread: UNREAD }),
           ],
         }),
         FilterBar(h, {
@@ -177,13 +180,10 @@ export const AnalyticsPage = Html.component({
           onClear: AnalyticsMessage.ClearedFilters(),
         }),
         AsyncResult.isSuccess(result)
-          ? figures(h, result.value, result.waiting)
-          : failure !== undefined
-            ? h.div
-                .class('panel stat')
-                .attr('role', 'alert')
-                .children(h.p.class('t-secondary').children(failureMessage(failure)))
-            : StatsLoading(h, 5),
+          ? figures(h, result.value, result.waiting, previousPeriod(time))
+          : AsyncResult.isFailure(result)
+            ? figuresUnread(h)
+            : StatsLoading(h, FIGURE_LABELS),
         Panel(h, {
           title: FIGURES.find((f) => f.value === figure)?.label,
           // The buckets of the answer on screen (a kept one keeps its own until the new one arrives).
@@ -201,19 +201,16 @@ export const AnalyticsPage = Html.component({
             summary !== undefined
               ? chart(h, summary, figure, {
                   time,
+                  arrived: AsyncResult.isSuccess(result) ? result.timestamp : Date.parse(summary.to),
                   utc: h.reads.prefs.utc,
                   markers: AsyncResult.isSuccess(h.queries.deployments)
                     ? markersOf(h.queries.deployments.value)
                     : [],
                 })
-              : failure !== undefined
-                ? h.div
-                    .class('grid place-items-center')
-                    .style({ height: `${CHART_HEIGHT + LEGEND_SLOT_PX}px` })
-                    .children(
-                      h.p.class('t-secondary').attr('role', 'alert').children(failureMessage(failure)),
-                    )
-                : ChartSkeleton(h, CHART_HEIGHT + LEGEND_SLOT_PX),
+              : AsyncResult.isFailure(result)
+                ? // The figures above are this read's too: this row says so for both, once.
+                  ChartFailed(h, { height: CHART_HEIGHT, title: UNREAD, failure })
+                : ChartSkeleton(h, CHART_HEIGHT),
           ],
         }),
         // Side by side, a pair is as tall as the longer card's rows (up to eight, then "Show all");
@@ -312,19 +309,58 @@ export const AnalyticsPage = Html.component({
 });
 
 /** No sparklines: the chart under them draws these over time, at a size that reads. */
-const figures = (h: Html.H<typeof AnalyticsMessage.Type>, summary: AnalyticsResponse, waiting: boolean) => {
+/** The figures' names, which their loading cards show. */
+const FIGURE_LABELS = ['Visitors', 'Page views', 'Sessions', 'Bounce rate', 'Time per session'];
+
+/** What the page's one read failing says, in the chart's place and on each figure's "—". */
+const UNREAD = "Couldn't load the traffic";
+
+/**
+ * The figures when their read failed: each card as it stands loaded, "—" for its value and its
+ * change's line kept, so the page holds its shape; the chart under them says why, with Retry.
+ */
+const figuresUnread = (h: Html.H<typeof AnalyticsMessage.Type>) =>
+  h.div.class('stats').children(
+    FIGURE_LABELS.map((label) =>
+      h.div
+        .key(label)
+        .class('panel')
+        .children(
+          h.div.class('stat').children(
+            h.div.class('stat-label').children(label),
+            h.div.class('stat-value').children(Unread(h, UNREAD, label)),
+            // Its change's line, unseen, drawn as a change is: the arrow sets where the line sits.
+            h.div.class('stat-note').children(
+              h.span
+                .class('delta invisible')
+                .attr('aria-hidden', 'true')
+                .children(Icon(h, 'arrow-up', 's'), '0%'),
+            ),
+          ),
+        ),
+    ),
+  );
+
+const figures = (
+  h: Html.H<typeof AnalyticsMessage.Type>,
+  summary: AnalyticsResponse,
+  waiting: boolean,
+  against: string,
+) => {
   const { totals: t, previous: p } = summary;
+  const delta = (now: number | null, before: number | null, better: 'up' | 'down', points = false) =>
+    Delta(h, { now, before, better, points, against });
   const stat = (label: string, value: string, note: View.Input<typeof AnalyticsMessage.Type>) =>
     h.div.key(label).class('panel').children(Stat(h, { label, value, note }));
   return h.div
     .class('stats transition-opacity', waiting && 'opacity-60')
     .attr('aria-busy', waiting ? 'true' : undefined)
     .children(
-      stat('Visitors', fmtNum(t.visitors), Delta(h, t.visitors, p.visitors, 'up')),
-      stat('Page views', fmtNum(t.views), Delta(h, t.views, p.views, 'up')),
-      stat('Sessions', fmtNum(t.sessions), Delta(h, t.sessions, p.sessions, 'up')),
-      stat('Bounce rate', fmtPct(bounceRate(t)), Delta(h, bounceRate(t), bounceRate(p), 'down', true)),
-      stat('Time per session', fmtSpan(sessionTime(t)), Delta(h, sessionTime(t), sessionTime(p), 'up')),
+      stat('Visitors', fmtNum(t.visitors), delta(t.visitors, p.visitors, 'up')),
+      stat('Page views', fmtNum(t.views), delta(t.views, p.views, 'up')),
+      stat('Sessions', fmtNum(t.sessions), delta(t.sessions, p.sessions, 'up')),
+      stat('Bounce rate', fmtPct(bounceRate(t)), delta(bounceRate(t), bounceRate(p), 'down', true)),
+      stat('Time per session', fmtSpan(sessionTime(t)), delta(sessionTime(t), sessionTime(p), 'up')),
     );
 };
 
@@ -334,15 +370,15 @@ const chart = (
   figure: Figure,
   options: {
     readonly time: ReturnType<typeof timeOf>;
+    /** When the answer arrived, by the console's clock (`answeredAt`). */
+    readonly arrived: number;
     readonly utc: boolean;
     readonly markers: ReturnType<typeof markersOf>;
   },
 ) => {
   const label = FIGURES.find((f) => f.value === figure)?.label ?? figure;
-  const now = Date.parse(summary.to);
+  const now = answeredAt(options.time, summary.to, options.arrived);
   return h.div.class('min-w-0').children(
-    // One series, named by the title: the legend's line is kept, as every chart keeps it.
-    ChartLegend(h, { items: [], line: false }),
     TimeChart(
       h,
       {

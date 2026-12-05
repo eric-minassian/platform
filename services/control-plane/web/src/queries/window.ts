@@ -42,6 +42,13 @@ export const apiWindow = (window: WindowArgs): { range?: string; from?: string; 
     ? { from: window.from, to: window.to }
     : { range: window.range ?? DEFAULT_RANGE };
 
+/**
+ * The moment an answer over `window`, read at `now`, runs to: now, or a fixed window's end once
+ * that's past. The bucket it falls in is partial, still counting or cut short by the window.
+ */
+export const shownUntil = (window: WindowArgs, now: number): number =>
+  window.to === undefined ? now : Math.min(now, Number(window.to));
+
 /** A read over a window refreshes at the viewer's pace while its window moves with now. */
 export const followLive = (
   _result: unknown,

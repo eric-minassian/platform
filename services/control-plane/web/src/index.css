@@ -182,9 +182,10 @@
   .t-secondary {
     color: var(--text-2);
   }
+  /* Whole pixels: a half-pixel size renders soft on a 1x screen. 12px Geist Mono sits on 13px Geist's x-height. */
   .mono {
     font-family: var(--font-code);
-    font-size: 12.5px;
+    font-size: 12px;
     letter-spacing: 0;
   }
 
@@ -320,6 +321,11 @@
     border-color: var(--bad-flash-border);
     background: var(--bad-flash);
   }
+  /* Disabled, a danger button is as grey as any other: its red would say it's ready. */
+  .btn[data-variant='danger']:disabled,
+  .btn[data-variant='danger'][aria-disabled='true'] {
+    color: var(--btn-text-disabled);
+  }
   .btn[data-variant='link'],
   .btn[data-variant='icon'] {
     background: transparent;
@@ -343,6 +349,8 @@
   .btn[data-variant='icon'][aria-disabled='true'] {
     background: transparent;
     border-color: transparent;
+    /* Above each variant's own colour, which comes later at the same weight. */
+    color: var(--btn-text-disabled);
   }
   .btn[data-variant='icon'] {
     width: var(--control-height);
@@ -359,7 +367,7 @@
     height: var(--control-height-s);
     padding: 0 9px;
     border-radius: calc(var(--radius-control) - 1px);
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .btn[data-variant='icon'][data-size='s'] {
     width: var(--control-height-s);
@@ -412,6 +420,10 @@
     border-radius: var(--radius-container);
     box-shadow: var(--shadow-container);
   }
+  /* A card focus lands on once the last of its rows went: its ring follows its corners. */
+  .panel[tabindex='-1']:focus-visible {
+    border-radius: var(--radius-container);
+  }
   .panel-header {
     display: flex;
     align-items: center;
@@ -432,6 +444,28 @@
     display: grid;
     gap: 1px;
   }
+  /* A link to the rest keeps to the title's line: the title gives way, the link never wraps under it. */
+  .panel-header:has(> .panel-more) {
+    flex-wrap: nowrap;
+  }
+  .panel-header:has(> .panel-more) > .panel-heading {
+    flex: 1 1 0;
+  }
+  .panel-more {
+    flex: none;
+    margin-right: -6px;
+  }
+  .panel-more-short {
+    display: none;
+  }
+  @media (width < 30rem) {
+    .panel-more-text {
+      display: none;
+    }
+    .panel-more-short {
+      display: inline;
+    }
+  }
   .panel-title {
     font-size: 14px;
     line-height: 20px;
@@ -442,10 +476,68 @@
     color: var(--text-2);
     font-weight: 400;
   }
-  .panel-description {
+  /* A title with a note after it (`Panel`'s `note`): the title whole, the note cut short. */
+  .panel-title-line {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+  }
+  .panel-title-line > .panel-title {
+    flex: none;
+  }
+  .panel-note {
+    display: flex;
+    min-width: 0;
+  }
+  .panel-note-trigger {
+    display: flex;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 2px;
+    background: none;
     color: var(--text-2);
-    font-size: 12.5px;
+    font: inherit;
+    font-size: 12px;
+    line-height: 16px;
+    text-align: start;
+    cursor: default;
+  }
+  /* Cut short, it says more on hover, focus or a tap, as a `Term` does. */
+  .panel-note-trigger[data-cut] {
+    cursor: help;
+    text-decoration: underline dotted var(--text-2);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+  }
+  .panel-note-long {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .panel-note-short {
+    display: none;
+    white-space: nowrap;
+  }
+  @media (width < 30rem) {
+    .panel-note-long {
+      display: none;
+    }
+    .panel-note-short {
+      display: inline;
+    }
+  }
+  /*
+   * What a card shows, under its title: one size in every card, a data panel's and a setting's
+   * (the paragraph after a setting card's heading), so a page with both reads as one.
+   */
+  .panel-description,
+  .setting-card :is(h2 + p) {
+    color: var(--text-2);
+    font-size: 13px;
     line-height: 18px;
+    text-wrap: pretty;
   }
   .panel-body {
     padding: 8px 16px 16px;
@@ -616,7 +708,7 @@
     padding: 0 4px;
     justify-content: center;
     border-radius: 8px;
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 600;
     background: var(--bad-edge);
     color: #ffffff;
@@ -654,7 +746,7 @@
   }
   .flash .btn {
     --control-height: 28px;
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .flash .link {
     color: var(--heading);
@@ -682,8 +774,10 @@
   }
 
   /* ── Fields ────────────────────────────────────────────────────────────── */
+  /* One column no wider than the field: a list row's unwrapped note can't push it past its card. */
   .field {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 6px;
     min-width: 0;
   }
@@ -725,7 +819,12 @@
   /* `.ctl` takes the inherited font; a field for code keeps its own. */
   .ctl.mono {
     font-family: var(--font-code);
-    font-size: 12.5px;
+    font-size: 12px;
+  }
+  /* What's typed is code; the hint about it is words, in the interface's type like every other. */
+  .ctl.mono::placeholder {
+    font-family: var(--font-ui);
+    font-size: 13px;
   }
   textarea.ctl {
     height: auto;
@@ -952,6 +1051,35 @@
   .toggle:disabled {
     background: var(--control-disabled);
   }
+  /* One that's on but can't be switched still reads as on: the checked track, faded. */
+  .toggle:disabled:is(:checked, [aria-checked='true']) {
+    background: color-mix(in oklab, var(--control-checked) 45%, var(--control-disabled));
+  }
+  /* A searchable choice (`ui/SearchSelect.ts`): its list as wide as the field, the search on top. */
+  .pop.search-select-pop {
+    display: grid;
+    width: max(var(--anchor-width, 0px), 16rem);
+    max-width: calc(100vw - 32px);
+    padding: 6px;
+  }
+  .search-select-search {
+    margin-bottom: 4px;
+  }
+  .search-select-search > .ctl {
+    height: var(--control-height-s);
+  }
+  /* "No matches": the kit keeps it (a live region) and drops its words while the list has items,
+     so empty it takes no room between the search and the first option. */
+  .search-select-empty {
+    padding: 6px 8px;
+  }
+  .search-select-empty:empty {
+    padding: 0;
+  }
+  .search-select-list {
+    max-height: 280px;
+    overflow-y: auto;
+  }
   .choice {
     display: inline-flex;
     align-items: flex-start;
@@ -979,15 +1107,19 @@
     background: transparent;
     color: var(--segment-text);
     font: inherit;
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
     transition:
       color var(--motion-fast) var(--ease-responsive),
       background var(--motion-fast) var(--ease-responsive);
   }
-  .seg-item:hover {
+  .seg-item:hover:not(:disabled, [aria-disabled='true']) {
     color: var(--segment-text-hover);
+  }
+  .seg-item:disabled,
+  .seg-item[aria-disabled='true'] {
+    color: var(--text-disabled);
   }
   .seg-item[aria-pressed='true'],
   .seg-item[aria-checked='true'],
@@ -1006,6 +1138,24 @@
     border-bottom: 1px solid var(--tabs-divider);
     overflow-x: auto;
     scrollbar-width: none;
+  }
+  /* A strip that scrolls sideways (a phone's chart picker) fades at each edge with more past it,
+     as otherwise it is cut mid-label with no hint. The fade follows the scroll, so a strip that
+     fits, or a browser that can't tie the two, shows none. A mask reads only alpha: #000 is
+     "opaque", not a colour. */
+  @supports (animation-timeline: scroll(x self)) {
+    .seg,
+    .tabs {
+      mask-image: linear-gradient(
+        to right,
+        transparent,
+        #000 var(--fade-start),
+        #000 calc(100% - var(--fade-end)),
+        transparent
+      );
+      animation: edge-fade linear both;
+      animation-timeline: scroll(x self);
+    }
   }
   .tab {
     position: relative;
@@ -1137,6 +1287,14 @@
   .tbl tbody tr[data-clickable]:hover td {
     background: var(--hover);
   }
+  /* A row is one tab stop (`ui/rows.ts`): its ring sits inside it, where a panel's edge can't clip it. */
+  .tbl tbody tr[data-clickable]:focus-visible {
+    outline-offset: -2px;
+    border-radius: 0;
+  }
+  .list-row[data-clickable] {
+    cursor: pointer;
+  }
   .tbl tbody tr[aria-selected='true'] td {
     background: var(--selected);
   }
@@ -1189,15 +1347,37 @@
     color: var(--text);
     box-shadow: var(--shadow-popover);
     font-size: 13px;
-    transform-origin: var(--transform-origin, top);
+    /* It unrolls from its trigger instead of fading: glass half faded in would show the page's
+       text through its own. The clip leaves room for the shadow. */
+    clip-path: inset(-64px);
     transition:
-      opacity var(--motion-fast) var(--ease-responsive),
-      scale var(--motion-fast) var(--ease-responsive);
+      clip-path var(--motion-moderate) var(--ease-responsive),
+      translate var(--motion-moderate) var(--ease-responsive);
   }
   .pop[data-starting-style],
   .pop[data-ending-style] {
-    opacity: 0;
-    scale: 0.98;
+    clip-path: inset(-64px -64px 100% -64px);
+    translate: 0 -4px;
+  }
+  .pop[data-side='top'][data-starting-style],
+  .pop[data-side='top'][data-ending-style] {
+    clip-path: inset(100% -64px -64px -64px);
+    translate: 0 4px;
+  }
+  .pop[data-side='right'][data-starting-style],
+  .pop[data-side='right'][data-ending-style] {
+    clip-path: inset(-64px 100% -64px -64px);
+    translate: -4px 0;
+  }
+  .pop[data-side='left'][data-starting-style],
+  .pop[data-side='left'][data-ending-style] {
+    clip-path: inset(-64px -64px -64px 100%);
+    translate: 4px 0;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .pop {
+      transition: none;
+    }
   }
   .menu-item {
     display: flex;
@@ -1307,10 +1487,13 @@
     padding: 16px;
     overflow-y: auto;
   }
+  /* The header and the footer stay put; only the body scrolls, so the action is always in view. */
   .dlg {
+    display: flex;
+    flex-direction: column;
     width: min(100%, 480px);
     max-height: calc(100dvh - 32px);
-    overflow: auto;
+    overflow: hidden;
     border: 1px solid var(--popover-border);
     border-radius: 16px;
     background: var(--surface);
@@ -1320,16 +1503,51 @@
       opacity var(--motion-slow) var(--ease-responsive),
       scale var(--motion-slow) var(--ease-responsive);
   }
+  .dlg > form {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+  }
   .dlg[data-size='l'] {
     width: min(100%, 720px);
+  }
+  /* A form with its result beside it (a rule and its preview); a phone gives it the whole screen. */
+  .dlg[data-size='xl'] {
+    width: min(100%, 720px);
+  }
+  @media (width >= 60rem) {
+    .dlg[data-size='xl'] {
+      width: min(100%, 1080px);
+    }
+  }
+  @media (width < 40rem) {
+    .dlg-viewport:has(> .dlg[data-size='xl']) {
+      padding: 0;
+    }
+    .dlg[data-size='xl'] {
+      width: 100%;
+      height: 100dvh;
+      max-height: 100dvh;
+      border: 0;
+      border-radius: 0;
+    }
   }
   .dlg[data-starting-style],
   .dlg[data-ending-style] {
     opacity: 0;
     scale: 0.98;
   }
+  /* Reduced motion keeps the fade and drops the growth. */
+  @media (prefers-reduced-motion: reduce) {
+    .dlg[data-starting-style],
+    .dlg[data-ending-style] {
+      scale: none;
+    }
+  }
   .dlg-header {
     display: flex;
+    flex: none;
     align-items: flex-start;
     gap: 12px;
     padding: 18px 20px 6px;
@@ -1345,15 +1563,28 @@
   .dlg-body {
     display: grid;
     gap: 14px;
+    min-height: 0;
     padding: 4px 20px 18px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .dlg-footer {
     display: flex;
+    flex: none;
+    align-items: center;
     justify-content: flex-end;
     gap: 8px;
     padding: 12px 20px;
     border-top: 1px solid var(--divider-2);
     background: var(--subtle);
+  }
+  /* Why the action isn't ready yet, at the footer's start. */
+  .dlg-footer-note {
+    flex: 1 1 auto;
+    min-width: 0;
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 16px;
   }
 
   /* ── Members and apps: faces and marks ──────────────────────────────── */
@@ -1370,7 +1601,27 @@
     font-size: 10px;
     font-weight: 600;
     text-transform: uppercase;
+    vertical-align: middle;
     overflow: hidden;
+  }
+  /* The photo is centred with the login however it's drawn (an image has no baseline, initials do). */
+  .member-name {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .member-name-text {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+  }
+  .member-name-note {
+    flex: none;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 400;
   }
   .member-avatar > img {
     position: absolute;
@@ -1387,6 +1638,7 @@
   .member-stack {
     display: inline-flex;
     align-items: center;
+    vertical-align: middle;
   }
   .member-stack > .member-avatar + .member-avatar {
     margin-left: -6px;
@@ -1419,6 +1671,13 @@
   }
 
   /* ── A setting of a record, as its own card ─────────────────────────── */
+  /* A setting's title, what it means and its field, inset as a card's header and body are, so
+     every card's title on a page starts at one x. */
+  .setting-card-body {
+    display: grid;
+    gap: 4px;
+    padding: 12px 16px 16px;
+  }
   .setting-card[data-danger] {
     border-color: var(--bad-flash-border);
   }
@@ -1451,6 +1710,19 @@
   }
   .palette-input input {
     color: var(--heading);
+  }
+  /* It settles into place at full strength and goes at once, never half faded: glass half faded
+     in would show the page's text through its own. */
+  .dlg.palette[data-starting-style] {
+    opacity: 1;
+  }
+  .dlg.palette[data-ending-style] {
+    transition: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .dlg.palette {
+      transition: none;
+    }
   }
   .palette-list {
     overflow-y: auto;
@@ -1489,18 +1761,28 @@
   }
 
   /* ── Toasts ────────────────────────────────────────────────────────────── */
+  /* The viewport is a manual popover (in the top layer, over dialogs and drawers): the browser gives
+     it `inset: 0`, `margin: auto` and a popover's box, so it is placed and stripped here. */
   .toasts {
     position: fixed;
-    right: 16px;
-    bottom: 16px;
+    inset: auto 16px 16px auto;
     z-index: 60;
-    display: grid;
+    /* The list is newest first; the newest sits nearest the corner. */
+    display: flex;
+    flex-direction: column-reverse;
     gap: 8px;
     width: min(380px, calc(100vw - 32px));
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    overflow: visible;
   }
+  /* A toast of one line centres its title with its buttons; a longer one hangs from the top. */
   .toast {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     gap: 10px;
     padding: 10px 8px 10px 12px;
     border: 1px solid var(--popover-border);
@@ -1510,22 +1792,118 @@
     backdrop-filter: var(--glass-blur);
     color: var(--text);
     box-shadow: var(--shadow-popover);
-    transition:
-      opacity var(--motion-slow) var(--ease-responsive),
-      translate var(--motion-slow) var(--ease-responsive),
-      scale var(--motion-slow) var(--ease-responsive);
+    translate: var(--toast-swipe-movement-x, 0px) var(--toast-swipe-movement-y, 0px);
+    transition: translate var(--motion-expand) var(--ease-drawer);
   }
-  .toast[data-type='success'] > .icon {
+  .toast:has(.toast-description) {
+    align-items: flex-start;
+  }
+  .toast-icon {
+    display: inline-flex;
+    flex: none;
+    color: var(--text-2);
+  }
+  .toast:has(.toast-description) > .toast-icon {
+    margin-top: 2px;
+  }
+  .toast[data-type='success'] > .toast-icon {
     color: var(--ok);
   }
-  .toast[data-type='error'] > .icon {
+  .toast[data-type='error'] > .toast-icon {
     color: var(--bad);
   }
+  .toast > .btn {
+    flex: none;
+  }
+  .toast-action {
+    align-self: center;
+  }
+  /* It slides in from the edge and back out, never fades: glass half faded in would show the
+     page's text through its own. */
   .toast[data-starting-style],
   .toast[data-ending-style] {
-    opacity: 0;
-    translate: 0 8px;
-    scale: 0.98;
+    translate: calc(100% + 24px) 0;
+  }
+  .toast[data-ending-style] {
+    transition-timing-function: var(--ease-settle);
+  }
+  .toast[data-ending-style][data-swipe-direction='right'] {
+    translate: calc(var(--toast-swipe-movement-x, 0px) + 100% + 24px) 0;
+  }
+  .toast[data-ending-style][data-swipe-direction='down'] {
+    translate: 0 calc(var(--toast-swipe-movement-y, 0px) + 100% + 24px);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .toast {
+      transition: none;
+    }
+  }
+  @media (max-width: 767px) {
+    /* Over the phone's bar of destinations. */
+    .toasts {
+      inset: auto 12px calc(82px + env(safe-area-inset-bottom)) 12px;
+      width: auto;
+    }
+  }
+
+  /* ── Terms: a word with a definition on hover and focus (`ui/Term.ts`) ─── */
+  .term {
+    display: inline;
+    padding: 0;
+    border: 0;
+    border-radius: 2px;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: inherit;
+    text-decoration: underline dotted var(--text-2);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+    cursor: help;
+  }
+  .term:hover {
+    text-decoration-color: currentColor;
+  }
+  /* A value whose read failed (`Unread` in ui/ErrorState.ts): its "—", which says why on hover
+     and focus. */
+  .unread {
+    display: inline;
+    padding: 0;
+    border: 0;
+    border-radius: 2px;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: help;
+  }
+  /* A popover from the browser: its box is reset, and the tip inside is drawn. */
+  .tip-positioner {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    overflow: visible;
+  }
+  .tip {
+    max-width: 280px;
+    padding: 6px 10px;
+    border: 1px solid var(--popover-border);
+    border-radius: 8px;
+    background: var(--popover);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    color: var(--text);
+    box-shadow: var(--shadow-popover);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 17px;
+    text-align: left;
+    text-wrap: pretty;
+    white-space: normal;
+    transition: opacity var(--motion-fast) var(--ease-responsive);
+    @starting-style {
+      opacity: 0;
+    }
   }
 
   /* ── Small parts ───────────────────────────────────────────────────────── */
@@ -1548,11 +1926,28 @@
     background-size: 200% 100%;
     animation: shimmer 1.4s ease-in-out infinite;
   }
+  /* Its words are there, unseen, to wrap as they will; each line's bar is cut to a skeleton's height. */
+  .skeleton-text {
+    color: transparent;
+    background: linear-gradient(90deg, var(--divider-2) 0%, var(--hover) 50%, var(--divider-2) 100%);
+    background-size: 200% 100%;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+    mask-image: linear-gradient(transparent 20%, #000 20% 80%, transparent 80%);
+    animation: shimmer 1.4s ease-in-out infinite;
+    user-select: none;
+  }
   @media (prefers-reduced-motion: reduce) {
-    .skeleton {
+    .skeleton,
+    .skeleton-text {
       animation: none;
     }
   }
+  /* A failed read's unseen loading copy (`HeldRoom`) only holds the room: nothing in it animates. */
+  .held :where(.skeleton, .skeleton-text) {
+    animation: none;
+  }
+  /* Nothing to show, and a read that failed, in one shape: a mark, a title, a line, an action. */
   .empty {
     display: grid;
     justify-items: center;
@@ -1561,13 +1956,82 @@
     text-align: center;
     color: var(--text-2);
   }
-  .empty > .icon {
+  .empty-icon {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
     margin-bottom: 8px;
+    border: 1px solid var(--divider);
+    border-radius: 10px;
+    background: var(--subtle);
     color: var(--text-2);
+  }
+  .empty-icon[data-tone='warn'] {
+    border-color: var(--warn-flash-border);
+    background: var(--warn-flash);
+    color: var(--warn);
+  }
+  .empty-icon[data-tone='ok'] {
+    border-color: var(--ok-flash-border);
+    background: var(--ok-flash);
+    color: var(--ok);
   }
   .empty-title {
     font-weight: 600;
     color: var(--heading);
+  }
+  .empty-body {
+    max-width: 60ch;
+    text-wrap: pretty;
+  }
+  .empty-action {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  /* A read that failed inside a card that has other rows: one line, in place of what it would show.
+     The icon, then the title and Retry as one run of text that wraps under itself (a hanging
+     indent); centred, the two are centred as a block. */
+  .error-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, max-content);
+    align-items: start;
+    column-gap: 8px;
+    padding: 10px 16px;
+    color: var(--text-2);
+    font-size: 13px;
+  }
+  /* `FailedRoom` (ui/parts.ts): the room a card's body took while it was read, its failure 36px
+     from the top as `HeldRoom` puts it; a room too short for that keeps its height, the failure
+     higher up. */
+  .failed-room {
+    display: grid;
+    align-content: start;
+    justify-items: center;
+    min-height: var(--room);
+    padding-top: min(36px, max(0px, var(--room) - 40px));
+  }
+  @media (width < 40rem) {
+    .failed-room {
+      min-height: var(--room-narrow);
+      padding-top: min(36px, max(0px, var(--room-narrow) - 40px));
+    }
+  }
+  /* As tall as a line of the text, the glyph centred in it: level with the first line. */
+  .error-row > .icon {
+    height: 1lh;
+    color: var(--warn);
+  }
+  .error-row-body {
+    min-width: 0;
+    text-wrap: pretty;
+  }
+  .error-row-body > .btn-inline {
+    margin-left: 8px;
+    white-space: nowrap;
   }
   .code-block {
     margin: 0;
@@ -1576,7 +2040,7 @@
     border-radius: var(--radius-control);
     background: var(--code);
     color: var(--heading);
-    font: 400 12.5px/19px var(--font-code);
+    font: 400 12px/18px var(--font-code);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
@@ -1589,7 +2053,7 @@
   }
   .stat-label {
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .stat-value {
     font-size: 22px;
@@ -1610,6 +2074,15 @@
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
     gap: 12px;
+  }
+  /* A phone fits two: an odd one out takes the whole last row rather than sitting alone in half. */
+  @media (max-width: 32rem) {
+    .stats {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .stats > :last-child:nth-child(odd) {
+      grid-column: 1 / -1;
+    }
   }
   .stat-value[data-tone='bad'] {
     color: var(--bad);
@@ -1636,6 +2109,21 @@
   }
   .activity-icon[data-tone='ok'] {
     color: var(--ok);
+  }
+  /* A figure's change: an arrow and its size, quiet unless the direction is news. */
+  .delta {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 16px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .delta > .icon {
+    width: 12px;
+    height: 12px;
   }
   .delta[data-tone='ok'] {
     color: var(--ok);
@@ -1735,6 +2223,32 @@
   }
   to {
     background-position: -100% 0;
+  }
+}
+/* Registered so the edge fade's stops interpolate along the scroll; unregistered they would jump. */
+@property --fade-start {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+@property --fade-end {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+@keyframes edge-fade {
+  0% {
+    --fade-start: 0px;
+    --fade-end: 28px;
+  }
+  12%,
+  88% {
+    --fade-start: 28px;
+    --fade-end: 28px;
+  }
+  100% {
+    --fade-start: 28px;
+    --fade-end: 0px;
   }
 }
 @keyframes page-in {

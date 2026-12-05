@@ -52,6 +52,8 @@ export const ChartPanel = Html.component({
     height: Schema.optional(Schema.Finite),
     /** What the chart says when there's nothing to draw, e.g. "No runs in this range". */
     empty: Schema.String,
+    /** What it reads, for its failure, where its queries don't say ("failed runs"). */
+    subject: Schema.optional(Schema.String),
   }),
   model: Schema.Null,
   message: ChartPanelMessage,
@@ -107,6 +109,7 @@ export const ChartPanel = Html.component({
             legend: true,
             empty: h.props.empty,
             zoomable: true,
+            ...(h.props.subject === undefined ? {} : { subject: h.props.subject }),
           },
           onEmit: { Zoomed: ({ from, to }) => ChartPanelMessage.ZoomedChart({ from, to }) },
         }),

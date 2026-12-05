@@ -116,8 +116,11 @@ export const TraceFilterBar = Html.component({
     stage: StageName,
     window: WindowArgs,
     f: TraceFilters,
-    /** The stage records page views (its manifest has analytics), so they can start traces. */
-    views: Schema.Boolean,
+    /**
+     * The stage records page views (its manifest has analytics), so they can start traces; `null`
+     * until its manifest is read.
+     */
+    views: Schema.NullOr(Schema.Boolean),
   }),
   model: Schema.Null,
   message: TraceFilterBarMessage,
@@ -153,7 +156,6 @@ export const TraceFilterBar = Html.component({
   view: (h) => {
     const { f } = h.props;
     const viewsOnly = f.kind === 'view';
-    const kinds = h.props.views || viewsOnly ? [...KINDS, VIEWS] : KINDS;
     const routes = h.queries.routes;
     const routeOptions: PickerOption[] = AsyncResult.isSuccess(routes)
       ? routes.value.value
@@ -164,10 +166,19 @@ export const TraceFilterBar = Html.component({
     const jobOptions: PickerOption[] = AsyncResult.isSuccess(jobs)
       ? jobs.value.jobs.map((j) => ({ value: `${j.kind}:${j.name}`, hint: fmtNum(j.ok + j.error) }))
       : [];
+    const noJobs = AsyncResult.isSuccess(jobs) && jobOptions.length === 0 && (f.jobs?.length ?? 0) === 0;
+    // Every control is drawn from the first paint, so the bar never grows as reads land: one that
+    // waits on a read, or has nothing to offer, is disabled and says why.
+    const viewsOff = h.props.views !== true && !viewsOnly;
     const segmented = <V extends string>(
       label: string,
       current: V,
-      options: ReadonlyArray<{ readonly value: V; readonly label: string }>,
+      options: ReadonlyArray<{
+        readonly value: V;
+        readonly label: string;
+        readonly disabled?: boolean | undefined;
+        readonly title?: string | undefined;
+      }>,
       message: (value: V) => typeof TraceFilterBarMessage.Type,
     ) =>
       h.div
@@ -178,11 +189,24 @@ export const TraceFilterBar = Html.component({
             h.button
               .key(o.value)
               .class('seg-item')
-              .attrs({ type: 'button', 'aria-pressed': o.value === current ? 'true' : 'false' })
+              .attrs({
+                type: 'button',
+                'aria-pressed': o.value === current ? 'true' : 'false',
+                title: o.title,
+              })
+              .disabled(o.disabled === true)
               .on('click', message(o.value))
               .children(o.label),
           ),
         );
+    const kinds = [
+      ...KINDS,
+      {
+        ...VIEWS,
+        disabled: viewsOff,
+        title: h.props.views === false && !viewsOnly ? "This stage doesn't record page views" : undefined,
+      },
+    ];
     return h.div
       .class('flex flex-wrap items-center gap-2')
       .attrs({ role: 'group', 'aria-label': 'Filters' })
@@ -201,7 +225,7 @@ export const TraceFilterBar = Html.component({
               onEmit: { Changed: ({ values }) => TraceFilterBarMessage.ChangedRoutes({ routes: values }) },
             })
           : null,
-        f.kind !== 'req' && !viewsOnly && (jobOptions.length > 0 || (f.jobs?.length ?? 0) > 0)
+        f.kind !== 'req' && !viewsOnly
           ? ValuePicker(h, {
               key: 'jobs',
               props: {
@@ -210,6 +234,8 @@ export const TraceFilterBar = Html.component({
                 options: jobOptions,
                 selected: f.jobs ?? [],
                 allowCustom: true,
+                disabled: !AsyncResult.isSuccess(jobs) || noJobs,
+                ...(noJobs ? { title: 'No jobs ran in this range' } : {}),
               },
               onEmit: { Changed: ({ values }) => TraceFilterBarMessage.ChangedJobs({ jobs: values }) },
             })

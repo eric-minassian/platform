@@ -14,8 +14,8 @@ import { fmtMs } from '#domain/format';
 import { timeFormat } from '#domain/time';
 import { CHART_THEME, GRID, logAxis, tickLabel, timeAxis, valueAxis } from './axis.ts';
 import { ChartFrames } from './ChartFrames.ts';
-import { ChartSkeleton } from './Legend.ts';
-import { MARKER_STRIP_PX, markersWithin } from './overlay.ts';
+import { ChartEmpty, ChartSkeleton } from './Legend.ts';
+import { PLOT_TOP_PX } from './overlay.ts';
 import { hostPlot } from './plot.ts';
 
 export const ScatterPoint = Schema.Struct({
@@ -33,6 +33,8 @@ export const ScatterArgs = Schema.Struct({
   /** The window drawn, epoch ms. */
   from: Schema.Finite,
   to: Schema.Finite,
+  /** The window moves with now: the axis ends on now's label. */
+  moving: Schema.optional(Schema.Boolean),
   height: Schema.Finite,
   ariaLabel: Schema.String,
   utc: Schema.Boolean,
@@ -93,6 +95,7 @@ function definitionOf(args: ScatterArgs, width: number) {
           width,
           utc,
           ticks: (count) => x.ticks(count),
+          moving: args.moving ?? false,
         }),
       },
       y: {
@@ -101,7 +104,8 @@ function definitionOf(args: ScatterArgs, width: number) {
         axis: valueAxis({ values: axis.ticks, format: tickLabel(fmtMs) }),
       },
     },
-    ...(markersWithin(args.markers, from, to).length > 0 ? { margin: { top: MARKER_STRIP_PX } } : {}),
+    // The top's room is fixed: a deployment's label sits across the plot's top edge, half in it.
+    margin: { top: PLOT_TOP_PX },
     color: { domain: ['ok', 'failed'], range: ['var(--chart-1)', 'var(--s5xx)'] },
     theme: CHART_THEME,
     focus: 'nearest',
@@ -172,11 +176,10 @@ export const Scatter = <M>(
   options.loading
     ? ChartSkeleton(h, args.height)
     : args.points.length === 0
-      ? h.div
-          .class('chart-empty')
-          .style({ height: `${args.height}px` })
-          .children(options.empty)
+      ? // Keyed apart from the chart's element: one reused would have the plot's teardown empty it.
+        ChartEmpty(h, { key: 'empty', height: args.height, message: options.empty })
       : h.div
+          .key('chart')
           .class('chart-host')
           .style({ height: `${args.height}px` })
           .attrs({ role: 'img', 'aria-label': args.ariaLabel })

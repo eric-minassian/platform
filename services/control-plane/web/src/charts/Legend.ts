@@ -4,8 +4,10 @@
  * a skeleton of its size while it loads.
  */
 import { Effect } from 'effect';
-import { Mount } from 'effect/ui';
+import { Mount, type View } from 'effect/ui';
 import type { Html } from 'effect/ui/html';
+import type { ApiFailure } from '#domain/errors';
+import { ErrorState } from '../ui/ErrorState.ts';
 import { ChartFrames } from './ChartFrames.ts';
 
 /** The legend's line and the space under it: every chart keeps it, with one series or many. */
@@ -15,8 +17,15 @@ export interface LegendItem {
   readonly id: string;
   readonly label: string;
   readonly color: string;
-  /** `dot` for a series drawn as dots alone (a daily cron's runs), not the chart's usual mark. */
-  readonly mark?: 'dot' | undefined;
+  /**
+   * `dot` for a series drawn as dots alone (a daily cron's runs), not the chart's usual mark; `band`
+   * for a span of the y axis shaded under the plot (a vital's needs-improvement), its wash in `color`;
+   * `reference` for a line across the plot (a threshold, a vital's bound), its dashes in `color`:
+   * named here once with its value, so nothing is written over the plot's data.
+   */
+  readonly mark?: 'dot' | 'band' | 'reference' | undefined;
+  /** A band's border, round its swatch: its wash alone is too faint at the size of one. */
+  readonly edge?: string | undefined;
 }
 
 /** A note's first letter capitalized, unless it starts with a name such as `p99`. */
@@ -28,7 +37,10 @@ export const sentence = (note: string): string => `${capitalized(note)}${/[.?!]$
 
 /**
  * Items that don't fit the line fold into "+N", which names them. Lines keep their place before
- * series drawn as dots (they're listed first). Refits once the navigation finishes folding.
+ * series drawn as dots (they're listed first), and reference lines fold last: a series folded is
+ * still told by its colour, a dashed line unnamed reads as data. Refits when its items change (a
+ * vital switched for another: same entries, other words), when the line's width does, and once the
+ * navigation finishes folding.
  */
 const FitLegend = Mount.make('FitLegend', { args: {} }, (list: HTMLElement) =>
   Effect.gen(function* () {
@@ -39,17 +51,29 @@ const FitLegend = Mount.make('FitLegend', { args: {} }, (list: HTMLElement) =>
       if (more === null) return;
       for (const item of items) item.hidden = false;
       more.hidden = true;
-      if (list.scrollWidth <= list.clientWidth) return;
-      more.hidden = false;
-      const hidden: string[] = [];
-      for (let i = items.length - 1; i >= 0 && list.scrollWidth > list.clientWidth; i--) {
-        items[i]!.hidden = true;
-        hidden.unshift(items[i]!.textContent ?? '');
+      if (list.scrollWidth > list.clientWidth) {
+        more.hidden = false;
+        const reference = (item: HTMLElement) => item.querySelector('[data-mark=reference]') !== null;
+        const folding = [
+          ...items.filter((i) => !reference(i)).toReversed(),
+          ...items.filter(reference).toReversed(),
+        ];
+        for (const item of folding) {
+          if (list.scrollWidth <= list.clientWidth) break;
+          item.hidden = true;
+        }
       }
-      more.textContent = `+${hidden.length}`;
+      const hidden = items.filter((i) => i.hidden).map((i) => i.textContent ?? '');
+      more.textContent = hidden.length === 0 ? '' : `+${hidden.length}`;
       more.title = hidden.join(', ');
       more.setAttribute('aria-label', `${hidden.length} more: ${hidden.join(', ')}`);
+      // What this fit wrote ("+N") isn't a change to fit again for.
+      changes.takeRecords();
     };
+    // Entries added, dropped or reworded: in the same width, so the ResizeObserver hears nothing.
+    // Its callback runs before the frame is painted, so the old fit is never drawn over new words.
+    const changes = new MutationObserver(fit);
+    changes.observe(list, { childList: true, subtree: true, characterData: true });
     fit();
     // Refits in the next frame: changing what's shown inside an observed element in its own
     // callback is a "ResizeObserver loop" the browser reports as an error.
@@ -67,6 +91,7 @@ const FitLegend = Mount.make('FitLegend', { args: {} }, (list: HTMLElement) =>
       Effect.sync(() => {
         cancelAnimationFrame(pending);
         observer.disconnect();
+        changes.disconnect();
         off();
       }),
     );
@@ -76,8 +101,9 @@ const FitLegend = Mount.make('FitLegend', { args: {} }, (list: HTMLElement) =>
 );
 
 /**
- * A chart's legend on one line of its own (empty for one series: the title names it, unless it's
- * the one of several drawn), and at its end the chart's notes.
+ * A chart's legend on one line of its own (no entry for one series: the title names it, unless it's
+ * the one of several drawn, or a split's), and at its end the chart's notes. Reference lines follow
+ * the series, whatever their count, then bands.
  */
 export const ChartLegend = <M>(
   h: Html.H<M>,
@@ -89,12 +115,23 @@ export const ChartLegend = <M>(
     readonly notes?: readonly string[] | undefined;
     /** The series brought forward: the others' entries fade with their lines. */
     readonly highlight?: string | undefined;
+    /** The series split a query by something (failed runs by job): named even alone, as no title can. */
+    readonly split?: boolean | undefined;
   },
 ) => {
-  const of = options.of ?? options.items.length;
-  const shown = options.items.length > 1 || of > 1 ? options.items : [];
+  const references = options.items.filter((i) => i.mark === 'reference');
+  const rest = options.items.filter((i) => i.mark !== 'reference');
+  const of = options.of ?? rest.length;
+  const series = rest.filter((i) => i.mark !== 'band').length;
+  // A reference line is named whatever else is: no title says what its dashes mean.
+  const shown = [
+    ...(rest.length > 1 || of > 1 || (options.split === true && series > 0) ? rest : []),
+    ...references,
+  ];
   const notes = options.notes ?? [];
-  const ordered = shown.toSorted((a, b) => Number(a.mark === 'dot') - Number(b.mark === 'dot'));
+  const RANK = { dot: 1, reference: 2, band: 3 } as const;
+  const rank = (item: LegendItem) => (item.mark === undefined ? 0 : RANK[item.mark]);
+  const ordered = shown.toSorted((a, b) => rank(a) - rank(b));
   return h.div
     .class('chart-legend')
     .style({ marginBottom: `${LEGEND_SLOT_PX - 16}px` })
@@ -118,8 +155,16 @@ export const ChartLegend = <M>(
               .children(
                 h.span
                   .class('legend-swatch')
-                  .attr('data-mark', item.mark === 'dot' ? 'dot' : options.line ? 'line' : undefined)
-                  .style({ background: item.color }),
+                  .attr('data-mark', item.mark ?? (options.line ? 'line' : undefined))
+                  .style(
+                    item.mark === 'reference'
+                      ? // Its dashes are drawn in its colour (`charts.css`).
+                        { color: item.color }
+                      : {
+                          background: item.color,
+                          ...(item.edge === undefined ? {} : { boxShadow: `inset 0 0 0 1px ${item.edge}` }),
+                        },
+                  ),
                 h.span.class('max-w-56 truncate').children(item.label),
               ),
           ),
@@ -133,6 +178,53 @@ export const ChartLegend = <M>(
             .children(capitalized(notes[0]!)),
     );
 };
+
+/**
+ * What a chart says in its place when it has nothing to draw (or couldn't read it): its size, its
+ * gridlines, and the message in their middle. The message is one block, wrapped and centred, so
+ * words and `code` in it run as a sentence: as the plot's grid items they'd each take a row.
+ */
+export const ChartEmpty = <M>(
+  h: Html.H<M>,
+  options: {
+    readonly height: number;
+    // Not generic in what the message requires: in a `children` list, that would be inferred
+    // from the list (`any`), not the message, and erase the page's requirements.
+    readonly message: View.Input<M>;
+    readonly key?: string | undefined;
+    /** `alert` for a failure, which a screen reader says at once. */
+    readonly role?: 'alert' | undefined;
+  },
+) => {
+  const frame = h.div
+    .class('chart-empty')
+    .attr('role', options.role)
+    .style({ height: `${options.height}px` })
+    .children(h.div.class('chart-empty-message').children(options.message));
+  return options.key === undefined ? frame : frame.key(options.key);
+};
+
+/**
+ * What a chart says in its place when its read failed: its size and gridlines, and the failure as
+ * every read says it (`ErrorState`: what didn't load, why on hover, Retry or Reload).
+ */
+export const ChartFailed = <M>(
+  h: Html.H<M>,
+  options: { readonly height: number; readonly title: string; readonly failure: ApiFailure | undefined },
+) =>
+  h.div
+    .class('chart-empty')
+    .style({ height: `${options.height}px` })
+    .children(
+      ErrorState(h, {
+        key: 'chart-error',
+        props: {
+          title: options.title,
+          inline: true,
+          ...(options.failure === undefined ? {} : { failure: options.failure }),
+        },
+      }),
+    );
 
 /**
  * A chart's place while it loads, shaped like one: its size, its gridlines, and stubs where the

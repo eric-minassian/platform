@@ -18,6 +18,7 @@ import { RunInsights } from '../../queries/logs.ts';
 import { WindowArgs } from '../../queries/window.ts';
 import { ConsoleKey } from '../../shell/ConsoleKey.ts';
 import { Button, EmptyState, Flash, Kbd, Panel } from '../../ui/parts.ts';
+import { withMod } from '../../ui/shortcut.ts';
 
 export const SAMPLE_QUERY = `fields @timestamp, @message
 | filter level = "error"
@@ -33,8 +34,6 @@ export const InsightsEvents = UiSchema.TaggedEnum({
   /** A query was run: the URL keeps it. */
   Ran: { query: Schema.String },
 });
-
-const isMac = typeof navigator !== 'undefined' && /Mac|iP(hone|ad)/.test(navigator.platform);
 
 export const Insights = Html.component({
   name: 'Insights',
@@ -129,11 +128,14 @@ export const Insights = Html.component({
               .on('click', run)
               .children(running ? 'Running…' : 'Run query'),
             h.span
-              .class('t-small t-secondary')
+              .class('t-small t-secondary key-hint')
               .children(
-                Kbd(h, isMac ? '⌘↵' : 'Ctrl+↵'),
+                Kbd(h, withMod('↵')),
                 ` runs it over the page's time window, on ${h.props.stage}'s log groups.`,
               ),
+            h.span
+              .class('t-small t-secondary touch-hint')
+              .children(`Queries run over the page's time window, on ${h.props.stage}'s log groups.`),
           ),
         ),
       AsyncResult.isFailure(result) && !AsyncResult.isSuccess(result)
@@ -207,7 +209,7 @@ const results = <M>(h: Html.H<M>, result: InsightsResponse, waiting: boolean, ut
     children: [
       chart === undefined
         ? null
-        : h.div.class('px-5 pb-4').children(
+        : h.div.class('px-4 pb-4').children(
             TimeChart(
               h,
               {
@@ -228,7 +230,11 @@ const results = <M>(h: Html.H<M>, result: InsightsResponse, waiting: boolean, ut
             ),
           ),
       result.rows.length === 0
-        ? EmptyState(h, { title: 'No rows', children: ['The query matched nothing in this window.'] })
+        ? EmptyState(h, {
+            icon: 'search',
+            title: 'No rows',
+            children: ['The query matched nothing in this window.'],
+          })
         : h.div.class('insights-table').children(
             h.table.class('tbl').children(
               h.thead.children(

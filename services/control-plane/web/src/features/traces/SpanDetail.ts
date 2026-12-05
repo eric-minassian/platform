@@ -1,14 +1,15 @@
 /**
- * One span of a trace, in the split panel under (or beside) the waterfall:
+ * One span of a trace, in the split panel beside (or over) the waterfall:
  * what it was and how it ended, when it started and how long it took, the
  * calls it made but didn't keep, a page view's facts in words (its page and
  * session, where it came from and on what), every other attribute it
- * carried, and the errors thrown in it with their stacks.
+ * carried, and the errors thrown in it with their stacks. While the trace is
+ * read, the facts' places.
  */
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
 import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { UiSchema } from 'effect/ui';
+import { UiSchema, type View } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { countryFlag } from '#domain/analytics';
 import { fmtMs, fmtNum } from '#domain/format';
@@ -21,7 +22,7 @@ import {
 } from '#domain/trace';
 import { type Here, sessionHref } from '../../links.ts';
 import { GetTrace } from '../../queries/traces.ts';
-import { KeyValues, StatusChip } from '../../ui/parts.ts';
+import { KeyValues, Skeleton, SkeletonText, StatusChip } from '../../ui/parts.ts';
 import { SplitPanel } from '../../ui/SplitPanel.ts';
 import { valueLabel } from '../analytics/parts.ts';
 import { stackFrames } from '../logs/StackTrace.ts';
@@ -102,6 +103,10 @@ export const SpanDetail = Html.component({
     at: Schema.optional(Schema.Finite),
     /** The span shown: the trace's root when none is picked. */
     value: Schema.NullOr(Schema.String),
+    /** It stands in for a span to pick (`SplitPanel`'s placeholder): the root, with nothing to close. */
+    placeholder: Schema.optional(Schema.Boolean),
+    /** The trace is a page view's, as its title says before it's read: its facts' places are a view's. */
+    view: Schema.optional(Schema.Boolean),
     /** The page's window, which links keep. */
     time: Schema.Struct({
       range: Schema.optional(Schema.String),
@@ -136,20 +141,93 @@ export const SpanDetail = Html.component({
     return SplitPanel(h, {
       key: 'span',
       props: {
-        title: span === undefined ? 'Span' : `${span.op} ${span.name}`.trim(),
+        title: span === undefined ? '' : `${span.op} ${span.name}`.trim(),
         label: 'Span',
+        ...(h.props.placeholder ? { placeholder: true } : {}),
       },
       onEmit: { RequestedClose: () => SpanDetailMessage.RequestedClose() },
       slots: {
         actions: null,
         body:
           layout === undefined || span === undefined
-            ? h.div
-            : body(h, h.props.app, { time: h.props.time, stage: h.props.stage }, layout, span),
+            ? AsyncResult.isInitial(result)
+              ? rootFrame(h, h.props.view === true, null)
+              : h.div
+            : h.props.placeholder === true
+              ? rootFrame(
+                  h,
+                  span.event.t === 'view',
+                  body(h, h.props.app, { time: h.props.time, stage: h.props.stage }, layout, span),
+                )
+              : body(h, h.props.app, { time: h.props.time, stage: h.props.stage }, layout, span),
       },
     });
   },
 });
+
+/**
+ * The facts a trace's root shows, as their places while it's read: a request's or job's, or a page
+ * view's, with those nearly every view has (its country comes with every request the edge serves;
+ * a campaign is rare).
+ */
+const ROOT_FACTS = ['Starts', 'Duration', 'Logs', 'Span id'];
+const VIEW_FACTS = [
+  'Starts',
+  'Duration',
+  'Page',
+  'Session',
+  'Came from',
+  'Where',
+  'Device',
+  'User',
+  'First paint',
+  'Span id',
+];
+
+/**
+ * A root's facts while the trace is read: its outcome, where it sits, and its rows. Not `busy`, it's
+ * the room a read root keeps, unseen.
+ */
+const loading = <M>(h: Html.H<M>, view: boolean, busy = true) =>
+  h.div
+    .class('detail')
+    .attr('aria-busy', busy ? 'true' : undefined)
+    .children(
+      h.div
+        .class('detail-meta')
+        .children(Skeleton(h, 'h-5 w-12 rounded-full'), SkeletonText(h, view ? 'Page view' : 'Request')),
+      h.div
+        .class('span-timeline')
+        .attr('aria-hidden', 'true')
+        .children(
+          h.div.class('span-timeline-track'),
+          h.div.class('span-timeline-ends').children(SkeletonText(h, '0ms'), SkeletonText(h, '731ms')),
+        ),
+      KeyValues(
+        h,
+        (view ? VIEW_FACTS : ROOT_FACTS).map(
+          (label) => [label, SkeletonText(h, label === 'Span id' ? '0001c8d877030000' : '+0ms')] as const,
+        ),
+      ).class('detail-facts'),
+    );
+
+/**
+ * The root's place, the same element loading and read: its facts' places, then, once it's read,
+ * the root drawn over them, which keep its room unseen, so it never shrinks from them (a request
+ * without lines has no Logs row). Nothing in it is laid out anew when the trace comes: the root
+ * only fills in.
+ */
+const rootFrame = <M, B extends View.Children<M>[number]>(h: Html.H<M>, view: boolean, root: B) =>
+  h.div
+    .key('root')
+    .class('grid *:col-start-1 *:row-start-1')
+    .children(
+      h.div
+        .class(root === null ? 'min-w-0' : 'held invisible min-w-0')
+        .attr('aria-hidden', root === null ? undefined : 'true')
+        .children(loading(h, view, root === null)),
+      root,
+    );
 
 const body = <M>(h: Html.H<M>, app: AppName, here: Here, layout: TraceLayout, span: TraceSpan) => {
   const parent = span.event.parent === undefined ? undefined : layout.byValue.get(span.event.parent);

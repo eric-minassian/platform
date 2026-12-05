@@ -12,21 +12,27 @@ import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
-import { ApiFailure, failureMessage, failureOf } from '#domain/errors';
-
-const FALLBACK = new ApiFailure({ kind: 'invalid', message: "This chart couldn't be read." });
+import { failureOf } from '#domain/errors';
 import { markersOf } from '#domain/markers';
-import { type ResolvedLine, unitLabel } from '#domain/series';
+import { type ResolvedLine, unitLabel, viewSubject } from '#domain/series';
 import { drawnWindow, plainQuery, resolutionOf, resolveView } from '#domain/view';
 import { Heatmap } from '../../charts/Heatmap.ts';
 import {
+  ChartEmpty,
+  ChartFailed,
   ChartLegend,
   ChartSkeleton,
   LEGEND_SLOT_PX,
   type LegendItem,
   sentence,
 } from '../../charts/Legend.ts';
-import { type ChartSeries, seriesMarks, TimeChart, type TimeChartArgs } from '../../charts/TimeChart.ts';
+import {
+  type ChartSeries,
+  referenceItem,
+  seriesMarks,
+  TimeChart,
+  type TimeChartArgs,
+} from '../../charts/TimeChart.ts';
 import { ListDeployments } from '../../queries/deployments.ts';
 import { GetView } from '../../queries/observe.ts';
 import { windowArgs } from '../../queries/window.ts';
@@ -42,6 +48,25 @@ const TimeSearchSchema = Schema.Struct({
 const MetricViewMessage = UiSchema.TaggedEnum({ ZoomedChart: { from: Schema.Finite, to: Schema.Finite } });
 export const MetricViewEvents = UiSchema.TaggedEnum({ Zoomed: { from: Schema.Finite, to: Schema.Finite } });
 
+/**
+ * What a view's chart reads (`GetView`'s args): its summary and the explorer's bucket note read the
+ * same, so they share its one request and say what the chart on screen draws.
+ */
+export const viewArgs = (o: {
+  readonly app: AppName;
+  readonly stage: StageName;
+  readonly time: typeof TimeSearchSchema.Type;
+  readonly view: MetricsView;
+  readonly res?: QueryResolution | undefined;
+  readonly refreshMs: number;
+}) => ({
+  app: o.app,
+  stage: o.stage,
+  window: windowArgs(o.time, o.refreshMs),
+  res: o.res ?? resolutionOf(o.time),
+  queries: o.view.queries.map(plainQuery),
+});
+
 const seriesOf = (l: ResolvedLine): ChartSeries => ({
   key: l.id,
   label: l.label,
@@ -50,6 +75,13 @@ const seriesOf = (l: ResolvedLine): ChartSeries => ({
   ...(l.samples === undefined ? {} : { samples: l.samples }),
   counts: l.additive,
 });
+
+/**
+ * What a view's read failing says, in the chart's place (and on its summary's "—"): what it reads,
+ * named ("Couldn't load the requests"), as `subject` says or its queries do.
+ */
+export const chartUnread = (view: MetricsView, subject?: string) =>
+  `Couldn't load the ${subject ?? viewSubject(view)}`;
 
 export const MetricView = Html.component({
   name: 'MetricView',
@@ -66,6 +98,8 @@ export const MetricView = Html.component({
     res: Schema.optional(QueryResolution),
     /** A drag across a plot zooms the page's window. */
     zoomable: Schema.Boolean,
+    /** What it reads, for its failure, where its queries don't say ("failed runs"). */
+    subject: Schema.optional(Schema.String),
   }),
   model: Schema.Null,
   message: MetricViewMessage,
@@ -74,13 +108,7 @@ export const MetricView = Html.component({
   queries: {
     answer: {
       query: GetView,
-      args: ({ props, reads }) => ({
-        app: props.app,
-        stage: props.stage,
-        window: windowArgs(props.time, reads.prefs.refreshMs),
-        res: props.res ?? resolutionOf(props.time),
-        queries: props.view.queries.map(plainQuery),
-      }),
+      args: ({ props, reads }) => viewArgs({ ...props, refreshMs: reads.prefs.refreshMs }),
     },
     deployments: { query: ListDeployments, args: ({ props }) => ({ app: props.app, stage: props.stage }) },
   },
@@ -90,18 +118,20 @@ export const MetricView = Html.component({
   view: (h) => {
     const { view, height, legend, empty } = h.props;
     // The legend's line is part of the chart's height, loaded or not, so nothing below it moves (a heatmap has none).
-    const slot = legend && view.chart !== 'heatmap' ? LEGEND_SLOT_PX : 0;
+    // Without a legend, a threshold still gets the line: it's named there, not over the data.
+    const named = legend || view.threshold !== undefined;
+    const slot = named && view.chart !== 'heatmap' ? LEGEND_SLOT_PX : 0;
     const answer = h.queries.answer;
     if (AsyncResult.isInitial(answer)) return ChartSkeleton(h, height + slot);
     if (!AsyncResult.isSuccess(answer)) {
       // A refresh that fails keeps the last answer (the toolbar says the API is failing).
-      return h.div
-        .class('chart-empty')
-        .attr('role', 'alert')
-        .style({ height: `${height + slot}px` })
-        .children(failureMessage(failureOf(answer) ?? FALLBACK));
+      return ChartFailed(h, {
+        height: height + slot,
+        title: chartUnread(view, h.props.subject),
+        failure: failureOf(answer),
+      });
     }
-    const { at, responses } = answer.value;
+    const { at, now, responses } = answer.value;
     const resolved = resolveView(view, responses, at);
     const markers = AsyncResult.isSuccess(h.queries.deployments)
       ? markersOf(h.queries.deployments.value)
@@ -135,6 +165,7 @@ export const MetricView = Html.component({
               utc: h.reads.prefs.utc,
               markers,
               window: drawnWindow(h.props.time, at),
+              moving: h.props.time.to === undefined,
             },
             {
               empty,
@@ -153,10 +184,7 @@ export const MetricView = Html.component({
         .attr('aria-busy', answer.waiting ? 'true' : undefined)
         .children(
           errors,
-          h.div
-            .class('chart-empty')
-            .style({ height: `${height + slot}px` })
-            .children(empty),
+          ChartEmpty(h, { height: height + slot, message: empty }),
           notes.length > 0 ? h.p.class('t-small t-secondary').children(notes.map(sentence).join(' ')) : null,
         );
     }
@@ -174,15 +202,34 @@ export const MetricView = Html.component({
           : [];
     });
     const window = drawnWindow(h.props.time, at);
+    // The threshold is drawn on the first unit's chart, in its unit.
+    const references =
+      view.threshold === undefined
+        ? []
+        : [referenceItem({ value: view.threshold, label: 'Threshold' }, units[0]!)];
     return h.div
       .class('grid gap-3 transition-opacity', answer.waiting && 'opacity-60')
       .attr('aria-busy', answer.waiting ? 'true' : undefined)
       .children(
         errors,
-        legend
-          ? h.div
-              .class('-mb-3')
-              .children(ChartLegend(h, { items, line: kind === 'line', of: resolved.lines.length, notes }))
+        named
+          ? h.div.class('-mb-3').children(
+              ChartLegend(
+                h,
+                legend
+                  ? {
+                      items: [...items, ...references],
+                      line: kind === 'line',
+                      of: resolved.lines.length,
+                      notes,
+                      // A split's one series is still one of its groups (the one job that failed): named.
+                      split: view.queries.some((q) => q.groupBy !== undefined),
+                    }
+                  : // The notes too: the line is drawn anyway, and under the chart they'd be a
+                    // line that lands with the answer (an alert rule's dots) and moves what's below.
+                    { items: references, line: kind === 'line', notes },
+              ),
+            )
           : null,
         units.map((unit, i) => {
           const lines = resolved.lines.filter((l) => l.unit === unit);
@@ -202,7 +249,8 @@ export const MetricView = Html.component({
             markers,
             utc: h.reads.prefs.utc,
             window,
-            now: at,
+            // When it was read, not where it runs to: a window that ended before then cut its last bucket short.
+            now,
             zoomable: h.props.zoomable,
           };
           return h.div
@@ -218,7 +266,7 @@ export const MetricView = Html.component({
               }),
             );
         }),
-        !legend && notes.length > 0
+        !named && notes.length > 0
           ? h.p.class('t-small t-secondary').children(notes.map(sentence).join(' '))
           : null,
       );

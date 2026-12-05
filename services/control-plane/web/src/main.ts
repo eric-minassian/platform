@@ -12,6 +12,7 @@ import { COLOR_SCHEME_KEY, PREFS_KEY, prefsFrom } from '#domain/prefs';
 import { App } from './App.ts';
 import { AppRoute } from './routes.ts';
 import { readRememberedPages } from './shell/stagePages.ts';
+import { viewportFrom } from './shell/viewport.ts';
 
 const saved = (key: string): string | null => {
   try {
@@ -39,6 +40,7 @@ const Main = Layer.suspend(() =>
       route,
       prefs: prefsFrom(saved(COLOR_SCHEME_KEY), parsed(saved(PREFS_KEY))),
       pages: readRememberedPages(),
+      viewport: viewportFrom((query) => window.matchMedia(query).matches),
     })),
     document.getElementById('app')!,
   ),

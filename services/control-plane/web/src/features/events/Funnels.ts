@@ -12,10 +12,11 @@ import { AsyncResult } from 'effect/reactivity';
 import { UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { fmtSpan, sourceNote, stepKey, stepLabel } from '#domain/analytics';
-import { failureMessage, failureOf } from '#domain/errors';
+import { failureOf } from '#domain/errors';
 import { fmtNum, fmtPct } from '#domain/format';
 import { GetFunnel } from '../../queries/events.ts';
 import { WindowArgs } from '../../queries/window.ts';
+import { ErrorState } from '../../ui/ErrorState.ts';
 import { Icon } from '../../ui/Icon.ts';
 import { Button, EmptyState, IconButton, Panel, Skeleton } from '../../ui/parts.ts';
 import { Segmented } from '../analytics/parts.ts';
@@ -139,58 +140,66 @@ export const Funnels = Html.component({
         .class('panel')
         .attr('aria-label', 'Funnel steps')
         .children(
-          h.ol.class('funnel-steps').children(
-            pending
-              ? PENDING_STEPS.map((step, i) =>
-                  h.li
-                    .key(stepKey(step))
-                    .class('flex items-center gap-2')
-                    .attr('aria-busy', 'true')
-                    .children(
-                      i > 0
-                        ? h.span.class('t-secondary inline-flex').children(Icon(h, 'arrow-right', 's'))
-                        : null,
-                      Skeleton(h, 'h-[34px] w-48'),
-                    ),
-                )
-              : keyed(shown, stepKey).map(({ key, item: step }, i) =>
-                  h.li
-                    .key(key)
-                    .class('flex min-w-0 items-center gap-2')
-                    .children(
-                      i > 0
-                        ? h.span
-                            .class('t-secondary inline-flex')
-                            .attr('aria-hidden', 'true')
-                            .children(Icon(h, 'arrow-right', 's'))
-                        : null,
-                      h.span.class('funnel-step').children(
-                        h.span.class('t-small t-secondary tabular font-medium').children(String(i + 1)),
-                        StepSelect(h, {
-                          key: `step:${key}`,
-                          label: `Step ${i + 1}`,
-                          value: step,
-                          options,
-                          onPick: (next) =>
-                            next === undefined
-                              ? FunnelsMessage.ClickedRemoveStep({ index: i })
-                              : FunnelsMessage.PickedStep({ index: i, step: next }),
-                        }),
-                        IconButton(h, { icon: 'close', label: `Remove step ${i + 1}`, size: 's' }).on(
-                          'click',
-                          FunnelsMessage.ClickedRemoveStep({ index: i }),
+          h.ol
+            .class(
+              'funnel-steps',
+              // The first funnel's steps never came: the list keeps the room their places took
+              // (two steps, wrapped to two lines on a phone) while the card under it says why.
+              steps === undefined && failure !== undefined && 'min-h-[58px] max-sm:min-h-[100px]',
+            )
+            .children(
+              pending
+                ? PENDING_STEPS.map((step, i) =>
+                    h.li
+                      .key(stepKey(step))
+                      .class('flex items-center gap-2')
+                      .attr('aria-busy', 'true')
+                      .children(
+                        i > 0
+                          ? h.span.class('t-secondary inline-flex').children(Icon(h, 'arrow-right', 's'))
+                          : null,
+                        // A step at its narrowest: its picker's 9rem, with its number and Remove round it.
+                        Skeleton(h, 'h-[34px] w-[203px]'),
+                      ),
+                  )
+                : keyed(shown, stepKey).map(({ key, item: step }, i) =>
+                    h.li
+                      .key(key)
+                      .class('flex min-w-0 items-center gap-2')
+                      .children(
+                        i > 0
+                          ? h.span
+                              .class('t-secondary inline-flex')
+                              .attr('aria-hidden', 'true')
+                              .children(Icon(h, 'arrow-right', 's'))
+                          : null,
+                        h.span.class('funnel-step').children(
+                          h.span.class('t-small t-secondary tabular font-medium').children(String(i + 1)),
+                          StepSelect(h, {
+                            key: `step:${key}`,
+                            label: `Step ${i + 1}`,
+                            value: step,
+                            options,
+                            onPick: (next) =>
+                              next === undefined
+                                ? FunnelsMessage.ClickedRemoveStep({ index: i })
+                                : FunnelsMessage.PickedStep({ index: i, step: next }),
+                          }),
+                          IconButton(h, { icon: 'close', label: `Remove step ${i + 1}`, size: 's' }).on(
+                            'click',
+                            FunnelsMessage.ClickedRemoveStep({ index: i }),
+                          ),
                         ),
                       ),
-                    ),
+                  ),
+              h.li
+                .key('add')
+                .children(
+                  Button(h, { size: 's', icon: 'add-plus', disabled: !canAdd })
+                    .on('click', FunnelsMessage.ClickedAddStep())
+                    .children('Step'),
                 ),
-            h.li
-              .key('add')
-              .children(
-                Button(h, { size: 's', icon: 'add-plus', disabled: !canAdd })
-                  .on('click', FunnelsMessage.ClickedAddStep())
-                  .children('Step'),
-              ),
-          ),
+            ),
           h.div.class('funnel-bar').children(
             h.span('In order, within'),
             Segmented(h, {
@@ -219,7 +228,15 @@ export const Funnels = Html.component({
               answered !== undefined
                 ? funnelSteps(h, answered)
                 : failure !== undefined
-                  ? h.p.class('t-secondary py-4').attr('role', 'alert').children(failureMessage(failure))
+                  ? ErrorState(h, {
+                      key: 'error',
+                      props: {
+                        title: "Couldn't load the funnel",
+                        inline: true,
+                        height: funnelRoom((steps ?? PENDING_STEPS).length),
+                        failure,
+                      },
+                    })
                   : funnelLoading(h, steps ?? PENDING_STEPS),
               answered?.sampled !== undefined && answered.sampled < 1
                 ? h.p.class('t-small t-secondary mt-3').children(sourceNote(undefined, answered.sampled))
@@ -231,6 +248,7 @@ export const Funnels = Html.component({
             label: 'Conversion',
             children: [
               EmptyState(h, {
+                icon: 'filter',
                 title: 'Pick at least two steps',
                 children: ['A funnel follows people through events and page views, in order.'],
               }),
@@ -243,7 +261,7 @@ export const Funnels = Html.component({
 /** Each step's three lines: what it is with its share and count, its bar, and how many dropped before it and how long the rest took. */
 const funnelSteps = <M>(h: Html.H<M>, funnel: FunnelResponse) => {
   const first = funnel.steps[0]?.count ?? 0;
-  if (first === 0) return EmptyState(h, { title: 'Nobody did the first step in this range' });
+  if (first === 0) return EmptyState(h, { icon: 'filter', title: 'Nobody did the first step in this range' });
   return h.ol
     .class('funnel')
     .attr('aria-label', 'Funnel')
@@ -281,6 +299,12 @@ const funnelSteps = <M>(h: Html.H<M>, funnel: FunnelResponse) => {
       }),
     );
 };
+
+/**
+ * The room a funnel of `steps` takes, px (`.funnel-row`): each step's lines (20 + 8 + 24 + 6 + 16)
+ * and, between steps, 12px either side of a hairline.
+ */
+const funnelRoom = (steps: number) => steps * 74 + Math.max(0, steps - 1) * 25;
 
 /** The steps while they're counted: each in its lines, its bar a bar. */
 const funnelLoading = <M>(h: Html.H<M>, steps: ReadonlyArray<AnalyticsStep>) =>

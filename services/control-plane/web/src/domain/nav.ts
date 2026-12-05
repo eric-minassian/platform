@@ -1,7 +1,7 @@
 /**
- * An app's pages, gathered into eight destinations: Overview, Deployments and
- * Logs on their own, the rest as sections of a few pages each (Observability,
- * Analytics, Resources, Settings). A page about a part of the stage (jobs,
+ * An app's pages, gathered into nine destinations: Overview, Deployments, Logs,
+ * Flags and Cost on their own, the rest as sections of a few pages each
+ * (Observability, Analytics, Resources, Settings). A page about a part of the stage (jobs,
  * email, a database…) is listed only when the stage's live deployment declares
  * it (`stageFeatures`), so a small app gets a short navigation, and a stage
  * without it says how to add it.
@@ -65,7 +65,7 @@ export interface NavSection {
 
 /** What a stage without analytics shows on its browser pages. */
 const ANALYTICS =
-  'Set `analytics: true` in `plat.config.ts` and deploy to measure the stage’s pages in browsers.';
+  "Set `analytics: true` in `plat.config.ts` and deploy to measure the stage's pages in browsers.";
 
 export const APP_NAV: readonly NavSection[] = [
   {
@@ -108,7 +108,7 @@ export const APP_NAV: readonly NavSection[] = [
         keywords: ['analytics', 'visitors', 'page views'],
         icon: 'bar-chart',
         feature: 'analytics',
-        about: 'Visitors and page views, measured in the browsers that load this stage’s pages.',
+        about: "Visitors and page views, measured in the browsers that load this stage's pages.",
         absent: ANALYTICS,
       },
       {
@@ -117,7 +117,7 @@ export const APP_NAV: readonly NavSection[] = [
         keywords: ['vitals', 'web vitals', 'lcp', 'inp', 'cls'],
         icon: 'gauge',
         feature: 'analytics',
-        about: 'Core Web Vitals at the 75th percentile of page loads, rated by Google’s thresholds.',
+        about: "Core Web Vitals at the 75th percentile of page loads, rated by Google's thresholds.",
         absent: ANALYTICS,
       },
       {
@@ -139,7 +139,7 @@ export const APP_NAV: readonly NavSection[] = [
         keywords: ['replay', 'recordings'],
         icon: 'play',
         feature: 'analytics',
-        about: 'Visits to the stage’s pages. Open one for its timeline and replay.',
+        about: "Visits to the stage's pages. Open one for its timeline and replay.",
         absent: ANALYTICS,
       },
     ],
@@ -156,7 +156,7 @@ export const APP_NAV: readonly NavSection[] = [
         icon: 'flag',
         feature: 'flags',
         about:
-          'Declared in `plat.config.ts`. Changes here reach the stage’s servers and browsers within 30 seconds, without a deploy.',
+          "Declared in `plat.config.ts`. Changes here reach the stage's servers and browsers within 30 seconds, without a deploy.",
         absent:
           "Declare them in `plat.config.ts`, as `flags: { 'new-board': flag() }`, and deploy. Who gets what is then set here, without a deploy.",
       },
@@ -172,7 +172,7 @@ export const APP_NAV: readonly NavSection[] = [
         label: 'Database',
         icon: 'database',
         feature: 'db',
-        about: 'Read-only view of the stage’s table.',
+        about: "Read-only view of the stage's table.",
         absent: 'Set `db: true` in `plat.config.ts` and deploy.',
       },
       {
@@ -180,7 +180,7 @@ export const APP_NAV: readonly NavSection[] = [
         label: 'Storage',
         icon: 'folder',
         feature: 'storage',
-        about: 'Read-only view of the stage’s file stores.',
+        about: "Read-only view of the stage's file stores.",
         absent: 'Declare `storage` in `plat.config.ts` and deploy.',
       },
       {
@@ -204,10 +204,16 @@ export const APP_NAV: readonly NavSection[] = [
         label: 'Realtime',
         icon: 'broadcast',
         feature: 'realtime',
-        about: 'AppSync Events activity of the stage’s channels.',
+        about: "AppSync Events activity of the stage's channels.",
         absent: 'Declare `realtime` channels in `plat.config.ts` and deploy.',
       },
     ],
+  },
+  {
+    id: 'cost',
+    label: 'Cost',
+    icon: 'coin',
+    items: [{ tag: 'Cost', label: 'Cost', keywords: ['billing', 'spend', 'aws bill'], icon: 'coin' }],
   },
   {
     id: 'settings',
@@ -217,7 +223,6 @@ export const APP_NAV: readonly NavSection[] = [
       { tag: 'Settings', label: 'General', keywords: ['settings', 'repo', 'delete'], icon: 'settings' },
       // Short words: ⌘K matches letters in order, and a long phrase would catch others ("events").
       { tag: 'Secrets', label: 'Secrets', keywords: ['env', 'env vars', 'api key', 'keys'], icon: 'key' },
-      { tag: 'Cost', label: 'Cost', keywords: ['billing', 'spend', 'aws bill'], icon: 'coin' },
     ],
   },
 ];
@@ -268,32 +273,33 @@ export const pagesOf = (features: readonly StageFeature[]): readonly AppNavTag[]
     (item) => item.tag,
   );
 
-/**
- * The pages listed before the first one that depends on the deployment: their rows never move.
- * Until a first visit knows the stage's pages, the navigation lists these alone, so nothing drawn
- * then shifts under the pointer when the rest arrive.
- */
-export const STABLE_PAGES: ReadonlySet<AppNavTag> = new Set(
-  NAV_ITEMS.slice(
-    0,
-    NAV_ITEMS.findIndex((item) => item.feature !== undefined),
-  ).map((item) => item.tag),
-);
+/** A destination as the navigation lists it; `pending`: it depends on the stage's parts, not known yet. */
+export interface ListedSection extends NavSection {
+  readonly pending?: boolean;
+}
 
-/** The sections a stage's navigation lists, given what's known of its parts (`undefined`: not yet). */
+/**
+ * The sections a stage's navigation lists, given what's known of its parts (`undefined`: not yet).
+ * Until they're known, a section that depends on them is `pending`, drawn as a placeholder row of
+ * its size, so the rows after it never move when its parts arrive. The section of the page on
+ * screen lists the pages of that page's part with it from the start (Speed beside Sessions): a
+ * stage that has the part has them all, so the page's row stays where it is when the parts land.
+ */
 export function listedPages(
   shown: readonly AppNavTag[] | undefined,
   current: AppNavTag | undefined,
-): readonly NavSection[] {
-  return APP_NAV.map((section) => ({
-    ...section,
-    items: section.items.filter((item) =>
-      shown === undefined
-        ? STABLE_PAGES.has(item.tag)
-        : item.feature === undefined ||
-          shown.includes(item.tag) ||
-          // The page on screen is listed even when its part is missing, so the navigation shows where you are.
-          item.tag === current,
-    ),
-  })).filter((section) => section.items.length > 0);
+): readonly ListedSection[] {
+  const part = shown === undefined ? NAV_ITEMS.find((item) => item.tag === current)?.feature : undefined;
+  return APP_NAV.flatMap((section): ListedSection[] => {
+    const items = section.items.filter(
+      (item) =>
+        item.feature === undefined ||
+        shown?.includes(item.tag) === true ||
+        // The page on screen is listed even when its part is missing, so the navigation shows where you are.
+        item.tag === current ||
+        (part !== undefined && item.feature === part),
+    );
+    if (items.length > 0) return [{ ...section, items }];
+    return shown === undefined ? [{ ...section, items: [], pending: true }] : [];
+  });
 }

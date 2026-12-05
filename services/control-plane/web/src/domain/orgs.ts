@@ -29,6 +29,6 @@ export function orgBlurb(
 ) {
   if (org.description) return org.description;
   const holder = org.members.find((m) => personalOrgName(m.github) === org.name);
-  if (holder) return `${holder.github}'s personal org`;
+  if (holder) return `Personal org of ${holder.github}`;
   return `Created by ${org.createdBy === 'platform' ? 'the platform' : org.createdBy}, ${relTime(org.createdAt)}`;
 }

@@ -1,5 +1,10 @@
-/* The Storage and Database pages' own styles. */
+/* The Storage, Database and Jobs pages' own styles. */
 @layer pages {
+  /* ── Jobs: the dead letters take focus once the last of them goes ──── */
+  .dead-letters:focus-visible {
+    border-radius: var(--radius-container);
+  }
+
   /* ── Storage: the prefix as a path ──────────────────────────────────── */
   .prefix-path {
     display: flex;
@@ -31,7 +36,7 @@
     padding: 6px;
     list-style: none;
   }
-  /* The sidebar's rows: neutral, the current one a shade darker. */
+  /* The sidebar's rows: neutral until picked. */
   .db-collection {
     display: flex;
     align-items: center;
@@ -48,13 +53,65 @@
     background: var(--hover);
     color: var(--heading);
   }
+  /* The open collection as a table's selected row: the selection's tint and its bar. */
   .db-collection[aria-current='page'] {
-    background: var(--nav-current);
+    background: var(--selected);
+    box-shadow: inset 2px 0 0 var(--selected-border);
     color: var(--heading);
     font-weight: 500;
   }
   .db-collection:focus-visible {
     outline: none;
     box-shadow: inset 0 0 0 2px var(--focus);
+  }
+  /* The items' card keeps its name and the partition field on one line, the item's panel open or
+     not, so opening one never pushes the table down: the field gives way first, then the name. */
+  @media (min-width: 640px) {
+    .db-items > .panel-header {
+      flex-wrap: nowrap;
+    }
+    .db-items > .panel-header > .panel-heading {
+      flex: 1 1 auto;
+    }
+    .db-items > .panel-header > :has(> .db-partition) {
+      flex: 0 100 18rem;
+      min-width: 8rem;
+    }
+    .db-items .db-partition {
+      width: 100%;
+    }
+    .db-items > .panel-header :where(.panel-title, .panel-description) {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+  /* The items scroll sideways where their columns don't fit (beside an open item, most of all): the
+     table fades at each edge with more past it, as a strip of tabs does (index.css), so a column cut
+     at the edge reads as one to scroll to. */
+  @supports (animation-timeline: scroll(x self)) {
+    .db-items-scroll {
+      mask-image: linear-gradient(
+        to right,
+        transparent,
+        #000 var(--fade-start),
+        #000 calc(100% - var(--fade-end)),
+        transparent
+      );
+      animation: edge-fade linear both;
+      animation-timeline: scroll(x self);
+    }
+  }
+
+  /* A row opens on a click anywhere, or Enter or Space while it has focus; its button says so on the
+     row's hover or focus (and on the open row) rather than repeated down every row. */
+  .db-open > .btn {
+    opacity: 0;
+    transition: opacity var(--motion-fast) var(--ease-responsive);
+  }
+  .tbl tbody tr:hover > .db-open > .btn,
+  .tbl tbody tr:focus-visible > .db-open > .btn,
+  .tbl tbody tr[aria-selected='true'] > .db-open > .btn {
+    opacity: 1;
   }
 }

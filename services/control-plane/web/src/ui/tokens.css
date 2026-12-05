@@ -29,7 +29,8 @@
   --surface: light-dark(#ffffff, #0a0a0b);
   --surface-header: light-dark(#ffffff, #0a0a0b);
   --subtle: light-dark(#fafafa, #0e0e10);
-  --popover: light-dark(rgba(255, 255, 255, 0.82), rgba(22, 22, 24, 0.78));
+  /* Glass is mostly fill: what floats over the page lets it through as tone, never as shapes. */
+  --popover: light-dark(rgba(255, 255, 255, 0.9), rgba(22, 22, 24, 0.9));
   --input: light-dark(#ffffff, rgba(255, 255, 255, 0.03));
   --input-disabled: light-dark(#f4f4f5, rgba(255, 255, 255, 0.02));
   --cell-shaded: light-dark(#fafafa, #0e0e10);
@@ -161,6 +162,8 @@
   --chart-6: light-dark(#0284c7, #38bdf8);
   --chart-7: light-dark(#be185d, #f9a8d4);
   --chart-8: light-dark(#65a30d, #a3e635);
+  /* A hue none of the others is near: a trace's page view, over the requests (`--chart-1`) it made. */
+  --chart-9: light-dark(#ca8a04, #eab308);
   --chart-grid: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.06));
   --chart-axis: light-dark(rgba(9, 9, 11, 0.12), rgba(255, 255, 255, 0.12));
   --chart-neutral: light-dark(#a1a1aa, #52525b);
@@ -189,7 +192,7 @@
    * What the charts draw with: requests by status class, latency percentiles,
    * series that are categories (events, jobs, variants), a share as one blue
    * from none to all (retention, heatmaps), and how much of its colour a
-   * bucket still counting keeps.
+   * series behind a highlighted one keeps.
    */
   --s2xx: var(--chart-1);
   --s3xx: var(--chart-slate);
@@ -212,7 +215,7 @@
   --info-mark: var(--chart-info);
   --share-0: light-dark(#f4f7ff, #0b0f1a);
   --share-100: light-dark(#2563eb, #3b82f6);
-  --chart-partial: 40%;
+  --chart-faint: 40%;
 
   /* Motion: short and decelerating; the sheet's curve for things that slide. */
   --motion-fast: 100ms;
@@ -225,7 +228,7 @@
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
   /* Elevation: only what floats casts a shadow. */
-  --glass-blur: blur(16px) saturate(1.5);
+  --glass-blur: blur(32px) saturate(1.2);
   --shadow-container: 0 1px 2px rgba(9, 9, 11, 0.03);
   --shadow-control: 0 1px 1px rgba(9, 9, 11, 0.04);
   --shadow-dropdown: 0 16px 40px -12px rgba(9, 9, 11, 0.22), 0 4px 10px -4px rgba(9, 9, 11, 0.08);
@@ -252,7 +255,7 @@
   --shadow-panel: 0 0 0 1px rgba(255, 255, 255, 0.08);
   --shadow-inspector: -16px 0 40px -20px rgba(0, 0, 0, 0.9);
   --shadow-sticky-column-first: 4px 0 8px -4px rgba(0, 0, 0, 0.6);
-  --chart-partial: 55%;
+  --chart-faint: 55%;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -266,6 +269,6 @@
     --shadow-panel: 0 0 0 1px rgba(255, 255, 255, 0.08);
     --shadow-inspector: -16px 0 40px -20px rgba(0, 0, 0, 0.9);
     --shadow-sticky-column-first: 4px 0 8px -4px rgba(0, 0, 0, 0.6);
-    --chart-partial: 55%;
+    --chart-faint: 55%;
   }
 }

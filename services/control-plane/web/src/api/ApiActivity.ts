@@ -1,8 +1,9 @@
 /**
  * What the console's reads are doing, for the toolbar: whether any is in
  * flight (the refresh button turns), and whether the API stopped answering
- * (one notice with Retry, instead of every panel shouting its own error).
- * The API client reports each read here (`ConsoleClient.ts`).
+ * and which reads it didn't answer (one notice with Retry, instead of every
+ * panel shouting its own error). The API client reports each read here
+ * (`ConsoleClient.ts`).
  */
 import { Clock, Context, Effect, Layer, Schema, Stream, SubscriptionRef } from 'effect';
 
@@ -19,10 +20,99 @@ export const ApiStatus = Schema.Struct({
    * on screen is; null when one of them never answered (that part shows its own error).
    */
   dataFrom: Schema.NullOr(Schema.Finite),
+  /**
+   * Some read has answered since the console loaded: the platform is there, and the page may be
+   * showing what it said (the shell then reports a session it couldn't read in place).
+   */
+  reached: Schema.Boolean,
+  /** The failing reads by name ("Traffic", "Deployments"), each once, the first to fail first. */
+  reads: Schema.Array(Schema.String),
 });
 export type ApiStatus = typeof ApiStatus.Type;
 
-export const IDLE_STATUS: ApiStatus = { busy: false, failing: null, dataFrom: null };
+export const IDLE_STATUS: ApiStatus = {
+  busy: false,
+  failing: null,
+  dataFrom: null,
+  reached: false,
+  reads: [],
+};
+
+/**
+ * What each read is called where it shows (the card that says "Couldn't load the traffic"), by
+ * its path under `/v1`, the API's: the one place a request is named for a person.
+ */
+const READ_NAMES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^\/me$/, 'Your account'],
+  [/^\/apps$/, 'Apps'],
+  [/^\/apps\/[^/]+$/, 'App'],
+  [/^\/members$/, 'Members'],
+  [/^\/orgs$/, 'Orgs'],
+  [/^\/orgs\/[^/]+$/, 'Org'],
+  [/^\/admin\/overview$/, 'Platform overview'],
+  [/^\/admin\/edge$/, 'Edge floor'],
+  [/^\/deployments\/[^/]+$/, 'Live deployment'],
+  [/^\/demo\/replay\//, 'Recording'],
+];
+
+/** The same, for an app's reads: the path after `/apps/:app`. */
+const APP_READ_NAMES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^stages$/, 'Stages'],
+  [/^deployments$/, 'Deployments'],
+  [/^metrics$/, 'Traffic'],
+  [/^routes$/, 'Routes'],
+  [/^series$/, 'Metrics'],
+  [/^custom-metrics$/, 'Custom metrics'],
+  [/^jobs$/, 'Jobs'],
+  [/^queues$/, 'Queues'],
+  [/^dead-letters$/, 'Dead letters'],
+  [/^realtime$/, 'Realtime'],
+  [/^email$/, 'Email'],
+  [/^email\/suppressed$/, 'Suppressed addresses'],
+  [/^limits$/, 'Rate limits'],
+  [/^errors$/, 'Errors'],
+  [/^errors\/(.+\/)?occurrences$/, 'Error occurrences'],
+  [/^uptime$/, 'Uptime checks'],
+  [/^cost$/, 'Cost'],
+  [/^logs$/, 'Logs'],
+  [/^logs\/tail$/, 'Live logs'],
+  [/^logs\/stats$/, 'Log volume'],
+  [/^logs\/context$/, 'Log context'],
+  [/^traces$/, 'Traces'],
+  [/^traces\/[^/]+$/, 'Trace'],
+  [/^alerts$/, 'Alert rules'],
+  [/^alerts\/history$/, 'Alert history'],
+  [/^data\/collections$/, 'Collections'],
+  [/^data\/items$/, 'Items'],
+  [/^storage$/, 'Storage'],
+  [/^storage\/url$/, 'File link'],
+  [/^secrets$/, 'Secrets'],
+  [/^analytics$/, 'Visitors'],
+  [/^analytics\/breakdown$/, 'Visitor breakdown'],
+  [/^vitals$/, 'Vitals'],
+  [/^vitals\/elements$/, 'Slow elements'],
+  [/^events$/, 'Events'],
+  [/^events\/[^/]+\/(props|prop-names)$/, 'Event properties'],
+  [/^retention$/, 'Retention'],
+  [/^sessions$/, 'Sessions'],
+  [/^sessions\/[^/]+$/, 'Session'],
+  [/^sessions\/[^/]+\/replay$/, 'Recording'],
+  [/^flags$/, 'Flags'],
+  [/^experiments$/, 'Experiments'],
+  [/^experiments\/[^/]+$/, 'Experiment'],
+];
+
+/** A read's name for a person, from its URL: "Traffic" for `/v1/apps/atlas/metrics?…`. */
+export const readName = (url: string): string => {
+  const path = new URL(url, 'http://console').pathname.replace(/^\/v1(?=\/)/, '').replace(/\/$/, '');
+  const app = /^\/apps\/[^/]+\/(.+)$/.exec(path)?.[1];
+  const names = app === undefined ? READ_NAMES : APP_READ_NAMES;
+  const found = names.find(([pattern]) => pattern.test(app ?? path));
+  if (found !== undefined) return found[1];
+  // A read this table doesn't know yet: its last word, as a name.
+  const last = decodeURIComponent(path.split('/').at(-1) ?? '').replaceAll('-', ' ');
+  return last === '' ? 'Platform' : last.charAt(0).toUpperCase() + last.slice(1);
+};
 
 /**
  * `refused` is a 4xx, the request's own problem (not found, not allowed): the API is answering.
@@ -40,18 +130,27 @@ interface State {
 
 /** The notice's state from the failing reads: nothing answered beats a 5xx, and the oldest data wins. */
 const statusOf = (state: State): ApiStatus => {
-  if (state.failures.size === 0) return { busy: state.loading > 0, failing: null, dataFrom: null };
+  const reached = state.answered.size > 0;
+  if (state.failures.size === 0) {
+    return { busy: state.loading > 0, failing: null, dataFrom: null, reached, reads: [] };
+  }
   const kinds = [...state.failures.values()];
   const last = [...state.failures.keys()].map((key) => state.answered.get(key));
   return {
     busy: state.loading > 0,
     failing: kinds.includes('offline') ? 'offline' : 'server',
     dataFrom: last.every((at) => at !== undefined) ? Math.min(...last) : null,
+    reached,
+    reads: [...new Set([...state.failures.keys()].map(readName))],
   };
 };
 
 const sameStatus = (a: ApiStatus, b: ApiStatus) =>
-  a.busy === b.busy && a.failing === b.failing && a.dataFrom === b.dataFrom;
+  a.busy === b.busy &&
+  a.failing === b.failing &&
+  a.dataFrom === b.dataFrom &&
+  a.reached === b.reached &&
+  a.reads.join('\n') === b.reads.join('\n');
 
 export class ApiActivity extends Context.Service<
   ApiActivity,

@@ -12,14 +12,16 @@ import { AsyncResult } from 'effect/reactivity';
 import { Command, Mount, UiSchema, type View } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { ToastProvider } from 'effect/ui/kit';
-import { type ApiFailure, failureMessage, failureOf } from '#domain/errors';
-import { timeFormat } from '#domain/time';
+import { type ApiFailure, failureOf } from '#domain/errors';
+import { momentFormat } from '#domain/format';
+import { spansKept } from '#domain/trace';
 import { Here, traceHref } from '../../links.ts';
 import { GetLogContext, KeyedLine } from '../../queries/logs.ts';
 import { ConsoleKey } from '../../shell/ConsoleKey.ts';
 import { CopyText } from '../../ui/clipboard.ts';
+import { ErrorState } from '../../ui/ErrorState.ts';
 import { Icon } from '../../ui/Icon.ts';
-import { Badge, Button, IconButton, Kbd, Skeleton } from '../../ui/parts.ts';
+import { Badge, Button, HeldRoom, IconButton, Kbd, Skeleton } from '../../ui/parts.ts';
 import { SplitPanel } from '../../ui/SplitPanel.ts';
 import { LEVEL_TONE } from './levels.ts';
 import { StackTrace } from './StackTrace.ts';
@@ -139,18 +141,13 @@ export const LogDetail = Html.component({
     const { app, here } = h.props;
     const { key, line } = h.props.line;
     const utc = h.reads.prefs.utc;
-    const when = timeFormat(utc, {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      fractionalSecondDigits: 3,
-    });
+    const when = momentFormat(utc, 'ms');
     const level = line.level ?? 'info';
     const event = (line.event ?? {}) as Record<string, unknown>;
     const stack = typeof event['stack'] === 'string' ? event['stack'] : undefined;
     const at = Date.parse(line.ts);
+    // Whether its trace kept its spans, where the line can tell, so the trace opens in its shape.
+    const kept = spansKept(line.event);
     const showing = model.context === key;
     return SplitPanel(h, {
       key: 'line',
@@ -184,7 +181,7 @@ export const LogDetail = Html.component({
                 ? null
                 : h.a
                     .class('btn')
-                    .attrs({ href: traceHref(app, here, line.trace, at), 'data-size': 's' })
+                    .attrs({ href: traceHref(app, here, line.trace, at, kept), 'data-size': 's' })
                     .children(h.span.class('inline-flex').children(Icon(h, 'waterfall')), 'Open trace'),
               Button(h, { size: 's', icon: 'copy' })
                 .attr('aria-label', 'Copy the line as JSON')
@@ -206,7 +203,7 @@ export const LogDetail = Html.component({
                         name === 'trace' && typeof value === 'string'
                           ? h.a
                               .class('link')
-                              .attr('href', traceHref(app, here, value, at))
+                              .attr('href', traceHref(app, here, value, at, kept))
                               .children(value)
                           : text,
                       ),
@@ -245,8 +242,8 @@ const context = <M>(
   >,
   when: (ts: string) => string,
 ) => {
-  if (AsyncResult.isInitial(result)) {
-    return h.div
+  const loading = () =>
+    h.div
       .class('log-context')
       .attr('aria-busy', 'true')
       .children(
@@ -260,15 +257,24 @@ const context = <M>(
             ),
         ),
       );
-  }
+  if (AsyncResult.isInitial(result)) return loading();
   if (!AsyncResult.isSuccess(result)) {
     const failure = failureOf(result);
-    return h.p
-      .class('t-secondary')
-      .attr('role', 'alert')
-      .children(
-        failure === undefined ? "The lines around this one couldn't be read." : failureMessage(failure),
-      );
+    // In the room the lines took while they were read.
+    return HeldRoom(
+      h,
+      [loading()],
+      [
+        ErrorState(h, {
+          key: 'around-error',
+          props: {
+            title: "Couldn't load the lines around it",
+            inline: true,
+            ...(failure === undefined ? {} : { failure }),
+          },
+        }),
+      ],
+    );
   }
   const { lines, anchor } = result.value;
   const newestFirst = lines.toReversed();

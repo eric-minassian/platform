@@ -10,9 +10,9 @@ import { QUERY_RESOLUTION_MS, type QueryResolution } from '@ericminassian/platfo
 import type { Html } from 'effect/ui/html';
 import type { TimeSearch } from '#domain/time';
 import { resolutionOf } from '#domain/view';
-import { ChartLegend, LEGEND_SLOT_PX } from './Legend.ts';
+import { ChartEmpty, ChartLegend, LEGEND_SLOT_PX } from './Legend.ts';
 import type { ChartMarker } from './overlay.ts';
-import { TimeChart, type TimeChartKind, type Zoomed } from './TimeChart.ts';
+import { referenceItem, TimeChart, type TimeChartKind, type Zoomed } from './TimeChart.ts';
 
 /** A bucket size in words: `1-hour buckets`. */
 export function bucketsOf(stepMs: number): string {
@@ -44,8 +44,6 @@ export const PointsChart = <M, K extends string>(
     readonly minTop?: number | undefined;
     readonly threshold?: { readonly value: number; readonly label: string } | undefined;
     readonly merge?: 'sum' | 'peak' | undefined;
-    /** Stacked bars: the tooltip's name for a bar's whole, e.g. "Sent". */
-    readonly totalLabel?: string | undefined;
     readonly ariaLabel: string;
     readonly empty?: string | undefined;
     /** The page's window, for the axis's ends and whether these buckets are wider than its charts'. */
@@ -74,15 +72,15 @@ export const PointsChart = <M, K extends string>(
     }),
   }));
   if (options.points.length === 0) {
-    return h.div
-      .class('chart-empty')
-      .style({ height: `${height + LEGEND_SLOT_PX}px` })
-      .children(empty);
+    return ChartEmpty(h, { height: height + LEGEND_SLOT_PX, message: empty });
   }
   const wider = stepMs > QUERY_RESOLUTION_MS[resolutionOf(options.time)];
   return h.div.class('flex min-w-0 flex-col').children(
     ChartLegend(h, {
-      items: series.map((s) => ({ id: s.key, label: s.label, color: s.color })),
+      items: [
+        ...series.map((s) => ({ id: s.key, label: s.label, color: s.color })),
+        ...(options.threshold === undefined ? [] : [referenceItem(options.threshold, options.unit)]),
+      ],
       line: options.kind === 'line',
       notes: wider ? [bucketsOf(stepMs)] : undefined,
     }),
@@ -99,7 +97,6 @@ export const PointsChart = <M, K extends string>(
         ...(options.minTop === undefined ? {} : { minTop: options.minTop }),
         ...(options.threshold === undefined ? {} : { threshold: options.threshold }),
         merge,
-        ...(options.totalLabel === undefined ? {} : { totalLabel: options.totalLabel }),
         ariaLabel: options.ariaLabel,
         markers: options.markers ?? [],
         utc: options.utc,

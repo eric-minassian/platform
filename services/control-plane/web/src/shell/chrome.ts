@@ -1,9 +1,7 @@
-import { RETENTION_SPANS } from '#domain/analytics';
 /**
  * What the shell shows around a page: whether the page reads the time window
- * (the toolbar shows the picker), and the least span a view reads.
+ * (the toolbar shows the picker).
  */
-import type { AtLeast } from '#domain/time';
 import type { AppRoute } from '../routes.ts';
 
 const TIMED: ReadonlySet<string> = new Set([
@@ -22,9 +20,9 @@ const TIMED: ReadonlySet<string> = new Set([
   'Realtime',
 ]);
 
-export const pageChrome = (route: AppRoute): { readonly timed: boolean; readonly atLeast?: AtLeast } => {
-  if (route._tag === 'Events' && route.search.tab === 'retention') {
-    return { timed: true, atLeast: RETENTION_SPANS[route.search.period ?? 'week'] };
-  }
-  return { timed: TIMED.has(route._tag) };
-};
+export const pageChrome = (route: AppRoute): { readonly timed: boolean } =>
+  // Retention's cohorts read a window of their own (eight weeks of weekly cohorts), which its card
+  // states; a picker there would change nothing it shows.
+  route._tag === 'Events' && route.search.tab === 'retention'
+    ? { timed: false }
+    : { timed: TIMED.has(route._tag) };
