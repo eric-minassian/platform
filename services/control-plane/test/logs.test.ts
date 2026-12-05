@@ -279,7 +279,7 @@ describe('log stats', () => {
       );
       const stats = yield* settle(
         logs.use((l) =>
-          l.stats({ app: 'shop', stage: 'prod', from: T0, to: T0 + 2 * 60_000, filters: { revs: ['d1'] } }),
+          l.stats({ app: 'shop', stage: 'prod', from: T0, to: T0 + 3 * 60_000, filters: { revs: ['d1'] } }),
         ),
       );
       assert.strictEqual(logs.started().length, 5);
@@ -299,7 +299,8 @@ describe('log stats', () => {
       const day = { app: 'shop', stage: 'prod', from: T0, to: T0 + 24 * 3_600_000 } as const;
       const wide = yield* settle(logs.use((l) => l.stats({ ...day, res: '30m' })));
       assert.strictEqual(wide.res, '30m');
-      assert.strictEqual(wide.timestamps.length, 49);
+      // A day's 48 half hours: none starts at the range's end.
+      assert.strictEqual(wide.timestamps.length, 48);
       assert.match(String(logs.started()[0]?.queryString), /bin\(30m\)/);
       const fine = yield* settle(logs.use((l) => l.stats({ ...day, res: '1m' })));
       assert.strictEqual(fine.res, '10m');
@@ -582,7 +583,7 @@ describe('trace list', () => {
         });
       const wide = yield* occurrences('30m');
       assert.strictEqual(wide.res, '30m');
-      assert.strictEqual(wide.buckets, 49);
+      assert.strictEqual(wide.buckets, 48);
       assert.match(String(wide.query), /bin\(30m\)/);
       // A day is 10-minute buckets at its finest.
       assert.strictEqual((yield* occurrences('1m')).res, '10m');
@@ -882,7 +883,7 @@ describe('error occurrences', () => {
         );
         assert.match(String(started[0]?.queryString), /by fingerprint, bin\(1h\) as bucket\n\| limit 10000$/);
         assert.strictEqual(answer.res, '1h');
-        assert.strictEqual(answer.timestamps.length, 48);
+        assert.strictEqual(answer.timestamps.length, 47);
         assert.deepStrictEqual(
           answer.groups.map((g) => [g.fingerprint, g.counts.reduce((n, c) => n + c, 0), g.counts.indexOf(3)]),
           [
@@ -898,7 +899,7 @@ describe('error occurrences', () => {
         const logs = logsWith(insights(() => []));
         const answer = yield* read(logs, [{ first: now - 9 * DAY, last: now - 8 * DAY }]);
         assert.deepStrictEqual(logs.sent, []);
-        assert.strictEqual(answer.timestamps.length, 48);
+        assert.strictEqual(answer.timestamps.length, 47);
         assert.deepStrictEqual(answer.groups, []);
       }),
     );

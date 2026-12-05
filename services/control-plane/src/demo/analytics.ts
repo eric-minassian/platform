@@ -351,14 +351,11 @@ function totalsIn(a: DemoAnalytics, stage: string, from: number, step: number, s
   };
 }
 
+/** The starts of a window's buckets that have begun, as the API's (`seriesBuckets`): none at its end. */
 function buckets(w: Window, res: QueryResolution): number[] {
   const step = QUERY_RESOLUTION_MS[res];
   const out: number[] = [];
-  for (
-    let t = Math.floor(w.from / step) * step;
-    t <= Math.min(w.to, nowMinute()) && out.length < 2000;
-    t += step
-  )
+  for (let t = Math.floor(w.from / step) * step; t < w.to && t <= nowMinute() && out.length < 2000; t += step)
     out.push(t);
   return out;
 }

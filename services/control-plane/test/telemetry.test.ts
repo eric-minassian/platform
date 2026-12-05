@@ -397,7 +397,8 @@ describe('query mapping', () => {
       decodeRows(StageRow, [{ sk: '2026-11-14T10:01:00.000Z', req: 4, s2xx: 3, s5xx: 1, l3: 3, l7: 1 }]),
       range,
     );
-    expect(points).toHaveLength(4);
+    // 10:00, 10:01 and 10:02: the range's end is exclusive, so no bucket starts at 10:03.
+    expect(points.map((p) => p.ts.slice(11, 16))).toEqual(['10:00', '10:01', '10:02']);
     expect(points[0]).toMatchObject({ req: 0, p50: null });
     // Percentiles land inside their bucket: p50 two thirds into 25–50ms, p99 near the top of 500ms–1s.
     expect(points[1]).toMatchObject({ req: 4, s2xx: 3, s5xx: 1, p50: 42, p99: 980 });

@@ -50,7 +50,7 @@ export const readMetrics = (aws: Aws['Service'], queries: ReadonlyArray<MetricDa
     aws,
     queries,
     bucketStart(range.from, range.res),
-    bucketStart(range.to, range.res) + RESOLUTION_MS[range.res],
+    bucketStart(range.to - 1, range.res) + RESOLUTION_MS[range.res],
   );
 
 /** Every page of `GetMetricData` for `queries` from `start` to `end` (epoch ms, period-aligned). */
@@ -109,8 +109,8 @@ export function denseSeries<K extends string>(
   const zero = () => Object.fromEntries(keys.map((k) => [k, 0])) as Record<K, number>;
   const step = RESOLUTION_MS[range.res];
   const buckets = new Map<number, Record<K, number>>();
-  const end = bucketStart(range.to, range.res);
-  for (let t = bucketStart(range.from, range.res); t <= end && buckets.size < 2000; t += step) {
+  // As `seriesBuckets`: no bucket starts at the range's end.
+  for (let t = bucketStart(range.from, range.res); t < range.to && buckets.size < 2000; t += step) {
     buckets.set(t, zero());
   }
   for (const r of results) {

@@ -40,8 +40,8 @@ const MIN = 60_000;
 const DAY = 86_400_000;
 const at = (minutes: number) => new Date(T0 + minutes * MIN).toISOString();
 
-/** Minutes 0 to 2 by the minute. */
-const minutes3: SeriesRange = { from: T0, to: T0 + 2 * MIN, res: '1m' };
+/** Minutes 0 to 2 by the minute: a range's end is exclusive. */
+const minutes3: SeriesRange = { from: T0, to: T0 + 3 * MIN, res: '1m' };
 
 const answer = (
   items: ReadonlyArray<Record<string, unknown>>,
@@ -329,8 +329,8 @@ describe('series reads', () => {
       assert.deepStrictEqual(
         byStatus.series.map((l) => [l.key, l.values]),
         [
-          ['2xx', [2, 0]],
-          ['5xx', [1, 0]],
+          ['2xx', [2]],
+          ['5xx', [1]],
         ],
       );
     }),
@@ -407,7 +407,7 @@ describe('window values', () => {
 });
 
 describe('series from CloudWatch', () => {
-  const range: SeriesRange = { from: T0, to: T0 + 10 * MIN, res: '5m' };
+  const range: SeriesRange = { from: T0, to: T0 + 15 * MIN, res: '5m' };
   const result = (id: string, points: ReadonlyArray<readonly [number, number]>): MetricDataResult => ({
     Id: id,
     Timestamps: points.map(([m]) => new Date(T0 + m * MIN)),

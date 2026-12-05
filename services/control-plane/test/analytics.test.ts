@@ -1087,12 +1087,14 @@ describe('Analytics', () => {
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW);
         const at = (ms: number, f: Record<string, number>) => ({ sk: telemetryKeys.time(ms), ...f });
-        // Hours for the chart's hourly buckets; minutes for the last five minutes.
+        // Hours for the chart's hourly buckets; minutes for the last five minutes. The range's end
+        // is exclusive: the hour starting at NOW isn't in it.
         const { use } = service({
           rows: {
             'b#shop#prod#1h': [
               at(NOW - 3 * HOUR, { views: 4, sessions: 2, visitors: 2 }),
-              at(NOW, { views: 1, sessions: 1 }),
+              at(NOW - HOUR, { views: 1, sessions: 1 }),
+              at(NOW, { views: 50, sessions: 20 }),
               at(NOW - 7 * HOUR, { views: 9, sessions: 3 }),
             ],
             'b#shop#prod#1m': [
@@ -1108,7 +1110,7 @@ describe('Analytics', () => {
           [res.source, res.res, res.totals.views, res.previous.views, res.live],
           ['rollups', '1h', 5, 9, 1],
         );
-        assert.strictEqual(res.series.length, 7);
+        assert.strictEqual(res.series.length, 6);
       }),
   );
 

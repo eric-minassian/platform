@@ -428,8 +428,9 @@ describe('stats', () => {
     });
     const stats = logStatsOf({
       res: '5m',
+      // 10:00 to 10:10's bucket: the end is exclusive.
       from: t0,
-      to: t0 + 10 * 60_000,
+      to: t0 + 15 * 60_000,
       levels: [
         level('2026-11-16 10:00:00.000', 3, {}),
         level('2026-11-16 10:05:00.000', 2, { sclass: '5' }),
@@ -494,7 +495,7 @@ describe('stats', () => {
     const stats = logStatsOf({
       res: '5m',
       from: t0,
-      to: t0 + 5 * 60_000,
+      to: t0 + 10 * 60_000,
       picked: ['error'],
       levels: [row(3, '2'), row(2, '5'), { ...row(4, '0'), tele: '0', tkind: '' }],
       streams: [],
@@ -670,7 +671,7 @@ describe('error occurrences', () => {
     const res = occurrencesOf({
       res: '1h',
       from: t0,
-      to: t0 + 2 * 3_600_000,
+      to: t0 + 3 * 3_600_000,
       buckets: [{ bucket: '2026-11-16 01:00:00.000', n: '4' }],
       revs: [
         { rev: 'd2', n: '1' },
@@ -704,7 +705,7 @@ describe('every error group’s occurrences', () => {
     const res = errorsOccurrencesOf({
       res: '1h',
       from: t0,
-      to: t0 + 2 * H,
+      to: t0 + 3 * H,
       parts: [
         [
           { fingerprint: '0a1b2c3d', bucket: '2026-11-16 01:00:00.000', n: '4' },
