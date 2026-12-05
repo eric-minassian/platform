@@ -20,7 +20,7 @@ import {
   type TracesResponse,
 } from '@ericminassian/platform-core';
 import { BadRequest, NotFound } from '@ericminassian/platform-core/platform-api';
-import { Clock, Effect, Layer, Option, Stream } from 'effect';
+import { Clock, Effect, Layer, Option, Schema, Stream } from 'effect';
 import { Analytics } from '../analytics/service.ts';
 import { EndUsers } from '../api/gate.ts';
 import { DataBrowser, type StorageListing } from '../data.ts';
@@ -560,18 +560,31 @@ function emailStats(
   };
 }
 
-export const DemoEmail: Layer.Layer<AppEmail> = Layer.succeed(
+/** Every email stage's suppression list in the demo, less the addresses removed (`unsuppressed#<app>#<stage>`). */
+const SUPPRESSED = [{ address: 'bounced@example.net', reason: 'bounce' as const, since: iso(T0 - 5 * DAY) }];
+const Unsuppressed = Schema.Struct({ sk: Schema.String });
+const unsuppressedKey = (app: string, stage: string) => `unsuppressed#${app}#${stage}`;
+
+export const DemoEmail: Layer.Layer<AppEmail, never, TelemetryTable> = Layer.effect(
   AppEmail,
-  AppEmail.of({
-    stats: (app, stage, email, range) => Effect.sync(() => emailStats(app, stage, email, range)),
-    sending: (app) =>
-      Effect.succeed(appOf(app).email ? Option.some({ status: 'enabled' as const }) : Option.none()),
-    suppressed: () =>
-      Effect.succeed({
-        items: [{ address: 'bounced@example.net', reason: 'bounce' as const, since: iso(T0 - 5 * DAY) }],
-      }),
-    unsuppress: () => Effect.void,
-    resume: () => Effect.succeed({ status: 'enabled' as const }),
+  Effect.gen(function* () {
+    // In the demo's table, so Remove reads back as removed until the demo is seeded again.
+    const telemetry = yield* TelemetryTable;
+    return AppEmail.of({
+      stats: (app, stage, email, range) => Effect.sync(() => emailStats(app, stage, email, range)),
+      sending: (app) =>
+        Effect.succeed(appOf(app).email ? Option.some({ status: 'enabled' as const }) : Option.none()),
+      suppressed: (app, stage) =>
+        telemetry.partition(Unsuppressed, unsuppressedKey(app, stage)).pipe(
+          Effect.orDie,
+          Effect.map((removed) => ({
+            items: SUPPRESSED.filter((r) => !removed.some((x) => x.sk === r.address)),
+          })),
+        ),
+      unsuppress: (app, stage, address) =>
+        telemetry.put({ Item: { pk: unsuppressedKey(app, stage), sk: address } }).pipe(Effect.orDie),
+      resume: () => Effect.succeed({ status: 'enabled' as const }),
+    });
   }),
 );
 

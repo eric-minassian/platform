@@ -525,7 +525,10 @@ export class StagesApi extends HttpApiGroup.make('stages')
       success: Schema.Array(StageRecord),
       error: NotFoundError,
     }).middleware(MemberOnly),
-    /** 202 while destroying; 200 when there was nothing left. Prod needs `?confirm=<app>`. */
+    /**
+     * 202 while destroying; 200 when there was nothing left. Prod needs `?confirm=<app>`. 409 `demo`
+     * from the demo API, which destroys nothing.
+     */
     HttpApiEndpoint.delete('destroy', '/apps/:app/stages/:stage', {
       params: appStage,
       query: { confirm: Schema.optional(Schema.String) },
@@ -533,7 +536,7 @@ export class StagesApi extends HttpApiGroup.make('stages')
         StageDestroying.pipe(HttpApiSchema.status(202)),
         StageDestroyed.pipe(HttpApiSchema.status(200)),
       ],
-      error: NotFoundError,
+      error: [NotFoundError, ConflictError],
     }),
     HttpApiEndpoint.post('rollback', '/apps/:app/stages/:stage/rollback', {
       params: appStage,
