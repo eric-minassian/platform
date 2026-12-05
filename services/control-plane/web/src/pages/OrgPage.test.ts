@@ -1,7 +1,8 @@
-import { describe, expect, it } from '@effect/vitest';
-import { Effect } from 'effect';
+import { afterEach, describe, expect, it } from '@effect/vitest';
+import { Effect, Schema } from 'effect';
 import { HtmlLocator } from 'effect/ui/html/testing';
 import { Locator } from 'effect/ui/testing';
+import { stageMemory } from '../queries/remembered.ts';
 import { confirmButton, currentRoute, unnamedControls, withConsole } from '../testing/console.ts';
 
 const membersTable = HtmlLocator.role('table', { name: 'Members' });
@@ -12,7 +13,55 @@ const members = (root: Locator.Node) =>
 const heading = (root: Locator.Node) =>
   Locator.textOf(Locator.get(root, HtmlLocator.role('heading', { level: 1 })));
 
+/** What an org's page remembers of it, read back as its next load does. */
+const shapes = stageMemory(
+  'org',
+  Schema.Struct({
+    apps: Schema.Finite,
+    members: Schema.Finite,
+    end: Schema.optional(
+      Schema.Struct({ leave: Schema.NullOr(Schema.String), remove: Schema.NullOr(Schema.String) }),
+    ),
+  }),
+);
+
+/** A browser's storage, for the page to remember what it showed in. */
+const storage = () => {
+  const items: Record<string, string> = {};
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: {
+      getItem: (key: string) => items[key] ?? null,
+      setItem: (key: string, value: string) => {
+        items[key] = value;
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+};
+
+afterEach(() => {
+  Reflect.deleteProperty(globalThis, 'localStorage');
+});
+
 describe('org', () => {
+  it.live("it remembers its rows and its last card's words, so its next load holds them", () => {
+    storage();
+    return withConsole('/orgs/kestrel', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(HtmlLocator.role('heading', { name: 'Delete org' })).toExist();
+        expect(shapes.read('kestrel')).toEqual({
+          apps: 1,
+          members: 3,
+          end: {
+            leave: 'As a platform admin, you keep managing it and its apps.',
+            remove: 'Move or delete its apps first: notes.',
+          },
+        });
+      }),
+    );
+  });
+
   it.live('an owner sees its apps and members, and manages it', () =>
     withConsole('/orgs/kestrel', (play) =>
       Effect.gen(function* () {
@@ -61,11 +110,72 @@ describe('org', () => {
     withConsole('/orgs/kestrel', (play) =>
       Effect.gen(function* () {
         yield* play.click(HtmlLocator.role('button', { name: 'Add member' }));
-        yield* play.change(HtmlLocator.role('combobox', { name: 'Member' }), 'jo-marsh');
+        // A searchable list: typing narrows it to the member, and Enter takes the first match.
+        yield* play.click(HtmlLocator.role('combobox', { name: 'Member' }));
+        const search = HtmlLocator.role('combobox', { name: 'Search platform members' });
+        yield* play.type(search, 'jo');
+        yield* play.keydown(search, 'Enter');
+        yield* play.expect(HtmlLocator.role('combobox', { name: 'Member' })).toHaveText(/jo-marsh/);
         yield* play.click(HtmlLocator.role('radio', { name: 'Owner' }));
+        const popup = Locator.all(
+          play.root.container,
+          HtmlLocator.role('dialog', { name: 'Add a member to kestrel' }),
+        )[0]?.attrs?.id;
         yield* play.click(HtmlLocator.role('button', { name: 'Add to kestrel' }));
         yield* play.expect(Locator.text('Added jo-marsh to kestrel')).toExist();
         expect(members(play.root.container)).toContainEqual(expect.stringMatching(/jo-marshOwner/));
+        // The dialog closes as their row lands, and leaves focus on its menu (not on Add member).
+        expect(popup).toBeTypeOf('string');
+        yield* play
+          .expect(HtmlLocator.role('button', { name: 'Actions for jo-marsh' }))
+          .toHaveAttribute('data-final-focus', String(popup));
+
+        // Everyone's in now: nothing to pick or add, and the dialog's one button is Close.
+        yield* play.click(HtmlLocator.role('button', { name: 'Add member' }));
+        yield* play
+          .expect(HtmlLocator.role('dialog', { name: 'Add a member to kestrel' }))
+          .toHaveText(/Every platform member is in kestrel\./);
+        yield* play.expect(HtmlLocator.role('button', { name: 'Close' })).toExist();
+        yield* play.expect(HtmlLocator.role('button', { name: 'Add to kestrel' })).toBeAbsent();
+        yield* play.expect(HtmlLocator.role('combobox', { name: 'Member' })).toBeAbsent();
+      }),
+    ),
+  );
+
+  it.live('Enter without a member chosen goes to the picker', () =>
+    withConsole('/orgs/kestrel', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(HtmlLocator.role('button', { name: 'Add member' }));
+        const dialog = HtmlLocator.role('dialog', { name: 'Add a member to kestrel' });
+        yield* play.submit(Locator.tag('form').pipe(Locator.inside(dialog)));
+        yield* play.expect(HtmlLocator.role('combobox', { name: 'Member' })).toBeFocused();
+        yield* play.expect(dialog).toExist();
+      }),
+    ),
+  );
+
+  it.live('Enter opens the member picker, and only an Enter pressed on it', () =>
+    withConsole('/orgs/kestrel', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(HtmlLocator.role('button', { name: 'Add member' }));
+        const picker = HtmlLocator.role('combobox', { name: 'Member' });
+        const key = { key: 'Enter', code: 'Enter', shift: false, ctrl: false, alt: false, meta: false };
+        const up = {
+          ...key,
+          composing: false,
+          repeat: false,
+          editable: false,
+          selectionStart: null,
+          selectionEnd: null,
+        };
+        // The keyup of the Enter that opened the dialog lands on the picker: it opens nothing.
+        yield* play.fire(picker, 'keyup', up);
+        yield* play.expectIgnored();
+        yield* play.expect(picker).toHaveAttribute('aria-expanded', 'false');
+        yield* play.keydown(picker, 'Enter');
+        yield* play.fire(picker, 'keyup', up);
+        yield* play.expect(picker).toHaveAttribute('aria-expanded', 'true');
+        yield* play.expect(HtmlLocator.role('combobox', { name: 'Search platform members' })).toExist();
       }),
     ),
   );
@@ -104,11 +214,17 @@ describe('org', () => {
         const dialog = HtmlLocator.role('alertdialog', { name: 'Delete design-lab?' });
         const confirm = confirmButton('Delete design-lab');
         yield* play.expect(confirm).toHaveAttribute('aria-disabled', 'true');
-        yield* play.type(
-          HtmlLocator.role('textbox', { name: 'Type design-lab to confirm' }).pipe(Locator.inside(dialog)),
-          'design-lab',
+        const field = HtmlLocator.role('textbox', { name: 'Type design-lab to confirm' }).pipe(
+          Locator.inside(dialog),
         );
-        yield* play.click(confirm);
+        // Enter in the field confirms, once what's typed is the name.
+        yield* play.type(field, 'design-la');
+        yield* play.submit(field);
+        yield* play.expectIgnored();
+        yield* play.expect(dialog).toExist();
+        yield* play.type(field, 'design-lab');
+        yield* play.expect(confirm).toHaveAttribute('aria-disabled', false);
+        yield* play.submit(field);
         expect((yield* currentRoute)._tag).toBe('Orgs');
         yield* play.expect(Locator.text('Deleted design-lab')).toExist();
         yield* play.expect(HtmlLocator.role('link', { name: 'kestrel' })).toExist();
@@ -117,7 +233,7 @@ describe('org', () => {
     ),
   );
 
-  it.live('a member who doesn’t own it sees it as it is, and can leave', () =>
+  it.live("a member who doesn't own it sees it as it is, and can leave", () =>
     withConsole(
       '/orgs/kestrel',
       (play) =>
@@ -139,12 +255,14 @@ describe('org', () => {
     ),
   );
 
-  it.live('one you’re not in is not found', () =>
+  it.live("one you're not in is not found", () =>
     withConsole(
       '/orgs/kestrel',
       (play) =>
         Effect.gen(function* () {
-          yield* play.expect(Locator.text('Org not found')).toExist();
+          // Named as typed, as a missing flag or trace is, under its name.
+          yield* play.expect(HtmlLocator.role('heading', { name: 'kestrel' })).toExist();
+          yield* play.expect(Locator.text('No org kestrel')).toExist();
           yield* play.expect(HtmlLocator.role('link', { name: 'All orgs' })).toExist();
           expect(play.root.head().title).toBe('Not found · Platform');
         }),

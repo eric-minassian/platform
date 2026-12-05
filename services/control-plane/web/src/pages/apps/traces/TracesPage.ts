@@ -18,7 +18,7 @@ import { GetAppSummary } from '../../../queries/apps.ts';
 import { GetDeployment } from '../../../queries/deployments.ts';
 import { hasTraceFilters } from '../../../queries/traces.ts';
 import { windowArgs } from '../../../queries/window.ts';
-import { AppRoute } from '../../../routes.ts';
+import { AppRoute, TraceKind } from '../../../routes.ts';
 import { ConsoleKey } from '../../../shell/ConsoleKey.ts';
 import { Page } from '../../../ui/Page.ts';
 import { PageHeader } from '../../../ui/parts.ts';
@@ -28,7 +28,12 @@ type TracesRoute = typeof TracesRoute.Type;
 
 const TracesMessage = UiSchema.TaggedEnum({
   ChangedFilters: { f: TraceFilters },
-  OpenedTrace: { trace: Schema.String, at: Schema.Finite },
+  OpenedTrace: {
+    trace: Schema.String,
+    at: Schema.Finite,
+    kept: Schema.Boolean,
+    kind: Schema.optional(TraceKind),
+  },
   ZoomedChart: { from: Schema.Finite, to: Schema.Finite },
 });
 
@@ -68,7 +73,7 @@ export const TracesPage = Html.component({
           Command.asNoop,
         ),
       ),
-    OpenedTrace: ($, { trace, at }) => {
+    OpenedTrace: ($, { trace, at, kept, kind }) => {
       // The trace's moment narrows the read of its events to the half hour around it.
       const { params, search } = $.props.route;
       return $.run(
@@ -76,7 +81,16 @@ export const TracesPage = Html.component({
           AppRoute,
           AppRoute.Trace({
             params: { app: params.app, trace },
-            search: { stage: search.stage, range: search.range, from: search.from, to: search.to, at },
+            // What the list knew of it, as its link says, so its page opens in its shape.
+            search: {
+              stage: search.stage,
+              range: search.range,
+              from: search.from,
+              to: search.to,
+              at,
+              kept,
+              kind,
+            },
           }),
         ).pipe(Command.asNoop),
       );
@@ -103,7 +117,7 @@ export const TracesPage = Html.component({
             stage,
             window: windowArgs(time, h.reads.prefs.refreshMs),
             f,
-            views: live?.manifest?.analytics !== undefined,
+            views: live === undefined ? null : live.manifest?.analytics !== undefined,
           },
           onEmit: { Changed: ({ f: next }) => TracesMessage.ChangedFilters({ f: next }) },
         }),
@@ -111,14 +125,14 @@ export const TracesPage = Html.component({
           key: 'durations',
           props: { app, stage, time, f },
           onEmit: {
-            Opened: ({ trace, at }) => TracesMessage.OpenedTrace({ trace, at }),
+            Opened: (opened) => TracesMessage.OpenedTrace(opened),
             Zoomed: ({ from, to }) => TracesMessage.ZoomedChart({ from, to }),
           },
         }),
         TraceTable(h, {
           key: 'list',
           props: { app, stage, time, f },
-          onEmit: { Opened: ({ trace, at }) => TracesMessage.OpenedTrace({ trace, at }) },
+          onEmit: { Opened: (opened) => TracesMessage.OpenedTrace(opened) },
         }),
       ],
     });

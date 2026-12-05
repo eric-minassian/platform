@@ -12,7 +12,7 @@ import {
   QueryResolution,
 } from '@ericminassian/platform-core';
 import { AppName, StageName, StageStream, TailEvent } from '@ericminassian/platform-core/platform-api';
-import { Effect, Option, Schema, Stream } from 'effect';
+import { Clock, Effect, Option, Schema, Stream } from 'effect';
 import { Query } from 'effect/ui';
 import { ApiFailure, toApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
@@ -105,10 +105,14 @@ export class ListLogs extends Query.InfiniteService<ListLogs>()('console/logs/Li
   );
 }
 
+/** Log stats, with when they were read: a moving window ends then, and its last bucket is still counting. */
+export const LogStatsRead = Schema.Struct({ now: Schema.Finite, value: LogStatsResponse });
+export type LogStatsRead = typeof LogStatsRead.Type;
+
 /** Lines over the window by level, and each field's commonest values (one Logs Insights answer). */
 export class GetLogStats extends Query.Service<GetLogStats>()('console/logs/GetLogStats', {
   args: { ...scope, res: QueryResolution },
-  success: LogStatsResponse,
+  success: LogStatsRead,
   error: ApiFailure,
   staleTime: '30 seconds',
   refetchInterval: followLive,
@@ -119,11 +123,15 @@ export class GetLogStats extends Query.Service<GetLogStats>()('console/logs/GetL
       ConsoleClient,
       ({ api, call }) =>
         ({ app, stage, window, res, q, f }) =>
-          call(
-            api.observe.logStats({
-              params: { app },
-              query: { stage, ...apiWindow(window), res, ...search(q, f) },
-            }),
+          Effect.zipWith(
+            Clock.currentTimeMillis,
+            call(
+              api.observe.logStats({
+                params: { app },
+                query: { stage, ...apiWindow(window), res, ...search(q, f) },
+              }),
+            ),
+            (now, value) => ({ now, value }),
           ),
     ),
   );

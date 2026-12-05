@@ -11,14 +11,47 @@ import {
 } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
 import { Effect, Schema } from 'effect';
-import { Query } from 'effect/ui';
+import { Command, Query } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
 import { AnalyticsTag } from './analytics.ts';
+import { stageMemory } from './remembered.ts';
 import { apiWindow, ConsoleTag, followLive, WindowArgs, WindowTag } from './window.ts';
 
 /** Sessions one read lists (the API's most). */
 export const SESSIONS_LIMIT = 100;
+
+/**
+ * A session's shape as this browser last saw it: whether it has a replay and the recorded page's
+ * size, and how many rows its timeline has (null: not known, as when a list said only that it has
+ * a replay). The session's next load draws that shape, so the replay doesn't push in over the
+ * timeline, or leave a hole, and the timeline is as long as it will be.
+ */
+export const SessionShape = Schema.Struct({
+  replay: Schema.Boolean,
+  recorded: Schema.NullOr(Schema.Struct({ width: Schema.Finite, height: Schema.Finite })),
+  /** Every row is one line, whatever it shows, so their count is the timeline's height. */
+  timeline: Schema.NullOr(Schema.Struct({ rows: Schema.Finite })),
+});
+export type SessionShape = typeof SessionShape.Type;
+export const sessionShapes = stageMemory('session', SessionShape);
+export const sessionKey = (app: string, stage: string, sid: string) => `${app}/${stage}/${sid}`;
+
+/**
+ * The sessions a list showed with a replay, so opening one draws its replay's place: a session
+ * without one needs nothing, as a session's loading draws none unless it's remembered.
+ */
+export const RememberReplays = Command.make(
+  'RememberSessionReplays',
+  { args: { app: Schema.String, stage: Schema.String, sids: Schema.Array(Schema.String) } },
+  ({ app, stage, sids }) =>
+    sessionShapes.writeAll(
+      sids.map((sid) => ({
+        key: sessionKey(app, stage, sid),
+        shown: (was: SessionShape | null) => ({ recorded: null, timeline: null, ...was, replay: true }),
+      })),
+    ),
+);
 
 /** Whether the filters pick anything; none is one entry, whether a page passes `{}` or nothing. */
 export const hasSessionFilters = (f: SessionFilters | undefined): f is SessionFilters =>

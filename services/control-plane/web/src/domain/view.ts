@@ -186,7 +186,7 @@ function sampledNotes(
   const names = [...new Set(dropped.map((d) => d.name))].join(' and ');
   return [
     ...(allDots
-      ? ['too few requests for a line: each bucket is a dot']
+      ? ['too few requests for a line']
       : someDots
         ? [`dots: buckets under ${STEADY_REQUESTS} requests`]
         : []),

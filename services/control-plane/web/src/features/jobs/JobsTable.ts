@@ -9,14 +9,15 @@ import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { UiSchema, type View } from 'effect/ui';
 import { Html } from 'effect/ui/html';
-import { failureMessage, failureOf } from '#domain/errors';
+import { failureOf } from '#domain/errors';
 import { fmtDateTime, fmtMs, fmtNum, fmtPct, relTime } from '#domain/format';
 import { resolutionOf } from '#domain/view';
 import { settled, Sparkline, SPARKLINE_POINTS } from '../../charts/Sparkline.ts';
 import { GetView } from '../../queries/observe.ts';
 import { ListJobStats } from '../../queries/traces.ts';
 import { WindowArgs } from '../../queries/window.ts';
-import { EmptyState, Panel, Skeleton } from '../../ui/parts.ts';
+import { ErrorState } from '../../ui/ErrorState.ts';
+import { EmptyLoading, EmptyState, HeldRoom, Panel, Skeleton } from '../../ui/parts.ts';
 import { nextSort, Sort, SortHeader, sortedBy } from '../../ui/table.ts';
 import { Flagged, JobName } from './parts.ts';
 
@@ -53,7 +54,14 @@ const JobsTableMessage = UiSchema.TaggedEnum({ ClickedSort: { key: Schema.String
 
 export const JobsTable = Html.component({
   name: 'JobsTable',
-  props: Schema.Struct({ app: AppName, stage: StageName, time: TimeSearchSchema, window: WindowArgs }),
+  props: Schema.Struct({
+    app: AppName,
+    stage: StageName,
+    time: TimeSearchSchema,
+    window: WindowArgs,
+    /** The rows it listed last time, held while it's read (none: its empty state's room). */
+    rows: Schema.Finite,
+  }),
   model: Schema.Struct({ sort: Schema.NullOr(Sort) }),
   message: JobsTableMessage,
   queries: {
@@ -87,7 +95,7 @@ export const JobsTable = Html.component({
         answer === undefined ? 0 : QUERY_RESOLUTION_MS[answer.res],
         trend?.at ?? 0,
       );
-    const header = (label: string, key: string, numeric = false, hidden = false) =>
+    const header = (label: string, key: string, width: string, numeric = false, hidden = false) =>
       SortHeader(h, {
         label,
         key,
@@ -96,26 +104,52 @@ export const JobsTable = Html.component({
         onSort: JobsTableMessage.ClickedSort({ key }),
       })
         .key(key)
-        .class(hidden ? 'max-sm:hidden' : '');
+        .class(width, hidden ? 'max-sm:hidden' : '');
+    // The columns keep their widths, so the rows landing in the skeleton's place don't move the head.
     const table = <C extends View.Children<typeof JobsTableMessage.Type>>(rows: C) =>
       h.table
-        .class('tbl')
+        .class('tbl table-fixed')
         .attr('aria-label', 'Jobs')
         .children(
           h.thead.children(
             h.tr.children(
-              header('Job', 'job'),
+              header('Job', 'job', ''),
               // On a phone the table keeps what a job is and how often it ran and failed.
-              h.th.key('trend').class('max-sm:hidden').attr('scope', 'col').children('Runs over time'),
-              header('Runs', 'runs', true),
-              header('Failed', 'error', true),
-              header('Failure rate', 'rate', true, true),
-              header('p95', 'p95', true, true),
-              header('Last run', 'lastRun', true, true),
+              h.th.key('trend').class('w-32 max-sm:hidden').attr('scope', 'col').children('Runs over time'),
+              header('Runs', 'runs', 'w-20', true),
+              header('Failed', 'error', 'w-20', true),
+              header('Failure rate', 'rate', 'w-28', true, true),
+              header('p95', 'p95', 'w-20', true, true),
+              header('Last run', 'lastRun', 'w-28', true, true),
             ),
           ),
           h.tbody.children(rows),
         );
+    // While it's read: as many rows as it listed last time (none: its empty state's room).
+    const loading = () =>
+      h.props.rows === 0
+        ? EmptyLoading(h, { body: true })
+        : table(
+            Array.from({ length: h.props.rows }, (_, i) =>
+              h.tr
+                .key(String(i))
+                .attr('aria-busy', 'true')
+                .children(
+                  // A kind's badge sets a row's height: its line holds that.
+                  h.td.children(
+                    h.div
+                      .class('flex h-5 items-center')
+                      .children(Skeleton(h, ['w-40', 'w-32', 'w-48', 'w-28'][i % 4]!).class('h-3.5')),
+                  ),
+                  h.td.class('max-sm:hidden').children(Skeleton(h, 'h-3.5 w-24')),
+                  h.td.children(Skeleton(h, 'ml-auto h-3.5 w-10')),
+                  h.td.children(Skeleton(h, 'ml-auto h-3.5 w-8')),
+                  h.td.class('max-sm:hidden').children(Skeleton(h, 'ml-auto h-3.5 w-10')),
+                  h.td.class('max-sm:hidden').children(Skeleton(h, 'ml-auto h-3.5 w-12')),
+                  h.td.class('max-sm:hidden').children(Skeleton(h, 'ml-auto h-3.5 w-16')),
+                ),
+            ),
+          );
     return Panel(h, {
       title: 'Jobs',
       description: 'Runs in this range',
@@ -123,35 +157,28 @@ export const JobsTable = Html.component({
       dimmed: AsyncResult.isSuccess(result) && result.waiting,
       children: [
         AsyncResult.match(result, {
-          onInitial: () =>
-            table(
-              Array.from({ length: 4 }, (_, i) =>
-                h.tr
-                  .key(String(i))
-                  .attr('aria-busy', 'true')
-                  .children(
-                    h.td.children(Skeleton(h, ['w-40', 'w-32', 'w-48', 'w-28'][i] ?? 'w-32').class('h-3.5')),
-                    h.td.class('max-sm:hidden').children(Skeleton(h, 'h-3.5 w-24')),
-                    h.td.children(Skeleton(h, 'ml-auto h-3.5 w-10')),
-                    h.td.children(Skeleton(h, 'ml-auto h-3.5 w-8')),
-                    h.td.class('max-sm:hidden').children(Skeleton(h, 'ml-auto h-3.5 w-10')),
-                    h.td.class('max-sm:hidden').children(Skeleton(h, 'ml-auto h-3.5 w-12')),
-                    h.td.class('max-sm:hidden').children(Skeleton(h, 'ml-auto h-3.5 w-16')),
-                  ),
-              ),
-            ),
+          onInitial: () => loading(),
           onFailure: () =>
-            h.p
-              .class('t-secondary px-4 pb-4')
-              .attr('role', 'alert')
-              .children(
-                failureOf(result) === undefined
-                  ? "The jobs couldn't be read."
-                  : failureMessage(failureOf(result)!),
-              ),
+            // In the room the jobs took while they were read. The figures and the crons are this
+            // read's too: this row says so for them, once.
+            HeldRoom(
+              h,
+              [loading()],
+              [
+                ErrorState(h, {
+                  key: 'error:result',
+                  props: {
+                    title: "Couldn't load the jobs",
+                    inline: true,
+                    ...(failureOf(result) === undefined ? {} : { failure: failureOf(result)! }),
+                  },
+                }),
+              ],
+            ),
           onSuccess: ({ value }) =>
             value.jobs.length === 0
               ? EmptyState(h, {
+                  icon: 'checklist',
                   title: 'No queues, event subscriptions or crons',
                   children: ['Declare them in ', h.code.class('mono').children('plat.config.ts'), '.'],
                 })

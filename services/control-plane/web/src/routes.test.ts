@@ -1,6 +1,7 @@
 import { describe, expect, it } from '@effect/vitest';
 import { AppName } from '@ericminassian/platform-core/platform-api';
 import { Option } from 'effect';
+import { PAGE_CODE } from './pages/code.ts';
 import { AppRoute } from './routes.ts';
 
 const parse = (url: string) => Option.getOrThrow(AppRoute.parse(url));
@@ -54,5 +55,12 @@ describe('routes', () => {
   it('name paths no page answers', () => {
     expect(parse('/apps/atlas/nope')._tag).toBe('AppNotFound');
     expect(parse('/nope')._tag).toBe('NotFound');
+  });
+
+  // `preload.ts` starts the URL's page before the console's code has run, so it can't parse the route.
+  it("know every route's page by the route's own path", () => {
+    const paths = (entries: Record<string, { readonly path: string }>) =>
+      Object.fromEntries(Object.entries(entries).map(([tag, { path }]) => [tag, path]));
+    expect(paths(PAGE_CODE)).toEqual(paths(AppRoute.routes));
   });
 });

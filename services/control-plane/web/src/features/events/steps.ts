@@ -108,6 +108,8 @@ export const StepSelect = <M>(
     readonly value: AnalyticsStep | undefined;
     readonly options: StepOptions;
     readonly anyLabel?: string | undefined;
+    /** A new number moves focus to it (`SelectField.focus`). */
+    readonly focus?: number | null | undefined;
     readonly onPick: (step: AnalyticsStep | undefined) => M;
   },
 ) =>
@@ -121,6 +123,7 @@ export const StepSelect = <M>(
         options.value !== undefined ? stepKey(options.value) : options.anyLabel !== undefined ? ANY : null,
       placeholder: 'Pick a step',
       size: 's',
+      ...(options.focus === undefined ? {} : { focus: options.focus }),
     },
     onEmit: {
       Picked: ({ value }) => {

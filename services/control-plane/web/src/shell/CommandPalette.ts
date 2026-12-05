@@ -1,8 +1,9 @@
 /**
  * ⌘K: jump to any app or org, any page of the current app (and its views),
  * a stage's flag, a time range, a trace or (with analytics) a browser session
- * by its id, or switch the colour scheme. Matching takes the letters in order,
- * so `lgs` finds Logs.
+ * by its id; or act: start an alert rule or an org, copy the page's link,
+ * switch the colour scheme. In an app, what matches nothing is searched for
+ * in its logs. Matching takes the letters in order, so `lgs` finds Logs.
  */
 import {
   type AppSummary,
@@ -17,14 +18,16 @@ import { absurd, Effect, Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Command, Component, Router, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
-import { Dialog } from 'effect/ui/kit';
+import { Dialog, ToastProvider } from 'effect/ui/kit';
 import type { ApiFailure } from '#domain/errors';
 import { ACCESS_ITEM, NAV_ITEMS, pagesOf, sectionOf } from '#domain/nav';
 import { RANGE_PRESETS } from '#domain/time';
 import {
+  alertsHref,
   appsHref,
   flagHref,
   hereOf,
+  logsHref,
   orgHref,
   orgsHref,
   pageHref,
@@ -39,6 +42,7 @@ import { GetDeployment } from '../queries/deployments.ts';
 import { ListOrgs } from '../queries/orgs.ts';
 import { GetMe } from '../queries/session.ts';
 import { AppRoute, isAppPage, isTimed, TimedRoute } from '../routes.ts';
+import { CopyText } from '../ui/clipboard.ts';
 import { Icon, type IconName } from '../ui/Icon.ts';
 import { Kbd } from '../ui/parts.ts';
 import { ConsoleKey, ConsoleMessage } from './ConsoleKey.ts';
@@ -73,8 +77,12 @@ interface Entry {
   readonly action:
     | { readonly _tag: 'href'; readonly href: string }
     | { readonly _tag: 'time'; readonly range: string }
-    | { readonly _tag: 'scheme'; readonly scheme: 'system' | 'light' | 'dark' };
+    | { readonly _tag: 'scheme'; readonly scheme: 'system' | 'light' | 'dark' }
+    | { readonly _tag: 'copy-link' };
 }
+
+/** What an action does rather than where it goes: listed under its own heading. */
+const ACTIONS = 'Actions';
 
 /** Letters in order: how close a match is, or none. Earlier and tighter is better. */
 const score = (query: string, text: string): number | undefined => {
@@ -102,13 +110,19 @@ const CommandPaletteMessage = UiSchema.TaggedEnum({
   HoveredEntry: { index: Schema.Finite },
   ClickedEntry: { id: Schema.String },
   RequestedCloseDialog: {},
+  CompletedCopyLink: { copied: Schema.Boolean },
 });
 
 export const CommandPaletteEvents = UiSchema.TaggedEnum({ RequestedClose: {} });
 
 const CommandPaletteDef = Html.component({
   name: 'CommandPalette',
-  props: Schema.Struct({ open: Schema.Boolean, route: AppRoute }),
+  props: Schema.Struct({
+    open: Schema.Boolean,
+    route: AppRoute,
+    /** A phone's width, where the long placeholder would be cut off. */
+    compact: Schema.optional(Schema.Boolean),
+  }),
   model: Schema.Struct({ query: Schema.String, active: Schema.Finite }),
   message: CommandPaletteMessage,
   events: CommandPaletteEvents,
@@ -142,7 +156,12 @@ interface Reads {
   readonly live: AsyncResult.AsyncResult<DeploymentRecord, ApiFailure>;
 }
 
-const entriesOf = (route: AppRoute, query: string, queries: Reads): ReadonlyArray<Entry> => {
+const entriesOf = (
+  route: AppRoute,
+  query: string,
+  queries: Reads,
+  scheme: 'system' | 'light' | 'dark',
+): ReadonlyArray<Entry> => {
   const here = hereOf(route);
   const typed = query.trim();
   const out: Entry[] = [];
@@ -291,6 +310,49 @@ const entriesOf = (route: AppRoute, query: string, queries: Reads): ReadonlyArra
       action: { _tag: 'href', href: platformHref(here) },
     });
   }
+  if (page !== undefined && app !== undefined) {
+    out.push({
+      id: 'do:new-rule',
+      group: ACTIONS,
+      label: 'New alert rule',
+      icon: 'add-plus',
+      keywords: ['create', 'alert', 'rule', 'alarm'],
+      action: { _tag: 'href', href: alertsHref(app, here, { new: true }) },
+    });
+  }
+  out.push(
+    {
+      id: 'do:new-org',
+      group: ACTIONS,
+      label: 'New org',
+      icon: 'add-plus',
+      keywords: ['create', 'org', 'team'],
+      action: { _tag: 'href', href: AppRoute.Orgs.href({ search: { ...here.time, new: true } }) },
+    },
+    {
+      id: 'do:copy-link',
+      group: ACTIONS,
+      label: 'Copy link to this page',
+      icon: 'anchor-link',
+      keywords: ['url', 'share', 'address'],
+      action: { _tag: 'copy-link' },
+    },
+  );
+  for (const [value, label] of [
+    ['light', 'Light theme'],
+    ['dark', 'Dark theme'],
+    ['system', 'System theme'],
+  ] as const) {
+    out.push({
+      id: `scheme:${value}`,
+      group: ACTIONS,
+      label,
+      hint: value === scheme ? 'Current' : undefined,
+      icon: 'light-dark',
+      keywords: ['theme', 'appearance', 'mode', 'colour', 'color'],
+      action: { _tag: 'scheme', scheme: value },
+    });
+  }
   if (isTimed(route)) {
     for (const p of RANGE_PRESETS) {
       out.push({
@@ -304,37 +366,34 @@ const entriesOf = (route: AppRoute, query: string, queries: Reads): ReadonlyArra
       });
     }
   }
-  for (const [scheme, label] of [
-    ['system', 'Use system theme'],
-    ['light', 'Use light theme'],
-    ['dark', 'Use dark theme'],
-  ] as const) {
-    out.push({
-      id: `scheme:${scheme}`,
-      group: 'Theme',
-      label,
-      icon: 'light-dark',
-      keywords: ['theme', 'appearance', 'mode'],
-      action: { _tag: 'scheme', scheme },
-    });
-  }
   if (typed === '') return out.filter((e) => !e.pinned);
-  return (
-    out
-      .map((entry) => ({
-        entry,
-        score: entry.pinned
-          ? -1
-          : Math.min(
-              score(typed, entry.label) ?? Infinity,
-              ...entry.keywords.map((k) => (score(typed, k) ?? Infinity) + 0.5),
-            ),
-      }))
-      .filter((m) => m.score !== Infinity)
-      // Stable within a score, so groups keep their order.
-      .toSorted((a, b) => a.score - b.score)
-      .map((m) => m.entry)
-  );
+  const matched = out
+    .map((entry) => ({
+      entry,
+      score: entry.pinned
+        ? -1
+        : Math.min(
+            score(typed, entry.label) ?? Infinity,
+            ...entry.keywords.map((k) => (score(typed, k) ?? Infinity) + 0.5),
+          ),
+    }))
+    .filter((m) => m.score !== Infinity)
+    // Stable within a score, so groups keep their order.
+    .toSorted((a, b) => a.score - b.score)
+    .map((m) => m.entry);
+  // Nothing by that name: in an app, it may be words of a log line.
+  return matched.length === 0 && page !== undefined && app !== undefined
+    ? [
+        {
+          id: 'do:search-logs',
+          group: ACTIONS,
+          label: `Search logs for “${typed}”`,
+          icon: 'search',
+          keywords: [],
+          action: { _tag: 'href', href: logsHref(app, here, { q: typed }) },
+        },
+      ]
+    : matched;
 };
 
 export const CommandPaletteNoDeps = CommandPaletteDef.make({
@@ -363,6 +422,14 @@ export const CommandPaletteNoDeps = CommandPaletteDef.make({
             ConsoleKey,
             ConsoleMessage.ChangedPrefs({ prefs: { ...$.reads.prefs, scheme: entry.action.scheme } }),
           );
+        // The address as it is now, filters and window included, written while the key or click
+        // still counts as the viewer's (the clipboard asks for that).
+        case 'copy-link':
+          return closed.run(
+            CopyText.make({ text: globalThis.location?.href ?? '' }).pipe(
+              Command.map((copied) => CommandPaletteMessage.CompletedCopyLink({ copied })),
+            ),
+          );
         default:
           return absurd<never>(entry.action);
       }
@@ -373,7 +440,7 @@ export const CommandPaletteNoDeps = CommandPaletteDef.make({
       case 'HoveredEntry':
         return $.evolve({ active: message.index });
       case 'PressedKey': {
-        const entries = entriesOf($.props.route, $.model.query, $.queries);
+        const entries = entriesOf($.props.route, $.model.query, $.queries, $.reads.prefs.scheme);
         if (message.key === 'ArrowDown')
           return $.evolve({ active: (i) => Math.min(i + 1, Math.max(entries.length - 1, 0)) });
         if (message.key === 'ArrowUp') return $.evolve({ active: (i) => Math.max(i - 1, 0) });
@@ -381,19 +448,30 @@ export const CommandPaletteNoDeps = CommandPaletteDef.make({
         return message.key === 'Enter' && entry !== undefined ? run(entry) : $.model;
       }
       case 'ClickedEntry': {
-        const entry = entriesOf($.props.route, $.model.query, $.queries).find((e) => e.id === message.id);
+        const entry = entriesOf($.props.route, $.model.query, $.queries, $.reads.prefs.scheme).find(
+          (e) => e.id === message.id,
+        );
         return entry === undefined ? $.model : run(entry);
       }
       // The query is cleared as the palette opens again, not as it closes: cleared on the way out,
       // the whole list would fill the palette while it fades.
       case 'RequestedCloseDialog':
         return $.emit(CommandPaletteEvents.RequestedClose());
+      case 'CompletedCopyLink':
+        return $.send(ToastProvider, {
+          _tag: 'RequestedAdd',
+          toast: message.copied
+            ? { id: 'copied-link', title: 'Copied the link to this page', type: 'success' }
+            : { id: 'copied-link', title: "Couldn't copy to the clipboard", type: 'error' },
+        });
       default:
         return absurd<never>(message);
     }
   },
   view: (h, model) => {
-    const entries = h.props.open ? entriesOf(h.props.route, model.query, h.queries) : [];
+    const entries = h.props.open
+      ? entriesOf(h.props.route, model.query, h.queries, h.reads.prefs.scheme)
+      : [];
     const listId = h.id('results');
     const optionId = (i: number) => h.id('result', i);
     return Dialog(h, {
@@ -421,7 +499,10 @@ export const CommandPaletteNoDeps = CommandPaletteDef.make({
                       'aria-expanded': 'true',
                       'aria-controls': listId,
                       'aria-activedescendant': entries.length > 0 ? optionId(model.active) : undefined,
-                      placeholder: 'Search pages, apps, a time range, or paste a trace or session id…',
+                      placeholder:
+                        h.props.compact === true
+                          ? 'Search or paste an id…'
+                          : 'Search pages, apps and actions, or paste a trace or session id…',
                       autocomplete: 'off',
                       spellcheck: 'false',
                     })
@@ -444,33 +525,38 @@ export const CommandPaletteNoDeps = CommandPaletteDef.make({
                       .class('palette-list')
                       .attrs({ role: 'listbox', 'aria-label': 'Results' })
                       .children(
-                        entries.flatMap((entry, i) => [
-                          i === 0 || entries[i - 1]?.group !== entry.group
-                            ? h.div
-                                .key(`group:${entry.group}:${i}`)
-                                .class('menu-label')
-                                .attr('role', 'presentation')
-                                .children(entry.group)
-                            : null,
+                        // Each heading names a group of options, so a screen reader says "Actions" as it enters them.
+                        runsOf(entries).map(({ group, start, items }) =>
                           h.div
-                            .key(entry.id)
-                            .id(optionId(i))
-                            .class('menu-item')
-                            .attrs({
-                              role: 'option',
-                              'aria-selected': i === model.active ? 'true' : 'false',
-                              'data-highlighted': i === model.active ? '' : undefined,
-                            })
-                            .on('pointermove', CommandPaletteMessage.HoveredEntry({ index: i }))
-                            .on('click', CommandPaletteMessage.ClickedEntry({ id: entry.id }))
+                            .key(`group:${group}:${start}`)
+                            .attrs({ role: 'group', 'aria-labelledby': `${listId}-group-${start}` })
                             .children(
-                              Icon(h, entry.icon),
-                              h.span.class(entry.mono ? 'mono truncate' : 'truncate').children(entry.label),
-                              entry.hint === undefined
-                                ? null
-                                : h.span.class('menu-item-end truncate t-small').children(entry.hint),
+                              h.div.id(`${listId}-group-${start}`).class('menu-label').children(group),
+                              items.map((entry, j) => {
+                                const i = start + j;
+                                return h.div
+                                  .key(entry.id)
+                                  .id(optionId(i))
+                                  .class('menu-item')
+                                  .attrs({
+                                    role: 'option',
+                                    'aria-selected': i === model.active ? 'true' : 'false',
+                                    'data-highlighted': i === model.active ? '' : undefined,
+                                  })
+                                  .on('pointermove', CommandPaletteMessage.HoveredEntry({ index: i }))
+                                  .on('click', CommandPaletteMessage.ClickedEntry({ id: entry.id }))
+                                  .children(
+                                    Icon(h, entry.icon),
+                                    h.span
+                                      .class(entry.mono ? 'mono truncate' : 'truncate')
+                                      .children(entry.label),
+                                    entry.hint === undefined
+                                      ? null
+                                      : h.span.class('menu-item-end truncate t-small').children(entry.hint),
+                                  );
+                              }),
                             ),
-                        ]),
+                        ),
                       ),
               ),
             ),
@@ -479,5 +565,14 @@ export const CommandPaletteNoDeps = CommandPaletteDef.make({
     });
   },
 });
+
+/** The entries in runs of one group each, with the index the run starts at. */
+const runsOf = (entries: readonly Entry[]) =>
+  entries.reduce<Array<{ group: string; start: number; items: Entry[] }>>((runs, entry, i) => {
+    const last = runs.at(-1);
+    if (last?.group === entry.group) last.items.push(entry);
+    else runs.push({ group: entry.group, start: i, items: [entry] });
+    return runs;
+  }, []);
 
 export const CommandPalette = CommandPaletteNoDeps.pipe(Component.provide(Navigate.layer));

@@ -5,28 +5,123 @@
  * `ApiFailure` they can carry as data.
  */
 import { CSRF_HEADER, PlatformApi } from '@ericminassian/platform-core/platform-api';
-import { Cause, Context, Effect, Exit, Layer, Schedule, Schema } from 'effect';
-import { HttpClient, HttpClientError, HttpClientRequest } from 'effect/http';
-import { HttpApiClient } from 'effect/http-api';
+import { Cause, Console, Context, Deferred, Effect, Exit, Layer, Schedule, Schema } from 'effect';
+import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from 'effect/http';
+import { HttpApi, HttpApiClient } from 'effect/http-api';
 import { Router } from 'effect/ui';
-import { type ApiFailure, toApiFailure } from '#domain/errors';
+import { ApiFailure, toApiFailure } from '#domain/errors';
 import { ApiActivity, type Outcome } from './ApiActivity.ts';
 
-/** 5xx bodies aren't part of `PlatformApi`, but the server still sends its `{ error: { message } }` shape. */
+/**
+ * What the server sends with any refusal or failure, declared or not: 5xx bodies and statuses an
+ * endpoint doesn't declare aren't part of `PlatformApi`, but they come in this shape too.
+ */
 const ServerErrorBody = Schema.Struct({ error: Schema.Struct({ message: Schema.String }) });
+
+/** Each endpoint's method, path (as a pattern) and every status its contract answers with, middleware's included. */
+const endpoints: ReadonlyArray<{ method: string; path: RegExp; statuses: ReadonlySet<number> }> = (() => {
+  const found: Array<{ method: string; path: RegExp; statuses: ReadonlySet<number> }> = [];
+  HttpApi.reflect(PlatformApi, {
+    onGroup: () => {},
+    // The contract's paths are letters, digits, hyphens and `:params`: nothing to escape.
+    onEndpoint: ({ endpoint, successes, errors }) =>
+      found.push({
+        method: endpoint.method,
+        path: new RegExp(`^${endpoint.path.replace(/:\w+/g, '[^/]+')}$`),
+        statuses: new Set([...successes.keys(), ...errors.keys()]),
+      }),
+  });
+  return found;
+})();
+
+/** Whether the endpoint a response answers declares its status, so the typed client decodes it. */
+const declares = (response: HttpClientResponse.HttpClientResponse): boolean => {
+  const { method, url } = response.request;
+  // Same-origin paths in a browser; the test host's client has prepended its origin.
+  const path = new URL(url, 'http://console').pathname;
+  return endpoints.some((e) => e.method === method && e.statuses.has(response.status) && e.path.test(path));
+};
 
 /** How a read ended, for the toolbar: answered, nothing answered, the API failed, or it refused this request. */
 const outcomeOf = (exit: Exit.Exit<unknown, unknown>): Outcome => {
   if (Exit.isSuccess(exit)) return 'ok';
   if (Cause.hasInterruptsOnly(exit.cause)) return 'cancelled';
   const error = Cause.squash(exit.cause);
-  if (!HttpClient.isTransientError(error)) return 'refused';
-  return HttpClientError.isHttpClientError(error) && error.reason._tag === 'StatusCodeError'
-    ? 'server'
-    : 'offline';
+  if (HttpClientError.isHttpClientError(error) && error.reason._tag === 'StatusCodeError')
+    // A 4xx (a 429 too) is an answer: the request was refused, the API didn't fail.
+    return error.reason.response.status >= 500 ? 'server' : 'refused';
+  return HttpClient.isTransientError(error) ? 'offline' : 'refused';
 };
 
 export const signInHref = (redirect: string): string => `/login?redirect=${encodeURIComponent(redirect)}`;
+
+/** `/v1/apps/:app` (the app's lookup), and with more after it, a read of something of that app's. */
+const APP_PATH = /^\/v1\/apps\/([^/]+)(\/.+)?$/;
+
+/** The app a request is about, and whether it's the app's own lookup. */
+const appOf = (request: HttpClientRequest.HttpClientRequest) => {
+  const found = APP_PATH.exec(new URL(request.url, 'http://console').pathname);
+  return found === null ? undefined : { app: found[1]!, lookup: found[2] === undefined };
+};
+
+/**
+ * Stops an app's reads once its lookup answers 404. A page's reads start alongside the lookup, so a
+ * mistyped `/apps/nope` would otherwise send a dozen, each a 404 the browser logs. One in flight is
+ * let go, its fetch aborted; one asked for after fails as the platform would answer it, without a
+ * request. The lookup asked again, or a write going through (an app made by that name), forgets it.
+ */
+const missingApps = (client: HttpClient.HttpClient): HttpClient.HttpClient => {
+  // Each app's lookup: done once it answered 404, pending until then (or until it answers otherwise,
+  // when it's dropped). A read can start before the lookup does, so either may add it.
+  const lookups = new Map<string, Deferred.Deferred<void>>();
+  const pending = (app: string) => {
+    let lookup = lookups.get(app);
+    if (lookup === undefined) {
+      lookup = Deferred.makeUnsafe<void>();
+      lookups.set(app, lookup);
+    }
+    return lookup;
+  };
+  const notFound = (request: HttpClientRequest.HttpClientRequest, app: string) =>
+    new HttpClientError.HttpClientError({
+      reason: new HttpClientError.StatusCodeError({
+        request,
+        response: HttpClientResponse.fromWeb(request, new Response(null, { status: 404 })),
+        description: `No app ${app}`,
+      }),
+    });
+  return HttpClient.transform(client, (effect, request) => {
+    const about = appOf(request);
+    if (request.method !== 'GET')
+      return Effect.tap(effect, (response) =>
+        Effect.sync(() => {
+          if (response.status < 400) lookups.clear();
+        }),
+      );
+    if (about === undefined) return effect;
+    const { app } = about;
+    if (about.lookup)
+      return Effect.suspend(() => {
+        // Asked again, the app may be there now.
+        const last = lookups.get(app);
+        if (last !== undefined && Deferred.isDoneUnsafe(last)) lookups.delete(app);
+        const lookup = pending(app);
+        return Effect.onExit(effect, (exit) =>
+          Effect.sync(() => {
+            if (Exit.isSuccess(exit) && exit.value.status === 404) Deferred.doneUnsafe(lookup, Effect.void);
+            else if (lookups.get(app) === lookup) lookups.delete(app);
+          }),
+        );
+      });
+    return Effect.suspend(() => {
+      const lookup = pending(app);
+      const stopped = Effect.fail(notFound(request, app));
+      return Deferred.isDoneUnsafe(lookup)
+        ? stopped
+        : Effect.raceFirst(effect, Deferred.await(lookup).pipe(Effect.andThen(stopped)));
+    });
+  });
+};
 
 /**
  * The console's HTTP pipeline, on whatever client the entry provides (fetch in the browser, the
@@ -50,10 +145,14 @@ const consoleHttp = (
       const { route, url } = router.location();
       return route._tag === 'Login' ? Effect.void : router.navigate(signInHref(url));
     }),
-    // An undeclared status would surface as "undeclared status code"; keep the server's message instead.
+    missingApps,
+    // A status the endpoint doesn't declare (any 5xx; a 4xx from a proxy, a rate limit, or a server
+    // newer than this contract) would fail the typed client's decoding as "undeclared status code".
+    // The server still said what went wrong, so that's what the console shows; declared errors pass
+    // through to decode with their code.
     HttpClient.transformResponse(
       Effect.flatMap((response) =>
-        response.status < 500
+        response.status < 400 || (response.status < 500 && declares(response))
           ? Effect.succeed(response)
           : response.json.pipe(
               Effect.flatMap(Schema.decodeUnknownEffect(ServerErrorBody)),
@@ -96,7 +195,40 @@ const consoleHttp = (
     ),
   );
 
-const makeClient = (http: HttpClient.HttpClient) => HttpApiClient.makeWith(PlatformApi, { httpClient: http });
+/** The `code` of a failure whose answer didn't fit the contract (`unreadable`), set by the console. */
+const UNREADABLE = 'unreadable';
+
+/**
+ * The answer didn't fit this console's contract: asking again gets the same answer, so what helps
+ * is loading the console the platform serves now, which is what a failure state offers instead of
+ * Retry.
+ */
+export const isUnreadable = (failure: ApiFailure | undefined): boolean =>
+  failure?.kind === 'invalid' && failure.code === UNREADABLE;
+
+/**
+ * An answer that doesn't fit the contract, as when the console and the API are briefly out of step
+ * during a deploy. The decoder's words ("Expected array") mean nothing to a person: they go to the
+ * browser's console, and the page says what helps. A payload the console refuses to send is
+ * checked before any request, so its words (what a field must be) still reach the form.
+ */
+const unreadable = (effect: Effect.Effect<unknown, unknown, unknown>) =>
+  Effect.catchIf(effect, Schema.isSchemaError, (error) =>
+    Console.error("The platform's response doesn't match this console's contract.", error).pipe(
+      Effect.andThen(
+        Effect.fail(
+          new ApiFailure({
+            kind: 'invalid',
+            code: UNREADABLE,
+            message: 'Unexpected response from the platform. Reload the console.',
+          }),
+        ),
+      ),
+    ),
+  );
+
+const makeClient = (http: HttpClient.HttpClient) =>
+  HttpApiClient.makeWith(PlatformApi, { httpClient: http, transformResponse: unreadable });
 
 export type PlatformClient = Effect.Success<ReturnType<typeof makeClient>>;
 

@@ -1,8 +1,10 @@
 /**
  * The console's time series chart (TanStack Charts' framework-free host):
  * lines, stacked areas, stacked or grouped bars over a time axis, with the
- * page's shared cursor, deployment markers, an optional threshold, and
- * drag-to-zoom, which reports the window it chose.
+ * page's shared cursor, deployment markers, reference lines (a threshold, a
+ * vital's bounds) named in the legend's line rather than over the data, and
+ * drag-to-zoom, which reports the window it chose. The bucket still counting
+ * is drawn in its series' colour, hatched: it's often the spike that matters.
  *
  * The chart is data (`TimeChartArgs`), drawn by a mount: the view stays pure,
  * a test sees the args, and a new answer updates the drawing in place.
@@ -25,11 +27,14 @@ import {
   BAR_SLOT_PX,
   barBudget,
   CHART_THEME,
+  exactLabel,
   GRID,
   intervalsFor,
   linearAxis,
+  linearRange,
   logAxis,
   mergeBuckets,
+  roomFor,
   tickLabel,
   timeAxis,
   timeDomain,
@@ -37,16 +42,18 @@ import {
 } from './axis.ts';
 import { ChartFrames } from './ChartFrames.ts';
 import { ChartGroup } from './ChartGroup.ts';
+import { ChartEmpty, type LegendItem } from './Legend.ts';
 import {
   type ChartMarker,
   clusterMarkers,
   geometryOf,
-  labelSpot,
-  MARKER_STRIP_PX,
+  markerLabelTop,
   markersWithin,
+  measureLabels,
+  PLOT_TOP_PX,
   type PlotGeometry,
-  type PlotMarks,
 } from './overlay.ts';
+import { dragToZoom } from './plot.ts';
 
 const Value = Schema.NullOr(Schema.Finite);
 
@@ -71,7 +78,12 @@ export type ChartSeries = typeof ChartSeries.Type;
 export const TimeChartKind = Schema.Literals(['line', 'area', 'bar', 'grouped-bar']);
 export type TimeChartKind = typeof TimeChartKind.Type;
 
-const Reference = Schema.Struct({ value: Schema.Finite, label: Schema.String });
+const Reference = Schema.Struct({
+  value: Schema.Finite,
+  /** Named with its value in the legend's line (`referenceItems`) and the tooltip: "Threshold 1s", "Good ≤ 2.5s". */
+  label: Schema.String,
+});
+type Reference = typeof Reference.Type;
 
 export const TimeChartArgs = Schema.Struct({
   /** Bucket starts, epoch ms, oldest first. */
@@ -86,21 +98,46 @@ export const TimeChartArgs = Schema.Struct({
   height: Schema.Finite,
   /** The y axis reaches at least this high, so a flat zero doesn't fill the chart. */
   minTop: Schema.optional(Schema.Finite),
-  /** A line across the plot, labelled at its right end with its value, e.g. "Threshold 1s". */
+  /**
+   * A dashed line across the plot, e.g. "Threshold 1s". The plot writes nothing over its data: the
+   * legend's line names it (`referenceItems`), and the tooltip.
+   */
   threshold: Schema.optional(Reference),
-  /** More reference lines (a vital's good and poor bounds), labelled with name and value. */
+  /** More reference lines (a vital's good and poor bounds), named alike; drawn where the y axis reaches. */
   guides: Schema.optional(Schema.Array(Reference)),
+  /**
+   * The y axis labels of the charts drawn in this one's place in turn (`yLabels` of each): the room
+   * left of the plot fits the widest, so the plot keeps its place as another is picked.
+   */
+  yLabelsFor: Schema.optional(Schema.Array(Schema.String)),
+  /**
+   * Lines: the y axis fits the data rather than starting at 0, for a level whose movement matters
+   * more than its size; it still reaches `minTop`, and every value in `include`.
+   */
+  fit: Schema.optional(Schema.Boolean),
+  include: Schema.optional(Schema.Array(Schema.Finite)),
+  /** Spans of the y axis shaded under the plot in a tone (a vital's needs-improvement and poor), `to` open-ended when null. */
+  bands: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        from: Schema.Finite,
+        to: Schema.NullOr(Schema.Finite),
+        tone: Schema.Literals(['warn', 'bad']),
+      }),
+    ),
+  ),
   /** How bars too dense for the width merge into wider buckets: counts `sum`, a rate keeps its `peak`. */
   merge: Schema.optional(Schema.Literals(['sum', 'peak'])),
-  /** Stacked bars: the tooltip's name for what a bar's parts add up to. */
-  totalLabel: Schema.optional(Schema.String),
-  /** Lines: the series to bring forward, the others faint behind it (a table's open row). */
+  /** The series to bring forward, the others faint behind it (a table's open row, a hovered name). */
   highlight: Schema.optional(Schema.String),
   ariaLabel: Schema.String,
   /** The stage's deployments, drawn where they went live. */
   markers: Schema.Array(Schema.Struct({ ts: Schema.Finite, label: Schema.String, detail: Schema.String })),
   utc: Schema.Boolean,
-  /** The page's window, epoch ms: each chart labels its ends, so charts of other bucket sizes read alike. */
+  /**
+   * The page's window, epoch ms: each chart labels its ends, so charts of other bucket sizes read
+   * alike. A window that ended before now cuts its last bucket short where it ends.
+   */
   window: Schema.optional(Schema.Struct({ from: Schema.Finite, to: Schema.Finite })),
   /** Now, as the answer was read: the bucket now falls in is still counting. */
   now: Schema.Finite,
@@ -146,6 +183,13 @@ function extent(
     if (stacked) max = Math.max(max, stack);
   }
   return { min: Number.isFinite(min) ? min : 1, max };
+}
+
+/** The lowest value drawn, or undefined when there's none. */
+function lowest(values: ReadonlyArray<ReadonlyArray<number | null>>): number | undefined {
+  let low = Number.POSITIVE_INFINITY;
+  for (const series of values) for (const v of series) if (present(v)) low = Math.min(low, v);
+  return Number.isFinite(low) ? low : undefined;
 }
 
 /** The values a series' line runs through: estimates on enough requests to join a neighbour. */
@@ -207,48 +251,248 @@ const fitted = (args: TimeChartArgs, width: number) => {
       };
 };
 
-/** What the plot draws at each bucket's middle, which reference labels keep clear of. */
-const marksOf = (args: TimeChartArgs, fit: ReturnType<typeof fitted>): PlotMarks | undefined => {
-  if (args.threshold === undefined && (args.guides?.length ?? 0) === 0) return undefined;
+/** A hatch's tile, and the stripe of the series' full colour across it; the rest is that colour washed out. */
+const HATCH_TILE_PX = 6;
+const HATCH_STRIPE_PX = 4;
+
+/** The bars of a stack this tall list only the parts a bucket has in their tooltip, not a column of zeros. */
+const TOOLTIP_PARTS = 4;
+
+const SVG = 'http://www.w3.org/2000/svg';
+
+/** Every chart's hatches share the page's ids: each chart numbers its own. */
+let hatchCharts = 0;
+
+/**
+ * The hatches a chart's bars still counting fill with, by the fill they hatch (a series' colour,
+ * or its faded colour behind a highlighted one): `url(#…)` paints of patterns `paintHatches` draws.
+ */
+class Hatches {
+  readonly #prefix = `chart-hatch-${++hatchCharts}`;
+  #fills = new Map<string, string>();
+  /** Starts the next drawing's set. */
+  reset() {
+    this.#fills = new Map();
+  }
+  /** The paint for a bar of `fill` still counting. */
+  of(fill: string): string {
+    let id = this.#fills.get(fill);
+    if (id === undefined) {
+      id = `${this.#prefix}-${this.#fills.size}`;
+      this.#fills.set(fill, id);
+    }
+    return `url(#${id})`;
+  }
+  /** Draws the patterns into `defs`, an SVG the chart's own paints can reach (one document). */
+  paint(defs: SVGDefsElement) {
+    const doc = defs.ownerDocument;
+    const node = (name: string, attrs: Record<string, string | number>) => {
+      const el = doc.createElementNS(SVG, name);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+      return el;
+    };
+    defs.replaceChildren(
+      ...[...this.#fills].map(([fill, id]) => {
+        const pattern = node('pattern', {
+          id,
+          patternUnits: 'userSpaceOnUse',
+          width: HATCH_TILE_PX,
+          height: HATCH_TILE_PX,
+          patternTransform: 'rotate(45)',
+        });
+        pattern.append(
+          node('rect', {
+            width: HATCH_TILE_PX,
+            height: HATCH_TILE_PX,
+            fill: `color-mix(in srgb, ${fill} 50%, var(--surface))`,
+          }),
+          node('rect', { width: HATCH_STRIPE_PX, height: HATCH_TILE_PX, fill }),
+        );
+        return pattern;
+      }),
+    );
+  }
+}
+
+type Fitted = ReturnType<typeof fitted>;
+
+/**
+ * Where a chart's data ends (`end`): now, or a window's end that's past. The bucket it falls in is
+ * partial, still counting or cut short, and drawn apart from those that are over: a few minutes'
+ * count, or a percentile of a bucket's first few requests, isn't a drop or a sudden improvement.
+ */
+export function partOf(args: TimeChartArgs, fit: Fitted = fitted(args, 0)) {
+  const { timestamps, stepMs, series } = fit;
   const bars = args.kind === 'bar' || args.kind === 'grouped-bar';
-  const ts = fit.timestamps.map((t) => t + fit.stepMs / 2);
-  if (args.kind === 'line' || args.kind === 'grouped-bar')
-    return { ts, values: fit.series.map((s) => s.values), filled: bars };
-  // A stack reaches its total.
-  const totals = ts.map((_, i) => {
-    const parts = fit.series.map((s) => s.values[i]).filter(present);
-    return parts.length ? parts.reduce((a, b) => a + b, 0) : null;
-  });
-  return { ts, values: [totals], filled: true };
+  const end = args.window === undefined ? args.now : Math.min(args.now, args.window.to);
+  const partial = (t: number) => t + stepMs > end;
+  const cut = timestamps.findIndex(partial);
+  // A line runs on to the partial bucket dashed, from the bucket before it. Not an estimate on too few
+  // requests to join a line (the tooltip has it), nor a series drawn as dots alone.
+  const ledInto = (s: ChartSeries): boolean =>
+    args.kind === 'line' &&
+    cut >= 1 &&
+    present(s.values[cut]) &&
+    present(s.values[cut - 1]) &&
+    s.dots !== true &&
+    (s.samples === undefined || (!dotsOnly(s.samples) && (s.samples[cut] ?? 0) >= STEADY_REQUESTS));
+  // What the y axis fits: every value a mark draws, so an estimate of the partial bucket that isn't
+  // drawn doesn't stretch it.
+  const values = series.map((s) =>
+    !bars && !s.counts && cut >= 0 && !ledInto(s) ? s.values.map((v, i) => (i >= cut ? null : v)) : s.values,
+  );
+  return { end, partial, cut, ledInto, values };
+}
+
+/**
+ * A bucket's name in the tooltip, by its start: "14:00 – 14:30", with its day where the chart's
+ * ends fall on two ("Dec 2, 23:30 – 00:00"). The partial bucket says which it is: still counting
+ * ("23:00 – 23:14, so far"), or cut short by a window that ended mid-bucket ("06:30 – 06:47").
+ */
+export function bucketTitle(args: TimeChartArgs, fit: Fitted = fitted(args, 0)): (start: number) => string {
+  const { timestamps, stepMs } = fit;
+  const first = timestamps[0] ?? 0;
+  const domain = timeDomain([first, (timestamps.at(-1) ?? first) + stepMs], stepMs, args.window);
+  const { end, partial } = partOf(args, fit);
+  // A UTC day bucket starts at midnight, so its date alone names it (in local time it may not).
+  const day = stepMs >= 86_400_000;
+  const bucket =
+    day && args.utc
+      ? timeFormat(true, { month: 'short', day: 'numeric' })
+      : bucketFormat(domain[0], domain[1], args.utc);
+  const clock = timeFormat(args.utc, { hour: '2-digit', minute: '2-digit' });
+  // A partial bucket's start and end, or its start alone where they read alike (a minute's, seconds in).
+  const upTo = (start: number) =>
+    clock(end) === clock(start) ? bucket(start) : `${bucket(start)} – ${clock(end)}`;
+  return (start) =>
+    !partial(start)
+      ? day
+        ? bucket(start)
+        : `${bucket(start)} – ${clock(start + stepMs)}`
+      : end < args.now
+        ? // Cut short by a window that ended mid-bucket, before the answer was read.
+          day
+          ? `${bucket(start)}, until ${clock(end)}`
+          : upTo(start)
+        : `${day ? bucket(start) : upTo(start)}, so far`;
+}
+
+/** The y axis a chart's `values` (`partOf`) are drawn on. */
+function yAxisOf(args: TimeChartArgs, values: ReadonlyArray<ReadonlyArray<number | null>>, length: number) {
+  const { kind, log } = args;
+  const stacked = (kind === 'bar' || kind === 'area') && values.length > 1;
+  const { min, max } = extent(values, length, stacked);
+  const thresholdValue = args.threshold?.value;
+  const above = Math.max(max, args.minTop ?? 0, thresholdValue !== undefined ? thresholdValue * 1.15 : 0);
+  // A share tops out at 100%: a threshold at or near it doesn't stretch the axis past (to 150%).
+  const top =
+    args.unit === 'percent' && Math.max(max, args.minTop ?? 0, thresholdValue ?? 0) <= 100
+      ? Math.min(above, 100)
+      : above;
+  // The plot's height: the chart's, less the x axis and the room above it.
+  const plotHeight = args.height - 24 - PLOT_TOP_PX;
+  const integer = values.every((s) => s.every((v) => v === null || Number.isInteger(v)));
+  const floor = args.fit === true && kind === 'line' && !log ? lowest(values) : undefined;
+  return log
+    ? logAxis(min, Math.max(top, min))
+    : floor !== undefined
+      ? linearRange(Math.min(floor, ...(args.include ?? [])), Math.max(top, ...(args.include ?? [])), {
+          integer,
+          intervals: intervalsFor(plotHeight),
+        })
+      : linearAxis(top, { integer, intervals: intervalsFor(plotHeight), room: roomFor(plotHeight) });
+}
+
+/** A chart's y axis as it draws it, before a width merges its bars (a peak merge keeps the top). */
+const axisOf = (args: TimeChartArgs) => {
+  const fit = fitted(args, 0);
+  const { values } = partOf(args, fit);
+  return yAxisOf(args, values, fit.timestamps.length);
 };
+
+/** A chart's y axis labels as it draws them: what `yLabelsFor` of a chart taking turns with it holds. */
+export const yLabels = (args: TimeChartArgs): string[] => {
+  const axis = axisOf(args);
+  return axis.ticks.map(tickLabel(formatterFor(args.unit), axis.step, axis.ticks));
+};
+
+/** The reference lines a chart draws: its threshold, and each guide the y axis reaches. */
+const drawnReferences = (args: TimeChartArgs, domain: readonly [number, number]): Reference[] => [
+  ...(args.threshold === undefined ? [] : [args.threshold]),
+  ...(args.guides ?? []).filter((g) => g.value >= domain[0] && g.value <= domain[1]),
+];
+
+/**
+ * A reference line's value as the legend and tooltip say it, in the chart's unit and as it was given
+ * (`exactLabel`): "Threshold 99.5%", not a tick's rounded "100%"; "Good ≤ 2.5s"; and "Threshold 0%",
+ * where a tick's 0 drops its unit (an axis reads in one).
+ */
+const referenceValue = (reference: Reference, unit: string): string =>
+  exactLabel(formatterFor(unit), reference.value);
+
+/**
+ * A reference line's row in the tooltip. A relation its name ends on ("Good ≤") goes with the value,
+ * as TanStack says each row as "label: value": "Good: ≤ 2.5s", not "Good ≤: 2.5s".
+ */
+const referenceRow = (reference: Reference, unit: string): { label: string; value: string } => {
+  const value = referenceValue(reference, unit);
+  const relation = /\s*([<>=≤≥])$/u.exec(reference.label);
+  return relation === null
+    ? { label: reference.label, value }
+    : { label: reference.label.slice(0, relation.index), value: `${relation[1]} ${value}` };
+};
+
+/**
+ * The reference lines' dashes: grey, not a series' colour (a threshold is a reference, not an
+ * error), with the legend's swatch drawn alike (`.legend-swatch[data-mark='reference']`).
+ */
+const REFERENCE_STROKE = 'var(--text-2)';
+const REFERENCE_OPACITY = 0.8;
+export const REFERENCE_DASH = '4 3';
+/** The dashes' colour as one value, for the keys drawn outside the plot. */
+const REFERENCE_COLOR = `color-mix(in srgb, ${REFERENCE_STROKE} ${REFERENCE_OPACITY * 100}%, transparent)`;
+/**
+ * A reference line's key in the tooltip, where TanStack paints a row's swatch (8px, `charts.css`)
+ * with its `background`: two dashes across its middle, on a whole pixel, the legend's key at the
+ * tooltip's size.
+ */
+const REFERENCE_SWATCH = `repeating-linear-gradient(to right, ${REFERENCE_COLOR} 0 3px, transparent 3px 5px) 0 4px / 100% 1px no-repeat`;
+
+/** A reference line's entry in a chart's legend: its dashes, its name and its value. */
+export const referenceItem = (reference: Reference, unit: string): LegendItem => ({
+  id: `reference:${reference.label}`,
+  label: `${reference.label} ${referenceValue(reference, unit)}`,
+  color: REFERENCE_COLOR,
+  mark: 'reference',
+});
+
+/** The legend's entries for the reference lines a chart draws (`ChartLegend` puts them after its series). */
+export const referenceItems = (args: TimeChartArgs): LegendItem[] =>
+  drawnReferences(args, axisOf(args).domain).map((r) => referenceItem(r, args.unit));
+
+/** Between the y axis's labels and the plot (TanStack's tick padding), and left of them (its inset). */
+const Y_LABEL_PAD_PX = 4 + 4;
 
 /** The chart's definition for the width it has. */
 function definitionOf(
   args: TimeChartArgs,
-  fit: ReturnType<typeof fitted>,
+  fit: Fitted,
   width: number,
   cursor: ChartCursorController<Date, number> | undefined,
+  hatches: Hatches,
+  measure: (text: string) => number,
 ) {
   const { timestamps, stepMs, series } = fit;
-  const { kind, log, now } = args;
+  const { kind, log } = args;
   const format = formatterFor(args.unit);
   const bars = kind === 'bar' || kind === 'grouped-bar';
   const first = timestamps[0] ?? 0;
   const last = (timestamps.at(-1) ?? first) + stepMs;
-  const span = last - first;
-  const stacked = (kind === 'bar' || kind === 'area') && series.length > 1;
-  const values = series.map((s) => s.values);
-  const { min, max } = extent(values, timestamps.length, stacked);
-  const thresholdValue = args.threshold?.value;
-  const top = Math.max(max, args.minTop ?? 0, thresholdValue !== undefined ? thresholdValue * 1.15 : 0);
+  const { partial, cut, ledInto, values } = partOf(args, fit);
+  const axis = yAxisOf(args, values, timestamps.length);
+  const ticks = tickLabel(format, axis.step, axis.ticks);
+  const references = drawnReferences(args, axis.domain);
   const domain = timeDomain([first, last], stepMs, args.window);
-  const marked = markersWithin(args.markers, domain[0], domain[1]).length > 0;
-  // The plot's height: the chart's, less the x axis and any marker strip.
-  const plotHeight = args.height - 24 - (marked ? MARKER_STRIP_PX : 0);
-  const integer = values.every((s) => s.every((v) => v === null || Number.isInteger(v)));
-  const axis = log
-    ? logAxis(min, Math.max(top, min))
-    : linearAxis(top, { integer, intervals: intervalsFor(plotHeight) });
   const x = (args.utc ? scaleUtc() : scaleTime()).domain(domain.map((t) => new Date(t)));
   const xAxis = timeAxis({
     domain,
@@ -257,6 +501,8 @@ function definitionOf(
     width,
     utc: args.utc,
     ticks: (count) => x.ticks(count),
+    // A window running to now (or past it) moves with it: the data stops at now, "so far".
+    moving: args.window !== undefined && args.window.to >= args.now,
   });
   const y = log ? scaleLog().domain(axis.domain).clamp(true) : scaleLinear().domain(axis.domain);
   const bucketIndex = new Map(timestamps.map((t, i) => [t, i]));
@@ -276,21 +522,28 @@ function definitionOf(
   const middle = (d: Row) => new Date(d.t.getTime() + stepMs / 2);
   // A bar wide enough for it gets a 1px gap of its own on each side.
   const slotPx = width ? (width - 44) / Math.max(timestamps.length, 1) : BAR_SLOT_PX;
-  // The bucket now falls in is still counting: its bars are faint, so a short last bar doesn't read as a drop.
-  const counting = (d: Row) => d.t.getTime() + stepMs > now;
-  // Its series' colour, faint (`--chart-partial`, more of it in dark), so it reads as that series.
-  const fillOf = (color: string, part: boolean) =>
-    part ? `color-mix(in srgb, ${color} var(--chart-partial), transparent)` : color;
-  // What lines and areas join: a count's without the bucket still counting (the tooltip has it, so far).
+  // The partial bucket's bars are hatched in their full colour, so a short last bar doesn't read as a
+  // drop, and a spike under way is as plain as any.
+  const counting = (d: Row) => partial(d.t.getTime());
+  // A series behind a highlighted one keeps a share of its colour (`--chart-faint`, more of it in dark).
+  const faintOf = (color: string, faint: boolean) =>
+    faint ? `color-mix(in srgb, ${color} var(--chart-faint), transparent)` : color;
+  // What lines and areas join: the buckets that are over (the tooltip has the partial one, so far).
   const joined =
     kind === 'line' || kind === 'area'
-      ? series.map((s) =>
-          s.counts
-            ? { ...s, values: s.values.map((v, i) => ((timestamps[i] ?? 0) + stepMs > now ? null : v)) }
-            : s,
-        )
+      ? series.map((s) => ({
+          ...s,
+          values: s.values.map((v, i) => (partial(timestamps[i] ?? 0) ? null : v)),
+        }))
       : series;
   const highlight = args.highlight;
+  // Every hatch a bar still counting may take, asked for here: the marks read their fills as they draw.
+  if (bars && cut >= 0) {
+    for (const s of series)
+      hatches.of(
+        kind === 'grouped-bar' ? s.color : faintOf(s.color, highlight !== undefined && s.key !== highlight),
+      );
+  }
   const data =
     kind === 'grouped-bar'
       ? series.flatMap((s, i) => {
@@ -308,7 +561,7 @@ function definitionOf(
                 y: 'v',
                 y1: () => 0,
                 y2: 'v',
-                fill: fillOf(s.color, part),
+                fill: part ? hatches.of(s.color) : s.color,
                 inset: 0,
                 radius: [1.5, 1.5, 0, 0],
               },
@@ -323,7 +576,11 @@ function definitionOf(
               x: middle,
               y: 'v',
               z: 'key',
-              fill: (d) => fillOf(d.color, counting(d)),
+              // A highlighted series stands out of the stack by the others fading.
+              fill: (d) => {
+                const fill = faintOf(d.color, highlight !== undefined && d.key !== highlight);
+                return counting(d) ? hatches.of(fill) : fill;
+              },
               inset: slotPx >= 12 ? 1 : 0,
               radius: { end: 1.5 },
             }),
@@ -360,25 +617,19 @@ function definitionOf(
                     x: middle,
                     y: 'v',
                     z: 'key',
-                    stroke: (d) => (highlight === undefined || front ? d.color : fillOf(d.color, true)),
+                    stroke: (d) => (highlight === undefined || front ? d.color : faintOf(d.color, true)),
                     strokeWidth: front ? 2.25 : 1.75,
                   },
                 ),
               ),
-              // A count's bucket still counting: its line runs on to it faint and dashed, as its bar
-              // would be faint, so the latest bucket shows without reading as a drop.
+              // The partial bucket: each line runs on to it dashed, in its colour (`ledInto`).
               lineY(
-                series.flatMap((s) => {
-                  if (!s.counts) return [];
-                  const i = timestamps.findIndex((t) => t + stepMs > now);
-                  if (i < 1 || !present(s.values[i]) || !present(s.values[i - 1])) return [];
-                  return toRows(s, s.values).slice(i - 1, i + 1);
-                }),
+                series.flatMap((s) => (ledInto(s) ? toRows(s, s.values).slice(cut - 1, cut + 1) : [])),
                 {
                   x: middle,
                   y: 'v',
                   z: 'key',
-                  stroke: (d) => fillOf(d.color, true),
+                  stroke: (d) => faintOf(d.color, highlight !== undefined && d.key !== highlight),
                   strokeWidth: 1.75,
                   strokeDasharray: '3 3',
                 },
@@ -407,26 +658,26 @@ function definitionOf(
         })
       : [];
 
-  // A UTC day bucket starts at midnight, so its date alone names it (in local time it may not).
-  const day = stepMs >= 86_400_000;
-  const bucket =
-    day && args.utc ? timeFormat(true, { month: 'short', day: 'numeric' }) : bucketFormat(span, args.utc);
   const clock = timeFormat(args.utc, { hour: '2-digit', minute: '2-digit' });
-  const title = (start: number) =>
-    start + stepMs > now && (bars || series.some((s) => s.counts))
-      ? `${day ? bucket(start) : `${bucket(start)} – ${clock(now)}`}, so far`
-      : day
-        ? bucket(start)
-        : `${bucket(start)} – ${clock(start + stepMs)}`;
-  const reference = { stroke: 'var(--text-2)', strokeOpacity: 0.8, strokeDasharray: '4 3' };
+  const title = bucketTitle(args, fit);
+  const reference = {
+    stroke: REFERENCE_STROKE,
+    strokeOpacity: REFERENCE_OPACITY,
+    strokeDasharray: REFERENCE_DASH,
+  };
+  // The y labels' room: TanStack's own fit, or with charts taking turns here, the widest of theirs.
+  const yLabelsFor = args.yLabelsFor;
+  const left =
+    yLabelsFor === undefined
+      ? undefined
+      : Y_LABEL_PAD_PX + Math.max(0, ...[...axis.ticks.map(ticks), ...yLabelsFor].map(measure));
 
   return defineChart({
     marks: [
       ...data,
       ...dots,
-      // A threshold is a reference, not an error: grey and dashed, named by its label.
-      ...(thresholdValue !== undefined ? [ruleY([thresholdValue], reference)] : []),
-      ...(args.guides ?? []).filter((g) => g.value <= axis.domain[1]).map((g) => ruleY([g.value], reference)),
+      // Grey and dashed, with no words over the data: the legend's line names each.
+      ...references.map((r) => ruleY([r.value], reference)),
       crosshair({ x: { stroke: 'var(--text)', strokeOpacity: 0.45 }, y: false }),
     ],
     scales: {
@@ -434,10 +685,14 @@ function definitionOf(
       y: {
         scale: y,
         grid: GRID,
-        axis: valueAxis({ values: axis.ticks, format: tickLabel(format) }),
+        axis: valueAxis({ values: axis.ticks, format: ticks }),
       },
     },
-    ...(marked ? { margin: { top: MARKER_STRIP_PX } } : {}),
+    // The top's room is fixed: a deployment's label sits across the plot's top edge, half in it.
+    margin: {
+      top: PLOT_TOP_PX,
+      ...(left === undefined ? {} : { left }),
+    },
     theme: CHART_THEME,
     focus: 'group-x',
     maxFocusDistance: Number.POSITIVE_INFINITY,
@@ -453,8 +708,13 @@ function definitionOf(
         const i = start === undefined ? undefined : bucketIndex.get(start);
         // Every series at the bucket, in the legend's order (a stack's bottom first), whatever the
         // marks' positions; a grouped bar's neighbors are marks of their own, so not among `points`.
-        const shown = i === undefined ? [] : series.map((s) => ({ ...s, v: s.values[i] ?? null }));
-        const total = shown.reduce((n, r) => n + (r.v ?? 0), 0);
+        // A tall stack (an app's errors, each a part) lists only the parts this bucket has.
+        const all = i === undefined ? [] : series.map((s) => ({ ...s, v: s.values[i] ?? null }));
+        const total = all.reduce((n, r) => n + (r.v ?? 0), 0);
+        const shown =
+          kind === 'bar' && all.length > TOOLTIP_PARTS && total > 0
+            ? all.filter((r) => (r.v ?? 0) !== 0)
+            : all;
         // The requests an estimate stands on, when its series share them (p50, p95, p99 of one stage).
         const behind = new Set(i === undefined ? [] : series.map((s) => s.samples?.[i] ?? undefined));
         const [requests] = behind;
@@ -468,13 +728,16 @@ function definitionOf(
               value: r.v === null ? '—' : format(r.v),
               color: r.color,
             })),
-            ...(kind === 'bar' && shown.length > 1
-              ? [{ label: args.totalLabel ?? 'Total', value: format(total) }]
+            ...(kind === 'bar' && all.length > 1
+              ? // Every chart names a stack's sum alike, whatever its parts are.
+                [{ label: 'Total', value: format(total) }]
               : []),
             ...(behind.size === 1 && requests !== undefined && requests !== null
               ? [{ label: 'Requests', value: fmtNum(requests) }]
               : []),
             ...deploys.map((m) => ({ label: m.detail, value: clock(m.ts) })),
+            // What the values are read against, as the legend names it.
+            ...references.map((r) => ({ ...referenceRow(r, args.unit), color: REFERENCE_SWATCH })),
           ],
         };
       },
@@ -482,20 +745,38 @@ function definitionOf(
   });
 }
 
-/** Pixels a pointer must travel before a press becomes a zoom drag. */
-const DRAG_MIN_PX = 6;
+/** Shades the bands under the plot, each clipped to what the y axis shows. */
+function paintUnderlay(underlay: HTMLElement, args: TimeChartArgs, geometry: PlotGeometry): void {
+  const doc = underlay.ownerDocument;
+  const { plot } = geometry;
+  const bottom = plot.y + plot.height;
+  const parts = (args.bands ?? []).flatMap((band) => {
+    const lo = Math.min(bottom, Math.max(plot.y, geometry.mapY(band.from)));
+    const hi = band.to === null ? plot.y : Math.min(bottom, Math.max(plot.y, geometry.mapY(band.to)));
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo - hi < 1) return [];
+    const node = doc.createElement('div');
+    node.className = 'chart-band';
+    node.dataset['tone'] = band.tone;
+    Object.assign(node.style, {
+      left: `${plot.x}px`,
+      width: `${plot.width}px`,
+      top: `${hi}px`,
+      height: `${lo - hi}px`,
+    });
+    return [node];
+  });
+  underlay.replaceChildren(...parts);
+}
 
-/** Draws the markers, the reference labels and the drag's selection over the plot. */
+/** Draws the markers and the drag's selection over the plot. */
 function paintOverlay(
   overlay: HTMLElement,
   args: TimeChartArgs,
   geometry: PlotGeometry,
-  marks: PlotMarks | undefined,
   selection: readonly [number, number] | null,
 ): void {
   const doc = overlay.ownerDocument;
   const { plot, domain } = geometry;
-  const format = formatterFor(args.unit);
   const when = timeFormat(args.utc, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const parts: HTMLElement[] = [];
   const el = (className: string, style: Partial<CSSStyleDeclaration>, text?: string) => {
@@ -506,47 +787,21 @@ function paintOverlay(
     parts.push(node);
     return node;
   };
-  for (const c of clusterMarkers(markersWithin(args.markers, domain[0], domain[1]), geometry.map, plot)) {
+  const clusters = clusterMarkers(markersWithin(args.markers, domain[0], domain[1]), geometry.map, plot);
+  for (const c of clusters) {
     for (const x of c.xs) {
       el('chart-marker-line', { left: `${Math.round(x)}px`, top: `${plot.y}px`, height: `${plot.height}px` });
     }
     // The label names the deployments (also in the chart's tooltip); its title says what they were.
     const label = el(
       'chart-marker-label',
-      { left: `${c.left}px`, width: `${c.width}px`, top: `${Math.max(plot.y - MARKER_STRIP_PX + 2, 0)}px` },
+      { left: `${c.left}px`, width: `${c.width}px`, top: `${markerLabelTop(plot.y)}px` },
       c.text,
     );
     const said = c.markers.map((m: ChartMarker) => `${m.detail} · ${when(m.ts)}`).join('\n');
     label.title = said;
     label.setAttribute('aria-label', said.replaceAll('\n', '; '));
     label.setAttribute('role', 'img');
-  }
-  const references = [
-    ...(args.threshold
-      ? [
-          {
-            value: args.threshold.value,
-            label: `${args.threshold.label} ${tickLabel(format)(args.threshold.value)}`,
-          },
-        ]
-      : []),
-    ...(args.guides ?? []).map((g) => ({
-      value: g.value,
-      label: `${g.label} ${tickLabel(format)(g.value)}`,
-    })),
-  ];
-  for (const r of references) {
-    const y = geometry.mapY(r.value);
-    // A line above the axis's top isn't drawn: nor is its label.
-    if (!Number.isFinite(y) || y < plot.y - 1) continue;
-    const spot = labelSpot(y, r.label, geometry, marks);
-    el(
-      'chart-reference-label',
-      spot.side === 'right'
-        ? { right: `calc(100% - ${plot.x + plot.width}px)`, top: `${spot.top}px` }
-        : { left: `${plot.x + 4}px`, top: `${spot.top}px` },
-      r.label,
-    );
   }
   if (selection !== null) {
     el('chart-selection', {
@@ -589,21 +844,34 @@ export const DrawTimeChart = Mount.makeStream(
             let args = initial;
             let width = Math.round(node.getBoundingClientRect().width);
             let geometry: PlotGeometry | undefined;
-            let marks: PlotMarks | undefined;
             let selection: readonly [number, number] | null = null;
             const surface = doc.createElement('div');
             surface.className = 'chart-surface';
             const overlay = doc.createElement('div');
             overlay.className = 'chart-overlay';
-            node.replaceChildren(surface, overlay);
+            // Under the plot (it comes first), so a band tints the space behind the line, not the line.
+            const underlay = doc.createElement('div');
+            underlay.className = 'chart-overlay';
+            // The hatches' patterns, in an SVG of no size: the plot's own SVG is TanStack's to redraw.
+            const hatches = new Hatches();
+            const defsHost = doc.createElementNS(SVG, 'svg');
+            defsHost.setAttribute('class', 'chart-defs');
+            defsHost.setAttribute('aria-hidden', 'true');
+            const defs = doc.createElementNS(SVG, 'defs');
+            defsHost.append(defs);
+            node.replaceChildren(defsHost, underlay, surface, overlay);
             const repaint = () => {
-              if (geometry !== undefined) paintOverlay(overlay, args, geometry, marks, selection);
+              if (geometry === undefined) return;
+              paintUnderlay(underlay, args, geometry);
+              paintOverlay(overlay, args, geometry, selection);
             };
             const options = () => {
               const fit = fitted(args, width);
-              marks = marksOf(args, fit);
+              const measure = measureLabels(overlay, args.yLabelsFor ?? []);
+              hatches.reset();
+              const definition = definitionOf(args, fit, width, cursor, hatches, measure);
               return {
-                definition: definitionOf(args, fit, width, cursor),
+                definition,
                 height: args.height,
                 ariaLabel: args.ariaLabel,
                 onRender: ({ scene }: { readonly scene: Pick<ChartScene, 'chart' | 'scales'> }) => {
@@ -614,15 +882,31 @@ export const DrawTimeChart = Mount.makeStream(
                 },
               };
             };
+            // The patterns are drawn once the chart has asked for them: a mark's fill is read as it draws.
             const host = yield* Effect.acquireRelease(
-              Effect.sync(() => mountChart(surface, options())),
+              Effect.sync(() => {
+                const mounted = mountChart(surface, options());
+                hatches.paint(defs);
+                return mounted;
+              }),
               (mounted) =>
                 Effect.sync(() => {
                   mounted.destroy();
                   node.replaceChildren();
                 }),
             );
-            const redraw = () => host.update(options());
+            function redraw() {
+              host.update(options());
+              hatches.paint(defs);
+            }
+            // Labels measured before the page's fonts were in are measured again once they are.
+            let gone = false;
+            const remeasure = () => {
+              if (!gone) redraw();
+            };
+            if (doc.fonts !== undefined && doc.fonts.status !== 'loaded') {
+              void doc.fonts.ready.then(remeasure);
+            }
 
             // A new width redraws, but not on each frame of the navigation folding: the drawing keeps
             // its width, clipped, until the frame settles, then fits once.
@@ -653,63 +937,23 @@ export const DrawTimeChart = Mount.makeStream(
               }
             });
 
-            // Drag-to-zoom: listens beside the chart's own pointer handling, converting pixels to times
-            // through its x scale.
-            let start: { readonly x: number; readonly pointer: number } | null = null;
-            const local = (e: PointerEvent) => e.clientX - node.getBoundingClientRect().left;
-            const clamp = (x: number) =>
-              geometry === undefined
-                ? x
-                : Math.min(Math.max(x, geometry.plot.x), geometry.plot.x + geometry.plot.width);
-            const onDown = (e: PointerEvent) => {
-              if (!args.zoomable || e.button !== 0 || geometry === undefined) return;
-              const x = local(e);
-              const y = e.clientY - node.getBoundingClientRect().top;
-              const { plot } = geometry;
-              if (x < plot.x || x > plot.x + plot.width || y < plot.y || y > plot.y + plot.height) return;
-              start = { x, pointer: e.pointerId };
-            };
-            const onMove = (e: PointerEvent) => {
-              if (start === null || start.pointer !== e.pointerId) return;
-              const x = clamp(local(e));
-              if (Math.abs(x - start.x) < DRAG_MIN_PX) return;
-              selection = [Math.min(start.x, x), Math.max(start.x, x)];
-              repaint();
-            };
-            const onUp = (e: PointerEvent) => {
-              const begin = start;
-              start = null;
-              if (selection !== null) {
-                selection = null;
+            const offDrag = dragToZoom(node, {
+              geometry: () => geometry,
+              zoomable: () => args.zoomable,
+              select: (next) => {
+                selection = next;
                 repaint();
-              }
-              if (begin === null || begin.pointer !== e.pointerId || geometry === undefined) return;
-              const x = clamp(local(e));
-              if (Math.abs(x - begin.x) < DRAG_MIN_PX) return;
-              const a = geometry.invert(Math.min(begin.x, x));
-              const b = geometry.invert(Math.max(begin.x, x));
-              if (Number.isFinite(a) && Number.isFinite(b) && b > a)
-                Queue.offerUnsafe(queue, { from: a, to: b });
-            };
-            const onCancel = () => {
-              start = null;
-              selection = null;
-              repaint();
-            };
-            node.addEventListener('pointerdown', onDown);
-            node.addEventListener('pointermove', onMove);
-            node.addEventListener('pointerup', onUp);
-            node.addEventListener('pointercancel', onCancel);
+              },
+              onZoom: (from, to) => Queue.offerUnsafe(queue, { from, to }),
+            });
             yield* Effect.addFinalizer(() =>
               Effect.sync(() => {
+                gone = true;
                 cancelAnimationFrame(pending);
                 observer.disconnect();
                 offMoves();
                 offSettled();
-                node.removeEventListener('pointerdown', onDown);
-                node.removeEventListener('pointermove', onMove);
-                node.removeEventListener('pointerup', onUp);
-                node.removeEventListener('pointercancel', onCancel);
+                offDrag();
               }),
             );
             yield* Stream.runForEach(changes, (next) =>
@@ -734,11 +978,10 @@ export const TimeChart = <M>(
   options: { readonly empty: string; readonly onZoom?: ((zoomed: Zoomed) => M) | undefined },
 ) =>
   !hasData(args.series, args.kind)
-    ? h.div
-        .class('chart-empty')
-        .style({ height: `${args.height}px` })
-        .children(options.empty)
+    ? // Keyed apart from the chart's element: one reused would have the plot's teardown empty it.
+      ChartEmpty(h, { key: 'empty', height: args.height, message: options.empty })
     : h.div
+        .key('chart')
         .class('chart-host')
         .style({ height: `${args.height}px` })
         .attrs({ role: 'img', 'aria-label': args.ariaLabel })

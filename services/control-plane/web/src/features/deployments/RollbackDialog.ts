@@ -31,6 +31,8 @@ export const RollbackDialog = Html.component({
     stage: StageName,
     deployment: DeploymentRecord,
     open: Schema.Boolean,
+    /** The id of the menu trigger it was opened from, which gets focus back. */
+    returnTo: Schema.optional(Schema.String),
   }),
   model: Schema.Struct({ error: Schema.NullOr(Schema.String) }),
   message: RollbackMessage,
@@ -77,6 +79,7 @@ export const RollbackDialog = Html.component({
       confirmLabel: `Roll back to ${deploymentName(d)}`,
       running: h.isRunning(RollbackStage),
       error: model.error,
+      returnTo: h.props.returnTo,
       onConfirm: RollbackMessage.ClickedConfirm(),
       onClose: RollbackMessage.RequestedClose(),
     });

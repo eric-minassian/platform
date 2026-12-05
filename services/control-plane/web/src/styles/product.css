@@ -1,4 +1,4 @@
-/* The Analytics, Vitals, Events, Sessions, Session and Flags pages' own styles. */
+/* The Analytics, Vitals, Events, Sessions, Session and Flags pages' own styles, and the alert rule editor. */
 @layer pages {
   /* ── A select's trigger (`SelectField`): a picker, its chevron turning while open ── */
   .picker.select-field[data-size='s'] {
@@ -14,7 +14,7 @@
     rotate: 180deg;
   }
   .select-field-mono {
-    font-size: 12.5px;
+    font-size: 12px;
   }
 
   /* ── Filters as chips, and the visitors online ─────────────────────────── */
@@ -133,8 +133,9 @@
     align-items: center;
     gap: 0 12px;
     width: 100%;
-    height: 32px;
-    padding: 0 8px;
+    height: 36px;
+    /* Its cells centre above the bar under the label. */
+    padding: 0 8px 4px;
     border: 0;
     border-radius: var(--radius-control);
     background: none;
@@ -149,14 +150,20 @@
   .breakdown-row:focus-visible {
     outline-offset: -2px;
   }
-  .breakdown-row > .value-text {
+  .breakdown-label {
     position: relative;
+    display: flex;
+    align-self: stretch;
+    align-items: center;
+    min-width: 0;
   }
   .breakdown-bar {
     position: absolute;
-    inset: 4px auto 4px 0;
-    border-radius: var(--radius-row);
-    background: var(--active);
+    left: 0;
+    bottom: 0;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--chart-slate);
     pointer-events: none;
     transition:
       width var(--motion-slow) var(--ease-responsive),
@@ -167,8 +174,8 @@
     color: var(--heading);
     font-weight: 500;
   }
-  .breakdown-row[aria-pressed='true'] > .breakdown-bar {
-    background: var(--accent-soft);
+  .breakdown-row[aria-pressed='true'] .breakdown-bar {
+    background: var(--selected-border);
   }
   .breakdown-row[aria-pressed='true']::before {
     content: '';
@@ -183,6 +190,18 @@
     margin-top: auto;
     padding: 6px 16px;
     border-top: 1px solid var(--divider-2);
+  }
+  /*
+   * A card's body keeps the room its skeleton held (from Breakdown.ts): side by side, its rows' full
+   * room (`--body-room`); stacked, what it listed last time (`--stack-room`).
+   */
+  .breakdown-body {
+    min-height: var(--stack-room);
+  }
+  @media (width >= 75rem) {
+    .breakdown-body {
+      min-height: var(--body-room);
+    }
   }
   @media (prefers-reduced-motion: reduce) {
     .breakdown-bar {
@@ -341,9 +360,11 @@
     outline: 2px solid var(--focus);
     outline-offset: 2px;
   }
+  /* The charted vital as a table's selected row: the selection's tint and its bar. The bar alone:
+     beside a dark theme's `--shadow-container: none` the list would be invalid, and drop it. */
   .vital-card[aria-pressed='true'] {
-    border-color: var(--heading);
-    background: var(--subtle);
+    background: var(--selected);
+    box-shadow: inset 2px 0 0 var(--selected-border);
   }
   .vital-card-name {
     display: flex;
@@ -449,7 +470,7 @@
 
   /* ── Events: names, a prop's values, funnels, the cohort triangle ─────── */
   .event-text {
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .event-props {
     display: flex;
@@ -514,6 +535,14 @@
   .retention-bar {
     padding: 10px 16px;
     border-bottom: 1px solid var(--divider-2);
+  }
+  .retention-window {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-2);
+    font-size: 12px;
+    white-space: nowrap;
   }
   .retention-phrase {
     display: flex;
@@ -677,16 +706,55 @@
   }
 
   /* ── A session: its facts, the replay beside its timeline ──────────────── */
+  /*
+   * The timeline, and beside it the facts and the replay once the page has room for both at a size
+   * the recording can be read at: that column sticks as the timeline scrolls the page, so the replay
+   * stays in view. Narrower, the facts and the replay's line go above the timeline, at the page's
+   * width, and the line opens the player in a sheet.
+   */
+  .session-frame {
+    container: session / inline-size;
+  }
+  .session-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: 16px;
+  }
+  .session-side {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    min-width: 0;
+    container: session-side / inline-size;
+  }
+  @container session (min-width: 60rem) {
+    .session-body {
+      grid-template-columns: minmax(24rem, 2fr) minmax(0, 3fr);
+    }
+    .session-side {
+      position: sticky;
+      top: 16px;
+      grid-area: 1 / 2;
+    }
+    .session-body > .panel {
+      grid-area: 1 / 1;
+    }
+    /* Known from the start not to be recorded: there's no player for the wide column, so the
+       timeline takes it, and the facts read as rows beside it. */
+    .session-body[data-plain] {
+      grid-template-columns: minmax(24rem, 3fr) minmax(0, 2fr);
+    }
+  }
   .session-facts {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
     margin: 0;
     overflow: hidden;
     border: 1px solid var(--divider);
     border-radius: var(--radius-container);
     background: var(--surface);
     box-shadow: var(--shadow-container);
-    container-type: inline-size;
   }
   .session-facts > div {
     display: flex;
@@ -700,7 +768,7 @@
   }
   .session-facts dt {
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .session-facts dd {
     min-width: 0;
@@ -710,49 +778,156 @@
     white-space: nowrap;
     font-weight: 500;
   }
-  @media (min-width: 40rem) {
+  /* A path or a user id in code type sets no taller line than words do: the cells are as tall
+     whatever a session has in them, so their loading lines are too. */
+  .session-facts dd > .mono {
+    line-height: 1;
+  }
+  /* A phone's column: each fact a row, its label beside it, so a value has the most width there is.
+     It stays one line (its whole text on its title), as a timeline row does: a long browser's name
+     that wrapped would make the card a line taller than the one it was drawn as while it loaded. */
+  @container session-side (width < 30rem) {
+    .session-facts > div {
+      flex-direction: row;
+      align-items: baseline;
+      gap: 12px;
+      padding: 8px 16px;
+    }
+    .session-facts dt {
+      flex: none;
+      width: 5.5rem;
+    }
+  }
+  @container session-side (30rem <= width < 40rem) {
+    .session-facts {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @container session-side (width >= 40rem) {
     .session-facts {
       grid-template-columns: repeat(3, minmax(0, 1fr));
     }
   }
-  @media (min-width: 75rem) {
-    .session-facts {
-      grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.6fr) minmax(0, 1fr) auto;
-    }
-  }
   /*
-   * The replay beside the timeline once the page has room for both at a size the recording can be
-   * read at: the timeline then takes the replay's height and scrolls. Narrower, the timeline goes
-   * under the replay, which takes the page's width.
+   * The replay's place as one 40px line: a session that wasn't recorded, wherever its column is, and
+   * above the timeline a recorded one's too, loading or loaded, as a button that opens the player in
+   * a sheet. One height in every state, so what the read finds moves nothing.
    */
-  .session-body {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    align-items: start;
-    gap: 16px;
+  .session-strip {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    height: 40px;
+    padding: 0 16px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--subtle);
+    color: var(--text-2);
+    font-size: 13px;
   }
-  .session-frame {
-    container-type: inline-size;
+  button.session-strip {
+    width: 100%;
+    border-color: var(--btn-border);
+    background: var(--btn);
+    color: var(--btn-text);
+    box-shadow: var(--shadow-control);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background var(--motion-fast) var(--ease-responsive),
+      border-color var(--motion-fast) var(--ease-responsive);
   }
-  @container (min-width: 80rem) {
-    .session-body[data-replay] {
-      grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
-      align-items: stretch;
+  button.session-strip:hover {
+    background: var(--btn-hover);
+    border-color: var(--btn-border-hover);
+  }
+  button.session-strip:active {
+    background: var(--btn-active);
+  }
+  button.session-strip:focus-visible {
+    border-radius: var(--radius-container);
+  }
+  button.session-strip > .icon {
+    color: var(--text-2);
+  }
+  /* Until the page knows where the replay's column is, both of its places are drawn, and the width
+     shows the one that fits: the player's frame beside the timeline, the line above it. */
+  .session-beside {
+    display: none;
+  }
+  @container session (min-width: 60rem) {
+    .session-beside {
+      display: contents;
     }
-    .session-body[data-replay] > .panel {
-      display: flex;
-      flex-direction: column;
+    .session-strip[data-above] {
+      display: none;
     }
-    .session-body[data-replay] > .panel > .panel-body {
-      flex: 1;
-      min-height: 0;
+  }
+
+  /* The replay's sheet, above the timeline: as tall as the recording drawn across it (its frame has
+     the recording's proportions), up to the whole screen but a sliver at the top, so a laptop's page
+     is a short sheet with the page showing above it and a phone's nearly the screen; its controls at
+     the bottom, under the thumb. */
+  .replay-sheet-viewport {
+    position: fixed;
+    inset: 0;
+    z-index: 51;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    padding-top: calc(16px + env(safe-area-inset-top));
+  }
+  .replay-sheet {
+    display: flex;
+    flex: 0 1 auto;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+    border-top: 1px solid var(--popover-border);
+    border-radius: 16px 16px 0 0;
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-modal);
+    translate: 0 var(--drawer-swipe-movement-y, 0px);
+    transition: translate var(--motion-expand) var(--ease-drawer);
+  }
+  .replay-sheet[data-starting-style],
+  .replay-sheet[data-ending-style] {
+    translate: 0 100%;
+  }
+  .replay-sheet[data-ending-style] {
+    transition-timing-function: var(--ease-settle);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .replay-sheet {
+      transition: opacity var(--motion-slow) var(--ease-responsive);
     }
-    .session-timeline[data-contained] {
-      height: 100%;
-      min-height: 320px;
-      contain: size;
-      overflow-y: auto;
+    .replay-sheet[data-starting-style],
+    .replay-sheet[data-ending-style] {
+      translate: none;
+      opacity: 0;
     }
+  }
+  /* The page above a sheet shorter than the screen stays legible: the timeline marks the replay's moment. */
+  .dlg-backdrop.replay-sheet-backdrop {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .replay-sheet-header {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: space-between;
+    height: 48px;
+    padding: 0 8px 0 16px;
+    border-bottom: 1px solid var(--divider);
+  }
+  .replay-sheet > .replay {
+    padding-bottom: env(safe-area-inset-bottom);
   }
   .timeline-item {
     display: grid;
@@ -808,14 +983,44 @@
   .timeline-icon[data-tone='warn'] {
     color: var(--warn);
   }
-  .link.timeline-error {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
+  /* A row's words on one line, whatever the row shows: what happened, then its details in small
+     type, cut where they don't fit (whole in the line's title). Every row is one height, so the rows
+     a timeline loads with are as tall as the ones it shows, whatever kinds those turn out to be. */
+  .timeline-line {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    height: 20px;
     overflow: hidden;
+    line-height: 20px;
+    white-space: nowrap;
+  }
+  .timeline-what {
+    flex: none;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .timeline-detail {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: 12px;
+    text-overflow: ellipsis;
+  }
+  /* A vital's value in the line's text, so the line is cut with an ellipsis like any other words. */
+  .timeline-detail .vital-value {
+    display: inline;
+    color: var(--text);
+  }
+  .timeline-detail .vital-value > .tone-dot {
+    margin-right: 4px;
+    vertical-align: 1px;
+  }
+  .link.timeline-error {
     color: var(--bad);
     font-weight: 500;
-    overflow-wrap: anywhere;
   }
   .link.timeline-trace {
     margin-left: auto;
@@ -845,6 +1050,20 @@
     border: 0;
     border-radius: 0;
   }
+  /* In a sheet: the sheet is its card, and it gives way, frame first, where the screen is shorter
+     than the recording drawn across it. */
+  .replay[data-fill] {
+    flex: 0 1 auto;
+    min-height: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  /* Script focuses it where focus would fall to the page (the window resized across the line with
+     the sheet open): its ring follows its corners. */
+  .replay[tabindex='-1']:focus-visible {
+    border-radius: var(--radius-container);
+  }
   .replay-frame {
     position: relative;
     display: flex;
@@ -858,14 +1077,28 @@
   .replay-frame[data-zoom='actual'] {
     overflow: auto;
   }
-  .replay[data-full] > .replay-frame {
-    flex: 1;
-    min-height: 0;
-  }
   .replay-frame-empty {
     aspect-ratio: 16 / 10;
     max-height: 62vh;
     min-height: 240px;
+  }
+  /* In a sheet the frame has the recording's proportions (`fillStyle`), loading as loaded. A
+     recording read at other proportions than its place was drawn at (a phone's, where a laptop's
+     was guessed) eases the sheet to its height rather than jumping there. */
+  .replay[data-fill] > .replay-frame {
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: none;
+    transition: aspect-ratio var(--motion-expand) var(--ease-drawer);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .replay[data-fill] > .replay-frame {
+      transition: none;
+    }
+  }
+  .replay[data-full] > .replay-frame {
+    flex: 1;
+    min-height: 0;
   }
   /* The recorded page, set on the ground with a hairline and a soft shadow. */
   .replay-stage {
@@ -933,9 +1166,9 @@
   .scrubber[data-disabled] {
     opacity: 0.5;
   }
-  .scrubber:has(.scrubber-input:focus-visible) {
-    outline: 2px solid var(--focus);
-    outline-offset: 2px;
+  /* The keyboard's focus rings the playhead the arrows move, not the whole bar. */
+  .scrubber:has(.scrubber-input:focus-visible) .scrubber-head {
+    box-shadow: 0 0 0 3px var(--focus);
   }
   .scrubber-track {
     position: relative;
@@ -1062,14 +1295,37 @@
     line-height: 16px;
   }
   .exposures-legend .mono {
-    font-size: 11.5px;
+    font-size: 11px;
   }
 
   /* Who's rolled out beside who's pinned, once the page has room for both. */
+  /*
+   * A flag's figures are one row's height each, noted or not: a phone's last row (a variant, its
+   * share unnoted while nothing read the flag) is as tall as the first (the total, always noted),
+   * so a flag first drawn as one that's read lands without the cards under it moving up.
+   */
+  .flag-stats {
+    grid-auto-rows: 1fr;
+  }
   .flag-rules {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 24px 40px;
+  }
+  /* View experiment's arrival at the card, which may already be in view: its border takes the
+     accent and settles back; with reduced motion, it holds the accent as long, then drops it. */
+  .panel[data-landing] {
+    animation: card-landing 900ms var(--ease-settle);
+  }
+  @keyframes card-landing {
+    from {
+      border-color: var(--selected-border);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .panel[data-landing] {
+      animation-timing-function: step-end;
+    }
   }
   @media (min-width: 64rem) {
     .flag-rules {
@@ -1080,11 +1336,7 @@
     flex: 1;
     min-width: 12rem;
     height: var(--control-height-s);
-    font-size: 12.5px;
-  }
-  .ctl.pin-who::placeholder {
-    font-family: var(--font-ui);
-    font-size: 13px;
+    font-size: 12px;
   }
   .pin-list {
     display: flex;
@@ -1102,6 +1354,14 @@
   }
   .pin-row:last-child {
     border-bottom: 0;
+  }
+  /* As tall as the list with one row in it. */
+  .pin-none {
+    justify-content: center;
+    min-height: 42px;
+    padding: 6px 12px;
+    color: var(--text-2);
+    font-size: 12px;
   }
   .results-frame {
     overflow-x: auto;
@@ -1145,5 +1405,67 @@
   }
   .interval-bar[data-tone='bad'] {
     background: var(--bad-mark);
+  }
+
+  /* ── The alert rule editor: the form, and beside it where the rule would have fired ── */
+  .rule-editor {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: 24px;
+  }
+  .rule-editor-form {
+    display: grid;
+    gap: 22px;
+    min-width: 0;
+  }
+  /* The preview stays in view while the form beside it scrolls. */
+  @media (width >= 60rem) {
+    .rule-editor {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 26rem);
+      gap: 28px;
+    }
+    .rule-editor > .rule-preview {
+      position: sticky;
+      top: 0;
+    }
+  }
+  .rule-watch {
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+  }
+  /* The three controls line up on their top edge; the threshold's hint hangs under its own field. */
+  .rule-condition {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: 16px;
+  }
+  @media (width >= 40rem) {
+    .rule-condition {
+      grid-template-columns: 8rem minmax(0, 1fr) 10rem;
+    }
+  }
+  .rule-preview {
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+  }
+  .rule-preview-body {
+    display: grid;
+    gap: 8px;
+    padding: 12px 16px 16px;
+  }
+  .rule-preview-note {
+    margin: 0;
+    padding: 10px 16px;
+    border-top: 1px solid var(--divider);
+    border-radius: 0 0 calc(var(--radius-container) - 1px) calc(var(--radius-container) - 1px);
+    background: var(--subtle);
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .rule-preview-note[data-fired] {
+    color: var(--heading);
   }
 }

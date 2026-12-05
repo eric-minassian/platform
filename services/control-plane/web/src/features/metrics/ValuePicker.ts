@@ -41,6 +41,14 @@ export const ValuePicker = Html.component({
     placeholder: Schema.optional(Schema.String),
     /** Lets a typed value that isn't listed be picked (values the range hasn't seen yet). */
     allowCustom: Schema.optional(Schema.Boolean),
+    /** Drawn but not usable (its options are still loading, or there are none); `title` says why. */
+    disabled: Schema.optional(Schema.Boolean),
+    title: Schema.optional(Schema.String),
+    /**
+     * Its options' read failed: what failed ("Couldn't load the routes"), where they'd be listed.
+     * Quietly, without Retry: the card it's in says so once, with Retry. Typed values still pick.
+     */
+    unread: Schema.optional(Schema.String),
   }),
   model: Schema.Struct({ open: Schema.Boolean, query: Schema.String }),
   message: ValuePickerMessage,
@@ -96,6 +104,7 @@ export const ValuePicker = Html.component({
         side: 'bottom',
         align: 'start',
         sideOffset: 4,
+        ...(h.props.disabled === true ? { disabled: true } : {}),
       },
       onEmit: {
         RequestedOpen: () => ValuePickerMessage.RequestedOpenPicker(),
@@ -115,6 +124,7 @@ export const ValuePicker = Html.component({
               h.button.class('picker value-picker').attrs({
                 'aria-label': selected.length > 0 ? `${name}: ${selected.join(', ')}` : label,
                 'data-picked': selected.length > 0 ? '' : undefined,
+                title: h.props.title,
               }),
             )
             .children(
@@ -133,7 +143,11 @@ export const ValuePicker = Html.component({
                   }),
                 ),
               ),
-              combobox.empty(h.div.class('t-small t-secondary px-2 py-1.5')).children('No matches'),
+              combobox
+                .empty(h.div.class('t-small t-secondary px-2 py-1.5'))
+                .children(
+                  h.props.unread !== undefined && options.length === 0 ? h.props.unread : 'No matches',
+                ),
               combobox
                 .list(h.div.class('value-picker-list'))
                 .children(

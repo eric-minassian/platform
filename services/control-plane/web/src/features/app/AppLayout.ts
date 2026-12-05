@@ -9,16 +9,16 @@ import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Component, Head } from 'effect/ui';
 import { Html } from 'effect/ui/html';
-import { failureMessage, failureOf } from '#domain/errors';
+import { failureOf } from '#domain/errors';
 import { FEATURE_NOUN, navItemOf } from '#domain/nav';
 import { ChartGroupLive } from '../../charts/ChartGroup.ts';
-import { hereOf, pageHref, stageOf } from '../../links.ts';
+import { appsHref, hereOf, pageHref, stageOf } from '../../links.ts';
 import { GetAppSummary } from '../../queries/apps.ts';
 import { GetDeployment } from '../../queries/deployments.ts';
 import { AppPageRoute } from '../../routes.ts';
-import { NotFound } from '../../ui/NotFound.ts';
+import { ErrorState } from '../../ui/ErrorState.ts';
 import { Page } from '../../ui/Page.ts';
-import { EmptyState, Flash, PageHeader, Panel, WithCode } from '../../ui/parts.ts';
+import { EmptyState, PageHeader, Panel, WithCode } from '../../ui/parts.ts';
 
 const AppLayoutNoDeps = Html.component({
   name: 'AppLayout',
@@ -42,7 +42,13 @@ const AppLayoutNoDeps = Html.component({
   .make({
     init: () => null,
     update: ($) => $.model,
-    head: ({ props }) => [Head.title(titleOf(props.route))],
+    head: ({ props, queries }) => [
+      Head.title(
+        AsyncResult.isFailure(queries.summary) && failureOf(queries.summary)?.kind === 'not_found'
+          ? 'Not found'
+          : titleOf(props.route),
+      ),
+    ],
     view: (h) => {
       const { route } = h.props;
       const app = route.params.app;
@@ -51,28 +57,47 @@ const AppLayoutNoDeps = Html.component({
       // The page renders while the summary loads, so its own reads start at once; only a failure replaces it.
       if (AsyncResult.isFailure(summary)) {
         const failure = failureOf(summary);
-        if (failure?.kind === 'not_found') {
-          return Page(h, {
-            children: [
-              NotFound(h, {
-                title: 'App not found',
-                body: `There's no app named ${app}.`,
-                action: { href: '/', label: 'All apps' },
-              }),
-            ],
-          });
-        }
-        // The page keeps its header, so the failure reads as this page's gap rather than a blank console.
+        // Drawn in place of the app's page, which rose in as the summary was read: a page keeps its
+        // header ("Logs"), so the gap reads as this page's rather than a blank console. An Overview's
+        // header is the app's name beside its mark, which the card would say again ("No app nope"):
+        // there the card, in the header's place, is the page's heading, so no name is drawn twice and
+        // none moves out from under the mark. A missing app is named as typed, as a missing org is,
+        // with the way back; a failed read is said as every page says one, with Retry.
         const item = navItemOf(route._tag);
+        const overview = item === undefined || item.tag === 'Overview';
+        const title = overview ? app : item.label;
         return Page(h, {
+          inPlace: true,
           children: [
-            PageHeader(h, { title: item === undefined || item.tag === 'Overview' ? app : item.label }),
-            Flash(h, {
-              tone: 'bad',
-              title: "This app couldn't be read",
-              alert: true,
-              children: [failure === undefined ? 'Try again in a moment.' : failureMessage(failure)],
-            }),
+            overview ? null : PageHeader(h, { title }),
+            // Keyed: mounted in place, not the page's loading cards slid into position.
+            Panel(h, {
+              label: title,
+              children: [
+                failure?.kind === 'not_found'
+                  ? EmptyState(h, {
+                      icon: 'grid-view',
+                      title: `No app ${app}`,
+                      heading: overview,
+                      children: [
+                        "It doesn't exist, or you're not one of its members. ",
+                        h.a
+                          .class('link')
+                          .attr('href', appsHref(hereOf(route)))
+                          .children('All apps'),
+                      ],
+                    }).class('wrap-anywhere')
+                  : ErrorState(h, {
+                      key: 'error',
+                      props: {
+                        title: `Couldn't load ${app}`,
+                        heading: overview,
+                        waiting: summary.waiting,
+                        ...(failure === undefined ? {} : { failure }),
+                      },
+                    }),
+              ],
+            }).key('failed'),
           ],
         });
       }

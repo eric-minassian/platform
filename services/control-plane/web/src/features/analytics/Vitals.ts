@@ -13,17 +13,20 @@ import {
   VITALS,
 } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Schema } from 'effect';
+import { Effect, Schema, Stream } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { UiSchema } from 'effect/ui';
+import { Command, Subscription, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { fmtVital, RATING_LABEL, RATING_TONE, ratingOf, VITAL_LABELS } from '#domain/analytics';
-import { failureMessage, failureOf } from '#domain/errors';
+import { failureOf } from '#domain/errors';
 import { fmtNum, fmtPct } from '#domain/format';
 import { filtersArg, GetVitals } from '../../queries/analytics.ts';
+import { stageMemory } from '../../queries/remembered.ts';
 import { ElementVital, GetVitalElements } from '../../queries/vitals.ts';
 import { WindowArgs } from '../../queries/window.ts';
-import { Button, EmptyState, Panel, Skeleton } from '../../ui/parts.ts';
+import { ErrorState, UnreadCell } from '../../ui/ErrorState.ts';
+import { Button, EmptyState, HeldRoom, Panel, Skeleton } from '../../ui/parts.ts';
+import { Row } from '../../ui/rows.ts';
 import { nextSort, Sort, SortHeader, sortedBy } from '../../ui/table.ts';
 import { Segmented, ValueText } from './parts.ts';
 
@@ -101,6 +104,9 @@ const BY: ReadonlyArray<{ readonly value: VitalsBy; readonly label: string }> = 
 /** On a phone the table keeps the chosen vital and the next, so the pages keep room for their paths. */
 const PHONE_VITALS = 2;
 
+/** What the Speed page's read failing says, over its cards, and on each card's and cell's "—". */
+export const VITALS_UNREAD = "Couldn't load the vitals";
+
 const scope = {
   app: AppName,
   stage: StageName,
@@ -108,7 +114,24 @@ const scope = {
   f: AnalyticsFilters,
 };
 
+/** How many pages (or devices) the table listed on each stage, so the next load holds their room. */
+const rowsMemory = stageMemory('vitals-rows', Schema.Finite);
+
+const RememberRows = Command.make(
+  'RememberVitalsRows',
+  { args: { key: Schema.String, rows: Schema.Finite } },
+  ({ key, rows }) => rowsMemory.write(key, rows),
+);
+
+/** The rows the table holds before its read answers, on a stage this browser hasn't seen. */
+const ROWS = 6;
+
+const rowsKey = (props: { readonly app: string; readonly stage: string; readonly by: VitalsBy }) =>
+  `${props.app}/${props.stage}/${props.by}`;
+
 const VitalsTableMessage = UiSchema.TaggedEnum({
+  ReadRemembered: { key: Schema.String, rows: Schema.NullOr(Schema.Finite) },
+  ChangedVitals: {},
   ClickedHeader: { column: Schema.String, numeric: Schema.Boolean },
   ClickedRow: { dim: AnalyticsDimension, value: Schema.String },
   PickedBy: { by: VitalsBy },
@@ -126,7 +149,11 @@ const BY_VIEWS: Sort = { key: 'views', desc: true };
 export const VitalsTable = Html.component({
   name: 'VitalsTable',
   props: Schema.Struct({ ...scope, res: QueryResolution, vital: VitalName, by: VitalsBy }),
-  model: Schema.Struct({ sort: Schema.NullOr(Sort) }),
+  model: Schema.Struct({
+    sort: Schema.NullOr(Sort),
+    /** The rows this browser remembers the table listing (`key` is its stage and breakdown). */
+    remembered: Schema.NullOr(Schema.Struct({ key: Schema.String, rows: Schema.Finite })),
+  }),
   message: VitalsTableMessage,
   events: VitalsTableEvents,
   // The page's own read, with the same args: one request.
@@ -140,12 +167,38 @@ export const VitalsTable = Html.component({
         res: props.res,
         ...filtersArg(props.f),
       }),
+      onChange: () => VitalsTableMessage.ChangedVitals(),
     },
   },
 }).make({
-  init: () => ({ sort: null }),
+  // The rows remembered for the stage, read before the first paint so the table holds them from the
+  // start; and again for each stage or breakdown shown after.
+  init: ({ props }) => {
+    const rows = rowsMemory.read(rowsKey(props));
+    return { sort: null, remembered: rows === null ? null : { key: rowsKey(props), rows } };
+  },
+  subscriptions: ({ props }) => [
+    Subscription.make('remembered', rowsKey(props), (key) =>
+      Stream.fromEffect(
+        Effect.sync(() => VitalsTableMessage.ReadRemembered({ key, rows: rowsMemory.read(key) })),
+      ),
+    ),
+  ],
   update: ($, message) => {
     return VitalsTableMessage.match(message, {
+      ReadRemembered: ({ key, rows }) =>
+        rows === null || $.model.remembered?.key === key ? $.model : $.evolve({ remembered: { key, rows } }),
+      ChangedVitals: () => {
+        const result = $.queries.vitals;
+        if (!AsyncResult.isSuccess(result)) return $.model;
+        const key = rowsKey($.props);
+        const rows = ($.props.by === 'page' ? result.value.pages : result.value.devices).length;
+        return $.model.remembered?.key === key && $.model.remembered.rows === rows
+          ? $.model
+          : $.evolve({ remembered: { key, rows } }).run(
+              RememberRows.make({ key, rows }).pipe(Command.asNoop),
+            );
+      },
       ClickedHeader: (msg) =>
         $.evolve({ sort: (sort) => nextSort(sort ?? BY_VIEWS, msg.column, msg.numeric) }),
       ClickedRow: (msg) => $.emit(VitalsTableEvents.Toggled({ dim: msg.dim, value: msg.value })),
@@ -155,6 +208,8 @@ export const VitalsTable = Html.component({
   view: (h, model) => {
     const { vital, by, f } = h.props;
     const result = h.queries.vitals;
+    // As many as it listed last time on this stage, while it's read.
+    const loadingRows = model.remembered?.key === rowsKey(h.props) ? model.remembered.rows : ROWS;
     const active = f.find((x) => x.dim === by)?.value;
     const order = [vital, ...VITALS.filter((v) => v !== vital)];
     const header = (column: string, label: string, numeric: boolean, phone = true) =>
@@ -164,8 +219,14 @@ export const VitalsTable = Html.component({
         numeric,
         sort: model.sort ?? BY_VIEWS,
         onSort: VitalsTableMessage.ClickedHeader({ column, numeric }),
-      }).class(phone ? '' : 'max-sm:hidden', column === vital ? 'text-[var(--heading)]' : '');
-    const failure = failureOf(result);
+      }).class(
+        phone ? '' : 'max-sm:hidden',
+        column === vital ? 'text-[var(--heading)]' : '',
+        // A figure and its rating dot's room, so the columns sit where they will while it's read.
+        numeric ? 'min-w-20' : '',
+      );
+    // Its read is the page's (the cards say it failed): its rows hold their place, each value "—".
+    const unread = AsyncResult.isFailure(result);
     const rows: ReadonlyArray<{
       readonly key: string;
       readonly views: number;
@@ -180,7 +241,7 @@ export const VitalsTable = Html.component({
     );
     return Panel(h, {
       title: by === 'page' ? 'Pages' : 'Devices',
-      description: 'Each one’s p75, busiest first. Pick one to see only its page loads.',
+      description: "Each one's p75, busiest first. Pick one to see only its page loads.",
       flush: true,
       dimmed: AsyncResult.isSuccess(result) && result.waiting,
       actions: [
@@ -192,67 +253,84 @@ export const VitalsTable = Html.component({
         }),
       ],
       children: [
-        failure !== undefined && !AsyncResult.isSuccess(result)
-          ? h.p.class('t-secondary px-4 py-6').attr('role', 'alert').children(failureMessage(failure))
-          : AsyncResult.isSuccess(result) && rows.length === 0
-            ? EmptyState(h, { title: 'No page loads in this range' })
-            : h.div.class('overflow-x-auto').children(
-                h.table
-                  .class('tbl')
-                  .attr('aria-label', by === 'page' ? 'Vitals by page' : 'Vitals by device')
-                  .children(
-                    h.thead.children(
-                      h.tr.children(
-                        header('name', by === 'page' ? 'Page' : 'Device', false).class('w-full'),
-                        header('views', 'Views', true),
-                        order.map((v, i) => header(v, VITAL_LABELS[v], true, i < PHONE_VITALS)),
-                      ),
+        AsyncResult.isSuccess(result) && rows.length === 0
+          ? EmptyState(h, { icon: 'gauge', title: 'No page loads in this range' })
+          : h.div.class('overflow-x-auto').children(
+              h.table
+                .class('tbl')
+                .attr('aria-label', by === 'page' ? 'Vitals by page' : 'Vitals by device')
+                .children(
+                  unread ? h.caption.class('sr-only').children(VITALS_UNREAD) : null,
+                  h.thead.children(
+                    h.tr.children(
+                      header('name', by === 'page' ? 'Page' : 'Device', false).class('w-full'),
+                      header('views', 'Views', true),
+                      order.map((v, i) => header(v, VITAL_LABELS[v], true, i < PHONE_VITALS)),
                     ),
-                    h.tbody.children(
-                      AsyncResult.isSuccess(result)
-                        ? sorted.map((r) => {
-                            const toggle = VitalsTableMessage.ClickedRow({ dim: by, value: r.key });
-                            return h.tr
-                              .key(`r:${r.key}`)
-                              .attrs({
-                                'data-clickable': '',
-                                tabindex: '0',
-                                'aria-selected': r.key === active ? 'true' : 'false',
-                                title: r.key === active ? 'Remove this filter' : undefined,
-                              })
-                              .on('click', toggle)
-                              .on(
-                                'keydown',
-                                ({ key }) => (key === 'Enter' || key === ' ' ? toggle : undefined),
-                                {
-                                  preventDefault: true,
-                                },
-                              )
-                              .children(
+                  ),
+                  h.tbody.children(
+                    AsyncResult.isSuccess(result)
+                      ? sorted.map((r) => {
+                          const toggle = VitalsTableMessage.ClickedRow({ dim: by, value: r.key });
+                          return Row(h, { open: toggle, selected: r.key === active })
+                            .key(`r:${r.key}`)
+                            .attr('title', r.key === active ? 'Remove this filter' : undefined)
+                            .children(
+                              h.td
+                                .attr('data-truncate', '')
+                                .children(
+                                  by === 'page'
+                                    ? h.span.class('mono').attr('title', r.key).children(r.key)
+                                    : ValueText(h, 'device', r.key),
+                                ),
+                              h.td.attr('data-numeric', '').children(fmtNum(r.views)),
+                              order.map((v, i) =>
                                 h.td
-                                  .attr('data-truncate', '')
-                                  .children(
-                                    by === 'page'
-                                      ? h.span.class('mono').attr('title', r.key).children(r.key)
-                                      : ValueText(h, 'device', r.key),
-                                  ),
-                                h.td.attr('data-numeric', '').children(fmtNum(r.views)),
-                                order.map((v, i) =>
+                                  .key(v)
+                                  .class(i < PHONE_VITALS ? '' : 'max-sm:hidden')
+                                  .attr('data-numeric', '')
+                                  .children(VitalValue(h, v, r.values[v])),
+                              ),
+                            );
+                        })
+                      : unread
+                        ? // The page's read: the cards above say why, once, with Retry. Its rows
+                          // as many as it would draw while read, each value "—".
+                          Array.from({ length: loadingRows }, (_, i) =>
+                            h.tr
+                              .key(`unread:${i}`)
+                              .attr('aria-hidden', 'true')
+                              .children(
+                                h.td.children(
+                                  h.div
+                                    .class('flex h-5 items-center t-secondary')
+                                    .children(UnreadCell(h, VITALS_UNREAD)),
+                                ),
+                                h.td
+                                  .class('t-secondary')
+                                  .attr('data-numeric', '')
+                                  .children(UnreadCell(h, VITALS_UNREAD)),
+                                order.map((v, j) =>
                                   h.td
                                     .key(v)
-                                    .class(i < PHONE_VITALS ? '' : 'max-sm:hidden')
+                                    .class('t-secondary', j < PHONE_VITALS ? '' : 'max-sm:hidden')
                                     .attr('data-numeric', '')
-                                    .children(VitalValue(h, v, r.values[v])),
+                                    .children(UnreadCell(h, VITALS_UNREAD)),
                                 ),
-                              );
-                          })
-                        : Array.from({ length: 6 }, (_, i) =>
+                              ),
+                          )
+                        : Array.from({ length: loadingRows }, (_, i) =>
                             h.tr
                               .key(String(i))
                               .attr('aria-busy', 'true')
                               .children(
+                                // A value's rating dot sets a row's height: its line holds that.
                                 h.td.children(
-                                  Skeleton(h, 'h-3.5').style({ width: `${[40, 30, 15, 25, 35, 20][i]}%` }),
+                                  h.div.class('flex h-5 items-center').children(
+                                    Skeleton(h, 'h-3.5').style({
+                                      width: `${[40, 30, 15, 25, 35, 20][i % 6]}%`,
+                                    }),
+                                  ),
                                 ),
                                 h.td.children(Skeleton(h, 'ml-auto h-3.5 w-10')),
                                 order.map((v, j) =>
@@ -263,9 +341,9 @@ export const VitalsTable = Html.component({
                                 ),
                               ),
                           ),
-                    ),
                   ),
-              ),
+                ),
+            ),
       ],
     });
   },
@@ -351,29 +429,47 @@ export const ElementsCard = Html.component({
               all: model.all === list,
               list,
             })
-          : failure !== undefined
-            ? h.p.class('t-secondary px-4 py-6').attr('role', 'alert').children(failureMessage(failure))
-            : h.div
-                .class('flex flex-col')
-                .attr('aria-busy', 'true')
-                .children(
-                  h.div.class('element-row element-head').children(Skeleton(h, 'h-3 w-16')),
-                  [70, 55, 62].map((w) =>
-                    h.div
-                      .key(String(w))
-                      .class('element-row')
-                      .children(
-                        Skeleton(h, 'h-3.5').style({ width: `${w}%` }),
-                        Skeleton(h, 'element-page h-3.5 w-24'),
-                        Skeleton(h, 'ml-auto h-3.5 w-8'),
-                        Skeleton(h, 'ml-auto h-3.5 w-12'),
-                      ),
-                  ),
-                ),
+          : AsyncResult.isFailure(result)
+            ? // In the room its rows took while they were read.
+              HeldRoom(
+                h,
+                [elementsLoading(h)],
+                [
+                  ErrorState(h, {
+                    key: 'error',
+                    props: {
+                      title: `Couldn't load the ${vital === 'inp' ? 'interactions' : 'elements'}`,
+                      inline: true,
+                      ...(failure === undefined ? {} : { failure }),
+                    },
+                  }),
+                ],
+              )
+            : elementsLoading(h),
       ],
     });
   },
 });
+
+/** The elements while they're read: the head's line and three rows, each word a shimmer. */
+const elementsLoading = (h: Html.H<typeof ElementsMessage.Type>) =>
+  h.div
+    .class('flex flex-col')
+    .attr('aria-busy', 'true')
+    .children(
+      h.div.class('element-row element-head').children(Skeleton(h, 'h-3 w-16')),
+      [70, 55, 62].map((w) =>
+        h.div
+          .key(String(w))
+          .class('element-row')
+          .children(
+            Skeleton(h, 'h-3.5').style({ width: `${w}%` }),
+            Skeleton(h, 'element-page h-3.5 w-24'),
+            Skeleton(h, 'ml-auto h-3.5 w-8'),
+            Skeleton(h, 'ml-auto h-3.5 w-12'),
+          ),
+      ),
+    );
 
 const elementRows = (
   h: Html.H<typeof ElementsMessage.Type>,
@@ -395,6 +491,7 @@ const elementRows = (
   const kept = page === undefined ? options.rows : options.rows.filter((r) => r.route === page);
   if (kept.length === 0) {
     return EmptyState(h, {
+      icon: 'gauge',
       title: `No poor ${VITAL_LABELS[vital]} ${page === undefined ? '' : `on ${page} `}in this range`,
     });
   }

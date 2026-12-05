@@ -17,7 +17,8 @@ export const hasTraceFilters = (f: TraceFilters | undefined): f is TraceFilters 
   f !== undefined &&
   Object.values(f).some((v) => (Array.isArray(v) ? v.length > 0 : v !== undefined && v !== false));
 
-export const TracesRead = Schema.Struct({ at: Schema.Finite, value: TracesResponse });
+/** The window too: a kept read is drawn on its own window while a newer one loads. */
+export const TracesRead = Schema.Struct({ at: Schema.Finite, window: WindowArgs, value: TracesResponse });
 export type TracesRead = typeof TracesRead.Type;
 
 /**
@@ -51,7 +52,7 @@ export class ListTraces extends Query.Service<ListTraces>()('console/traces/List
                 query: { stage, ...apiWindow(window), ...(hasTraceFilters(f) ? { f } : {}), limit },
               }),
             ),
-            (at, value) => ({ at, value }),
+            (at, value) => ({ at, window, value }),
           ),
     ),
   );

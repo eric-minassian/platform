@@ -30,12 +30,16 @@ export const SecretDialogEvents = UiSchema.TaggedEnum({
 export const SecretDialog = Html.component({
   name: 'SecretDialog',
   props: Schema.Struct({
+    /** Closed, it stays drawn while it fades out. */
+    open: Schema.Boolean,
     app: AppName,
     stage: StageName,
     name: Schema.String,
     scope: SecretScope,
     /** Replacing a value that's set: its scope stays. */
     replacing: Schema.Boolean,
+    /** The id of the menu button it was opened from, which gets focus back. */
+    returnTo: Schema.optional(Schema.String),
   }),
   model: Schema.Struct({
     form: SetSecretValidation.State,
@@ -91,7 +95,7 @@ export const SecretDialog = Html.component({
     const scope = replacing ? h.props.scope : model.scope;
     return FormDialog(h, {
       key: 'dialog',
-      open: true,
+      open: h.props.open,
       title: `${replacing ? 'Replace' : 'Set'} ${name}`,
       description: `${replacing ? `Applies to ${scope === 'shared' ? 'all stages' : `only ${stage}`}. ` : ''}The value can't be read back once it's saved.`,
       submitLabel: 'Save',
@@ -99,6 +103,7 @@ export const SecretDialog = Html.component({
       running,
       ready: value._tag !== 'Invalid' && Redacted.value(value.value) !== '',
       error: model.error,
+      returnTo: h.props.returnTo,
       onSubmit: SecretDialogMessage.SubmittedForm(),
       onClose: SecretDialogMessage.ClosedDialog(),
       body: [

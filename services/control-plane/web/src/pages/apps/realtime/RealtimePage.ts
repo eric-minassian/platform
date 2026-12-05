@@ -10,7 +10,7 @@ import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Command, Head, Router, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
-import { failureMessage, failureOf } from '#domain/errors';
+import { failureOf } from '#domain/errors';
 import { fmtNum } from '#domain/format';
 import { zoomTo } from '#domain/time';
 import { resolutionOf } from '#domain/view';
@@ -21,6 +21,7 @@ import { GetRealtime } from '../../../queries/realtime.ts';
 import { windowArgs } from '../../../queries/window.ts';
 import { AppRoute } from '../../../routes.ts';
 import { ConsoleKey } from '../../../shell/ConsoleKey.ts';
+import { ErrorState } from '../../../ui/ErrorState.ts';
 import { Page } from '../../../ui/Page.ts';
 import { EmptyState, PageHeader, Panel, Skeleton, Stat } from '../../../ui/parts.ts';
 
@@ -119,12 +120,15 @@ export const RealtimePage = Html.component({
           Panel(h, {
             label: 'Realtime',
             children: [
-              h.p
-                .class('t-secondary')
-                .attr('role', 'alert')
-                .children(failure === undefined ? "Realtime couldn't be read." : failureMessage(failure)),
+              ErrorState(h, {
+                key: 'error',
+                props: {
+                  title: "Couldn't load the realtime activity",
+                  ...(failure === undefined ? {} : { failure }),
+                },
+              }),
             ],
-          }),
+          }).key('failed'),
         ],
       });
     }
@@ -137,6 +141,7 @@ export const RealtimePage = Html.component({
             label: 'Realtime',
             children: [
               EmptyState(h, {
+                icon: 'broadcast',
                 title: `No realtime channels on ${stage}`,
                 children: [
                   'Declare ',
@@ -147,7 +152,7 @@ export const RealtimePage = Html.component({
                 ],
               }),
             ],
-          }),
+          }).key('empty'),
         ],
       });
     }
@@ -169,10 +174,26 @@ export const RealtimePage = Html.component({
     const errors = sum('errors');
     const zoom = ({ from, to }: { readonly from: number; readonly to: number }) =>
       RealtimeMessage.ZoomedChart({ from, to });
-    const chart = (key: string, view: MetricsView, title: string, description: string, empty: string) =>
+    const chart = (
+      key: string,
+      view: MetricsView,
+      title: string,
+      description: string,
+      empty: string,
+      subject?: string,
+    ) =>
       ChartPanel(h, {
         key,
-        props: { app, stage, time, view, title, description, empty },
+        props: {
+          app,
+          stage,
+          time,
+          view,
+          title,
+          description,
+          empty,
+          ...(subject === undefined ? {} : { subject }),
+        },
         onEmit: { Zoomed: zoom },
       });
     return Page(h, {
@@ -225,6 +246,7 @@ export const RealtimePage = Html.component({
               'Published',
               'Events and their publish requests',
               'No events in this range',
+              'publishes',
             ),
             chart(
               'subscribes',

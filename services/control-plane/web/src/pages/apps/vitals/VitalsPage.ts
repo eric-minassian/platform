@@ -19,6 +19,7 @@ import { AsyncResult } from 'effect/reactivity';
 import { Command, Head, Router, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import {
+  answeredAt,
   bucketWord,
   countOf,
   filterSearch,
@@ -34,24 +35,25 @@ import {
   VITAL_NAMES,
   withoutFilter,
 } from '#domain/analytics';
-import { failureMessage, failureOf } from '#domain/errors';
+import { type ApiFailure, failureOf } from '#domain/errors';
 import { markersOf } from '#domain/markers';
 import { STEADY_REQUESTS } from '#domain/series';
 import { type TimeSearch, zoomTo } from '#domain/time';
 import { drawnWindow, resolutionOf } from '#domain/view';
-import { ChartLegend, ChartSkeleton, LEGEND_SLOT_PX } from '../../../charts/Legend.ts';
+import { ChartEmpty, ChartLegend, ChartSkeleton, LEGEND_SLOT_PX } from '../../../charts/Legend.ts';
 import type { ChartMarker } from '../../../charts/overlay.ts';
-import { TimeChart } from '../../../charts/TimeChart.ts';
+import { referenceItems, TimeChart, type TimeChartArgs, yLabels } from '../../../charts/TimeChart.ts';
 import { FilterBar } from '../../../features/analytics/parts.ts';
-import { ElementsCard, ShareBar, VitalsTable } from '../../../features/analytics/Vitals.ts';
+import { ElementsCard, ShareBar, VITALS_UNREAD, VitalsTable } from '../../../features/analytics/Vitals.ts';
 import { pageTitle, stageOf, timeOf } from '../../../links.ts';
 import { filtersArg, GetVitals } from '../../../queries/analytics.ts';
 import { ListDeployments } from '../../../queries/deployments.ts';
 import { windowArgs } from '../../../queries/window.ts';
 import { AppRoute } from '../../../routes.ts';
 import { ConsoleKey } from '../../../shell/ConsoleKey.ts';
+import { ErrorState, Unread } from '../../../ui/ErrorState.ts';
 import { Page } from '../../../ui/Page.ts';
-import { PageHeader, Panel, Skeleton } from '../../../ui/parts.ts';
+import { Button, EmptyState, PageHeader, Panel, Skeleton } from '../../../ui/parts.ts';
 
 const VitalsRoute = AppRoute.subset(['Vitals']);
 type VitalsRoute = typeof VitalsRoute.Type;
@@ -131,25 +133,54 @@ export const VitalsPage = Html.component({
     const toggled = ({ dim, value }: { readonly dim: AnalyticsDimension; readonly value: string }) =>
       VitalsMessage.ToggledFilter({ dim, value });
 
+    const header = [
+      PageHeader(h, {
+        title: 'Speed',
+        description: "Core Web Vitals at the 75th percentile of page loads, rated by Google's thresholds.",
+      }),
+      FilterBar(h, {
+        filters,
+        source: data?.source,
+        onRemove: (dim) => VitalsMessage.RemovedFilter({ dim }),
+        onClear: VitalsMessage.ClearedFilters(),
+      }),
+    ];
+    // No page loads at all: one card says so, rather than every vital's "—" and three empty frames.
+    if (data !== undefined && data.vitals.every((v) => v.count === 0)) {
+      return Page(h, {
+        children: [
+          ...header,
+          Panel(h, {
+            label: 'Speed',
+            dimmed: waiting,
+            children: [
+              EmptyState(h, {
+                icon: 'gauge',
+                title:
+                  filters.length > 0 ? 'No page loads match these filters' : 'No page loads in this range',
+                children:
+                  filters.length > 0
+                    ? [
+                        Button(h, { size: 's' })
+                          .on('click', VitalsMessage.ClearedFilters())
+                          .children('Clear filters'),
+                      ]
+                    : [
+                        "Vitals are reported by the browsers that load this stage's pages, once per page load.",
+                      ],
+              }),
+            ],
+          }).key('empty'),
+        ],
+      });
+    }
     return Page(h, {
       children: [
-        PageHeader(h, {
-          title: 'Speed',
-          description: 'Core Web Vitals at the 75th percentile of page loads, rated by Google’s thresholds.',
-        }),
-        FilterBar(h, {
-          filters,
-          source: data?.source,
-          onRemove: (dim) => VitalsMessage.RemovedFilter({ dim }),
-          onClear: VitalsMessage.ClearedFilters(),
-        }),
+        ...header,
         data !== undefined
           ? vitalCards(h, data, vital, waiting)
           : failure !== undefined
-            ? h.div
-                .class('panel stat')
-                .attr('role', 'alert')
-                .children(h.p.class('t-secondary').children(failureMessage(failure)))
+            ? cardsUnread(h, result)
             : cardsLoading(h),
         Panel(h, {
           title: `${VITAL_LABELS[vital]} over time`,
@@ -160,18 +191,15 @@ export const VitalsPage = Html.component({
             data !== undefined
               ? chart(h, data, vital, {
                   time,
+                  arrived: AsyncResult.isSuccess(result) ? result.timestamp : Date.parse(data.to),
                   utc: h.reads.prefs.utc,
                   markers: AsyncResult.isSuccess(h.queries.deployments)
                     ? markersOf(h.queries.deployments.value)
                     : [],
                 })
               : failure !== undefined
-                ? h.div
-                    .class('grid place-items-center')
-                    .style({ height: `${CHART_HEIGHT + LEGEND_SLOT_PX}px` })
-                    .children(
-                      h.p.class('t-secondary').attr('role', 'alert').children(failureMessage(failure)),
-                    )
+                ? // The cards' read: they say it failed, once, first on screen; the chart keeps its frame, quiet.
+                  ChartEmpty(h, { key: 'unread', height: CHART_HEIGHT + LEGEND_SLOT_PX, message: null })
                 : ChartSkeleton(h, CHART_HEIGHT + LEGEND_SLOT_PX),
           ],
         }),
@@ -254,7 +282,7 @@ const vitalCards = (h: Html.H<VitalsMessage>, data: VitalsResponse, selected: Vi
                 .class('vital-card-rating')
                 .children(
                   rating === undefined
-                    ? h.span.class('t-secondary truncate').children('No page loads reported it')
+                    ? h.span.class('t-secondary truncate').children('No data')
                     : h.span
                         .class('inline-flex min-w-0 items-center gap-1.5')
                         .attr('data-tone', RATING_TONE[rating])
@@ -270,21 +298,40 @@ const vitalCards = (h: Html.H<VitalsMessage>, data: VitalsResponse, selected: Vi
                     .attr('aria-hidden', 'true')
                     .children(h.span.class('share-bar-track'), h.span.class('share-bar-shares').children('​'))
                 : ShareBar(h, measured),
+              // "No data" says it once: the line stays, empty, so the cards stay level.
               h.span
                 .class('t-small t-secondary tabular')
-                .children(countOf(summary?.count ?? 0, 'page load', 'page loads')),
+                .children(
+                  measured === undefined ? '\u00a0' : countOf(measured.count, 'page load', 'page loads'),
+                ),
             );
         }),
       ),
   );
 
-/** The cards while they load: the same line boxes, each line a bar. */
-const cardsLoading = (h: Html.H<VitalsMessage>) =>
-  h.div.class('vital-cards-frame').children(
-    h.div
-      .class('vital-cards')
-      .attr('aria-busy', 'true')
-      .children(
+/**
+ * The cards when their read failed: the first thing on screen that shows it, so they say why, once,
+ * with Retry, at the top of the room the cards took while they were read (the loading cards, unseen,
+ * hold it at every width); under that, each card's name and "—" for its value. The chart and the
+ * table below are the same read, and keep their frames quietly.
+ */
+const cardsUnread = (h: Html.H<VitalsMessage>, result: AsyncResult.AsyncResult<unknown, ApiFailure>) => {
+  const failure = failureOf(result);
+  return h.div.class('vital-cards-frame grid *:col-start-1 *:row-start-1').children(
+    h.div.class('held invisible').attr('aria-hidden', 'true').children(cardsLoadingGrid(h, false)),
+    h.div.class('flex min-w-0 flex-col gap-2').children(
+      ErrorState(h, {
+        key: 'error',
+        props: {
+          title: VITALS_UNREAD,
+          inline: true,
+          flush: true,
+          waiting: result.waiting,
+          ...(failure === undefined ? {} : { failure }),
+        },
+      }),
+      // The cards' rows share what the message leaves: as wide as loaded, a little shorter.
+      h.div.class('vital-cards flex-1').children(
         VITALS.map((v) =>
           h.div
             .key(v)
@@ -292,19 +339,42 @@ const cardsLoading = (h: Html.H<VitalsMessage>) =>
             .attrs(placement(v))
             .children(
               vitalName(h, v),
-              h.span.class('vital-card-value flex items-center').children(Skeleton(h, 'h-6 w-20')),
-              h.span.class('vital-card-rating').children(Skeleton(h, 'h-3 w-16')),
-              h.span
-                .class('share-bar')
-                .children(
-                  Skeleton(h, 'h-1.5 w-full'),
-                  h.span.class('share-bar-shares').children(Skeleton(h, 'h-2.5 w-full')),
-                ),
-              h.span.class('t-small flex h-4 items-center').children(Skeleton(h, 'h-2.5 w-20')),
+              h.span.class('vital-card-value t-secondary').children(Unread(h, VITALS_UNREAD, v)),
             ),
         ),
       ),
+    ),
   );
+};
+
+/** The cards while they load: the same line boxes, each line a bar. */
+const cardsLoading = (h: Html.H<VitalsMessage>) =>
+  h.div.class('vital-cards-frame').children(cardsLoadingGrid(h, true));
+
+/** The loading cards; not `busy` where they're only the room failed ones keep, unseen. */
+const cardsLoadingGrid = (h: Html.H<VitalsMessage>, busy: boolean) =>
+  h.div
+    .class('vital-cards')
+    .attr('aria-busy', busy ? 'true' : undefined)
+    .children(
+      VITALS.map((v) =>
+        h.div
+          .key(v)
+          .class('vital-card')
+          .attrs(placement(v))
+          .children(
+            vitalName(h, v),
+            h.span.class('vital-card-value flex items-center').children(Skeleton(h, 'h-6 w-20')),
+            h.span.class('vital-card-rating').children(Skeleton(h, 'h-3 w-16')),
+            h.span.class('share-bar').children(
+              Skeleton(h, 'h-1.5 w-full'),
+              // Its shimmer in a line of the shares' height.
+              h.span.class('share-bar-shares h-4 items-center').children(Skeleton(h, 'h-2.5 w-full')),
+            ),
+            h.span.class('t-small flex h-4 items-center').children(Skeleton(h, 'h-2.5 w-20')),
+          ),
+      ),
+    );
 
 // ---------------------------------------------------------------------------
 // The chosen vital over time
@@ -321,51 +391,126 @@ const sparse = (data: VitalsResponse, vital: Vital): boolean => {
   return buckets > 0 && loads / buckets < STEADY_REQUESTS;
 };
 
-const chart = (
-  h: Html.H<VitalsMessage>,
-  data: VitalsResponse,
-  vital: Vital,
-  options: { readonly time: TimeSearch; readonly utc: boolean; readonly markers: ReadonlyArray<ChartMarker> },
-) => {
-  const dots = sparse(data, vital);
-  const now = Date.parse(data.to);
+/**
+ * A vital's p75s, without the partial bucket's (still counting, or cut short by the window's end)
+ * when it stands on too few page loads to mean anything: the window's average a bucket, for the
+ * share of its bucket it covers, as `sparse` reckons. A p75 of the first handful of loads in a
+ * bucket swings far from the rest, and at the plot's right end, where the eye lands, it reads as the
+ * vital suddenly improving or worsening.
+ */
+const settledValues = (data: VitalsResponse, vital: Vital, end: number): ReadonlyArray<number | null> => {
+  const values = data.series.map((s) => s[vital]);
+  const step = resMs(data.res);
+  const cut = data.series.findIndex((s) => Date.parse(s.t) + step > end);
+  if (cut < 0) return values;
+  const loads = data.vitals.find((v) => v.vital === vital)?.count ?? 0;
+  const buckets = values.filter((v) => v !== null).length;
+  const share = (end - Date.parse(data.series[cut]!.t)) / step;
+  return buckets > 0 && (loads / buckets) * share >= STEADY_REQUESTS
+    ? values
+    : values.map((v, i) => (i === cut ? null : v));
+};
+
+interface ChartOptions {
+  readonly time: TimeSearch;
+  /** When the answer arrived, by the console's clock (`answeredAt`). */
+  readonly arrived: number;
+  readonly utc: boolean;
+  readonly markers: ReadonlyArray<ChartMarker>;
+}
+
+/** A vital's chart. Every vital's is built alike, so the one shown makes room for the others' labels. */
+const chartArgs = (data: VitalsResponse, vital: Vital, options: ChartOptions): TimeChartArgs => {
+  const now = answeredAt(options.time, data.to, options.arrived);
+  const spec = VITAL_SPECS[vital];
+  // Where the answer ends: now, or a fixed window's end once that's past.
+  const values = settledValues(data, vital, Math.min(now, Date.parse(data.to)));
+  return {
+    timestamps: data.series.map((s) => Date.parse(s.t)),
+    stepMs: resMs(data.res),
+    series: [
+      {
+        key: vital,
+        label: `${VITAL_LABELS[vital]} p75`,
+        color: 'var(--chart-1)',
+        values,
+        dots: sparse(data, vital),
+      },
+    ],
+    kind: 'line',
+    unit: spec.unit,
+    log: false,
+    height: CHART_HEIGHT,
+    // Fitted to the line, so its movement shows, and on the ratings' bands: the good bound always
+    // shows, so the line reads against it, and the poor one once the line is past halfway to it.
+    fit: true,
+    include: poorShown(values, vital) ? [spec.good, spec.poor] : [spec.good],
+    bands: [
+      { from: spec.good, to: spec.poor, tone: 'warn' },
+      { from: spec.poor, to: null, tone: 'bad' },
+    ],
+    // Each bound a dashed line, named with its value in the legend's line.
+    guides: [
+      { value: spec.good, label: 'Good ≤' },
+      { value: spec.poor, label: 'Poor >' },
+    ],
+    ariaLabel: `${VITAL_LABELS[vital]} p75 over time`,
+    markers: options.markers,
+    utc: options.utc,
+    window: drawnWindow(options.time, now),
+    now,
+    zoomable: true,
+  };
+};
+
+/** The poor bound is on the axis once the line is past halfway to it; the good one always is. */
+const poorShown = (values: ReadonlyArray<number | null>, vital: Vital): boolean => {
+  const spec = VITAL_SPECS[vital];
+  const highest = Math.max(0, ...values.filter((v): v is number => v !== null));
+  return highest >= (spec.good + spec.poor) / 2;
+};
+
+const chart = (h: Html.H<VitalsMessage>, data: VitalsResponse, vital: Vital, options: ChartOptions) => {
+  const args = chartArgs(data, vital, options);
+  const dots = args.series[0]?.dots === true;
+  const series = `${VITAL_LABELS[vital]} p75`;
   return h.div.class('min-w-0').children(
-    // One series, named by the title: the legend's line is kept, so the plot sits where its neighbours' do.
+    // The line, the bounds it's read against, and the keys to their bands (the poor ones once on the axis).
     ChartLegend(h, {
-      items: [],
+      items: [
+        { id: vital, label: series, color: 'var(--chart-1)', ...(dots ? { mark: 'dot' as const } : {}) },
+        {
+          id: 'warn',
+          label: 'Needs improvement',
+          color: 'var(--warn-flash)',
+          edge: 'var(--warn-flash-border)',
+          mark: 'band',
+        },
+        ...(poorShown(args.series[0]?.values ?? [], vital)
+          ? [
+              {
+                id: 'poor',
+                label: 'Poor',
+                color: 'var(--bad-flash)',
+                edge: 'var(--bad-flash-border)',
+                mark: 'band' as const,
+              },
+            ]
+          : []),
+        ...referenceItems(args),
+      ],
       line: true,
-      notes: dots ? ['too few page loads for a line: each bucket is a dot'] : [],
+      // Short enough for a phone's legend line beside its keys: the dots say the rest.
+      notes: dots ? ['too few page loads for a line'] : [],
     }),
     TimeChart(
       h,
       {
-        timestamps: data.series.map((s) => Date.parse(s.t)),
-        stepMs: resMs(data.res),
-        series: [
-          {
-            key: vital,
-            label: `${VITAL_LABELS[vital]} p75`,
-            color: 'var(--chart-1)',
-            values: data.series.map((s) => s[vital]),
-            dots,
-          },
-        ],
-        kind: 'line',
-        unit: VITAL_SPECS[vital].unit,
-        log: false,
-        height: CHART_HEIGHT,
-        // The good bound always shows, so a line reads against it.
-        minTop: VITAL_SPECS[vital].good * 1.15,
-        guides: [
-          { value: VITAL_SPECS[vital].good, label: 'Good' },
-          { value: VITAL_SPECS[vital].poor, label: 'Poor' },
-        ],
-        ariaLabel: `${VITAL_LABELS[vital]} p75 over time`,
-        markers: options.markers,
-        utc: options.utc,
-        window: drawnWindow(options.time, now),
-        now,
-        zoomable: true,
+        ...args,
+        // The y axis's room fits every charted vital's labels, so the plot's left edge stays put too.
+        yLabelsFor: VITALS.filter((v) => data.series.some((s) => s[v] !== null)).flatMap((v) =>
+          yLabels(chartArgs(data, v, options)),
+        ),
       },
       {
         empty: `No page loads reported ${VITAL_LABELS[vital]} in this range`,

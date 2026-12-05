@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Effect, Option, Stream } from 'effect';
-import { ApiActivity, type ApiStatus, type Outcome } from './ApiActivity.ts';
+import { ApiActivity, type ApiStatus, type Outcome, readName } from './ApiActivity.ts';
 
 /** Settles one read of `key` (started first, as the client does), and the status after. */
 const settle = (outcome: Outcome, key: string) =>
@@ -17,7 +17,7 @@ const status: Effect.Effect<ApiStatus | undefined, never, ApiActivity> = Effect.
 });
 
 describe('API activity', () => {
-  it.effect('a read’s failure lasts until that read answers, whatever settles after it', () =>
+  it.effect("a read's failure lasts until that read answers, whatever settles after it", () =>
     Effect.gen(function* () {
       yield* settle('ok', '/a');
       yield* settle('server', '/a');
@@ -43,7 +43,20 @@ describe('API activity', () => {
     }).pipe(Effect.provide(ApiActivity.layer)),
   );
 
-  it.effect('another page forgets the last one’s failures', () =>
+  it.effect("the platform is reached once any read answers, a refusal too, and failures don't undo it", () =>
+    Effect.gen(function* () {
+      expect((yield* status)?.reached).toBe(false);
+      yield* settle('offline', '/me');
+      yield* settle('server', '/apps');
+      expect((yield* status)?.reached).toBe(false);
+      yield* settle('refused', '/apps/nope');
+      expect((yield* status)?.reached).toBe(true);
+      yield* settle('offline', '/me');
+      expect((yield* status)?.reached).toBe(true);
+    }).pipe(Effect.provide(ApiActivity.layer)),
+  );
+
+  it.effect("another page forgets the last one's failures", () =>
     Effect.gen(function* () {
       yield* settle('server', '/gone');
       expect((yield* status)?.failing).toBe('server');
@@ -51,4 +64,26 @@ describe('API activity', () => {
       expect((yield* status)?.failing).toBeNull();
     }).pipe(Effect.provide(ApiActivity.layer)),
   );
+
+  it.effect('names the reads that failed, each once, for the notice', () =>
+    Effect.gen(function* () {
+      yield* settle('server', 'http://console/v1/apps/atlas/metrics?range=24h');
+      yield* settle('server', 'http://console/v1/apps/atlas/metrics?range=7d');
+      yield* settle('server', 'http://console/v1/apps/atlas/routes');
+      yield* settle('ok', 'http://console/v1/apps/atlas/deployments');
+      expect((yield* status)?.reads).toEqual(['Traffic', 'Routes']);
+      yield* settle('ok', 'http://console/v1/apps/atlas/routes');
+      expect((yield* status)?.reads).toEqual(['Traffic']);
+    }).pipe(Effect.provide(ApiActivity.layer)),
+  );
+
+  it("names a read by its path, whatever app or query, and one it doesn't know by its last word", () => {
+    expect(readName('/v1/me')).toBe('Your account');
+    expect(readName('/v1/apps/atlas')).toBe('App');
+    expect(readName('/v1/apps/notes/email/suppressed?cursor=x')).toBe('Suppressed addresses');
+    expect(readName('/v1/apps/atlas/traces/4bf92f3577b34da6')).toBe('Trace');
+    expect(readName('/v1/apps/atlas/sessions/s-1/replay')).toBe('Recording');
+    expect(readName('/v1/admin/edge')).toBe('Edge floor');
+    expect(readName('/v1/apps/atlas/brand-new-thing')).toBe('Brand new thing');
+  });
 });

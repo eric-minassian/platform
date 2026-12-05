@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 import { HtmlLocator } from 'effect/ui/html/testing';
-import { Locator } from 'effect/ui/testing';
+import { Locator, TestHost } from 'effect/ui/testing';
 import { confirmButton, unnamedControls, withConsole } from '../../../testing/console.ts';
 
 describe('email', () => {
@@ -20,6 +20,42 @@ describe('email', () => {
         yield* play.click(HtmlLocator.role('button', { name: 'Cancel' }).pipe(Locator.inside(dialog)));
         yield* play.expect(dialog).toBeAbsent();
       }),
+    ),
+  );
+
+  it.live('a confirmed Remove takes the address off the list and says so', () =>
+    withConsole('/apps/inbox/email', (play) =>
+      Effect.gen(function* () {
+        const remove = HtmlLocator.role('button', { name: 'Remove bounced@example.net' });
+        yield* play.click(remove);
+        yield* play.click(confirmButton('Remove address'));
+        yield* play.expect(HtmlLocator.role('alertdialog')).toBeAbsent();
+        yield* play.expect(remove).toBeAbsent();
+        yield* play.expect(Locator.text('bounced@example.net can receive mail from prod again')).toExist();
+        // Read again, the list agrees; focus, its row gone with its Remove, is on the emptied card.
+        yield* play.expect(Locator.text('No suppressed addresses')).toExist();
+        yield* play.expect(Locator.and(Locator.tag('section'), Locator.attr('tabindex', '-1'))).toBeFocused();
+      }),
+    ),
+  );
+
+  it.live("the activity unread says so once, under the header's line", () =>
+    withConsole(
+      '/apps/inbox/email',
+      (play) =>
+        Effect.gen(function* () {
+          // Past the read's one retry, half a second on.
+          yield* Effect.sleep('700 millis');
+          yield* TestHost.settle;
+          yield* play.expect(Locator.text("Couldn't load the email activity")).toExist();
+          expect(
+            Locator.all(play.root.container, Locator.text("Couldn't load the email activity")),
+          ).toHaveLength(1);
+          yield* play.expect(Locator.text("SES activity of prod's mail.")).toExist();
+          for (const name of ['Delivery', 'Suppression list'])
+            yield* play.expect(HtmlLocator.role('heading', { name })).toBeAbsent();
+        }),
+      { failing: /\/email(\?|$)/ },
     ),
   );
 
@@ -46,7 +82,7 @@ describe('realtime', () => {
 });
 
 describe('cost', () => {
-  it.live('the cost per day, and each stage’s compute priced in both modes', () =>
+  it.live("the cost per day, and each stage's compute priced in both modes", () =>
     withConsole('/apps/atlas/cost', (play) =>
       Effect.gen(function* () {
         yield* play.expect(HtmlLocator.role('heading', { name: 'Cost per day' })).toExist();

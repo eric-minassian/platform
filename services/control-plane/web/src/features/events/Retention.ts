@@ -13,11 +13,13 @@ import { AsyncResult } from 'effect/reactivity';
 import { UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { RETENTION_SPANS, sourceNote } from '#domain/analytics';
-import { failureMessage, failureOf } from '#domain/errors';
+import { failureOf } from '#domain/errors';
 import { fmtNum, fmtPct } from '#domain/format';
-import { DEFAULT_RANGE, rangeMs, type TimeSearch, timeFormat } from '#domain/time';
+import { rangeLabel, rangeMs, timeFormat } from '#domain/time';
 import { GetRetention } from '../../queries/events.ts';
 import { windowArgs } from '../../queries/window.ts';
+import { ErrorState } from '../../ui/ErrorState.ts';
+import { Icon } from '../../ui/Icon.ts';
 import { EmptyState, Panel, Skeleton } from '../../ui/parts.ts';
 import { Segmented } from '../analytics/parts.ts';
 import { StepOptions, StepSelect } from './steps.ts';
@@ -29,40 +31,13 @@ const PERIODS: ReadonlyArray<{ readonly value: RetentionPeriod; readonly label: 
 
 const PERIOD_MS: Record<RetentionPeriod, number> = { week: 7 * 86_400_000, day: 86_400_000 };
 
-const leastMs = (period: RetentionPeriod): number => rangeMs(RETENTION_SPANS[period].range) ?? 0;
-
-/** How long the page's window is: a fixed one's ends, else its range. */
-const spanOf = (time: TimeSearch): number =>
-  time.from !== undefined && time.to !== undefined
-    ? time.to - time.from
-    : (rangeMs(time.range ?? DEFAULT_RANGE) ?? 0);
-
-/**
- * The range a change of period leaves the page on: a relative one the time picker doesn't offer
- * the new period, and at least its least span, becomes the nearest it does. Twelve weeks read by
- * day would otherwise be 84 cohorts with nothing checked. A shorter one stays: the view reads its
- * least span, shown as picked.
- */
-export const rangeFor = (period: RetentionPeriod, time: TimeSearch): string | undefined => {
-  if (time.from !== undefined) return undefined;
-  const range = time.range ?? DEFAULT_RANGE;
-  const { presets } = RETENTION_SPANS[period];
-  const ms = rangeMs(range);
-  if (presets.includes(range) || ms === undefined || ms < leastMs(period)) return undefined;
-  return presets.toSorted((a, b) => Math.abs((rangeMs(a) ?? 0) - ms) - Math.abs((rangeMs(b) ?? 0) - ms))[0];
-};
+const leastMs = (period: RetentionPeriod): number => rangeMs(RETENTION_SPANS[period]) ?? 0;
 
 const exact = new Intl.NumberFormat();
 
 /** The users behind a share, counted exactly: the cohort's own period is all of it. */
 const usersText = (returned: number, size: number, first: boolean) =>
   first ? `${exact.format(size)} users` : `${exact.format(returned)} of ${exact.format(size)} users`;
-
-const TimeSearchSchema = Schema.Struct({
-  range: Schema.optional(Schema.String),
-  from: Schema.optional(Schema.Finite),
-  to: Schema.optional(Schema.Finite),
-});
 
 const Cell = Schema.Struct({ row: Schema.Finite, col: Schema.Finite });
 
@@ -75,8 +50,7 @@ const RetentionMessage = UiSchema.TaggedEnum({
 });
 
 export const RetentionEvents = UiSchema.TaggedEnum({
-  /** The period, and the range to move the page to with it (none: the range stays). */
-  PickedPeriod: { period: RetentionPeriod, range: Schema.optional(Schema.String) },
+  PickedPeriod: { period: RetentionPeriod },
   PickedStart: { start: Schema.optional(AnalyticsStep) },
   PickedReturn: { step: Schema.optional(AnalyticsStep) },
 });
@@ -86,18 +60,12 @@ export const Retention = Html.component({
   props: Schema.Struct({
     app: AppName,
     stage: StageName,
-    time: TimeSearchSchema,
     period: RetentionPeriod,
     start: Schema.optional(AnalyticsStep),
     return: Schema.optional(AnalyticsStep),
     options: StepOptions,
   }),
   model: Schema.Struct({
-    /**
-     * The last switch of period that moved the range: switching straight back puts the range it had
-     * back (12 weeks → by day, 30 days → by week, 12 weeks again), unless it was changed since.
-     */
-    snapped: Schema.NullOr(Schema.Struct({ from: Schema.String, to: Schema.String })),
     /** The cell under the pointer. */
     at: Schema.NullOr(Cell),
   }),
@@ -106,17 +74,13 @@ export const Retention = Html.component({
   queries: {
     retention: {
       query: GetRetention,
-      // A day's window holds one weekly cohort: a short window reads the least span instead. Read
-      // when asked (Logs Insights), not on the auto-refresh.
+      // Cohorts need a window of their own (a day's holds one weekly cohort), so the tab reads the
+      // span its period needs and leaves the console's range to the other tabs. Read when asked
+      // (Logs Insights), not on the auto-refresh.
       args: ({ props }) => ({
         app: props.app,
         stage: props.stage,
-        window: windowArgs(
-          spanOf(props.time) < leastMs(props.period)
-            ? { range: RETENTION_SPANS[props.period].range }
-            : props.time,
-          0,
-        ),
+        window: windowArgs({ range: RETENTION_SPANS[props.period] }, 0),
         period: props.period,
         ...(props.start === undefined ? {} : { start: props.start }),
         ...(props.return === undefined ? {} : { return: props.return }),
@@ -124,23 +88,10 @@ export const Retention = Html.component({
     },
   },
 }).make({
-  init: () => ({ snapped: null, at: null }),
+  init: () => ({ at: null }),
   update: ($, message) => {
     return RetentionMessage.match(message, {
-      PickedPeriod: (msg) => {
-        const time = $.props.time;
-        const back =
-          $.model.snapped !== null && $.model.snapped.to === time.range ? $.model.snapped.from : undefined;
-        const range = back ?? rangeFor(msg.period, time);
-        return $.evolve({
-          snapped:
-            range === undefined || back !== undefined
-              ? null
-              : { from: time.range ?? DEFAULT_RANGE, to: range },
-        }).emit(
-          RetentionEvents.PickedPeriod({ period: msg.period, ...(range === undefined ? {} : { range }) }),
-        );
-      },
+      PickedPeriod: (msg) => $.emit(RetentionEvents.PickedPeriod({ period: msg.period })),
       PickedStart: (msg) =>
         $.emit(RetentionEvents.PickedStart(msg.start === undefined ? {} : { start: msg.start })),
       PickedReturn: (msg) =>
@@ -153,12 +104,21 @@ export const Retention = Html.component({
     const { period, options } = h.props;
     const result = h.queries.retention;
     const failure = failureOf(result);
-    const span = Math.max(spanOf(h.props.time), leastMs(period));
+    const span = leastMs(period);
+    const least = rangeLabel(RETENTION_SPANS[period])
+      .replace(/^Last /, '')
+      .toLowerCase();
     // About how many cohorts the span holds, for the table's place while it's read.
     const cohorts = Math.min(16, Math.ceil(span / PERIOD_MS[period]) + 1);
     return Panel(h, {
       title: 'Retention',
       description: `Share of signed-in users who came back, by the ${period} they started`,
+      // The tab's own window, where the console's time picker would say it.
+      actions: [
+        h.span
+          .class('retention-window')
+          .children(Icon(h, 'calendar', 's'), rangeLabel(RETENTION_SPANS[period])),
+      ],
       flush: true,
       dimmed: AsyncResult.isSuccess(result) && result.waiting,
       children: [
@@ -199,8 +159,21 @@ export const Retention = Html.component({
         AsyncResult.isSuccess(result)
           ? cohortsTable(h, result.value, model.at)
           : failure !== undefined
-            ? h.p.class('t-secondary px-4 py-6').attr('role', 'alert').children(failureMessage(failure))
-            : cohortsLoading(h, cohorts),
+            ? ErrorState(h, {
+                key: 'error',
+                props: {
+                  title: "Couldn't load the cohorts",
+                  inline: true,
+                  height: cohortsRoom(cohorts),
+                  failure,
+                },
+              })
+            : cohortsLoading(h, cohorts, period),
+        h.footer
+          .class('panel-footer t-small t-secondary')
+          .children(
+            `${period === 'week' ? 'Weekly' : 'Daily'} cohorts need ${least} of data, so this tab uses the last ${least}.`,
+          ),
       ],
     });
   },
@@ -213,9 +186,10 @@ const cohortsTable = (
 ) => {
   if (retention.cohorts.length === 0) {
     return EmptyState(h, {
+      icon: 'group',
       title: 'No signed-in users in this range',
       children: [
-        'Retention follows users across sessions, so it counts those signed in with the platform’s login.',
+        "Retention follows users across sessions, so it counts those signed in with the platform's login.",
       ],
     });
   }
@@ -304,26 +278,53 @@ const cohortsTable = (
   );
 };
 
-/** The triangle while it's read: its header and rows at their heights. */
-const cohortsLoading = <M>(h: Html.H<M>, count: number) =>
-  h.div
-    .class('flex flex-col gap-0.5 px-4 pt-2.5 pb-3.5')
+/**
+ * The room the triangle takes while it's read, px: its padding (8 + 12), the table's head (32) and
+ * rows (36) with 2px between and round them, and the readout's line (16) 8px under it.
+ */
+const cohortsRoom = (count: number) => 20 + 2 + 34 + count * 38 + 8 + 16;
+
+/**
+ * The triangle while it's read, in the table it will be: its columns named, its rows' cells as
+ * shimmers at their height, and the readout's line under it, so the card is as tall as it will be.
+ */
+const cohortsLoading = <M>(h: Html.H<M>, count: number, period: RetentionPeriod) => {
+  const noun = period === 'week' ? 'Week' : 'Day';
+  return h.div
+    .class('flex flex-col gap-2 px-4 pt-2 pb-3')
     .attr('aria-busy', 'true')
     .children(
-      h.div.class('flex h-8 items-center').children(Skeleton(h, 'h-3 w-20')),
-      Array.from({ length: count }, (_, r) =>
-        h.div
-          .key(String(r))
-          .class('flex h-9 items-center gap-0.5')
-          .children(
-            Skeleton(h, 'mr-2 h-3.5 w-12'),
-            Skeleton(h, 'mr-2 h-3.5 w-10'),
-            Array.from({ length: Math.max(1, count - r) }, (_c, c) =>
-              Skeleton(h, 'h-full flex-1')
-                .key(`c${c}`)
-                .style({ opacity: String(1 - c * (0.7 / count)) }),
+      h.div.class('retention-scroll scrollbar-thin').children(
+        h.table.class('retention').children(
+          h.thead.children(
+            h.tr.children(
+              h.th.class('retention-cohort').attr('scope', 'col').children('Cohort'),
+              h.th.class('retention-users').attr('scope', 'col').children('Users'),
+              Array.from({ length: count }, (_, i) =>
+                h.th.key(String(i)).class('retention-period').attr('scope', 'col').children(`${noun} ${i}`),
+              ),
             ),
-            Array.from({ length: Math.min(count, r) }, (_g, c) => h.span.key(`g${c}`).class('flex-1')),
           ),
+          h.tbody.children(
+            Array.from({ length: count }, (_, r) =>
+              h.tr.key(String(r)).children(
+                h.th.class('retention-cohort').children(Skeleton(h, 'h-3.5 w-12')),
+                h.td.class('retention-users').children(Skeleton(h, 'ml-auto h-3.5 w-10')),
+                Array.from({ length: count }, (_c, c) =>
+                  h.td
+                    .key(String(c))
+                    .class('h-9 p-0')
+                    .children(
+                      c < count - r
+                        ? Skeleton(h, 'h-9 w-full').style({ opacity: String(1 - c * (0.7 / count)) })
+                        : null,
+                    ),
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
+      h.p.class('retention-readout t-small').attr('aria-hidden', 'true').children('\u200b'),
     );
+};

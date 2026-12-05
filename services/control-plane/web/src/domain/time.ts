@@ -15,16 +15,6 @@ export interface TimeSearch {
   readonly to?: number | undefined;
 }
 
-/**
- * The least span a view reads (Retention's cohorts), as a relative range; the
- * time picker then offers `presets` (each at least as long) and says why.
- */
-export interface AtLeast {
-  readonly range: string;
-  readonly presets: readonly string[];
-  readonly reason: string;
-}
-
 export const RANGE_PATTERN = /^(\d{1,3})(m|h|d)$/;
 
 const UNIT_MS = { m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
@@ -122,7 +112,9 @@ export function timeFormat(
 /** "Last 24 hours", or the absolute window as dates and times. */
 export function describeTime(search: TimeSearch, utc: boolean): string {
   if (search.from !== undefined && search.to !== undefined) {
-    const sameDay = new Date(search.from).toDateString() === new Date(search.to).toDateString();
+    // The same day in the zone the label is written in (UTC when that's on), not the browser's.
+    const date = timeFormat(utc, { year: 'numeric', month: 'numeric', day: 'numeric' });
+    const sameDay = date(search.from) === date(search.to);
     const day = timeFormat(utc, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
     const time = timeFormat(utc, { hour: '2-digit', minute: '2-digit' });
     return `${day(search.from)} – ${sameDay ? time(search.to) : day(search.to)}${utc ? ' UTC' : ''}`;
@@ -155,16 +147,24 @@ export function rangeShort(range: string): string {
   return weeks === undefined ? range : `${weeks}w`;
 }
 
-/** Axis ticks: time of day within two days, dates beyond. */
+/** The longest span an axis labels by time of day (its midnights by date); longer ones read in dates. */
+export const CLOCK_AXIS_MS = 3 * 86_400_000;
+
+/** Axis ticks: time of day within three days, dates beyond. */
 export function axisTimeFormat(spanMs: number, utc: boolean): (value: Date) => string {
-  return spanMs <= 2 * 86_400_000
+  return spanMs <= CLOCK_AXIS_MS
     ? timeFormat(utc, { hour: '2-digit', minute: '2-digit' })
     : timeFormat(utc, { month: 'short', day: 'numeric' });
 }
 
-/** A bucket's label in a tooltip: its start, with the date when the range spans days. */
-export function bucketFormat(spanMs: number, utc: boolean): (value: Date | number) => string {
-  return spanMs <= 86_400_000
+/**
+ * A bucket's label in a tooltip: its start, with the date when the chart's `from` and `to` (its
+ * end, exclusive) fall on different days, whatever the span between: an hour across midnight's
+ * "23:30" and "00:30" are on two days.
+ */
+export function bucketFormat(from: number, to: number, utc: boolean): (value: Date | number) => string {
+  const day = timeFormat(utc, { year: 'numeric', month: 'numeric', day: 'numeric' });
+  return day(from) === day(Math.max(from, to - 1))
     ? timeFormat(utc, { hour: '2-digit', minute: '2-digit' })
     : timeFormat(utc, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }

@@ -38,23 +38,29 @@
     padding-right: 16px;
     border-right: 1px solid var(--divider);
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 500;
     line-height: 20px;
     white-space: nowrap;
   }
+  /*
+   * One line at any width it's drawn on one, loading or loaded: where it came from gives way first
+   * (its message cut short), then the domain. A fact that wrapped onto a second line would make the
+   * strip as tall as the facts happen to be wide.
+   */
   .live-facts {
     display: flex;
     flex: 1 1 0;
-    flex-wrap: wrap;
     align-items: center;
     gap: 6px 0;
     min-width: 0;
     margin: 0;
+    overflow: hidden;
     font-size: 13px;
   }
   .live-fact {
     display: flex;
+    flex: none;
     align-items: center;
     min-width: 0;
     padding: 0 14px;
@@ -78,6 +84,13 @@
   }
   .live-fact[data-fact='source'] > dd {
     width: 100%;
+  }
+  /* A long domain gives way too, far less: only once the source has none left to give. */
+  .live-fact[data-fact='domain'] {
+    flex: 0 0.05 auto;
+  }
+  .live-fact[data-fact='domain'] > dd {
+    overflow: hidden;
   }
   .live-actions {
     display: flex;
@@ -116,14 +129,61 @@
   }
 
   /* ── Health: tiles between hairlines, each with its trend along the bottom ─ */
+  /*
+   * All in a row down to 50rem (30rem for three or four), then three to a row (six go three and
+   * three, never five and one; five go three and two, the two sharing their row), then two, the odd
+   * one out taking the whole of the last row. Five and six tiles, or three and four, take as many
+   * rows as each other at every width, so a page whose tile set isn't known yet (whether the stage
+   * measures visitors) draws its tiles' room right anyway.
+   */
+  .tiles-frame {
+    container: tiles / inline-size;
+  }
   .tiles {
+    --tiles: 6;
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    grid-template-columns: repeat(var(--tiles), minmax(0, 1fr));
     overflow: hidden;
     border: 1px solid var(--divider);
     border-radius: var(--radius-container);
     background: var(--surface);
     box-shadow: var(--shadow-container);
+  }
+  .tiles-frame[data-count='3'] > .tiles {
+    --tiles: 3;
+  }
+  .tiles-frame[data-count='4'] > .tiles {
+    --tiles: 4;
+  }
+  .tiles-frame[data-count='5'] > .tiles {
+    --tiles: 5;
+  }
+  /* Each rule below is as specific as those above (a count's), so the narrower width wins. */
+  @container tiles (width < 50rem) {
+    .tiles-frame[data-count='6'] > .tiles {
+      --tiles: 3;
+    }
+    /* Six columns: the first three tiles take two each, the last two three each. */
+    .tiles-frame[data-count='5'] > .tiles {
+      --tiles: 6;
+    }
+    .tiles-frame[data-count='5'] > .tiles > .tile {
+      grid-column: span 2;
+    }
+    .tiles-frame[data-count='5'] > .tiles > .tile:nth-child(n + 4) {
+      grid-column: span 3;
+    }
+  }
+  @container tiles (width < 30rem) {
+    .tiles-frame[data-count] > .tiles {
+      --tiles: 2;
+    }
+    .tiles-frame[data-count] > .tiles > .tile:nth-child(n) {
+      grid-column: auto;
+    }
+    .tiles-frame[data-count] > .tiles > .tile:last-child:nth-child(odd) {
+      grid-column: 1 / -1;
+    }
   }
   /* Each tile draws the hairlines on its left and top; the card's edge hides those at its border. */
   .tile {
@@ -138,15 +198,25 @@
   }
   .tile-label {
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: 12px;
     line-height: 18px;
   }
+  /*
+   * The note under the figure on every tile, at every width and for every app: a tile is one height
+   * whatever its width or its numbers, so its skeleton (the same frame) is that height too.
+   */
   .tile-figure {
     display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 2px 8px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
     min-width: 0;
+    min-height: 46px;
+  }
+  .tile-figure > :not(.tile-value) {
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
   }
   .tile-value {
     color: var(--heading);
@@ -158,26 +228,6 @@
     white-space: nowrap;
   }
   .tile-value[data-tone='bad'] {
-    color: var(--bad);
-  }
-  .tile-delta {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    color: var(--text-2);
-    font-size: 12px;
-    line-height: 16px;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-  .tile-delta > .icon {
-    width: 12px;
-    height: 12px;
-  }
-  .tile-delta[data-tone='ok'] {
-    color: var(--ok);
-  }
-  .tile-delta[data-tone='bad'] {
     color: var(--bad);
   }
   .tile-spark {
@@ -224,7 +274,7 @@
     min-width: 0;
     overflow: hidden;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: 12px;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -246,6 +296,19 @@
     align-content: start;
     gap: 20px;
     min-width: 0;
+  }
+  .overview-late {
+    display: contents;
+  }
+  /* One column: the cards are its rows, and the custom metrics (known only once read, and often
+     none) go last, so arriving moves none of the second column's cards. */
+  @media (width < 75rem) {
+    .overview-column {
+      display: contents;
+    }
+    .overview-late > * {
+      order: 1;
+    }
   }
 
   /* A card's rows, between hairlines; a row that's a link lights up under the pointer. */
@@ -276,18 +339,61 @@
   .card-more {
     padding: 10px 16px;
     border-top: 1px solid var(--divider-2);
-    font-size: 12.5px;
+    font-size: 12px;
   }
 
   /* ── Needs attention ───────────────────────────────────────────────────── */
+  /*
+   * Beside the other column, the card is as tall as the rows it holds (`--attn-rows`, never fewer
+   * than ATTENTION_ROWS): what it finds can't move the cards under it. Every row is one height, so a
+   * row that lands in a place held for it moves none under it either.
+   */
+  .attn-body {
+    display: flex;
+    flex-direction: column;
+  }
+  @media (width >= 75rem) {
+    .attn-body {
+      min-height: calc(var(--attn-rows, 4) * 61px - 1px);
+    }
+  }
+  .attn-body > .empty {
+    flex: 1;
+    align-content: center;
+  }
+  .attn-body > .card-more {
+    margin-top: auto;
+  }
   .attn-row {
     display: grid;
     grid-template-columns: 28px minmax(0, 1fr) auto;
     align-items: center;
     column-gap: 12px;
+    min-height: 60px;
     padding: 10px 16px;
     color: inherit;
     text-decoration: none;
+  }
+  /* What the card looked for and found none of, in the middle of the room its rows leave. */
+  .attn-rest {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    text-align: center;
+  }
+  .attn-rest-line {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+  }
+  .attn-rest-icon {
+    display: grid;
+    place-items: center;
+    color: var(--ok);
   }
   .attn-icon {
     display: grid;
@@ -325,10 +431,20 @@
   .attn-detail {
     overflow: hidden;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: 12px;
     line-height: 18px;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  /* A figure that couldn't be read: a quiet mark in its place, which says so on hover. */
+  .attn-unread {
+    display: inline-flex;
+    flex: none;
+    color: var(--text-2);
+  }
+  .attn-checking {
+    display: inline-flex;
+    color: var(--text-2);
   }
   .attn-meta {
     color: var(--text-2);
@@ -336,11 +452,16 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
-  .attn-clear {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 14px 16px;
+  /* A source with nothing new: no tone, and a title that doesn't compete with the rows that need action. */
+  .attn-row[data-quiet] .attn-title {
+    color: var(--text);
+    font-weight: 400;
+  }
+  /* Another range's figures while this one's are read: shown, faded, as the Errors list's are. */
+  .attn-row [data-stale],
+  .attn-clear-line[data-stale] {
+    opacity: 0.55;
+    transition: opacity var(--motion-slow);
   }
 
   /* ── Routes: the method quiet beside the path ──────────────────────────── */
@@ -353,25 +474,28 @@
     flex: none;
     width: 3.5em;
     color: var(--text-2);
-    font: 500 11.5px var(--font-code);
+    font: 500 11px var(--font-code);
   }
   .top-route-path {
+    display: flex;
+    min-width: 0;
+  }
+  .top-route-head,
+  .top-route-tail {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  /* A phone sets the method over the path, which wraps at its slashes rather than being cut. */
+  /* The last segment gives way only once the start is down to its ellipsis. */
+  .top-route-tail {
+    flex: none;
+    max-width: 80%;
+  }
+  /* A phone keeps the method as a short prefix on the path's line (the 5xx column gives way). */
   @media (width < 40rem) {
-    .top-route {
-      flex-direction: column;
-    }
     .top-route-method {
       width: auto;
-      font-size: 10.5px;
-      line-height: 14px;
-    }
-    .top-route-path {
-      white-space: normal;
+      margin-right: 6px;
     }
   }
 
@@ -382,7 +506,14 @@
     grid-template-columns: 28px minmax(0, 1fr) auto;
     align-items: center;
     column-gap: 12px;
+    min-height: 58px;
     padding: 10px 16px;
+  }
+  /* No other stage: a line as tall as the row held for one while the stages were read. */
+  .stage-none {
+    display: flex;
+    align-items: center;
+    min-height: 58px;
   }
   .stage-card-icon {
     display: grid;
@@ -433,78 +564,76 @@
     color: var(--bad);
   }
 
-  /* ── Resources: what's declared, then how to add the rest ──────────────── */
-  .res-row {
-    display: grid;
-    grid-template-columns: 16px auto minmax(0, 1fr) auto;
+  /* ── Resources: what's declared, as chips; then what isn't ─────────────── */
+  .res-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .res-chip {
+    display: inline-flex;
     align-items: center;
-    column-gap: 10px;
-    min-height: 38px;
-    padding: 8px 16px;
-    color: inherit;
-    text-decoration: none;
-  }
-  .res-row > .icon {
-    color: var(--text-2);
-  }
-  .res-name {
-    overflow: hidden;
+    gap: 6px;
+    max-width: 100%;
+    height: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
     color: var(--heading);
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    font-size: 13px;
+    text-decoration: none;
+    transition:
+      background var(--motion-fast) var(--ease-responsive),
+      border-color var(--motion-fast) var(--ease-responsive);
   }
-  .res-kind {
+  .res-chip:not([data-held]):hover {
+    border-color: var(--btn-border-hover);
+    background: var(--hover);
+  }
+  .res-chip > .icon {
     color: var(--text-2);
-    font-size: 12px;
   }
-  .res-value {
+  .res-chip-name {
+    min-width: 0;
     overflow: hidden;
-    max-width: 14rem;
-    color: var(--text-2);
-    font-size: 12.5px;
-    text-align: right;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .res-missing {
-    border-top: 1px solid var(--divider-2);
-    background: var(--subtle);
-    border-radius: 0 0 calc(var(--radius-container) - 1px) calc(var(--radius-container) - 1px);
-  }
-  .res-missing-title {
-    padding: 10px 16px 2px;
+  .res-chip-kind {
     color: var(--text-2);
     font-size: 12px;
-    font-weight: 500;
   }
-  .res-missing .card-list > li + li {
-    border-top: 0;
-  }
-  .res-absent {
-    display: grid;
-    grid-template-columns: 16px minmax(0, 1fr);
-    column-gap: 10px;
-    padding: 6px 16px 8px;
-  }
-  .res-absent > .icon {
-    margin-top: 2px;
+  .res-note {
+    margin-top: 10px;
     color: var(--text-2);
-  }
-  .res-absent-name {
-    color: var(--text);
-  }
-  .res-absent-how {
-    color: var(--text-2);
-    font-size: 12.5px;
-    line-height: 18px;
+    font-size: 12px;
+    line-height: 16px;
   }
 
   /* ── Recent deployments ────────────────────────────────────────────────── */
+  /* Beside the other column, three rows (RECENT_SHOWN) whatever the stage has: it never moves the cards under it. */
+  .recent-body {
+    display: flex;
+    flex-direction: column;
+  }
+  @media (width >= 75rem) {
+    .recent-body {
+      min-height: calc(3 * 58px + 2px);
+    }
+  }
+  .recent-body > .card-note {
+    margin-block: auto;
+    text-align: center;
+  }
   .recent-row {
     display: grid;
     grid-template-columns: 8px minmax(0, 1fr) auto;
     align-items: center;
     column-gap: 12px;
+    min-height: 58px;
     padding: 10px 16px;
     color: inherit;
     text-decoration: none;

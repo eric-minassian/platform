@@ -1,8 +1,34 @@
-import { describe, expect, it } from '@effect/vitest';
-import { Effect } from 'effect';
+import { afterEach, describe, expect, it } from '@effect/vitest';
+import { Effect, Schema } from 'effect';
 import { HtmlLocator } from 'effect/ui/html/testing';
 import { Locator } from 'effect/ui/testing';
+import { stageMemory } from '../queries/remembered.ts';
 import { currentRoute, requested, unnamedControls, withConsole } from '../testing/console.ts';
+
+/** What the list remembers of itself, by the org it was narrowed to (none: ''). */
+const listed = stageMemory(
+  'apps-list',
+  Schema.Array(Schema.Struct({ org: Schema.NullOr(Schema.String), apps: Schema.Finite })),
+);
+
+/** A browser's storage, for the page to remember what it showed in. */
+const storage = () => {
+  const items: Record<string, string> = {};
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: {
+      getItem: (key: string) => items[key] ?? null,
+      setItem: (key: string, value: string) => {
+        items[key] = value;
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+};
+
+afterEach(() => {
+  Reflect.deleteProperty(globalThis, 'localStorage');
+});
 
 const table = HtmlLocator.role('table');
 const appLink = (name: string) => HtmlLocator.role('link', { name }).pipe(Locator.inside(table));
@@ -56,6 +82,26 @@ describe('apps', () => {
       }),
     ),
   );
+
+  it.live('the list remembers its orgs and how many apps each has, so its next load holds those rows', () => {
+    storage();
+    return withConsole('/', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(appLink('notes')).toExist();
+        expect(listed.read('')).toEqual([
+          { org: 'demo', apps: 3 },
+          { org: 'kestrel', apps: 1 },
+        ]);
+        // A filter typed doesn't change what a load lists.
+        yield* play.type(HtmlLocator.role('searchbox', { name: 'Filter apps' }), 'atlas');
+        yield* play.expect(appLink('notes')).toBeAbsent();
+        expect(listed.read('')).toEqual([
+          { org: 'demo', apps: 3 },
+          { org: 'kestrel', apps: 1 },
+        ]);
+      }),
+    );
+  });
 
   it.live('the summary adds up the prod stages: how many apps, their traffic, errors and cost', () =>
     withConsole('/', (play) =>

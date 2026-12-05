@@ -12,7 +12,7 @@
     --topbar-height: 48px;
     position: relative;
     display: grid;
-    grid-template-columns: var(--nav-width) minmax(0, 1fr) auto;
+    grid-template-columns: var(--nav-width) minmax(0, 1fr);
     height: 100dvh;
     background: var(--canvas);
     transition: grid-template-columns var(--motion-slow) var(--ease-responsive);
@@ -135,6 +135,12 @@
     width: 1px;
     background: var(--divider);
   }
+  /* A row not known yet (a section that waits on the stage's parts): no hover, nothing to press. */
+  .nav-placeholder,
+  .nav-placeholder:hover {
+    background: none;
+    cursor: default;
+  }
   .nav-item[data-sub] {
     height: 30px;
     padding-left: 32px;
@@ -208,6 +214,9 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+    /* A line's height whatever it holds: its shimmer, nothing (the apps' read failed, or none), or
+       words. Collapsed, the name re-centred and dropped. */
+    min-height: 1lh;
     overflow: hidden;
     color: var(--text-2);
     font-size: 12px;
@@ -218,7 +227,10 @@
     height: 6px;
   }
   .scope-meta > .mono {
-    font-size: 11.5px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 11px;
     color: var(--text);
   }
   .scope-kind {
@@ -243,10 +255,11 @@
     padding: 0;
   }
   .scope[data-look='bar'] {
+    gap: 8px;
     height: 40px;
     width: auto;
     max-width: 100%;
-    padding: 0 8px 0 4px;
+    padding: 0 6px 0 4px;
     border-color: transparent;
     background: transparent;
     box-shadow: none;
@@ -280,6 +293,25 @@
   .nav-search > .kbd {
     background: var(--surface);
   }
+  /* A key's hint means nothing on a device with only touch: no Ctrl+K on Search, no Esc in the
+     palette or the switcher, no Help (its list of keys is what it's for), and no page's own
+     `.key-hint`. A sentence built around a key has a `.touch-hint` wording beside it, shown in its
+     place. */
+  .touch-hint {
+    display: none;
+  }
+  @media (hover: none) and (pointer: coarse) {
+    .nav-search > .kbd,
+    .palette-input > .kbd,
+    .scope-filter > .kbd,
+    .btn.topbar-help,
+    .key-hint {
+      display: none;
+    }
+    .touch-hint {
+      display: revert;
+    }
+  }
 
   /* The foot: the way out to every app, and the account. */
   .nav-foot {
@@ -309,6 +341,11 @@
   .nav-account[aria-expanded='true'] {
     background: var(--hover);
   }
+  /* The session couldn't be read: a warning in the avatar's place, amber as the top bar's notice. */
+  .nav-account > .avatar[data-tone='warn'] {
+    background: var(--warn-chip);
+    color: var(--warn);
+  }
   .nav-account-who {
     flex: 1;
     min-width: 0;
@@ -335,6 +372,7 @@
     width: 100%;
   }
   .shell[data-nav='folded'] .nav-label,
+  .shell[data-nav='folded'] .nav-placeholder-label,
   .shell[data-nav='folded'] .nav-caret,
   .shell[data-nav='folded'] .nav-search > .kbd,
   .shell[data-nav='folded'] .nav-account-who,
@@ -390,9 +428,13 @@
   }
 
   /* ── The page's panel: the top bar and the content ──────────────────── */
+  /* Every level from the panel to the page is `minmax(0, 1fr)` wide with `min-width: 0`, so nothing
+     in the bar or a page (a crowded bar, a long unbroken value) can widen the page past the screen:
+     what doesn't fit truncates or scrolls inside its own part. */
   .main {
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
     min-width: 0;
     min-height: 0;
     margin: 8px 8px 8px 0;
@@ -405,6 +447,7 @@
   .topbar-wrap {
     position: relative;
     z-index: 6;
+    min-width: 0;
     border-bottom: 1px solid var(--divider);
     background: var(--surface);
   }
@@ -473,32 +516,82 @@
   .crumbs [aria-current='page'] {
     color: var(--heading);
   }
-  .api-notice {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    height: 30px;
-    padding: 0 3px 0 10px;
-    border: 1px solid var(--warn-flash-border);
-    border-radius: var(--radius-control);
+  /* Reads failed (`ReadsNotice`): an amber control in the bar's row, which lists them. Its root is
+     the bar's spacer and the control sits at its right end, so it appears in free room and moves
+     nothing; its own width is the spacer's least, so crowded, the crumbs give way, not the controls. */
+  .reads-notice {
+    display: flex;
+    flex: 1 1 0;
+    justify-content: flex-end;
+  }
+  /* Two classes, and `.btn`'s own states named: they outrank the plain button's grey, which comes
+     later. */
+  .btn.reads-notice-trigger {
+    padding: 0 10px;
+    border-color: var(--warn-flash-border);
     background: var(--warn-flash);
     color: var(--flash-text);
-    font-size: 12.5px;
-    white-space: nowrap;
+    font-size: 12px;
   }
-  .api-notice > .icon {
+  .btn.reads-notice-trigger:hover:not(:disabled),
+  .btn.reads-notice-trigger:active:not(:disabled),
+  .btn.reads-notice-trigger[data-popup-open] {
+    border-color: var(--warn);
+    background: var(--warn-flash);
+    color: var(--flash-text);
+  }
+  .btn.reads-notice-trigger > .icon,
+  .btn.reads-notice-trigger:hover:not(:disabled) > .icon {
     color: var(--warn);
   }
-  .api-notice .btn {
-    --control-height-s: 22px;
-    padding: 0 7px;
+  .pop.reads-pop {
+    width: 260px;
+    padding: 12px;
+  }
+  .reads-pop-title {
+    margin: 0;
+    color: var(--heading);
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .reads-pop-note {
+    margin: 2px 0 0;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .reads-pop-list {
+    display: grid;
+    gap: 6px;
+    margin: 10px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .reads-pop-list > li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
+  }
+  .reads-pop-list .icon {
+    color: var(--warn);
+  }
+  .reads-pop-actions {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 12px;
   }
   .content {
     position: relative;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     min-height: 0;
     min-width: 0;
     overflow: hidden;
+  }
+  /* A page's heading takes focus that a navigation dropped (`settleFocus` in AppShell.ts): a
+     screen reader says where you are, and Tab goes on from there. It isn't a control: no ring. */
+  .content h1[tabindex='-1']:focus {
+    outline: none;
   }
 
   /* A page: its scrolling body, and the inspector when a row is open. */
@@ -515,6 +608,16 @@
     min-width: 0;
     overflow: auto;
     scrollbar-gutter: stable;
+  }
+  /* A page whose code is still loading (`ui/PageLoading.ts`) shows its header's place only after a
+     moment, so a quick load never shows one skeleton and then the page's own. */
+  .page-loading {
+    animation: fade-in var(--motion-slow) var(--ease-responsive) 300ms both;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .page-loading {
+      animation-duration: 1ms;
+    }
   }
   .page {
     display: grid;
@@ -539,6 +642,9 @@
   .frame-body:has(> .page[data-fill]) {
     overflow: hidden;
     scrollbar-gutter: auto;
+  }
+  .page[data-in-place] {
+    animation: none;
   }
   @media (prefers-reduced-motion: reduce) {
     .page {
@@ -615,23 +721,46 @@
     }
   }
 
-  /* ── Drawer: a second panel beside the page's ───────────────────────── */
+  /* ── Drawer: a glass sheet over the page's right side, under the top bar ─
+     It sits in the top layer (a dialog without a backdrop), so the page keeps its layout under it,
+     and the top bar's buttons that toggle it stay in reach. */
   .drawer {
-    display: grid;
-    grid-template-rows: var(--topbar-height) minmax(0, 1fr);
-    width: 320px;
-    min-height: 0;
-    margin: 8px 8px 8px 0;
-    border: 1px solid var(--divider);
+    position: fixed;
+    inset: calc(var(--topbar-height) + 16px) 16px auto auto;
+    display: flex;
+    flex-direction: column;
+    width: min(360px, calc(100vw - 32px));
+    max-height: calc(100dvh - var(--topbar-height) - 32px);
+    margin: 0;
+    border: 1px solid var(--popover-border);
     border-radius: var(--radius-container);
-    background: var(--surface);
-    box-shadow: var(--shadow-container);
+    background: var(--popover);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    color: var(--text);
+    box-shadow: var(--shadow-popover);
     overflow: hidden;
-    animation: inspector-in var(--motion-slow) var(--ease-expand);
+    translate: var(--drawer-swipe-movement-x, 0px) 0;
+    transition: translate 220ms var(--ease-drawer);
+  }
+  .drawer[data-starting-style],
+  .drawer[data-ending-style] {
+    translate: calc(100% + 24px) 0;
+  }
+  .drawer[data-ending-style] {
+    transition-timing-function: var(--ease-settle);
+  }
+  /* Without motion it's there at once: glass fading in would show the page's text through its own. */
+  @media (prefers-reduced-motion: reduce) {
+    .drawer {
+      transition: none;
+    }
   }
   .drawer-header {
     display: flex;
+    flex: none;
     align-items: center;
+    height: 48px;
     justify-content: space-between;
     gap: 8px;
     padding: 0 8px 0 16px;
@@ -644,14 +773,118 @@
     color: var(--heading);
   }
   .drawer-body {
+    flex: 0 1 auto;
     min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .drawer-row {
     display: grid;
     gap: 6px;
     padding: 14px 16px;
     border-bottom: 1px solid var(--divider-2);
+  }
+
+  /* ── The time picker on a phone: a sheet from the bottom ───────────────
+     The body scrolls between a fixed header and Apply, and the whole sheet rides above the
+     software keyboard (`--drawer-keyboard-inset`), so the field being typed in and Apply stay
+     in view. */
+  .time-sheet-viewport {
+    position: fixed;
+    inset: 0;
+    z-index: 51;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    padding: 48px 0 var(--drawer-keyboard-inset, 0px);
+  }
+  .time-sheet {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-top: 1px solid var(--popover-border);
+    border-radius: 16px 16px 0 0;
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-modal);
+    translate: 0 var(--drawer-swipe-movement-y, 0px);
+    transition: translate var(--motion-expand) var(--ease-drawer);
+  }
+  .time-sheet[data-starting-style],
+  .time-sheet[data-ending-style] {
+    translate: 0 100%;
+  }
+  .time-sheet[data-ending-style] {
+    transition-timing-function: var(--ease-settle);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .time-sheet {
+      transition: opacity var(--motion-slow) var(--ease-responsive);
+    }
+    .time-sheet[data-starting-style],
+    .time-sheet[data-ending-style] {
+      translate: none;
+      opacity: 0;
+    }
+  }
+  .time-sheet-form {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .time-sheet-header {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: space-between;
+    height: 48px;
+    padding: 0 8px 0 16px;
+    border-bottom: 1px solid var(--divider);
+  }
+  .time-sheet-body {
+    display: grid;
+    flex: 0 1 auto;
+    align-content: start;
+    gap: 16px;
+    min-height: 0;
+    padding: 12px 16px 16px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  /* With a window of its own, over the presets: the window on the left, Zoom out from it on the right. */
+  .time-sheet-back {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .time-presets {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 8px;
+  }
+  /* The ring inside the row: outside, a row's ring at the grid's edge lay on the popover's border. */
+  .time-presets > .menu-item:focus-visible {
+    outline-offset: -2px;
+  }
+  /* Rows a finger can hit. */
+  .time-sheet .time-presets > .menu-item {
+    min-height: 40px;
+  }
+  /* The popover: the sheet's layout at a pointer's density, tall enough not to scroll. */
+  .pop.time-pop {
+    width: 352px;
+    max-height: min(560px, calc(var(--available-height, 100dvh) - 8px));
+    padding: 0;
+  }
+  .time-pop .time-presets {
+    gap: 1px 4px;
+    padding: 4px;
+  }
+  .time-sheet-footer {
+    flex: none;
+    padding: 12px 16px max(12px, env(safe-area-inset-bottom));
+    border-top: 1px solid var(--divider);
   }
 
   /* ── The scope switcher's popup: apps on the left, stages on the right ─ */
@@ -681,7 +914,7 @@
     background: transparent;
     color: var(--heading);
     font: inherit;
-    font-size: 13.5px;
+    font-size: 13px;
     outline: none;
   }
   .scope-filter > input::placeholder {
@@ -778,6 +1011,10 @@
       width: min(var(--split-size, 440px), calc(100% - 40px));
       box-shadow: var(--shadow-inspector);
     }
+    /* Over the list, a stand-in for a picked row would only hide it. */
+    .frame > .split[data-placeholder] {
+      display: none;
+    }
   }
 
   /* ── Phone ──────────────────────────────────────────────────────────── */
@@ -806,13 +1043,27 @@
     .shell[data-sheet='nav'] > .nav {
       translate: 0 0;
     }
-    .shell[data-sheet='nav'] > .nav-sheet-backdrop {
+    /* With reduced motion the sheet is there or not, without the slide; the backdrop still fades. */
+    @media (prefers-reduced-motion: reduce) {
+      .shell > .nav {
+        transition: none;
+      }
+    }
+    /* The dimming fades in with the sheet and out as it slides away, over the slide's time; closed,
+       it lets taps through. */
+    .nav-sheet-backdrop {
       display: block;
       position: fixed;
       z-index: 39;
       inset: 0;
       background: var(--overlay);
-      animation: fade-in var(--motion-slow) var(--ease-responsive);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity var(--motion-expand) var(--ease-drawer);
+    }
+    .shell[data-sheet='nav'] > .nav-sheet-backdrop {
+      opacity: 1;
+      pointer-events: auto;
     }
     .main {
       margin: 0;
@@ -834,6 +1085,26 @@
       min-width: 0;
       flex: 0 1 auto;
     }
+    /* Tighter than a pointer's bar: a window of its own ("02:30–20:30") takes room the app's name
+       would otherwise give up. */
+    .topbar .time-trigger {
+      gap: 5px;
+      padding: 0 8px;
+    }
+    .topbar-sep {
+      margin: 0 2px;
+    }
+    /* Beside the app, the window and the drawers, the notice is its amber icon: its list says the rest. */
+    .btn.reads-notice-trigger {
+      flex: none;
+      width: var(--control-height);
+      height: var(--control-height);
+      padding: 0;
+      justify-content: center;
+    }
+    .reads-notice-label {
+      display: none;
+    }
     .topbar-wrap .section-tabs {
       display: flex;
       padding: 0 8px;
@@ -846,14 +1117,19 @@
     .page[data-fill] {
       padding-bottom: 88px;
     }
+    /* A phone's drawer covers the screen; its close button is the way back. Solid, as the page
+       showing through a whole screen of glass reads as clutter, not depth. */
     .drawer {
-      position: fixed;
-      z-index: 45;
       inset: 0;
       width: auto;
-      margin: 0;
+      max-height: none;
+      padding-top: env(safe-area-inset-top);
       border: 0;
       border-radius: 0;
+      background: var(--canvas);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      box-shadow: none;
     }
     .frame > .split {
       position: fixed;
@@ -902,7 +1178,7 @@
       background: none;
       color: var(--text-2);
       font: inherit;
-      font-size: 10.5px;
+      font-size: 11px;
       font-weight: 500;
       text-decoration: none;
       transition:

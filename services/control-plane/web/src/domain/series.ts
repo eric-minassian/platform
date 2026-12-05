@@ -5,11 +5,46 @@
  */
 import {
   describeQuery,
+  type MetricsView,
   type NamedSeriesQuery,
+  type SeriesMetric,
   type SeriesQuery,
   type SeriesResponse,
 } from '@ericminassian/platform-core';
 import { fmtMs, fmtNum, fmtUsd } from './format.ts';
+
+/** Each metric's name, as the query editor lists it. */
+export const METRIC_LABELS: Record<SeriesMetric, string> = {
+  requests: 'Requests',
+  page_views: 'Page views',
+  edge_requests: 'Edge requests',
+  latency: 'Latency',
+  cold_starts: 'Cold starts',
+  jobs: 'Job runs',
+  job_duration: 'Job duration',
+  custom: 'Custom metric',
+  rate_limit: 'Rate limit checks',
+  realtime: 'Realtime',
+  visitors: 'Visitors',
+  sessions: 'Sessions',
+  browser_views: 'Browser page views',
+  browser_errors: 'Browser errors',
+  failed_calls: 'Failed calls',
+  vitals: 'Web vitals',
+  events: 'Events',
+};
+
+/**
+ * What a view's chart reads, in words, for its failure ("Couldn't load the requests"): its one
+ * query's label, or the metric its queries share, else its series.
+ */
+export function viewSubject(view: MetricsView): string {
+  const [first, ...rest] = view.queries;
+  if (first === undefined) return 'series';
+  if (rest.length === 0 && first.label) return first.label.toLowerCase();
+  if (rest.some((q) => q.metric !== first.metric)) return 'series';
+  return first.metric === 'realtime' ? 'realtime measures' : METRIC_LABELS[first.metric].toLowerCase();
+}
 
 /**
  * Colors for series that are categories, in their validated order (adjacent
@@ -73,6 +108,8 @@ function makeFormatter(unit: string): (value: number) => string {
       return (v) => `${v >= 10 || v === 0 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2)}%`;
     case 'per_second':
       return (v) => `${plain(v)}/s`;
+    case 'per_minute':
+      return (v) => `${plain(v)}/min`;
     case 'count':
       return plain;
     case 'usd':
@@ -94,6 +131,8 @@ export function unitLabel(unit: string): string {
       return 'percent';
     case 'per_second':
       return 'per second';
+    case 'per_minute':
+      return 'per minute';
     case 'count':
       return 'count';
     default:
@@ -167,14 +206,15 @@ export function linesOf(
     query.groupBy === 'job' && ordered.filter((o) => jobName(o.key) === jobName(key)).length === 1
       ? jobName(key)
       : key;
-  return ordered.map((s) => {
-    const grouped = query.groupBy !== undefined;
-    const kept = outcomeOf(query);
+  const grouped = query.groupBy !== undefined;
+  const kept = outcomeOf(query);
+  const keptColor = kept === undefined ? undefined : STATUS_COLORS[kept];
+  return ordered.map((s, i) => {
     const color =
       (grouped && (query.groupBy === 'status' || query.groupBy === 'outcome')
         ? STATUS_COLORS[s.key]
         : undefined) ??
-      (!grouped && kept !== undefined ? STATUS_COLORS[kept] : undefined) ??
+      (keptColor === undefined ? undefined : grouped ? shadeOf(keptColor, i) : keptColor) ??
       (!grouped &&
       PERCENTILE_COLORS[query.stat] &&
       (query.metric === 'latency' || query.metric === 'job_duration')
@@ -196,7 +236,7 @@ export function linesOf(
 /**
  * The one outcome a query keeps, so its line is drawn in that outcome's color: a count of failed
  * runs or realtime errors is red, not "the first series". A query grouped by something else (failed
- * runs by job) keeps categorical colors, since its lines must be told apart.
+ * runs by job) draws its lines in shades of that color (`shadeOf`), so it still reads as failures.
  */
 function outcomeOf(query: NamedSeriesQuery): string | undefined {
   const { filter } = query;
@@ -204,6 +244,23 @@ function outcomeOf(query: NamedSeriesQuery): string | undefined {
   if (filter.outcome !== undefined) return filter.outcome;
   if (filter.status?.length === 1) return filter.status[0];
   return query.metric === 'realtime' && filter.measure === 'errors' ? 'error' : undefined;
+}
+
+/**
+ * The `i`th shade of an outcome's color, for its lines split by another dimension: the color itself,
+ * then lighter and darker by turns (towards the surface, then the heading's ink), so neighbors in a
+ * stack stay apart in either theme.
+ */
+export function shadeOf(base: string, i: number): string {
+  const shades = [
+    base,
+    `color-mix(in srgb, ${base} 62%, var(--surface))`,
+    `color-mix(in srgb, ${base} 68%, var(--heading))`,
+    // No further than this: a dark theme's surface is black, and a light one's heading nearly so.
+    `color-mix(in srgb, ${base} 42%, var(--surface))`,
+    `color-mix(in srgb, ${base} 48%, var(--heading))`,
+  ];
+  return shades[i % shades.length]!;
 }
 
 /** A slot allocator for one chart: each call hands out the next categorical color. */
@@ -223,15 +280,29 @@ export interface LineSummary {
   readonly last: number | null;
 }
 
-export function summarize(values: ReadonlyArray<number | null>): LineSummary {
-  const present = values.filter((v): v is number => v !== null && Number.isFinite(v));
-  if (present.length === 0) return { total: null, avg: null, min: null, max: null, last: null };
-  const total = present.reduce((a, b) => a + b, 0);
+/**
+ * A line's figures over the window. The buckets from `over` on are partial (still counting, or cut
+ * short by the window's end), so their values are part of a bucket's: they'd read as its lowest and
+ * latest, and a percentile of their first few requests as anything. They count in the total, and in
+ * an `additive` line's max, which a part of a bucket can only fall short of.
+ */
+export function summarize(
+  values: ReadonlyArray<number | null>,
+  { over = values.length, additive = false }: { readonly over?: number; readonly additive?: boolean } = {},
+): LineSummary {
+  const numbers = (vs: ReadonlyArray<number | null>) =>
+    vs.filter((v): v is number => v !== null && Number.isFinite(v));
+  const all = numbers(values);
+  if (all.length === 0) return { total: null, avg: null, min: null, max: null, last: null };
+  const settled = numbers(values.slice(0, over));
+  // A window of one partial bucket has nothing else to go by.
+  const whole = settled.length > 0 ? settled : all;
+  const total = all.reduce((a, b) => a + b, 0);
   return {
     total,
-    avg: total / present.length,
-    min: Math.min(...present),
-    max: Math.max(...present),
-    last: present.at(-1) ?? null,
+    avg: whole.reduce((a, b) => a + b, 0) / whole.length,
+    min: Math.min(...whole),
+    max: Math.max(...(additive ? all : whole)),
+    last: whole.at(-1) ?? null,
   };
 }

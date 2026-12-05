@@ -9,7 +9,7 @@ import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
 import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Command, UiSchema } from 'effect/ui';
-import { Html } from 'effect/ui/html';
+import { Html, HtmlCommand } from 'effect/ui/html';
 import { Dialog, ToastProvider } from 'effect/ui/kit';
 import { failureMessage } from '#domain/errors';
 import { resolutionOf } from '#domain/view';
@@ -29,6 +29,45 @@ const TimeSearchSchema = Schema.Struct({
   to: Schema.optional(Schema.Finite),
 });
 
+/** The fields Enter sends focus to when the form is missing what they hold. */
+const WeightInput = Html.ref('ExperimentWeight', 'input');
+const RolloutInput = Html.ref('ExperimentRollout', 'input');
+
+/**
+ * What a start still needs, in the form's order: the field to focus for each, and how the footer
+ * says it. Empty once it can start.
+ */
+const needsOf = (
+  variants: ReadonlyArray<string>,
+  model: {
+    readonly goal: AnalyticsStep | null;
+    readonly split: Readonly<Record<string, number>>;
+    readonly rollout: number;
+  },
+): ReadonlyArray<{
+  readonly field: 'goal' | 'rollout' | { readonly weight: string };
+  readonly text: string;
+}> => {
+  const control = variants[0]!;
+  const others = variants.slice(1);
+  return [
+    model.goal === null ? { field: 'goal' as const, text: 'a goal' } : undefined,
+    (model.split[control] ?? 0) > 0
+      ? undefined
+      : { field: { weight: control }, text: 'a weight on the control' },
+    others.some((v) => (model.split[v] ?? 0) > 0)
+      ? undefined
+      : { field: { weight: others[0] ?? control }, text: 'a weight on another variant' },
+    model.rollout > 0 ? undefined : { field: 'rollout' as const, text: 'a share in the experiment' },
+  ].filter((n) => n !== undefined);
+};
+
+/** `Needs a goal and a weight on the control.` */
+const needsText = (needs: ReadonlyArray<{ readonly text: string }>) => {
+  const words = needs.map((n) => n.text);
+  return `Needs ${words.slice(0, -1).join(', ')}${words.length > 1 ? ' and ' : ''}${words.at(-1) ?? ''}.`;
+};
+
 /** A number field's value, clamped; a field emptied while typing keeps the last good number. */
 const numberOf = (value: string, min: number, max: number, last: number) => {
   const n = Number(value);
@@ -43,13 +82,26 @@ const StartMessage = UiSchema.TaggedEnum({
   RequestedClose: {},
   Succeeded: { id: Schema.String },
   Failed: { reason: Schema.String },
+  Exited: {},
 });
 
-export const StartEvents = UiSchema.TaggedEnum({ Closed: {}, Started: { id: Schema.String } });
+/** `Exited`: closed, its exit ended, so the owner can let it go (with the reads it holds). */
+export const StartEvents = UiSchema.TaggedEnum({
+  Closed: {},
+  Started: { id: Schema.String },
+  Exited: {},
+});
 
 export const StartExperimentDialog = Html.component({
   name: 'StartExperimentDialog',
-  props: Schema.Struct({ app: AppName, stage: StageName, flag: FlagSummary, time: TimeSearchSchema }),
+  props: Schema.Struct({
+    app: AppName,
+    stage: StageName,
+    flag: FlagSummary,
+    time: TimeSearchSchema,
+    /** The owner keeps it while it closes, so it fades out as it came in. */
+    open: Schema.Boolean,
+  }),
   model: Schema.Struct({
     goal: Schema.NullOr(AnalyticsStep),
     split: Schema.Record(Schema.String, Schema.Finite),
@@ -57,6 +109,8 @@ export const StartExperimentDialog = Html.component({
     /** The start is in flight: another submit issues nothing. */
     starting: Schema.Boolean,
     error: Schema.NullOr(Schema.String),
+    /** Bumped to move focus to the goal (`SelectField.focus`); null asks nothing. */
+    focusGoal: Schema.NullOr(Schema.Finite),
   }),
   message: StartMessage,
   events: StartEvents,
@@ -102,6 +156,7 @@ export const StartExperimentDialog = Html.component({
       rollout: 100,
       starting: false,
       error: null,
+      focusGoal: null,
     };
   },
   update: ($, message) => {
@@ -119,11 +174,20 @@ export const StartExperimentDialog = Html.component({
         }),
       EditedRollout: (msg) => $.evolve({ rollout: (r) => numberOf(msg.value, 0, 100, r) }),
       Submitted: () => {
+        if (m.starting) return $.model;
+        // Not ready: focus goes to the first field it needs, as the footer says.
+        const first = needsOf(variants, m)[0];
+        if (first !== undefined) {
+          return first.field === 'goal'
+            ? $.evolve({ focusGoal: (n) => (n ?? 0) + 1 })
+            : $.run(
+                HtmlCommand.Focus.make({
+                  ref: first.field === 'rollout' ? RolloutInput : WeightInput.at(first.field.weight),
+                }).pipe(Command.asNoop),
+              );
+        }
+        if (m.goal === null) return $.model;
         const equal = Math.round(100 / variants.length);
-        const weighted = variants.filter((v) => (m.split[v] ?? 0) > 0);
-        const ok =
-          m.goal !== null && weighted.length >= 2 && (m.split[variants[0]!] ?? 0) > 0 && m.rollout > 0;
-        if (!ok || m.goal === null || m.starting) return $.model;
         const uneven = variants.some((v) => m.split[v] !== equal);
         return $.evolve({ starting: true, error: null }).run(
           StartExperiment.make({
@@ -136,6 +200,8 @@ export const StartExperimentDialog = Html.component({
               onSuccess: (x) => StartMessage.Succeeded({ id: x.id }),
               onFailure: (failure) => StartMessage.Failed({ reason: failureMessage(failure) }),
             }),
+            // Started once the experiments are read anew: its card is there to take focus.
+            Command.afterRefetch('5 seconds'),
           ),
         );
       },
@@ -146,12 +212,13 @@ export const StartExperimentDialog = Html.component({
             _tag: 'RequestedAdd',
             toast: {
               id: `experiment:${msg.id}`,
-              title: `Started ${msg.id} on ${flag.name}`,
+              title: `Started an experiment on ${flag.name}`,
               type: 'success',
             },
           })
           .emit(StartEvents.Started({ id: msg.id })),
       Failed: (msg) => $.evolve({ starting: false, error: msg.reason }),
+      Exited: () => $.emit(StartEvents.Exited()),
     });
   },
   view: (h, model) => {
@@ -165,19 +232,16 @@ export const StartExperimentDialog = Html.component({
     );
     // Goals are the app's own events and pages, not the platform's frustration signals.
     const goals = { ...options, events: options.events.filter((e) => !e.startsWith('$')) };
-    const weighted = variants.filter((v) => (model.split[v] ?? 0) > 0);
-    const ok =
-      model.goal !== null &&
-      weighted.length >= 2 &&
-      (model.split[variants[0]!] ?? 0) > 0 &&
-      model.rollout > 0;
+    const needs = needsOf(variants, model);
+    const ok = needs.length === 0;
+    const needsId = h.id('needs');
     return Dialog(h, {
-      props: { open: true },
+      props: { open: h.props.open },
       onEmit: {
         RequestedOpen: () => undefined,
         // Escape and Cancel close it, unless it's starting.
         RequestedClose: () => (running ? undefined : StartMessage.RequestedClose()),
-        Settled: () => undefined,
+        Settled: ({ open }) => (open ? undefined : StartMessage.Exited()),
       },
       view: (dialog) =>
         h.div.class('contents').children(
@@ -185,118 +249,137 @@ export const StartExperimentDialog = Html.component({
             dialog.backdrop(h.div.class('dlg-backdrop')),
             dialog.viewport(h.div.class('dlg-viewport')).children(
               dialog.popup(h.div.class('dlg')).children(
-                h.form.on('submit', StartMessage.Submitted()).children(
-                  h.div
-                    .class('dlg-header')
-                    .children(
-                      dialog
-                        .title(h.h2.class('dlg-title'))
-                        .children('Start an experiment on ', h.span.class('mono').children(flag.name)),
-                    ),
-                  h.div.class('dlg-body grid gap-5').children(
-                    dialog
-                      .description(h.p.class('t-secondary text-pretty'))
+                // The dialog checks its own fields: a browser's check would refuse 100% (its step
+                // counts from min) and say so in its own bubble.
+                h.form
+                  .attr('novalidate', '')
+                  .on('submit', StartMessage.Submitted())
+                  .children(
+                    h.div
+                      .class('dlg-header')
                       .children(
-                        `A new salt reshuffles who gets what on ${stage}, and the flag turns on. Results count each user and session from its first exposure.`,
+                        dialog
+                          .title(h.h2.class('dlg-title'))
+                          .children('Start an experiment on ', h.span.class('mono').children(flag.name)),
                       ),
-                    h.div.class('field').children(
-                      h.span.class('field-label').attr('aria-hidden', 'true').children('Goal'),
-                      StepSelect(h, {
-                        key: 'goal',
-                        label: 'Goal',
-                        value: model.goal ?? undefined,
-                        options: goals,
-                        onPick: (goal) => StartMessage.PickedGoal(goal === undefined ? {} : { goal }),
-                      }),
-                      h.p
-                        .class('field-hint')
+                    h.div.class('dlg-body grid gap-5').children(
+                      dialog
+                        .description(h.p.class('t-secondary text-pretty'))
                         .children(
-                          'A conversion is this event, or a view of this page, after a user’s or session’s first exposure.',
+                          `A new salt reshuffles who gets what on ${stage}, and the flag turns on. Results count each user and session from its first exposure.`,
                         ),
-                    ),
-                    h.fieldset.class('grid gap-2').children(
-                      h.legend.class('field-label mb-1').children('Split'),
-                      h.div.class('grid grid-cols-2 gap-3').children(
-                        variants.map((v, i) =>
-                          h.label
-                            .key(v)
-                            .class('flex items-center gap-2 t-small')
-                            .children(
-                              h.span
-                                .class('mono w-36 truncate')
-                                .children(
-                                  v,
-                                  i === 0
-                                    ? h.span.class('t-secondary font-[var(--font-ui)]').children(' · control')
-                                    : null,
-                                ),
-                              h.input
-                                .class('ctl w-28')
-                                .attrs({
-                                  type: 'number',
-                                  min: '0',
-                                  max: '100',
-                                  step: '5',
-                                  'aria-label': `Weight of ${v}`,
-                                })
-                                .value(String(model.split[v] ?? 0))
-                                .on('input', ({ value }) => StartMessage.EditedWeight({ variant: v, value })),
-                            ),
-                        ),
+                      h.div.class('field').children(
+                        h.span.class('field-label').attr('aria-hidden', 'true').children('Goal'),
+                        StepSelect(h, {
+                          key: 'goal',
+                          label: 'Goal',
+                          value: model.goal ?? undefined,
+                          options: goals,
+                          focus: model.focusGoal,
+                          onPick: (goal) => StartMessage.PickedGoal(goal === undefined ? {} : { goal }),
+                        }),
+                        h.p
+                          .class('field-hint')
+                          .children(
+                            "A conversion is this event, or a view of this page, after a user's or session's first exposure.",
+                          ),
                       ),
-                      h.p
-                        .class('field-hint')
-                        .children('Weights, relative to each other; the control needs one.'),
-                    ),
-                    h.label.class('field').children(
-                      h.span.class('field-label').children('In the experiment'),
-                      h.span.class('flex items-center gap-2').children(
-                        h.input
-                          .class('ctl w-28')
-                          .attrs({
-                            type: 'number',
-                            min: '1',
-                            max: '100',
-                            step: '5',
-                            'aria-label': 'In the experiment',
-                          })
-                          .value(String(model.rollout))
-                          .on('input', ({ value }) => StartMessage.EditedRollout({ value })),
-                        h.span.class('t-secondary').children('%'),
-                      ),
-                      h.span
-                        .class('field-hint')
-                        .children(
-                          'Share of users and sessions; the rest get ',
-                          h.code.class('mono').children(variants[0] ?? 'false'),
-                          '.',
+                      h.fieldset.class('grid gap-2').children(
+                        h.legend.class('field-label mb-1').children('Split'),
+                        h.div.class('grid grid-cols-2 gap-3').children(
+                          variants.map((v, i) =>
+                            // A phone's half of the dialog can't hold "false · control" beside its
+                            // field: the name goes over it there.
+                            h.label
+                              .key(v)
+                              .class('grid gap-1 t-small sm:flex sm:items-center sm:gap-2')
+                              .children(
+                                h.span
+                                  .class('mono truncate sm:w-36')
+                                  .children(
+                                    v,
+                                    i === 0
+                                      ? h.span
+                                          .class('t-secondary font-[var(--font-ui)]')
+                                          .children(' · control')
+                                      : null,
+                                  ),
+                                h.input
+                                  .ref(WeightInput.at(v))
+                                  .class('ctl w-full sm:w-28')
+                                  .attrs({
+                                    type: 'number',
+                                    min: '0',
+                                    max: '100',
+                                    step: '5',
+                                    'aria-label': `Weight of ${v}`,
+                                  })
+                                  .value(String(model.split[v] ?? 0))
+                                  .on('input', ({ value }) =>
+                                    StartMessage.EditedWeight({ variant: v, value }),
+                                  ),
+                              ),
+                          ),
                         ),
+                        h.p
+                          .class('field-hint')
+                          .children('Weights, relative to each other; the control needs one.'),
+                      ),
+                      h.label.class('field').children(
+                        h.span.class('field-label').children('In the experiment'),
+                        h.span.class('flex items-center gap-2').children(
+                          h.input
+                            .ref(RolloutInput)
+                            .class('ctl w-28')
+                            .attrs({
+                              type: 'number',
+                              min: '1',
+                              max: '100',
+                              step: '5',
+                              'aria-label': 'In the experiment',
+                            })
+                            .value(String(model.rollout))
+                            .on('input', ({ value }) => StartMessage.EditedRollout({ value })),
+                          h.span.class('t-secondary').children('%'),
+                        ),
+                        h.span
+                          .class('field-hint')
+                          .children(
+                            'Share of users and sessions; the rest get ',
+                            h.code.class('mono').children(variants[0] ?? 'false'),
+                            '.',
+                          ),
+                      ),
+                      model.error === null
+                        ? null
+                        : Flash(h, { tone: 'bad', alert: true, children: [model.error] }),
                     ),
-                    model.error === null
-                      ? null
-                      : Flash(h, { tone: 'bad', alert: true, children: [model.error] }),
+                    h.div.class('dlg-footer').children(
+                      // What Start waits for, said beside it rather than left to a dead button.
+                      ok || running
+                        ? null
+                        : h.p.id(needsId).class('dlg-footer-note').children(needsText(needs)),
+                      dialog
+                        .close(
+                          h.button
+                            .class('btn')
+                            .attrs({ type: 'button', 'aria-disabled': running ? 'true' : undefined }),
+                        )
+                        .children('Cancel'),
+                      // An agent can fill this in, but starting it takes a person.
+                      h.button
+                        .class('btn')
+                        .attrs({
+                          type: 'submit',
+                          'data-variant': 'primary',
+                          'data-agent-confirm': 'Start experiment',
+                          'aria-disabled': !ok || running ? 'true' : undefined,
+                          'aria-busy': running ? 'true' : undefined,
+                          'aria-describedby': ok || running ? undefined : needsId,
+                        })
+                        .children(running ? 'Starting…' : 'Start experiment'),
+                    ),
                   ),
-                  h.div.class('dlg-footer').children(
-                    dialog
-                      .close(
-                        h.button
-                          .class('btn')
-                          .attrs({ type: 'button', 'aria-disabled': running ? 'true' : undefined }),
-                      )
-                      .children('Cancel'),
-                    // An agent can fill this in, but starting it takes a person.
-                    h.button
-                      .class('btn')
-                      .attrs({
-                        type: 'submit',
-                        'data-variant': 'primary',
-                        'data-agent-confirm': 'Start experiment',
-                        'aria-disabled': !ok || running ? 'true' : undefined,
-                        'aria-busy': running ? 'true' : undefined,
-                      })
-                      .children(running ? 'Starting…' : 'Start experiment'),
-                  ),
-                ),
               ),
             ),
           ) ?? null,

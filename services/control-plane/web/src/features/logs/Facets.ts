@@ -16,12 +16,12 @@ import { absurd, Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
-import { failureMessage, failureOf } from '#domain/errors';
+import { failureOf } from '#domain/errors';
 import { fmtNum, shortId } from '#domain/format';
 import { markersOf } from '#domain/markers';
 import { drawnWindow, resolutionOf } from '#domain/view';
-import { ChartSkeleton } from '../../charts/Legend.ts';
-import { TimeChart } from '../../charts/TimeChart.ts';
+import { ChartFailed, ChartSkeleton } from '../../charts/Legend.ts';
+import { TimeChart, type TimeChartArgs } from '../../charts/TimeChart.ts';
 import { ListDeployments } from '../../queries/deployments.ts';
 import { GetLogStats } from '../../queries/logs.ts';
 import { WindowArgs } from '../../queries/window.ts';
@@ -140,7 +140,11 @@ export const Facets = Html.component({
   },
   view: (h, model) => {
     const { f } = h.props;
-    const stats = AsyncResult.isSuccess(h.queries.stats) ? h.queries.stats.value : undefined;
+    const stats = AsyncResult.isSuccess(h.queries.stats) ? h.queries.stats.value.value : undefined;
+    // The values to filter by come with their counts: without them the rail lists what it knows
+    // (the levels, the stage's streams, the values picked) unpickable, and the volume over the lines
+    // says why, with Retry, once.
+    const unread = stats === undefined && AsyncResult.isFailure(h.queries.stats) && !isPattern(h.props.q);
     const stale = AsyncResult.isSuccess(h.queries.stats) && h.queries.stats.waiting;
     const loading = AsyncResult.isInitial(h.queries.stats) && !isPattern(h.props.q);
     const option = (
@@ -152,8 +156,8 @@ export const Facets = Html.component({
     ) =>
       h.label
         .key(`${key}:${value}`)
-        .class('facet-option')
-        .attr('title', value)
+        .class('facet-option', unread && 'pointer-events-none opacity-50')
+        .attr('title', unread ? undefined : value)
         .children(
           h.input
             .class('check')
@@ -244,7 +248,12 @@ export const Facets = Html.component({
             const counts: readonly FacetCount[] = stats?.facets[facet.stat] ?? [];
             const selected: readonly string[] = f[facet.key] ?? [];
             // Picked values stay listed even when this range has none of them, and so do the stage's streams.
-            const always = facet.key === 'streams' ? [...selected, ...h.props.streams] : selected;
+            const always =
+              facet.key === 'streams'
+                ? [...selected, ...h.props.streams]
+                : facet.key === 'levels' && unread
+                  ? [...selected, ...LEVELS]
+                  : selected;
             const values = [
               ...counts,
               ...[...new Set(always)]
@@ -258,31 +267,68 @@ export const Facets = Html.component({
             // Without counts (a filter pattern search) only picked values are listed.
             if (ordered.length === 0 && (facet.key !== 'levels' || stats === undefined)) return null;
             const open = !model.folded.includes(facet.key);
-            return h.fieldset
-              .key(facet.key)
-              .class('facet-group')
-              .children(
-                legend(facet.key, facet.title),
-                !open
-                  ? null
-                  : ordered.length === 0
-                    ? h.p.class('facets-note').children('None in this range')
-                    : ordered.map((c) =>
-                        option(
-                          facet.key,
-                          c.value,
-                          stats === undefined ? undefined : c.count,
-                          selected.includes(c.value),
-                          facet.key === 'revs' ? shortId(c.value) : c.value,
+            return (
+              h.fieldset
+                .key(facet.key)
+                .class('facet-group')
+                // Its title still folds it (a fieldset's first legend isn't disabled with it).
+                .disabled(unread)
+                .children(
+                  legend(facet.key, facet.title),
+                  !open
+                    ? null
+                    : ordered.length === 0
+                      ? h.p.class('facets-note').children('None in this range')
+                      : ordered.map((c) =>
+                          option(
+                            facet.key,
+                            c.value,
+                            stats === undefined ? undefined : c.count,
+                            selected.includes(c.value),
+                            facet.key === 'revs' ? shortId(c.value) : c.value,
+                          ),
                         ),
-                      ),
-              );
+                )
+            );
           }),
     );
   },
 });
 
 const VOLUME_HEIGHT = 104;
+
+/**
+ * The volume's chart of a stats answer read at `now`: like every chart, it ends on now (or a
+ * fixed window's end), and the bucket there is hatched, still counting or cut short.
+ */
+export const volumeArgs = (
+  stats: LogStatsResponse,
+  options: {
+    readonly now: number;
+    readonly time: typeof TimeSearchSchema.Type;
+    readonly utc: boolean;
+    readonly markers: TimeChartArgs['markers'];
+  },
+): TimeChartArgs => ({
+  timestamps: stats.timestamps.map((t) => Date.parse(t)),
+  stepMs: QUERY_RESOLUTION_MS[stats.res],
+  series: LEVELS.filter((l) => stats.levels[l].some((n) => n > 0)).map((l) => ({
+    key: l,
+    label: l,
+    color: LEVEL_COLORS[l]!,
+    values: stats.levels[l],
+  })),
+  kind: 'bar',
+  unit: 'count',
+  log: false,
+  height: VOLUME_HEIGHT,
+  ariaLabel: 'Log lines over time by level',
+  markers: options.markers,
+  utc: options.utc,
+  window: drawnWindow(options.time, options.now),
+  now: options.now,
+  zoomable: true,
+});
 
 const VolumeMessage = UiSchema.TaggedEnum({ ZoomedChart: { from: Schema.Finite, to: Schema.Finite } });
 export const VolumeEvents = UiSchema.TaggedEnum({ Zoomed: { from: Schema.Finite, to: Schema.Finite } });
@@ -319,21 +365,23 @@ export const Volume = Html.component({
         );
     }
     if (!AsyncResult.isSuccess(result)) {
-      const failure = failureOf(result);
-      return h.p
-        .class('log-volume t-secondary')
-        .attr('role', 'alert')
-        .children(failure === undefined ? "The counts couldn't be read." : failureMessage(failure));
+      // In the chart's frame, as tall as it loads: the lines under it stay where they'll be.
+      return h.div.class('log-volume').children(
+        h.div.class('log-volume-head'),
+        ChartFailed(h, {
+          height: VOLUME_HEIGHT,
+          title: "Couldn't load the counts",
+          failure: failureOf(result),
+        }),
+      );
     }
-    const stats = result.value;
-    const series = LEVELS.filter((l) => stats.levels[l].some((n) => n > 0)).map((l) => ({
-      key: l,
-      label: l,
-      color: LEVEL_COLORS[l]!,
-      values: stats.levels[l],
-    }));
-    const timestamps = stats.timestamps.map((t) => Date.parse(t));
-    const now = timestamps.length === 0 ? 0 : (timestamps.at(-1) ?? 0) + QUERY_RESOLUTION_MS[stats.res];
+    const { now, value: stats } = result.value;
+    const args = volumeArgs(stats, {
+      now,
+      time: h.props.time,
+      utc: h.reads.prefs.utc,
+      markers: AsyncResult.isSuccess(h.queries.deployments) ? markersOf(h.queries.deployments.value) : [],
+    });
     return h.div
       .class('log-volume transition-opacity', result.waiting && 'opacity-60')
       .attr('aria-busy', result.waiting ? 'true' : undefined)
@@ -346,7 +394,7 @@ export const Volume = Html.component({
             .class('legend')
             .attr('aria-label', 'Levels')
             .children(
-              series.map((s) =>
+              args.series.map((s) =>
                 h.li
                   .key(s.key)
                   .class('legend-item')
@@ -354,30 +402,10 @@ export const Volume = Html.component({
               ),
             ),
         ),
-        TimeChart(
-          h,
-          {
-            timestamps,
-            stepMs: QUERY_RESOLUTION_MS[stats.res],
-            series,
-            kind: 'bar',
-            unit: 'count',
-            log: false,
-            height: VOLUME_HEIGHT,
-            ariaLabel: 'Log lines over time by level',
-            markers: AsyncResult.isSuccess(h.queries.deployments)
-              ? markersOf(h.queries.deployments.value)
-              : [],
-            utc: h.reads.prefs.utc,
-            window: drawnWindow(h.props.time, now),
-            now,
-            zoomable: true,
-          },
-          {
-            empty: 'No lines in this range',
-            onZoom: ({ from, to }) => VolumeMessage.ZoomedChart({ from, to }),
-          },
-        ),
+        TimeChart(h, args, {
+          empty: 'No lines in this range',
+          onZoom: ({ from, to }) => VolumeMessage.ZoomedChart({ from, to }),
+        }),
       );
   },
 });
