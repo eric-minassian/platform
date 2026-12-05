@@ -617,11 +617,53 @@ export const AlertEvent = Schema.Struct({
   to: AlertState,
   value: Schema.NullOr(Schema.Finite),
   threshold: Schema.Finite,
+  /**
+   * The unit the value and threshold are in (`seriesUnit` of the rule's query as it was), so the
+   * change reads in it after the rule is edited or deleted. Absent on changes recorded before it.
+   */
+  unit: optional(Schema.String),
 });
 export type AlertEvent = typeof AlertEvent.Type;
 
 export const AlertHistoryResponse = Schema.Struct({ events: Schema.Array(AlertEvent) });
 export type AlertHistoryResponse = typeof AlertHistoryResponse.Type;
+
+/**
+ * The values an alert rule's threshold can take in its query's unit: a percentage is 0 to 100; a
+ * duration, rate, score or count is never negative; a custom metric's own unit can be anything.
+ */
+export function thresholdRange(q: Pick<SeriesQuery, 'metric' | 'stat' | 'filter'>): {
+  readonly min?: number;
+  readonly max?: number;
+} {
+  const unit = seriesUnit(q);
+  if (unit === 'percent') return { min: 0, max: 100 };
+  return unit === 'count' && q.metric === 'custom' ? {} : { min: 0 };
+}
+
+/** What a threshold in each unit is called, in a refusal. */
+const THRESHOLD_NOUN: Record<string, string> = {
+  percent: 'percentage',
+  ms: 'duration',
+  per_second: 'rate',
+  score: 'score',
+  count: 'count',
+};
+
+/**
+ * Why a rule's threshold doesn't fit its query's unit ("5xx rate above 500%"), or undefined when
+ * it does. The console's editor holds the same range; the API refuses what gets past it.
+ */
+export function checkAlertThreshold(
+  q: Pick<SeriesQuery, 'metric' | 'stat' | 'filter'>,
+  threshold: number,
+): string | undefined {
+  const { min, max } = thresholdRange(q);
+  if ((min === undefined || threshold >= min) && (max === undefined || threshold <= max)) return undefined;
+  const noun = THRESHOLD_NOUN[seriesUnit(q)] ?? 'count';
+  const range = max === undefined ? `${min} or more` : `between ${min} and ${max}`;
+  return `a ${noun} threshold is ${range}, not ${threshold}`;
+}
 
 export const breaches = (value: number, c: Pick<AlertCondition, 'op' | 'threshold'>): boolean =>
   c.op === 'above' ? value > c.threshold : value < c.threshold;

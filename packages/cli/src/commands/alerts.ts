@@ -143,8 +143,8 @@ export function formatAlertHistory(events: readonly AlertEvent[]): string {
       stage: e.stage,
       rule: e.name,
       change: `${e.from} → ${STATE_COLOR[e.to](e.to)}`,
-      value: e.value === null ? 'no data' : formatSeriesValue(e.value, 'count'),
-      threshold: formatSeriesValue(e.threshold, 'count'),
+      value: e.value === null ? 'no data' : formatSeriesValue(e.value, e.unit ?? 'count'),
+      threshold: formatSeriesValue(e.threshold, e.unit ?? 'count'),
     })),
   );
 }
