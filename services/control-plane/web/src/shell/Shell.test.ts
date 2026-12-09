@@ -9,6 +9,7 @@ import { AppRoute } from '../routes.ts';
 import {
   consoleAt,
   currentRoute,
+  linksToNowhere,
   requested,
   resetDemo,
   unnamedControls,
@@ -72,6 +73,7 @@ describe('shell', () => {
         yield* play.expect(inNav('link', 'General')).toHaveAttribute('aria-current', 'page');
         yield* play.expect(inNav('link', 'Overview')).toHaveAttribute('aria-current', false);
         expect(unnamedControls(play.root.container)).toEqual([]);
+        expect(linksToNowhere(play.root.container)).toEqual([]);
       }),
     ),
   );

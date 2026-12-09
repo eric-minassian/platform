@@ -63,6 +63,8 @@ export const LoginPage = Html.component({
             .attrs({
               'data-variant': 'primary',
               href: `/auth/github/login?redirect=${encodeURIComponent(redirect)}`,
+              // The server's, not a console page: a full page load (see `Link`'s `server`).
+              rel: 'external',
               'aria-label': 'Sign in with GitHub',
             })
             .children(githubMark(h), 'Sign in with GitHub'),
@@ -73,7 +75,7 @@ export const LoginPage = Html.component({
             'Agents and scripts use the CLI instead: ',
             h.code.class('mono text-[var(--heading)]').children('plat login'),
             ' signs in with your GitHub CLI token. The guide is at ',
-            Link(h, '/llms.txt').children('/llms.txt'),
+            Link(h, '/llms.txt', { server: true }).children('/llms.txt'),
             '.',
           ),
       ),

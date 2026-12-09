@@ -288,7 +288,7 @@ export const HelpDrawer = Html.component({
               .class('t-secondary')
               .children(
                 'Agents start from ',
-                Link(h, '/llms.txt').attr('target', '_blank').children('/llms.txt'),
+                Link(h, '/llms.txt', { server: true }).attr('target', '_blank').children('/llms.txt'),
                 ', then use the ',
                 h.code.class('mono').children('plat'),
                 ' CLI. Every view here has a URL they can open.',

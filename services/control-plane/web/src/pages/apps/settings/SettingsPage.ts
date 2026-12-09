@@ -476,7 +476,9 @@ const directoryPanel = (h: Html.H<Msg>, summary: AppSummary | undefined, protect
                     : summary.listed
                       ? [
                           "Listed: anyone can read prod's description, address and daily page views at ",
-                          Link(h, '/v1/public/apps').class('mono').children('/v1/public/apps'),
+                          Link(h, '/v1/public/apps', { server: true })
+                            .class('mono')
+                            .children('/v1/public/apps'),
                           '. ',
                           ...optOut,
                           ' takes it out.',

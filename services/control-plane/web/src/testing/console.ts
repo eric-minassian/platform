@@ -153,6 +153,22 @@ export const unnamedControls = (root: Locator.Node): ReadonlyArray<string> => {
 };
 
 /**
+ * The links on screen the console would follow in the page to Not found, by href: a mistyped page,
+ * or a path the server answers without `rel="external"` (`Link`'s `server`), which the router keeps
+ * from ever reaching the server. One that opens elsewhere (`target`) the browser loads. None is the goal.
+ */
+export const linksToNowhere = (root: Locator.Node): ReadonlyArray<string> =>
+  Locator.all(root, HtmlLocator.role('link')).flatMap((node) => {
+    const { href, rel = '', target = '' } = node.attrs ?? {};
+    if (href === undefined || !href.startsWith('/') || href.startsWith('//')) return [];
+    if (/(^|\s)external(\s|$)/i.test(rel) || (target !== '' && target.toLowerCase() !== '_self')) return [];
+    const route = AppRoute.parse(href);
+    return Option.isSome(route) && route.value._tag !== 'NotFound' && route.value._tag !== 'AppNotFound'
+      ? []
+      : [href];
+  });
+
+/**
  * A confirmation's button, as an agent finds it: it carries `data-agent-confirm`, so an agent
  * acting for a person stops there and asks.
  */
