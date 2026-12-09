@@ -1,5 +1,13 @@
 import { it } from '@effect/vitest';
-import { type AuthBindings, safeRedirect } from '@ericminassian/platform-core';
+import {
+  AUTH_SESSION_SECONDS,
+  type AuthBindings,
+  edgeSessionKey,
+  SESSION_COOKIE,
+  SESSION_COOKIE_LOCAL,
+  safeRedirect,
+  signSessionCookie,
+} from '@ericminassian/platform-core';
 import { Context, Effect, Layer, Option } from 'effect';
 import { HttpRouter, HttpServerResponse } from 'effect/http';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
@@ -11,7 +19,7 @@ import { AuthSessions } from '../src/runtime/auth/index.ts';
 import { challengeFor, decodeFlow, encodeFlow } from '../src/runtime/auth/pkce.ts';
 import { acceptedIssuers } from '../src/runtime/auth/tokens.ts';
 import { Auth } from '../src/services.ts';
-import { PlatformTest } from '../src/testing.ts';
+import { PlatformTest, testBindings } from '../src/testing.ts';
 import { stage } from './support.ts';
 
 /**
@@ -21,9 +29,10 @@ import { stage } from './support.ts';
 const serving = (
   auth: AuthBindings,
   answer: (user: Option.Option<{ id: string }>) => unknown = Option.getOrNull,
+  url = 'https://todo.example.com',
 ) =>
   Effect.gen(function* () {
-    const bindings = { url: 'https://todo.example.com', auth };
+    const bindings = { url, auth };
     const infra = yield* Layer.build(stage({ bindings }));
     const app = toFetchHandler(
       HttpRouter.use((router) =>
@@ -307,6 +316,157 @@ describe('cognito hosted-login flow', () => {
           `${LOGIN}/logout?client_id=client123&logout_uri=${encodeURIComponent('https://todo.example.com/')}`,
         );
         expect(out.headers.getSetCookie().every((c) => c.includes('Max-Age=0'))).toBe(true);
+      });
+    }),
+  );
+
+  describe('on an auth.required stage', () => {
+    const required: AuthBindings = { ...auth, required: true };
+    const edgeCookie = (res: Response, name = SESSION_COOKIE) =>
+      res.headers.getSetCookie().find((c) => c.startsWith(`${name}=`));
+    /** Whether `value` is the edge's cookie for this stage, good for a session's whole life. */
+    const edgeValid = async (value: string) => {
+      const exp = Number(value.split('.')[0]);
+      const key = await edgeSessionKey(testBindings().stageKey!);
+      const now = Math.floor(Date.now() / 1000);
+      return value === (await signSessionCookie(key, exp)) && Math.abs(exp - now - AUTH_SESSION_SECONDS) < 5;
+    };
+    const signIn = async (f: (r: Request) => Promise<Response>, origin = 'https://todo.example.com') => {
+      const login = await f(new Request(`${origin}/__platform/auth/login?redirect=/dash`));
+      const state = new URL(login.headers.get('location')!).searchParams.get('state');
+      nextIdToken = await sign({}, 3600);
+      return f(
+        new Request(`${origin}/__platform/auth/callback?code=the-code&state=${state}`, {
+          headers: { cookie: cookieHeader(login) },
+        }),
+      );
+    };
+
+    it.live('sets the edge’s session cookie with the session, and clears it with it', () =>
+      Effect.gen(function* () {
+        const { fetch: f } = yield* serving(required);
+        yield* Effect.promise(async () => {
+          const cb = await signIn(f);
+          expect(cb.headers.get('location')).toBe('/dash');
+          const set = edgeCookie(cb);
+          expect(set).toMatch(
+            new RegExp(
+              `^${SESSION_COOKIE}=[0-9]+\\.[A-Za-z0-9_-]{43}; Path=/; Max-Age=${AUTH_SESSION_SECONDS}; HttpOnly; Secure; SameSite=Lax$`,
+            ),
+          );
+          expect(await edgeValid(set!.split(';')[0]!.slice(SESSION_COOKIE.length + 1))).toBe(true);
+
+          const out = await f(
+            new Request('https://todo.example.com/__platform/auth/logout', {
+              headers: { cookie: cookieHeader(cb) },
+            }),
+          );
+          expect(edgeCookie(out)).toBe(
+            `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`,
+          );
+        });
+      }),
+    );
+
+    it.live('sets it again with each refresh', () =>
+      Effect.gen(function* () {
+        const { fetch: f } = yield* serving(required, (u) => ({ user: Option.getOrNull(u)?.id ?? null }));
+        yield* Effect.promise(async () => {
+          const expired = await sign({}, -60);
+          nextIdToken = await sign({}, 3600);
+          const res = await f(
+            new Request('https://todo.example.com/x', {
+              headers: { cookie: `__plat_id=${expired}; __plat_rt=r0` },
+            }),
+          );
+          expect(await res.json()).toEqual({ user: 'user-1' });
+          expect(
+            await edgeValid(
+              edgeCookie(res)!
+                .split(';')[0]!
+                .slice(SESSION_COOKIE.length + 1),
+            ),
+          ).toBe(true);
+        });
+      }),
+    );
+
+    it.live('sends a browser with a session but not the edge’s cookie straight back with it', () =>
+      Effect.gen(function* () {
+        const { fetch: f } = yield* serving(required);
+        yield* Effect.promise(async () => {
+          // Signed in before the stage had the edge's cookie, or holding the session's alone.
+          const session = `__plat_id=${await sign({}, 3600)}; __plat_rt=r0`;
+          const back = await f(
+            new Request('https://todo.example.com/__platform/auth/login?redirect=%2Fsearch%3Fq%3Da', {
+              headers: { cookie: session },
+            }),
+          );
+          expect(back.status).toBe(302);
+          expect(back.headers.get('location')).toBe('/search?q=a');
+          expect(
+            await edgeValid(
+              edgeCookie(back)!
+                .split(';')[0]!
+                .slice(SESSION_COOKIE.length + 1),
+            ),
+          ).toBe(true);
+          expect(tokenCalls).toEqual([]);
+          // Never off the host, and without a session it's managed login as before.
+          const offHost = await f(
+            new Request('https://todo.example.com/__platform/auth/login?redirect=//evil.example', {
+              headers: { cookie: session },
+            }),
+          );
+          expect(offHost.headers.get('location')).toBe('/');
+          const signedOut = await f(
+            new Request('https://todo.example.com/__platform/auth/login?redirect=/dash'),
+          );
+          expect(new URL(signedOut.headers.get('location')!).pathname).toBe('/oauth2/authorize');
+          expect(edgeCookie(signedOut)).toBeUndefined();
+          // Signing in again (`reauth`) always asks.
+          const reauth = await f(
+            new Request('https://todo.example.com/__platform/auth/reauth?redirect=/dash', {
+              headers: { cookie: session },
+            }),
+          );
+          expect(new URL(reauth.headers.get('location')!).searchParams.get('prompt')).toBe('login');
+        });
+      }),
+    );
+
+    it.live('names it without `__Host-` over plat dev’s http, which can’t keep one', () =>
+      Effect.gen(function* () {
+        const { fetch: f } = yield* serving(required, Option.getOrNull, 'http://todo.localhost:3000');
+        yield* Effect.promise(async () => {
+          const cb = await signIn(f, 'http://todo.localhost:3000');
+          expect(edgeCookie(cb, SESSION_COOKIE)).toBeUndefined();
+          expect(edgeCookie(cb, SESSION_COOKIE_LOCAL)).toMatch(/; HttpOnly; SameSite=Lax$/);
+        });
+      }),
+    );
+  });
+
+  it.live('leaves the edge’s cookie off a stage that doesn’t require sign-in', () =>
+    Effect.gen(function* () {
+      const { fetch: f } = yield* serving(auth);
+      yield* Effect.promise(async () => {
+        const login = await f(new Request('https://todo.example.com/__platform/auth/login?redirect=/dash'));
+        const state = new URL(login.headers.get('location')!).searchParams.get('state');
+        nextIdToken = await sign({}, 3600);
+        const cb = await f(
+          new Request(`https://todo.example.com/__platform/auth/callback?code=the-code&state=${state}`, {
+            headers: { cookie: cookieHeader(login) },
+          }),
+        );
+        expect(cb.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`))).toBe(false);
+        // A session's sign-in goes through managed login as it always has.
+        const again = await f(
+          new Request('https://todo.example.com/__platform/auth/login?redirect=/dash', {
+            headers: { cookie: cookieHeader(cb) },
+          }),
+        );
+        expect(new URL(again.headers.get('location')!).pathname).toBe('/oauth2/authorize');
       });
     }),
   );

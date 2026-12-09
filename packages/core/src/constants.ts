@@ -54,6 +54,14 @@ export const DEPLOYMENT_HEADER_ENV = 'PLATFORM_DEPLOYMENT_HEADER';
 /** The edge's proof of access to a protected stage, on its host alone (`__Host-`; core access.ts). */
 export const ACCESS_COOKIE = '__Host-plat-access';
 /**
+ * The edge's proof that a browser signed in to an `auth.required` app, on its
+ * host alone: its server sets it with the session (`signSessionCookie` in
+ * core access.ts). `plat dev`'s plain http can't keep a `__Host-` cookie, so
+ * there it's `SESSION_COOKIE_LOCAL`.
+ */
+export const SESSION_COOKIE = '__Host-plat-session';
+export const SESSION_COOKIE_LOCAL = 'plat-session';
+/**
  * Where `plat access token --export` leaves a protected stage's access cookie
  * for the job's later steps: the browser tests send it (`deploymentState()`),
  * whether or not the deploy left a pin.

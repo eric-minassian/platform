@@ -77,6 +77,14 @@ import {
   resolveHost,
   type RouteRecord,
   signDeploymentPin,
+  AUTH_ROUTES,
+  EDGE_SESSION_MIN_SDK,
+  edgeSessionKey,
+  originSecret,
+  SESSION_COOKIE,
+  signSessionCookie,
+  supportsEdgeSession,
+  UNAUTHORIZED_BODY,
   STORAGE_CACHE_HOST,
   STORAGE_PATH,
   stageHost,
@@ -559,18 +567,9 @@ describe('router decide', () => {
       "if (d.t === 'health') return json({ ok: true, app: rec.app, stage: rec.stage, revision: rec.d });",
     );
     expect(code).not.toContain('export ');
-    expect(code.length).toBeLessThan(10 * 1024);
     // Runtime 2.0 rejects `await` inside call arguments ("await in arguments not supported").
-    expect(code).not.toMatch(/\(\s*await\b/);
-  });
-
-  it('leaves the router room under CloudFront Functions’ 10 KB', () => {
-    // A real store's id is a UUID; past this, the next feature needs the code made smaller first.
-    const code = buildRouterFunctionCode({
-      kvsId: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d',
-      consoleHost: 'platform.ericminassian.com',
-    });
-    expect(new TextEncoder().encode(code).byteLength).toBeLessThan(9_800);
+    // (The deployed code, minified, is held to CloudFront's size in foundation's router-code test.)
+    expect(code).not.toMatch(/[(,]\s*await\b/);
   });
 
   /** Runs the generated function with a stub `cloudfront` module serving `routes`. */
@@ -1168,6 +1167,156 @@ describe('router decide', () => {
       expect(
         ['a@b.co', '@b.co', 'a@b', 'A@b.co', 'a b@c.co'].map((e) => ACCESS_EMAIL_PATTERN.test(e)),
       ).toEqual([true, true, false, false, false]);
+    });
+  });
+
+  describe('sign-in at the edge (auth.required)', () => {
+    const stageKey = 'c3RhZ2Uta2V5LWZvci10ZXN0cy1vbmx5LTAxMjM0NTY3';
+    const now = () => Math.floor(Date.now() / 1000);
+    const page = {
+      accept: { value: 'text/html,application/xhtml+xml' },
+      'sec-fetch-mode': { value: 'navigate' },
+    };
+    type Answer = {
+      statusCode?: number;
+      headers: Record<string, { value: string }>;
+      body?: string;
+      uri?: string;
+      cookies?: Record<string, unknown>;
+    };
+    const setup = async () => {
+      const key = await edgeSessionKey(stageKey);
+      const signedIn: RouteRecord = { ...both, app: 'shop', d: 'd1', pk: 'pin-key', u: key };
+      const routes = {
+        'shop.example.com': signedIn,
+        'www.shop.example': { v: 1 as const, a: 'shop.example.com' },
+        'team.example.com': { ...signedIn, app: 'team', g: 'access-key' },
+      };
+      const cookie = async (expires = now() + 3600, k = key) => ({
+        [SESSION_COOKIE]: { value: await signSessionCookie(k, expires) },
+      });
+      return { key, routes, cookie, ...edge(routes) };
+    };
+
+    it('sends a signed-out page load to the app’s sign-in, and answers the server’s requests with the platform’s 401', async () => {
+      const { request, origins } = await setup();
+      const load = await request('shop.example.com', '/search', page, {
+        querystring: { q: { value: 'a%20b' } },
+      });
+      expect(load.statusCode).toBe(302);
+      expect(load.headers.location?.value).toBe(
+        `${AUTH_ROUTES.login}?redirect=${encodeURIComponent('/search?q=a%20b')}`,
+      );
+      expect(load.headers['cache-control']?.value).toBe('no-store');
+      const api = await request('shop.example.com', '/api/notes');
+      expect(api.statusCode).toBe(401);
+      expect(api.headers['content-type']?.value).toBe('application/json');
+      expect(JSON.parse(api.body!)).toEqual(UNAUTHORIZED_BODY);
+      // A POST is never sent to sign in.
+      expect((await request('shop.example.com', '/api/notes', page, { method: 'POST' })).statusCode).toBe(
+        401,
+      );
+      // The SPA's page, and `index.html` asked for by name.
+      expect((await request('shop.example.com', '/index.html')).statusCode).toBe(401);
+      expect(origins).toEqual([]);
+    });
+
+    it('serves files other than pages, and the platform’s own paths, to anyone', async () => {
+      const { request, origins } = await setup();
+      // Browsers fetch a manifest without cookies, and anyone may make an account to get the rest.
+      for (const file of ['/assets/app.js', '/manifest.webmanifest', '/icon-192.png'])
+        expect((await request('shop.example.com', file)).uri).toBe(`/a/prod/d1${file}`);
+      // Sign-in itself, health and the rest of /__platform/ are the server's (or the router's) to answer.
+      for (const path of [AUTH_ROUTES.login, AUTH_ROUTES.callback, HEALTH_PATH])
+        expect((await request('shop.example.com', path, page)).statusCode).toBeUndefined();
+      expect(origins).toEqual(['fn.example', 'fn.example', 'fn.example']);
+    });
+
+    it('passes a server request with credentials of its own to the server, but never a page', async () => {
+      const { request, origins } = await setup();
+      const bearer = { authorization: { value: 'Bearer native-token' } };
+      const api = await request('shop.example.com', '/api/notes', bearer);
+      expect(api.statusCode).toBeUndefined();
+      expect(api.headers[VIEWER_AUTHORIZATION_HEADER]?.value).toBe('Bearer native-token');
+      expect(origins).toEqual(['fn.example']);
+      expect((await request('shop.example.com', '/settings', { ...page, ...bearer })).statusCode).toBe(302);
+    });
+
+    it('serves requests with a cookie signed with the stage’s key, which no origin sees', async () => {
+      const { request, cookie, key } = await setup();
+      const api = (await request(
+        'shop.example.com',
+        '/api/notes',
+        {},
+        { cookies: await cookie() },
+      )) as Answer;
+      expect(api.statusCode).toBeUndefined();
+      expect(api.cookies?.[SESSION_COOKIE]).toBeUndefined();
+      const home = await request('shop.example.com', '/', page, { cookies: await cookie() });
+      expect(home.uri).toBe('/a/prod/d1/index.html');
+      // Through an alias of its host too, whose sign-in is its own path.
+      expect((await request('www.shop.example', '/', page, { cookies: await cookie() })).uri).toBe(
+        '/a/prod/d1/index.html',
+      );
+      expect((await request('www.shop.example', '/', page)).headers.location?.value).toBe(
+        `${AUTH_ROUTES.login}?redirect=%2F`,
+      );
+      // Expired, signed with another key, forged, or an access cookie made with this key.
+      for (const cookies of [
+        await cookie(now() - 1),
+        await cookie(now() + 3600, await edgeSessionKey('b3RoZXItc3RhZ2Uta2V5LTAxMjM0NTY3ODlhYmNkZWY')),
+        { [SESSION_COOKIE]: { value: `${now() + 3600}.forged` } },
+        { [SESSION_COOKIE]: { value: await signAccessCookie(key, now() + 3600) } },
+      ])
+        expect((await request('shop.example.com', '/api/notes', {}, { cookies })).statusCode).toBe(401);
+    });
+
+    it('isn’t opened by a pin, which names a build and not who’s signed in', async () => {
+      const { request, cookie } = await setup();
+      const value = await signDeploymentPin('pin-key', { deployment: 'd2', expires: now() + 600 });
+      const pinned = await request('shop.example.com', '/', { ...page, [DEPLOYMENT_HEADER]: { value } });
+      expect(pinned.statusCode).toBe(302);
+      const signedIn = await request(
+        'shop.example.com',
+        '/',
+        { ...page, [DEPLOYMENT_HEADER]: { value } },
+        { cookies: await cookie() },
+      );
+      expect(signedIn.uri).toBe('/shop/prod/d2/index.html');
+    });
+
+    it('checks access first on a protected stage, then the sign-in', async () => {
+      const { request, cookie } = await setup();
+      // The router takes its cookies off the request it's given, so each request gets its own.
+      const access = async () => ({
+        [ACCESS_COOKIE]: { value: await signAccessCookie('access-key', now() + 3600) },
+      });
+      const noAccess = await request('team.example.com', '/', page, { cookies: await cookie() });
+      expect(noAccess.headers.location?.value).toMatch(/^https:\/\/platform\.example\.com\/access\?to=/);
+      const noSession = await request('team.example.com', '/', page, { cookies: await access() });
+      expect(noSession.headers.location?.value).toBe(`${AUTH_ROUTES.login}?redirect=%2F`);
+      const signedInWithAccess = await request('team.example.com', '/', page, {
+        cookies: { ...(await access()), ...(await cookie()) },
+      });
+      expect(signedInWithAccess.uri).toBe('/a/prod/d1/index.html');
+    });
+
+    it('derives the key from the stage key, apart from its other secrets', async () => {
+      const key = await edgeSessionKey(stageKey);
+      expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(await edgeSessionKey(stageKey)).toBe(key);
+      expect(key).not.toBe(await originSecret(stageKey));
+      const value = await signSessionCookie(key, 1_900_000_000.7);
+      expect(value).toMatch(/^1900000000\.[A-Za-z0-9_-]{43}$/);
+    });
+
+    it('is written only for builds whose server sets the cookie', () => {
+      expect(EDGE_SESSION_MIN_SDK).toBe('0.13.0');
+      expect(
+        [undefined, '0.12.9', '0.13.0-rc.1', '0.13.0', '0.13.2', '1.0.0', 'workspace'].map(
+          supportsEdgeSession,
+        ),
+      ).toEqual([false, false, false, true, true, true, false]);
     });
   });
 

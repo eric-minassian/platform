@@ -17,6 +17,7 @@ import {
   ANALYTICS_REPLAY_HEADER,
   ANALYTICS_STAGE_HEADER,
   APPSYNC_REALTIME_PATH,
+  AUTH_ROUTES,
   BEACON_LIMITS,
   contentTypeFor,
   decide,
@@ -31,8 +32,11 @@ import {
   type RealtimeSubscribe,
   type RouteRecord,
   resolveResponseHeaders,
+  SESSION_COOKIE_LOCAL,
   STORAGE_DEFAULT_CACHE_CONTROL,
   STORAGE_RESPONSE_HEADERS,
+  signSessionCookie,
+  UNAUTHORIZED_BODY,
   VIEWER_ADDRESS_HEADER,
   VIEWER_AUTHORIZATION_HEADER,
 } from '@ericminassian/platform-core';
@@ -213,6 +217,51 @@ export function localDecision(state: LocalRouterState, uri: string, method = 'GE
     : { kind: 'notfound' };
 }
 
+/**
+ * The edge's sign-in check on an `auth.required` stage (`RouteRecord.u`;
+ * cloudfront-function.ts): `page` for a page load that goes to sign in,
+ * `refuse` for anything else it answers with the platform's 401, undefined
+ * for a request it lets through: one with the session cookie, a file other
+ * than a page, a `/__platform/` path, or a server request with its own
+ * `Authorization`.
+ */
+export async function signInNeeded(
+  record: RouteRecord,
+  req: { method: string; url: string; headers: Record<string, string | string[] | undefined> },
+): Promise<'page' | 'refuse' | undefined> {
+  if (!record.u) return undefined;
+  const path = req.url.split('?')[0] ?? '/';
+  const d = decide(record, path, req.method);
+  const checked =
+    d.t === 'server'
+      ? !path.startsWith('/__platform/') && !req.headers.authorization
+      : d.t === 'static' && d.key.endsWith('.html');
+  if (!checked) return undefined;
+  const value = cookieValue(req.headers.cookie, SESSION_COOKIE_LOCAL);
+  const expires = Number(value?.split('.')[0]);
+  if (value && expires > Date.now() / 1000 && value === (await signSessionCookie(record.u, expires)))
+    return undefined;
+  const accept = String(req.headers.accept ?? '');
+  const navigate = req.headers['sec-fetch-mode'] === 'navigate' || accept.includes('text/html');
+  return req.method === 'GET' && navigate ? 'page' : 'refuse';
+}
+
+function cookieValue(header: string | string[] | undefined, name: string): string | undefined {
+  for (const part of String(header ?? '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return undefined;
+}
+
+/** A cookie header without `name`, as the edge takes its own cookies off before an origin sees them. */
+function withoutCookie(header: string | string[] | undefined, name: string): string | undefined {
+  const kept = String(header ?? '')
+    .split(';')
+    .filter((part) => part.trim() && part.slice(0, part.indexOf('=')).trim() !== name);
+  return kept.length ? kept.map((p) => p.trim()).join('; ') : undefined;
+}
+
 function decodedOrUndefined(path: string): string | undefined {
   try {
     return decodeURIComponent(path);
@@ -234,6 +283,8 @@ export function localRouteRecord(opts: {
   publicStores?: readonly string[];
   /** The stage's analytics: the share of sessions it records. */
   analytics?: { replay: number };
+  /** `auth.required`: the stage's edge session key (core access.ts `edgeSessionKey`). */
+  sessionKey?: string;
 }): RouteRecord {
   return {
     v: 1,
@@ -249,6 +300,7 @@ export function localRouteRecord(opts: {
       : {}),
     ...(opts.publicStores?.length ? { p: opts.publicStores } : {}),
     ...(opts.analytics ? { an: opts.analytics.replay > 0 ? { r: opts.analytics.replay } : {} } : {}),
+    ...(opts.hasServer && opts.sessionKey ? { u: opts.sessionKey } : {}),
   };
 }
 
@@ -314,6 +366,23 @@ export function startLocalRouter(opts: LocalRouterOptions): Promise<Server> {
     }
     for (const fn of opts.intercept ?? []) if (await fn(req, res, url)) return;
     const state = opts.state();
+    const signIn = await signInNeeded(state.record, {
+      method: req.method ?? 'GET',
+      url: req.url ?? '/',
+      headers: req.headers,
+    });
+    if (signIn) {
+      kind = 'sign-in';
+      if (signIn === 'page') {
+        res.writeHead(302, {
+          location: `${AUTH_ROUTES.login}?redirect=${encodeURIComponent(req.url ?? '/')}`,
+          'cache-control': 'no-store',
+        });
+        return res.end();
+      }
+      res.writeHead(401, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(UNAUTHORIZED_BODY));
+    }
     const d = localDecision(state, req.url ?? '/', req.method ?? 'GET');
     kind = d.kind;
     // Under what each answer sets itself (`writeHead`'s headers win), as at the edge a server's own do.
@@ -384,6 +453,8 @@ export function forwardedHeaders(
   toServer: boolean,
 ): Record<string, string | string[] | undefined> {
   const headers: Record<string, string | string[] | undefined> = { ...req.headers };
+  headers.cookie = withoutCookie(req.headers.cookie, SESSION_COOKIE_LOCAL);
+  if (headers.cookie === undefined) delete headers.cookie;
   const host = req.headers.host ?? 'localhost';
   if (toServer) {
     // CloudFront replaces the `CloudFront-*` headers a client sends; never pass one through.

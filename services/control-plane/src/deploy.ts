@@ -540,6 +540,7 @@ export class Deployer extends Context.Service<
             artifacts: located,
             webMode: 'function',
             webCompute: choice.compute,
+            ...(dep.sdk ? { sdk: dep.sdk } : {}),
             logRetentionDays: logRetentionDays(settings.platform, stage),
             analyticsRetentionDays: analyticsRetentionDays(settings.platform, stage),
             // What the stage serves now, as its last deploy or rollback recorded it: the engine

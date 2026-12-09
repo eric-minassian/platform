@@ -12,9 +12,18 @@
  * a grant: a short-lived signature the router turns into the cookie. A new
  * key (a changed policy, someone leaving the app's org) ends every cookie
  * signed with the old one.
+ *
+ * An `auth.required` app's route carries a second key, its edge session key
+ * (`RouteRecord.u`), and the router serves the stage's pages and server only
+ * to browsers with a `SESSION_COOKIE` signed with it: the app's own server
+ * sets that with the session it signs in, so signed-out visitors go to the
+ * app's sign-in from the edge, and no request without a session reaches the
+ * server. Its other files stay anyone's: anyone may make an account on the
+ * shared pool, and browsers fetch some files (a manifest) without cookies.
  */
 import { base64url } from './base64url.ts';
 import { PROD_STAGE } from './constants.ts';
+import { sdkAtLeast, stageSecret } from './web-compute.ts';
 
 /** Which of an app's stages only some people may open: none, every stage but prod, or all of them. */
 export const ACCESS_PROTECT = ['none', 'previews', 'all'] as const;
@@ -93,4 +102,37 @@ export async function signAccessGrant(key: string, host: string, expires: number
 export async function signAccessCookie(key: string, expires: number): Promise<string> {
   const exp = Math.floor(expires);
   return `${exp}.${await accessSignature(key, `c.${exp}`)}`;
+}
+
+/**
+ * The first `@ericminassian/platform` whose server sets `SESSION_COOKIE`. The
+ * engine gives an `auth.required` stage's route its edge session key only for
+ * a build with it: the router would send an older build's users to sign in,
+ * and its sign-in back to the gate, again and again.
+ */
+export const EDGE_SESSION_MIN_SDK = '0.13.0';
+
+/** Whether a build with SDK `sdk` sets the session cookie an `auth.required` stage's edge checks. */
+export function supportsEdgeSession(sdk: string | undefined): boolean {
+  return sdkAtLeast(sdk, EDGE_SESSION_MIN_SDK);
+}
+
+const EDGE_SESSION_INFO = 'platform:edge-session:v1';
+
+/**
+ * The key an `auth.required` stage's `SESSION_COOKIE` is signed with
+ * (`RouteRecord.u`), derived from its stage key: the engine writes it into the
+ * route, and the stage's server signs with it.
+ */
+export function edgeSessionKey(stageKey: string): Promise<string> {
+  return stageSecret(stageKey, EDGE_SESSION_INFO);
+}
+
+/**
+ * The session cookie's value: `<expires>.<signature>` of `s.<expires>` under
+ * the stage's edge session key, as the access cookie is under its access key.
+ */
+export async function signSessionCookie(key: string, expires: number): Promise<string> {
+  const exp = Math.floor(expires);
+  return `${exp}.${await accessSignature(key, `s.${exp}`)}`;
 }

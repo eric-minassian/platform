@@ -3,16 +3,21 @@ import {
   APP_CONFIG_FILE,
   AUTH_COOKIES,
   AUTH_ROUTES,
+  AUTH_SESSION_SECONDS,
   type AuthBindings,
   authScopes,
   type Bindings as StageBindings,
+  edgeSessionKey,
   loginPath,
   type NativeAuthConfig,
   type PlatformUser,
+  SESSION_COOKIE,
+  SESSION_COOKIE_LOCAL,
   safeRedirect,
+  signSessionCookie,
   UNAUTHORIZED_BODY,
 } from '@ericminassian/platform-core';
-import { Context, Effect, Layer } from 'effect';
+import { Clock, Context, Effect, Layer } from 'effect';
 import { Bindings } from '../bindings.ts';
 import { AwsClients } from '../clients.ts';
 import { RequestContext } from '../context.ts';
@@ -28,7 +33,6 @@ import {
   type Tokens,
 } from './tokens.ts';
 
-const SESSION_MAX_AGE = 30 * 24 * 3600;
 const FLOW_MAX_AGE = 600;
 
 function secure(b: StageBindings): boolean {
@@ -36,7 +40,7 @@ function secure(b: StageBindings): boolean {
 }
 
 export function sessionCookies(b: StageBindings, tokens: Tokens): string[] {
-  const opts = { maxAge: SESSION_MAX_AGE, secure: secure(b) };
+  const opts = { maxAge: AUTH_SESSION_SECONDS, secure: secure(b) };
   const out = [serializeCookie(AUTH_COOKIES.id, tokens.idToken, opts)];
   if (tokens.refreshToken) out.push(serializeCookie(AUTH_COOKIES.refresh, tokens.refreshToken, opts));
   return out;
@@ -47,6 +51,47 @@ export function clearSessionCookies(b: StageBindings): string[] {
     clearCookie(AUTH_COOKIES.id, { secure: secure(b) }),
     clearCookie(AUTH_COOKIES.refresh, { secure: secure(b) }),
   ];
+}
+
+/** The edge's session cookie on this stage: `__Host-` over https, which `plat dev`'s http can't keep. */
+function edgeCookieName(b: StageBindings): string {
+  return secure(b) ? SESSION_COOKIE : SESSION_COOKIE_LOCAL;
+}
+
+/**
+ * The cookies a session is set and cleared with: its tokens', and on an
+ * `auth.required` stage the edge's (`edge`), which the edge serves the
+ * stage's pages and server for (core access.ts). It lasts as the session's
+ * do, and each refresh sets it again with them.
+ */
+interface SessionCookieSet {
+  /** The edge checks sessions on this stage: `edge` is a cookie, not nothing. */
+  readonly gated: boolean;
+  readonly set: (tokens: Tokens) => Effect.Effect<string[]>;
+  readonly edge: Effect.Effect<string[]>;
+  readonly clear: readonly string[];
+}
+
+function sessionCookieSet(b: StageBindings, edgeKey: string | undefined): SessionCookieSet {
+  const edge: Effect.Effect<string[]> =
+    edgeKey === undefined
+      ? Effect.succeed([])
+      : Effect.gen(function* () {
+          const expires = Math.floor((yield* Clock.currentTimeMillis) / 1000) + AUTH_SESSION_SECONDS;
+          const value = yield* Effect.promise(() => signSessionCookie(edgeKey, expires));
+          return [
+            serializeCookie(edgeCookieName(b), value, { maxAge: AUTH_SESSION_SECONDS, secure: secure(b) }),
+          ];
+        });
+  return {
+    gated: edgeKey !== undefined,
+    set: (tokens) => Effect.map(edge, (cookie) => [...sessionCookies(b, tokens), ...cookie]),
+    edge,
+    clear: [
+      ...clearSessionCookies(b),
+      ...(edgeKey === undefined ? [] : [clearCookie(edgeCookieName(b), { secure: secure(b) })]),
+    ],
+  };
 }
 
 function bearer(request: Request): string | undefined {
@@ -102,7 +147,11 @@ export class AuthSessions extends Context.Service<
       const tokens = b.auth ? makeTokens(b.auth, cognito) : undefined;
       // Read while the server starts; a request that needs the keys joins or retries it.
       if (tokens) yield* Effect.forkDetach(tokens.prefetch);
-      return AuthSessions.of(sessions(b, tokens, cognito));
+      // `auth.required`: the edge checks the session cookie with the key the engine derived for
+      // the route from the same stage key.
+      const stageKey = b.auth?.required ? b.stageKey : undefined;
+      const edgeKey = stageKey ? yield* Effect.promise(() => edgeSessionKey(stageKey)) : undefined;
+      return AuthSessions.of(sessions(b, tokens, cognito, sessionCookieSet(b, edgeKey)));
     }),
   );
 }
@@ -112,10 +161,11 @@ function sessions(
   b: StageBindings,
   tokens: StageTokens | undefined,
   cognito: Cognito,
+  cookieSet: SessionCookieSet,
 ): AuthSessions['Service'] {
   const cookieWriter: SessionCookies = {
-    set: (t) => setCookies(sessionCookies(b, t)),
-    clear: setCookies(clearSessionCookies(b)),
+    set: (t) => Effect.flatMap(cookieSet.set(t), setCookies),
+    clear: setCookies(cookieSet.clear),
   };
 
   const resolve = Effect.fnUntraced(function* (request: Request, t: StageTokens) {
@@ -137,9 +187,7 @@ function sessions(
     }
     if (!user && expired && refresh) {
       user = yield* t.refresh(refresh).pipe(
-        Effect.flatMap((fresh) =>
-          Effect.tap(t.verify(fresh.idToken), () => setCookies(sessionCookies(b, fresh))),
-        ),
+        Effect.flatMap((fresh) => Effect.tap(t.verify(fresh.idToken), () => cookieWriter.set(fresh))),
         // Signed out for this request either way; the session is over only if its token is no good.
         Effect.catchTag('TokenRejected', (e) =>
           Effect.as(
@@ -162,7 +210,7 @@ function sessions(
     isRefreshRefused(e)
       ? Effect.logDebug('auth: refresh refused').pipe(
           Effect.annotateLogs({ reason: failureReason(e) }),
-          Effect.andThen(setCookies(clearSessionCookies(b))),
+          Effect.andThen(cookieWriter.clear),
           Effect.as(null),
         )
       : Effect.logWarning('auth: refresh failed, keeping the session').pipe(
@@ -214,11 +262,11 @@ function sessions(
       }
       if (pageRoute === AUTH_ROUTES.logout) {
         const back = safeRedirect(url.searchParams.get('redirect'));
-        if (a.mode === 'local') return redirect(back, clearSessionCookies(b));
+        if (a.mode === 'local') return redirect(back, cookieSet.clear);
         const target = new URL(`${a.loginUrl.replace(/\/$/, '')}/logout`);
         target.searchParams.set('client_id', a.clientId);
         target.searchParams.set('logout_uri', `${b.url}/`);
-        return redirect(target.toString(), clearSessionCookies(b));
+        return redirect(target.toString(), cookieSet.clear);
       }
       if (pageRoute === AUTH_ROUTES.config) return nativeConfig(a);
       if (account || pageRoute === AUTH_ROUTES.addPasskey) {
@@ -231,7 +279,17 @@ function sessions(
           );
       }
       if (!pageRoute) return undefined;
-      if (a.mode === 'local') return yield* localRoute(request, b, tokens, pageRoute);
+      // On an `auth.required` stage the edge sends here every page load it can't see a session
+      // for: one signed in before the stage had the edge's cookie, or holding only the session's
+      // (a browser test's). A session that holds gets the cookie it lacks and goes straight back.
+      if (
+        pageRoute === AUTH_ROUTES.login &&
+        request.method === 'GET' &&
+        cookieSet.gated &&
+        (yield* user(request))
+      )
+        return redirect(safeRedirect(url.searchParams.get('redirect')), yield* cookieSet.edge);
+      if (a.mode === 'local') return yield* localRoute(request, b, tokens, pageRoute, cookieSet);
 
       const back = safeRedirect(url.searchParams.get('redirect'));
       if (pageRoute === AUTH_ROUTES.login) return authorize(b, a, '/oauth2/authorize', back);
@@ -241,7 +299,7 @@ function sessions(
       // Managed login's page takes /oauth2/authorize's parameters and comes back through the callback,
       // which signs in again first when the page refuses the session (`callback`).
       if (pageRoute === AUTH_ROUTES.addPasskey) return authorize(b, a, '/passkeys/add', back, {}, 'passkey');
-      return yield* callback(request, b, a, tokens);
+      return yield* callback(request, b, a, tokens, cookieSet);
     });
 
   return { user, gate, route };
@@ -311,6 +369,7 @@ const callback = Effect.fnUntraced(function* (
   b: StageBindings,
   a: AuthBindings,
   tokens: StageTokens,
+  cookies: SessionCookieSet,
 ) {
   const url = new URL(request.url);
   const flow = decodeFlow(parseCookies(request.headers.get('cookie'))[AUTH_COOKIES.flow]);
@@ -342,7 +401,7 @@ const callback = Effect.fnUntraced(function* (
   const exchanged = yield* tokens
     .exchangeCode(code, flow.v, callbackUrl)
     .pipe(Effect.catchTag('TokenEndpointError', (e) => Effect.die(new Error(e.message))));
-  const session = sessionCookies(b, exchanged);
+  const session = yield* cookies.set(exchanged);
   if (flow.k === 'passkey-sign-in')
     return authorize(b, a, '/passkeys/add', flow.r, {}, 'passkey-again', session);
   return redirect(flow.r, [...session, clearFlow]);
@@ -380,6 +439,7 @@ const localRoute = Effect.fnUntraced(function* (
   b: StageBindings,
   tokens: StageTokens,
   route: string,
+  cookies: SessionCookieSet,
 ) {
   const url = new URL(request.url);
   if (route === AUTH_ROUTES.login && request.method === 'POST') {
@@ -393,7 +453,7 @@ const localRoute = Effect.fnUntraced(function* (
     if (session) {
       const code = (form.get('code') ?? '').trim();
       return yield* tokens.localAnswerCode(email, session, code).pipe(
-        Effect.map((t) => redirect(back, sessionCookies(b, t), 303)),
+        Effect.flatMap((t) => Effect.map(cookies.set(t), (set) => redirect(back, set, 303))),
         // A wrong (or already used) code can be tried again in the same sign-in; an expired one starts over.
         Effect.catchTag('AwsError', (e) =>
           Effect.succeed(
@@ -409,7 +469,7 @@ const localRoute = Effect.fnUntraced(function* (
     }
     const signedIn = yield* tokens.localSignIn(email, name || undefined);
     if ('challenge' in signedIn) return html(loginPage(b, { back, email, session: signedIn.session }));
-    return redirect(back, sessionCookies(b, signedIn.tokens), 303);
+    return redirect(back, yield* cookies.set(signedIn.tokens), 303);
   }
   if (route === AUTH_ROUTES.login)
     return html(loginPage(b, { back: safeRedirect(url.searchParams.get('redirect')) }));

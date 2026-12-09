@@ -33,6 +33,12 @@ export const AUTH_COOKIES = {
   flow: '__plat_flow',
 } as const;
 
+/**
+ * How long a session's cookies last (`AUTH_COOKIES`, and `SESSION_COOKIE` on
+ * an `auth.required` app): each refresh sets them again for this long.
+ */
+export const AUTH_SESSION_SECONDS = 30 * 24 * 3600;
+
 export const AUTH_SCOPES = ['openid', 'email', 'profile'] as const;
 
 /**
