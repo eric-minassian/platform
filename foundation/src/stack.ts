@@ -132,10 +132,17 @@ export class FoundationStack extends Stack {
     tag(delegation, 'dns');
 
     // ------------------------------------------------------- certificates
+    // P-384 keys: the strongest ACM issues, signed by a P-384 intermediate under
+    // Amazon Root CA 4, which meets NSA's interim (CNSA 1.0) bar until public
+    // CAs issue post-quantum certificates. RSA-2048 leaves come from RSA-2048
+    // intermediates. A new key algorithm replaces the certificate; a
+    // replacement reuses the validation record already in place.
+    const keyAlgorithm = acm.KeyAlgorithm.EC_SECP384R1;
     // Cognito's managed login on login.<zone>; validated in the zone above.
     const zoneCertificate = new acm.Certificate(this, 'ZoneCertificate', {
       domainName: config.zone,
       subjectAlternativeNames: [`*.${config.zone}`],
+      keyAlgorithm,
       validation: acm.CertificateValidation.fromDns(zone),
     });
     tag(zoneCertificate, 'edge');
@@ -148,6 +155,7 @@ export class FoundationStack extends Stack {
     const edgeCertificate = new acm.Certificate(this, 'EdgeCertificate', {
       domainName: `*.${config.domain}`,
       ...(servesApex ? { subjectAlternativeNames: [config.domain] } : {}),
+      keyAlgorithm,
       validation: acm.CertificateValidation.fromDns(),
     });
     tag(edgeCertificate, 'edge');

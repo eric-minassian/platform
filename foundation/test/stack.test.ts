@@ -758,6 +758,15 @@ describe('foundation stack', () => {
     expect(routerFunctionName(config.consoleHost)).toBe(routerFunctionName(config.consoleHost));
   });
 
+  it('issues every certificate with a P-384 key', () => {
+    template.resourceCountIs('AWS::CertificateManager::Certificate', 2);
+    template.resourcePropertiesCountIs(
+      'AWS::CertificateManager::Certificate',
+      { KeyAlgorithm: 'EC_secp384r1' },
+      2,
+    );
+  });
+
   it('puts the apex on the certificate and the distribution only when `hosts` names it', () => {
     template.hasResourceProperties('AWS::CertificateManager::Certificate', {
       DomainName: `*.${config.domain}`,
