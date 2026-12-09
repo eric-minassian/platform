@@ -1,4 +1,4 @@
-import { CreateApiCommand } from '@aws-sdk/client-appsync';
+import { CreateApiCommand, GetApiCommand } from '@aws-sdk/client-appsync';
 import { CreateFunctionCommand, GetFunctionConfigurationCommand } from '@aws-sdk/client-lambda';
 import {
   emailDomain,
@@ -125,7 +125,11 @@ export const handler = async () => ({ isAuthorized: true });
  * HTTP and realtime endpoints on local ports (`dns` is `127.0.0.1:<port>`).
  */
 const ensureLocalRealtime = Effect.fnUntraced(function* (tags: Record<string, string>) {
-  let api = yield* findEventApi(platformNames.realtimeApi);
+  const found = yield* findEventApi(platformNames.realtimeApi);
+  // The listing has no endpoints (`dns`): the one found is read in full.
+  let api = found?.apiId
+    ? (yield* send('appsync', new GetApiCommand({ apiId: found.apiId }))).api
+    : undefined;
   if (!api) {
     const authorizerArn = yield* ensureStubAuthorizer(tags);
     const res = yield* send(

@@ -49,12 +49,16 @@ export function namespaceAuthModes(subscribe: RealtimeSubscribe): {
 
 const QUOTA_NAME = 'Event APIs - Channel namespaces per API';
 
-/** The Event API with this name (the platform's is `platformNames.realtimeApi`), if it exists. */
+/**
+ * The Event API with this name (the platform's is `platformNames.realtimeApi`), if it exists.
+ * `ListApis` lists only Event APIs, each as a summary without its `eventConfig` or `dns` (AWS, and
+ * the emulator since 1.0.1111); `GetApi` has those.
+ */
 export const findEventApi = Effect.fn('findEventApi')(function* (name: string) {
   let nextToken: string | undefined;
   do {
     const res = yield* send('appsync', new ListApisCommand(nextToken ? { nextToken } : {}));
-    const found: Api | undefined = (res.apis ?? []).find((a) => a.name === name && a.eventConfig);
+    const found: Api | undefined = (res.apis ?? []).find((a) => a.name === name);
     if (found) return found;
     nextToken = res.nextToken;
   } while (nextToken);
