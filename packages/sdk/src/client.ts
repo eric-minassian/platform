@@ -1,7 +1,8 @@
 /**
  * `@ericminassian/platform/client`: realtime for the browser, as streams over
- * the page's one WebSocket, the paths of public stores' files, and product
- * analytics and feature flags through the platform's analytics agent.
+ * the page's one WebSocket, the paths of public stores' files, product
+ * analytics and feature flags through the platform's analytics agent, and
+ * end-to-end encryption's `Vault`.
  *
  *   import { RealtimeClient, storageUrl, track, flag } from '@ericminassian/platform/client';
  *
@@ -19,6 +20,7 @@
  */
 import { AGENT_PATH_PREFIX } from '@ericminassian/platform-core/analytics';
 import { storagePath } from '@ericminassian/platform-core/storage';
+import { type SealedUnreadable, VAULT_ANSWER_STORAGE_KEY } from '@ericminassian/platform-core/vault';
 import { Effect, Queue, Schema, Stream } from 'effect';
 import { type AgentCall, FLAG_TIMEOUT_MS, MAX_QUEUED_CALLS, type PlatformGlobal } from './agent/protocol.ts';
 import { payloadCodec } from './payload.ts';
@@ -32,8 +34,19 @@ import type {
   TrackArgs,
   TrackedEventName,
 } from './register.ts';
+import type { SealableSchema, Sealed } from './sealed.ts';
+import {
+  indexedDbStore,
+  makeVaultClient,
+  type VaultClient,
+  type VaultEnv,
+  type VaultLocked,
+} from './vault-client.ts';
 
 export type { RealtimeStatus } from './realtime-client.ts';
+export { isSealed, Sealed } from './sealed.ts';
+export { VaultLocked, type VaultStatus } from './vault-client.ts';
+export { SealedUnreadable } from '@ericminassian/platform-core/vault';
 export type {
   ChannelEvent,
   ChannelSubscription,
@@ -236,3 +249,97 @@ export function overrideFlags(values: { readonly [F in FlagName]?: FlagValue<F> 
   overrides.clear();
   for (const [name, value] of Object.entries(values)) if (value !== undefined) overrides.set(name, value);
 }
+
+// ---------------------------------------------------------------- end-to-end encryption (`e2ee`)
+
+/** The page's fetch, location, history and IndexedDB. */
+function browserVaultEnv(): VaultEnv {
+  const g = globalThis as unknown as {
+    fetch: VaultEnv['fetch'];
+    location?: VaultEnv['location'];
+    sessionStorage?: { getItem(key: string): string | null; removeItem(key: string): void };
+    indexedDB?: Parameters<typeof indexedDbStore>[0];
+  };
+  if (!g.location)
+    throw new Error(
+      '@ericminassian/platform/client runs in the browser (the vault needs location and IndexedDB)',
+    );
+  const idb = g.indexedDB;
+  return {
+    fetch: (url, init) => g.fetch(url, init),
+    location: g.location,
+    takeAnswer: () => {
+      try {
+        const answer = g.sessionStorage?.getItem(VAULT_ANSWER_STORAGE_KEY) ?? null;
+        g.sessionStorage?.removeItem(VAULT_ANSWER_STORAGE_KEY);
+        return answer;
+      } catch {
+        // Storage refused (a sandboxed frame): no answer to read.
+        return null;
+      }
+    },
+    store: () => (idb ? indexedDbStore(idb) : Promise.reject(new Error('no IndexedDB'))),
+    now: () => Date.now(),
+  };
+}
+
+let vault: VaultClient | undefined;
+/** One per page, made on first use: it takes the vault's answer then. */
+const pageVault = () => {
+  vault ??= makeVaultClient(browserVaultEnv());
+  return vault;
+};
+
+/**
+ * End-to-end encryption (`e2ee: true`): seal values and files with a key only
+ * the signed-in user holds, and open them, in the browser. Fields declared
+ * `Sealed(schema)` (from `@ericminassian/platform/api`) carry what `seal`
+ * makes; the server and the database hold them as they are.
+ *
+ *   const status = yield* Vault.status;                // { state: 'unlocked' | 'locked' | … }
+ *   if (status.state === 'locked') yield* Vault.unlock(); // to the vault and back
+ *   const title = yield* Vault.seal(Title, 'Buy milk', { bind: id });
+ *   const text = yield* Vault.open(todo.title, { bind: todo.id });
+ *   const upload = yield* Vault.sealFile(file);          // PUT it to a private store's upload URL
+ *
+ * The key comes from the platform's vault, which keeps it under the user's
+ * passkeys and recovery key, and stays on this device (non-extractable, in
+ * this origin's IndexedDB) until the user signs out or `forget` drops it.
+ */
+export const Vault = {
+  /** Where the client stands on this page (`VaultStatus`). */
+  status: Effect.suspend(() => pageVault().status),
+  /** The status now, then each change. */
+  statusChanges: Stream.suspend(() => pageVault().statusChanges),
+  /**
+   * Goes to the vault for the user's key and back to `returnTo` (default:
+   * this page); the first time, the vault sets their encryption up. Leaves
+   * the page.
+   */
+  unlock: (options?: { readonly returnTo?: string }): Effect.Effect<never, VaultLocked> =>
+    Effect.suspend(() => pageVault().unlock(options)),
+  /** `value` sealed with the user's key; with `bind`, it opens only with the same `bind`. */
+  seal: <S extends SealableSchema>(
+    schema: S,
+    value: S['Type'],
+    options?: { readonly bind?: string },
+  ): Effect.Effect<Sealed<S['Type']>, VaultLocked> =>
+    Effect.suspend(() => pageVault().seal(schema, value, options)),
+  /** What a sealed value holds, decoded with its field's schema. */
+  open: <A>(
+    sealed: Sealed<A>,
+    options?: { readonly bind?: string; readonly schema?: Schema.Codec<A, unknown> },
+  ): Effect.Effect<A, VaultLocked | SealedUnreadable> =>
+    Effect.suspend(() => pageVault().open(sealed, options)),
+  /** `file` sealed with the user's key, for a private store. */
+  sealFile: (file: Blob): Effect.Effect<Blob, VaultLocked> =>
+    Effect.suspend(() => pageVault().sealFile(file)),
+  /** What `sealFile` sealed, as a Blob of `type`. */
+  openFile: (
+    sealed: Blob,
+    options?: { readonly type?: string },
+  ): Effect.Effect<Blob, VaultLocked | SealedUnreadable> =>
+    Effect.suspend(() => pageVault().openFile(sealed, options)),
+  /** Drops the key from this device for this app. */
+  forget: (): Effect.Effect<void> => Effect.suspend(() => pageVault().forget()),
+};

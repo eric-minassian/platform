@@ -71,6 +71,7 @@ const liveDeployment = (manifest: Partial<ResolvedManifest> = {}): DeploymentIte
     storageOptions: {},
     secrets: [],
     env: {},
+    e2ee: false,
     ...manifest,
   },
 });
@@ -577,6 +578,71 @@ describe('stages and deployments', () => {
       });
       assert.deepStrictEqual(calls.at(-1), ['rollback', { app: 'shop', stage: 'prod' }]);
     }),
+  );
+});
+
+describe('the vault', () => {
+  it.effect(
+    'takes no deploy, rollback, destroy, delete, move or protection through the API, from anyone',
+    () =>
+      Effect.gen(function* () {
+        const jobs = yield* Ref.make<ReadonlyArray<{ name: string; payload: unknown }>>([]);
+        const vault: SeedApp = { ...shop, name: 'vault', repo: 'eric/platform', owners: ['ada'] };
+        const as = yield* setup({
+          store: memoryState({
+            apps: [vault],
+            stages: [prodStage({ app: 'vault', host: 'vault.example.com' })],
+          }),
+          jobs,
+          call: () => Effect.die('the vault was rolled back'),
+        });
+        const app = { app: AppName.make('vault') };
+        const prod = { params: { ...app, stage: StageName.make('prod') } };
+        // Its owner, an admin, and a CI run of its repo alike.
+        for (const caller of ['ada', ciRun('eric/platform')] as const) {
+          const client = as(caller);
+          assert.deepStrictEqual(
+            yield* refusal(
+              client.deployments.create({
+                params: app,
+                payload: { stage: 'prod', manifest: { name: 'vault' }, sdk: SDK },
+              }),
+            ),
+            ['Forbidden', 'platform_owned'],
+          );
+          assert.deepStrictEqual(
+            yield* refusal(client.stages.destroy({ ...prod, query: { confirm: 'vault' } })),
+            ['Forbidden', 'platform_owned'],
+          );
+        }
+        const ada = as('ada');
+        for (const payload of [{ deploymentId: 'd0' }, {}])
+          assert.deepStrictEqual(yield* refusal(ada.stages.rollback({ ...prod, payload })), [
+            'Forbidden',
+            'platform_owned',
+          ]);
+        assert.deepStrictEqual(yield* refusal(ada.apps.remove({ params: app })), [
+          'Forbidden',
+          'platform_owned',
+        ]);
+        assert.deepStrictEqual(yield* refusal(ada.apps.update({ params: app, payload: { org: 'team' } })), [
+          'Forbidden',
+          'platform_owned',
+        ]);
+        assert.deepStrictEqual(
+          yield* refusal(
+            ada.apps.setAccess({ params: app, payload: { protect: 'all', members: [], emails: [] } }),
+          ),
+          ['Forbidden', 'platform_owned'],
+        );
+        assert.deepStrictEqual(yield* Ref.get(jobs), []);
+        // What changes no code stays the owner's to change.
+        const updated = yield* ada.apps.update({
+          params: app,
+          payload: { description: 'Keys for e2ee apps' },
+        });
+        assert.strictEqual(updated.description, 'Keys for e2ee apps');
+      }),
   );
 });
 

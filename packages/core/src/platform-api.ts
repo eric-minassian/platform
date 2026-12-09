@@ -172,8 +172,9 @@ export class Unauthenticated extends Schema.TaggedError<Unauthenticated, { reado
 
 /**
  * 403: `forbidden`, `members_only`, `admins_only`, `not_a_member`, `csrf`, `admin_owner_required`,
- * `console` (the console's own access), and for orgs `owners_only`, `reserved` (another member's
- * personal org name) and `not_in_org`.
+ * `console` (the console's own access), `platform_owned` (the vault, which only the platform's own
+ * deploy changes), and for orgs `owners_only`, `reserved` (another member's personal org name) and
+ * `not_in_org`.
  */
 export class Forbidden extends Schema.TaggedError<Forbidden, { readonly brand: unique symbol }>()(
   'Forbidden',
@@ -186,6 +187,7 @@ export class Forbidden extends Schema.TaggedError<Forbidden, { readonly brand: u
       'csrf',
       'admin_owner_required',
       'console',
+      'platform_owned',
       'owners_only',
       'reserved',
       'not_in_org',

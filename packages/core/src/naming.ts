@@ -25,6 +25,7 @@ export const ENV_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 /** Names the platform itself uses on the shared domain. */
 export const PLATFORM_RESERVED_APP_NAMES = [
   'platform',
+  'vault',
   'edge',
   'login',
   'auth',
@@ -251,6 +252,11 @@ export const platformNames = {
   realtimePublicKey: 'platform-public-subscribe',
   /** The control plane's own app name (services/control-plane/plat.config.ts), stage prod. */
   controlPlaneApp: 'platform',
+  /**
+   * The vault (services/vault), stage prod: where each user's end-to-end encryption key lives
+   * (core `vault.ts`). Deployed only by the platform's own deploy, never through the API.
+   */
+  vaultApp: 'vault',
   controlPlaneRole: 'platform-control-plane',
   ciRole: 'platform-ci',
   alertsTopic: 'platform-alerts',

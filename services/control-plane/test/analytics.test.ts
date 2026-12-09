@@ -1299,6 +1299,7 @@ const liveWith = (manifest: Partial<ResolvedManifest>): DeploymentItem => ({
     storageOptions: {},
     secrets: [],
     env: {},
+    e2ee: false,
     flags: {},
     ...manifest,
   },

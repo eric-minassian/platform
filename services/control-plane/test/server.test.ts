@@ -79,6 +79,7 @@ const liveDeployment = (manifest: Partial<ResolvedManifest> = {}): DeploymentIte
     storageOptions: {},
     secrets: [],
     env: {},
+    e2ee: false,
     ...manifest,
   },
 });

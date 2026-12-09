@@ -1,6 +1,6 @@
 {
   "name": "@ericminassian/platform-core",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Shared contracts for the platform: naming, manifest schema, bindings, telemetry, routing.",
   "license": "MIT",
   "repository": {
@@ -26,7 +26,8 @@
     "./platform-api": "./src/platform-api.ts",
     "./realtime": "./src/realtime.ts",
     "./router/decide.js": "./src/router/decide.js",
-    "./storage": "./src/storage.ts"
+    "./storage": "./src/storage.ts",
+    "./vault": "./src/vault.ts"
   },
   "publishConfig": {
     "exports": {
@@ -78,6 +79,10 @@
       "./storage": {
         "types": "./dist/storage.d.ts",
         "default": "./dist/storage.js"
+      },
+      "./vault": {
+        "types": "./dist/vault.d.ts",
+        "default": "./dist/vault.js"
       }
     },
     "access": "public"

@@ -13,7 +13,7 @@ import {
   BEACON_PATH,
   type CapturedEmail,
   channelPath,
-  DEV_UPLOAD_PATH,
+  DEV_STORAGE_PATH,
   EMAIL_INBOX_PATH,
   publicStores,
   REALTIME_PATH,
@@ -32,7 +32,7 @@ import { spawnWebServer } from '../src/dev/index.ts';
 import { type LocalStage, localEnv, startLocalStage } from '../src/dev/local-stage.ts';
 import { createInbox, localMailUrl } from '../src/dev/mail.ts';
 import { type LocalRouterState, localRouteRecord, startLocalRouter } from '../src/dev/router.ts';
-import { relayUpload } from '../src/dev/upload-relay.ts';
+import { relayStorage } from '../src/dev/storage-relay.ts';
 import {
   acquireLocalWorker,
   acquireWorkerDispatch,
@@ -425,7 +425,7 @@ describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator'
     expect((await fetch(`${base}${STORAGE_PATH}uploads/a.json`)).status).toBe(404);
   });
 
-  it('takes a browser upload through the router’s relay, which the emulator refuses straight', async () => {
+  it('takes browser uploads and downloads through the router’s relay, which the emulator refuses straight', async () => {
     // Signed as the SDK signs upload URLs.
     const s3 = Context.get(stage.services, Aws).clients.s3;
     const key = `${stage.bindings.storage!.prefix}uploads/covers/a.png`;
@@ -450,8 +450,8 @@ describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator'
       }),
       intercept: [
         async (req, res, url) => {
-          if (url.pathname !== DEV_UPLOAD_PATH) return false;
-          await relayUpload(req, res, url, {
+          if (url.pathname !== DEV_STORAGE_PATH) return false;
+          await relayStorage(req, res, url, {
             endpoint: stage.conn.endpoint,
             ca: readFileSync(stage.conn.caFile),
             port: relayPort,
@@ -484,7 +484,7 @@ describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator'
       expect(straight).toBe(403);
 
       const relayed = await fetch(
-        `http://127.0.0.1:${relayPort}${DEV_UPLOAD_PATH}?to=${encodeURIComponent(signed)}`,
+        `http://127.0.0.1:${relayPort}${DEV_STORAGE_PATH}?to=${encodeURIComponent(signed)}`,
         { method: 'PUT', headers: { origin, 'content-type': 'image/png' }, body },
       );
       expect(relayed.status).toBe(200);
@@ -494,6 +494,21 @@ describe.skipIf(!findEmulatorBinary())('local public stores on the AWS Emulator'
       );
       expect(stored.ContentType).toBe('image/png');
       expect(await stored.Body!.transformToByteArray()).toEqual(body);
+
+      // A script's download carries an Origin too (`Vault.openFile` fetches the sealed bytes).
+      const download = await getSignedUrl(
+        s3,
+        new GetObjectCommand({ Bucket: stage.bindings.storage!.bucket, Key: key }),
+        { expiresIn: 300 },
+      );
+      const fetched = await fetch(
+        `http://127.0.0.1:${relayPort}${DEV_STORAGE_PATH}?to=${encodeURIComponent(download)}`,
+        { headers: { origin } },
+      );
+      expect(fetched.status).toBe(200);
+      expect(fetched.headers.get('access-control-allow-origin')).toBe(origin);
+      expect(fetched.headers.get('content-type')).toBe('image/png');
+      expect(new Uint8Array(await fetched.arrayBuffer())).toEqual(body);
     } finally {
       relayRouter.close();
     }

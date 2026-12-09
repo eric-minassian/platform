@@ -102,6 +102,8 @@ export const AnalyticsBindings = Schema.Struct({
    * records sessions: a CSP names both scripts (`headerNeeds`).
    */
   recorder: Schema.optionalKey(Schema.String),
+  /** `e2ee`: replays record no text, since pages show what the vault's keys open. */
+  maskText: Schema.optionalKey(Schema.Boolean),
 });
 export type AnalyticsBindings = typeof AnalyticsBindings.Type;
 
@@ -146,6 +148,8 @@ export const Bindings = Schema.Struct({
   analytics: Schema.optionalKey(AnalyticsBindings),
   /** Present when the app declares `flags`. */
   flags: Schema.optionalKey(FlagsBindings),
+  /** `e2ee`: the vault's origin (`https://vault.<domain>`; `plat dev`'s stand-in locally). */
+  e2ee: Schema.optionalKey(Schema.Struct({ vault: Schema.String })),
   /**
    * The stage's secret (32 random bytes, base64url), kept in SSM at
    * `names.stageKeyParameter`. The SDK derives a key per purpose from it, e.g.

@@ -777,6 +777,7 @@ describe('pinger', () => {
     storageOptions: {},
     secrets: [],
     env: {},
+    e2ee: false,
     ...(email ? { email } : {}),
   });
   const deployment = (app: string, id: string, m: ResolvedManifest): DeploymentItem => ({

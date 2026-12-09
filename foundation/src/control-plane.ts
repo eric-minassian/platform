@@ -30,6 +30,7 @@ import {
   type PlatformConfig,
   type PlatformRuntimeConfig,
   PROD_STAGE,
+  platformNames,
   RepoVisibility,
   type ResolvedManifest,
   webComputeFor,
@@ -37,7 +38,40 @@ import {
 import { Aws, type DeployStageResult, StageEngine } from '@ericminassian/platform-engine';
 import { Effect, Schema } from 'effect';
 
-export const CONTROL_PLANE_DIR = 'services/control-plane';
+/**
+ * An app of the platform's own that its deploy ships (stage prod), never the
+ * API: built from `dir` in this repository and deployed with the engine like
+ * any other app, then recorded as the API would have.
+ */
+export interface PlatformApp {
+  /** Its name, which its plat.config.ts must give. */
+  readonly name: string;
+  /** Its directory in this repository. */
+  readonly dir: string;
+  /** What the console says it is, from its first deploy on. */
+  readonly description: string;
+  /** Every app must be in an org before it goes live: it reads them so (`moveAppsIntoOrgs`). */
+  readonly needsOrgs?: boolean;
+}
+
+/** The control plane: console, API, deployer. It can't deploy itself. */
+export const CONTROL_PLANE: PlatformApp = {
+  name: platformNames.controlPlaneApp,
+  dir: 'services/control-plane',
+  description: 'The platform control plane: console, API, deployer and telemetry.',
+  needsOrgs: true,
+};
+
+/**
+ * The vault: every `e2ee` app's users' keys pass through it, so its code comes
+ * from here alone (the API refuses to change it).
+ */
+export const VAULT: PlatformApp = {
+  name: platformNames.vaultApp,
+  dir: 'services/vault',
+  description:
+    "The platform's vault: holds each user's end-to-end encryption key and hands each app its own.",
+};
 
 const isRepoVisibility = (v: unknown): v is RepoVisibility =>
   (RepoVisibility.literals as readonly unknown[]).includes(v);
@@ -71,45 +105,51 @@ function actionsRepoVisibility(): RepoVisibility | undefined {
 
 type DeployResult = DeployStageResult;
 
-/** A step of the control plane's deploy outside the engine (its build, its records) failed. */
-export class ControlPlaneDeployFailed extends Schema.TaggedError<
-  ControlPlaneDeployFailed,
+/** A step of a platform app's deploy outside the engine (its build, its records) failed. */
+export class PlatformAppDeployFailed extends Schema.TaggedError<
+  PlatformAppDeployFailed,
   { readonly brand: unique symbol }
->()('ControlPlaneDeployFailed', { message: Schema.String, cause: Schema.optional(Schema.Defect()) }) {}
+>()('PlatformAppDeployFailed', { message: Schema.String, cause: Schema.optional(Schema.Defect()) }) {}
 
 const step = <A>(what: string, f: () => Promise<A>) =>
   Effect.tryPromise({
     try: f,
     catch: (cause) =>
-      new ControlPlaneDeployFailed({
+      new PlatformAppDeployFailed({
         message: `${what}: ${cause instanceof Error ? cause.message : String(cause)}`,
         cause,
       }),
   });
 
 /**
- * Build services/control-plane and deploy it as the `platform` app (stage
- * prod) with the engine, like any other app. The API can't deploy itself,
- * so this runs from the platform's own deploy.
+ * Build `app` and deploy it (stage prod) with the engine, like any other
+ * app, then record it. `roleArn` is the control plane's privileged role;
+ * without one the engine makes the stage its own scoped role, as for any app.
  */
-export const deployControlPlane = Effect.fn('deployControlPlane')(function* (opts: {
+export const deployPlatformApp = Effect.fn('deployPlatformApp')(function* (opts: {
+  app: PlatformApp;
   config: PlatformConfig;
   runtime: PlatformRuntimeConfig;
-  roleArn: string;
+  roleArn?: string;
   repoRoot: string;
 }) {
-  const { runtime } = opts;
+  const { app, runtime } = opts;
   const engine = yield* StageEngine;
   const ddb = documentClient((yield* Aws).clients.dynamodb);
   const spec = '@ericminassian/plat';
-  const build = yield* step('could not build the control plane', async () => {
+  const build = yield* step(`could not build ${app.dir}`, async () => {
     const cli = (await import(spec)) as {
       buildApp(opts: {
         cwd: string;
       }): Promise<{ manifest: ResolvedManifest; files: Partial<Record<ArtifactFile, string>> }>;
     };
-    return cli.buildApp({ cwd: join(opts.repoRoot, CONTROL_PLANE_DIR) });
+    return cli.buildApp({ cwd: join(opts.repoRoot, app.dir) });
   });
+  // Its records and its route are the name's: another name would deploy a stranger.
+  if (build.manifest.name !== app.name)
+    return yield* new PlatformAppDeployFailed({
+      message: `${app.dir}/plat.config.ts is named "${build.manifest.name}", not "${app.name}"`,
+    });
   const deploymentId = newDeploymentId();
   const upload = (file: ArtifactFile) => {
     const path = build.files[file];
@@ -125,10 +165,8 @@ export const deployControlPlane = Effect.fn('deployControlPlane')(function* (opt
     { concurrency: 'unbounded' },
   );
   yield* upload('manifest.json');
-  const prev = yield* step('could not read the control plane’s stage', () =>
-    getStage(ddb, runtime, build.manifest.name),
-  );
-  // The control plane builds with the workspace's SDK.
+  const prev = yield* step(`could not read ${app.name}’s stage`, () => getStage(ddb, runtime, app.name));
+  // Platform apps build with the workspace's SDK.
   const sdk = (
     JSON.parse(readFileSync(join(opts.repoRoot, 'packages/sdk/package.json'), 'utf8')) as { version: string }
   ).version;
@@ -138,18 +176,18 @@ export const deployControlPlane = Effect.fn('deployControlPlane')(function* (opt
     current: prev ? stageCompute(prev) : undefined,
     sdk,
   });
-  if ('error' in choice) return yield* new ControlPlaneDeployFailed({ message: choice.error });
+  if ('error' in choice) return yield* new PlatformAppDeployFailed({ message: choice.error });
+  if (app.needsOrgs)
+    yield* step('could not move apps into orgs', () => moveAppsIntoOrgs(ddb, runtime.stateTable));
   // As the control plane's deployer does: the stage is marked before the route can change, and the
   // record written after the deploy clears it. A deploy that died in between leaves the mark, and the
   // next one reads the route store instead of the record.
-  // Before the control plane that needs every app in an org goes live.
-  yield* step('could not move apps into orgs', () => moveAppsIntoOrgs(ddb, runtime.stateTable));
   if (prev)
-    yield* step('could not mark the control plane’s stage', () =>
+    yield* step(`could not mark ${app.name}’s stage`, () =>
       ddb.send(
         new UpdateCommand({
           TableName: runtime.stateTable,
-          Key: stageKey(build.manifest.name, PROD_STAGE),
+          Key: stageKey(app.name, PROD_STAGE),
           UpdateExpression: 'SET routePending = :d',
           ExpressionAttributeValues: { ':d': deploymentId },
         }),
@@ -165,7 +203,7 @@ export const deployControlPlane = Effect.fn('deployControlPlane')(function* (opt
       ...(worker ? { worker } : {}),
       ...(stat ? { static: stat } : {}),
     },
-    roleArn: opts.roleArn,
+    ...(opts.roleArn ? { roleArn: opts.roleArn } : {}),
     webMode: 'function',
     webCompute: choice.compute,
     logRetentionDays: 30,
@@ -174,8 +212,8 @@ export const deployControlPlane = Effect.fn('deployControlPlane')(function* (opt
     // engine reads it.
     ...(prev && !prev.routePending ? { liveRoute: prev.route ?? null } : {}),
   });
-  yield* step('could not record the control plane’s deployment', () =>
-    registerControlPlane(ddb, opts.config, runtime, build.manifest, deploymentId, result, {
+  yield* step(`could not record ${app.name}’s deployment`, () =>
+    registerPlatformApp(ddb, opts.config, runtime, app, build.manifest, deploymentId, result, {
       sdk,
       ...(prev ? { prev } : {}),
     }),
@@ -194,7 +232,7 @@ const failedWith = (err: unknown, name: string) => (err as { name?: string }).na
  * org of that name, as `platform`.
  */
 async function ensureOrg(
-  ddb: DynamoDBDocumentClient,
+  ddb: Pick<DynamoDBDocumentClient, 'send'>,
   TableName: string,
   name: string,
   owners: ReadonlyArray<string>,
@@ -311,22 +349,23 @@ async function getStage(ddb: DynamoDBDocumentClient, runtime: PlatformRuntimeCon
 
 /**
  * Write the records the API would have written for a deploy, so the console
- * lists the `platform` app, the pinger checks it, and rollback has a previous
- * deployment to return to.
+ * lists the app (the public directory too, if its manifest says `listed`),
+ * the pinger checks it, and rollback has a previous deployment to return to.
  */
-async function registerControlPlane(
-  ddb: DynamoDBDocumentClient,
+export async function registerPlatformApp(
+  ddb: Pick<DynamoDBDocumentClient, 'send'>,
   config: PlatformConfig,
   runtime: PlatformRuntimeConfig,
+  platformApp: PlatformApp,
   manifest: ResolvedManifest,
   deploymentId: string,
   result: DeployResult,
   build: { sdk: string; prev?: StageItem },
+  now = new Date().toISOString(),
 ): Promise<void> {
   const TableName = runtime.stateTable;
-  const now = new Date().toISOString();
   const admins = config.members.filter((m) => m.role === 'admin').map((m) => m.github);
-  const app = manifest.name;
+  const app = platformApp.name;
 
   // The first deploy registers the app, in the org apps from before orgs with these owners would go to.
   const [org] = orgsMigration([{ name: app, owners: admins }]).orgs;
@@ -344,7 +383,7 @@ async function registerControlPlane(
                   Item: appItem({
                     name: app,
                     repo: `${config.github.owner}/${config.github.repo}`,
-                    description: 'The platform control plane: console, API, deployer and telemetry.',
+                    description: platformApp.description,
                     org: org.name,
                     createdBy: 'foundation',
                     createdAt: now,

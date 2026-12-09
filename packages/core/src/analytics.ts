@@ -427,18 +427,22 @@ const escapeAttr = (v: string): string =>
  * The `<script>` the engine puts in every static HTML page and the SDK in
  * server-rendered ones. The agent reads `data-rev` (the deployment) and
  * `data-flags` (declared flags' defaults, for when it can't reach the ingest)
- * from its own tag (`document.currentScript`).
+ * from its own tag (`document.currentScript`), and `data-mask="text"` on an
+ * `e2ee` stage, whose replays record no text.
  */
 export function agentScriptTag(opts: {
   path: string;
   rev: string;
   flags?: Record<string, boolean | string>;
   nonce?: string;
+  /** Replays record no text (`e2ee`). */
+  maskText?: boolean;
 }): string {
   const attrs = [
     'async',
     `src="${escapeAttr(opts.path)}"`,
     `data-rev="${escapeAttr(opts.rev)}"`,
+    ...(opts.maskText ? ['data-mask="text"'] : []),
     ...(opts.flags && Object.keys(opts.flags).length
       ? [`data-flags="${escapeAttr(JSON.stringify(opts.flags))}"`]
       : []),

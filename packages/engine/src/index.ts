@@ -72,7 +72,7 @@ export {
   Throttled,
 } from './errors.ts';
 export * as policies from './policy.ts';
-export { hostFor } from './stage.ts';
+export { hostFor, LOCAL_VAULT_PATH, vaultUrlFor } from './stage.ts';
 export { cacheControlFor, contentTypeFor } from './static.ts';
 export type { PolicyDocument, PolicyStatement } from './util.ts';
 export { backoff, platformTags, POLL, RETRY, ROLE_PROPAGATION, stageTags, waitFor } from './util.ts';

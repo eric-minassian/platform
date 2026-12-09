@@ -30,7 +30,7 @@ import { Clock, DateTime, Effect, Option } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
 import { StageAccess } from '../access.ts';
 import { Artifacts } from '../artifacts.ts';
-import { actorOf, canDeclareAccountRoutes } from '../authz.ts';
+import { actorOf, canDeclareAccountRoutes, vaultUnchanged } from '../authz.ts';
 import { Settings } from '../config.ts';
 import { Rollback, WorkerJobs } from '../jobs/call.ts';
 import type { DeploymentItem } from '../records.ts';
@@ -59,6 +59,7 @@ export const StagesLive = HttpApiBuilder.group(
 
       destroy: Effect.fn('stages.destroy')(function* ({ params, query }) {
         const stage = params.stage;
+        yield* vaultUnchanged(params.app, 'destroy');
         const app = yield* access.stageApp(params.app, stage, 'destroy');
         if (stage === PROD_STAGE) {
           if ((yield* CurrentPrincipal).kind !== 'member')
@@ -77,6 +78,9 @@ export const StagesLive = HttpApiBuilder.group(
       }),
 
       rollback: Effect.fn('stages.rollback')(function* ({ params, payload }) {
+        // Any rollback of the vault, to the build before or one picked: an older build may be the
+        // one a fix replaced.
+        yield* vaultUnchanged(params.app, 'roll back');
         const { app } = yield* access.memberApp(params.app);
         // The worker's rollback answers the deployment that is now live, and its URL.
         return yield* jobs
@@ -152,6 +156,7 @@ export const DeploymentsLive = HttpApiBuilder.group(
 
       create: Effect.fn('deployments.create')(function* ({ params, payload }) {
         const stage = payload.stage;
+        yield* vaultUnchanged(params.app, 'deploy');
         const app = yield* access.stageApp(params.app, stage);
         const manifest = yield* parseManifest(payload.manifest);
         if (manifest.name !== app.name)

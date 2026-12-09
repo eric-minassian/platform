@@ -43,6 +43,8 @@ const PAGES: Record<string, string> = {
   email: '/apps/inbox/email',
   realtime: '/apps/notes/realtime',
   database: '/apps/atlas/database',
+  // notes declares `e2ee`: its sealed fields are marked.
+  'database-sealed': '/apps/notes/database',
   storage: '/apps/atlas/storage',
   deployments: '/apps/atlas/deployments',
   deployment: '/apps/atlas/deployments/d01m7tsqw40dpjx3tdhtasgq7dp',

@@ -16,6 +16,7 @@ import {
   type PlatformConfig,
   personalOrgName,
   PROD_STAGE,
+  platformNames,
   RepoVisibility,
   validateOrgName,
   validateStageName,
@@ -236,6 +237,31 @@ export function canCreateApp(
     return deny(`limit of ${config.limits.appsPerMember} apps per member reached`);
   }
   return allow;
+}
+
+/** What the API might do to an app that the vault refuses (`vaultUnchanged`). */
+export type VaultChange = 'deploy' | 'roll back' | 'destroy' | 'delete' | 'move' | 'protect';
+
+/**
+ * The vault (`platformNames.vaultApp`) hands every `e2ee` app's users their
+ * keys, so its code comes only from the platform's own deploy (foundation),
+ * never through the API: nobody who can reach it (an admin, a CI run of its
+ * repo) may deploy it, roll it back to an older build, destroy its stage,
+ * delete it, move it to another org, or protect it (every app's users must
+ * reach it). `apps.create` refuses the name as reserved. Only `Forbidden`,
+ * which every endpoint it guards declares.
+ */
+export function vaultUnchanged(app: string, change: VaultChange): Effect.Effect<void, Forbidden> {
+  if (app !== platformNames.vaultApp) return Effect.void;
+  return Effect.fail(
+    new Forbidden({
+      code: 'platform_owned',
+      message:
+        change === 'protect'
+          ? `${app} is the platform's vault, where every e2ee app's users get their keys: it stays open`
+          : `${app} is the platform's vault: only the platform's own deploy changes it, so the API can't ${change} it`,
+    }),
+  );
 }
 
 /**

@@ -709,6 +709,26 @@ describe('replay', () => {
   });
 });
 
+describe('replay on an `e2ee` stage', () => {
+  it('tells the recorder to mask all text, whether it loaded first or later', async () => {
+    const options: unknown[] = [];
+    const start: RecorderStart = (_sid, _seq, opts) => {
+      options.push(opts);
+      return () => {};
+    };
+    const page = await answered({ tag: { maskText: true } }, { n: 2, replay: true });
+    page.push(['recorder', start]);
+    const early = fakePage({ queued: [['recorder', start]], tag: { maskText: true } });
+    early.start();
+    await vi.advanceTimersByTimeAsync(0);
+    early.views[0]!.answer({ sid: SID, n: 1, replay: true });
+    await vi.advanceTimersByTimeAsync(0);
+    const plain = await answered({}, { n: 2, replay: true });
+    plain.push(['recorder', start]);
+    expect(options).toEqual([{ maskText: true }, { maskText: true }, {}]);
+  });
+});
+
 describe('helpers', () => {
   it('keeps only flat props, at most 20 and 1 KB', () => {
     expect(cleanProps({ a: 1, b: 'x', c: true, d: { nested: 1 }, e: Number.NaN, f: null })).toEqual({

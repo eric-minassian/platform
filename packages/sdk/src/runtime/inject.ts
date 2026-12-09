@@ -83,6 +83,7 @@ export function withAgent(
     path: analytics.agent,
     rev: revision,
     ...(nonce ? { nonce } : {}),
+    ...(analytics.maskText ? { maskText: true } : {}),
   });
   const headers = new Headers(response.headers);
   headers.delete('content-length');

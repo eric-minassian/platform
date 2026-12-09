@@ -280,6 +280,7 @@ export const ManifestSchema = Schema.Struct({
   realtime: Schema.optional(RealtimeSchema),
   email: EmailSchema.pipe(orElse(false)),
   analytics: AnalyticsSchema.pipe(orElse(false)),
+  e2ee: Schema.Boolean.pipe(orElse(false)),
   flags: recordOf(FLAG_NAME_PATTERN, FlagSchema, FLAG_NAME_MESSAGE)
     .check(
       Schema.makeFilter((f) =>
@@ -332,6 +333,18 @@ export const ManifestSchema = Schema.Struct({
           }))
         : [],
     ),
+  ),
+  // Keys are the signed-in user's, and the server tells the browser who that is and where the vault is.
+  Schema.makeFilter((m) =>
+    m.e2ee && (m.auth === false || !m.web?.server)
+      ? [
+          {
+            path: ['e2ee'],
+            issue:
+              "needs `auth` and web.server: keys are the signed-in user's, and the server says who that is",
+          },
+        ]
+      : undefined,
   ),
   // The SDK's server wrapper serves the account routes and the native sign-in config.
   Schema.makeFilter((m) => {
@@ -687,6 +700,14 @@ export interface AppConfig {
   /** Browser analytics: `true`, or `{ events, replay }`. Needs `web`. */
   analytics?: boolean | AnalyticsConfig;
   /**
+   * End-to-end encryption: browsers seal values (`Sealed` fields) and files
+   * with a key only the signed-in user holds, which the platform's vault
+   * hands to this app's pages and to nothing else. The server, the worker,
+   * the database and everyone with access to them see sealed values only.
+   * Session replays record no text. Needs `auth` and `web.server`. Default `false`.
+   */
+  e2ee?: boolean;
+  /**
    * Feature flags, set per stage in the console or with `plat flags` (no
    * deploy): `{ 'new-board': flag(), pricing: flag({ variants: ['control', 'cheap'] }) }`.
    * Names are 1-40 chars of a-z, 0-9 and single hyphens. Needs `analytics`.
@@ -816,6 +837,8 @@ export const ResolvedManifest = Schema.Struct({
    * and the share of sessions it records for replay (0: none).
    */
   analytics: Schema.optional(Schema.Struct({ events: Schema.Array(Schema.String), replay: Schema.Finite })),
+  /** End-to-end encryption (`e2ee`). Absent from deployments recorded before it: off. */
+  e2ee: Schema.Boolean.pipe(orElse(false)),
   /** Declared flags, by name: their variants, absent for on/off flags. */
   flags: Schema.Record(
     Schema.String,
@@ -941,6 +964,7 @@ export function resolveManifest(m: Manifest): ResolvedManifest {
       : {}),
     ...(email ? { email } : {}),
     ...(analytics ? { analytics } : {}),
+    e2ee: m.e2ee,
     flags,
   };
 }

@@ -649,11 +649,13 @@ browser  GET /__platform/storage/exports/fires/1105.json              (storageUr
   app: an endpoint that hands out `uploadUrl` for a public store should be
   rate-limited, since whatever is uploaded is served to anyone.
 - **`plat dev`** serves public stores from the emulator's bucket with the same
-  headers, `Range` and `If-None-Match`, and relays browser uploads: the
-  emulator refuses a presigned request that carries an `Origin` header, which
-  every browser upload sends, so under `plat dev` (only) `uploadUrl` points at
-  the router's `/__plat_dev/upload?to=<presigned URL>`, which forwards the PUT
-  without it. Only presigned URLs on the emulator's endpoint are relayed.
+  headers, `Range` and `If-None-Match`, and relays presigned requests: the
+  emulator refuses one that carries an `Origin` header, which every browser
+  upload and every script's download (`Vault.openFile` fetches the sealed
+  bytes) sends, and browsers don't trust its certificate. So under `plat dev`
+  (only) `uploadUrl` and `downloadUrl` point at the router's
+  `/__plat_dev/storage?to=<presigned URL>`, which forwards the PUT, GET or
+  HEAD without it. Only presigned URLs on the emulator's endpoint are relayed.
 
 ## Jobs
 
@@ -1856,6 +1858,97 @@ the edge instead of reusing a day-old copy of their own.
   alike. It's a copy, not a move: request-mode servers on an older SDK keep
   reading `Authorization`, and the cache key, which has it, stays per token.
 
+## End-to-end encryption
+
+`e2ee: true` in `plat.config.ts` (it needs `auth` and `web.server`) lets an
+app keep what its users write so that only they can read it: not the app's
+server, not the platform's admins, not anyone with access to the AWS
+account. Core `vault.ts` holds the cryptography, the SDK's `Sealed` and
+`Vault` what apps use, and `services/vault` the vault.
+
+- **What's sealed:** fields declared `Sealed(schema)` (`/api`) and files
+  `Vault.sealFile` seals before they're uploaded to a private store. The
+  browser seals and opens them; the server, the database and the bucket hold
+  only the sealed form. A `Sealed` field can't be part of a key or index.
+  Everything else stays readable to the server, as it must be for it to
+  work: ids, keys, timestamps, sizes, and which documents exist. Only a
+  user's own data, for now: nothing sealed is shared between users.
+- **Keys:** each user has a random 256-bit root key, which the vault stores
+  only wrapped. One wrapping per passkey, under its WebAuthn PRF output (the
+  relying party is the vault's host, so the passkeys are the vault's). One
+  under a recovery key: 160 random bits, shown once at setup and never
+  stored. There's no passphrase, because whoever holds the stored blobs could
+  guess one offline. An app stage's key is HKDF(root, app, stage), so each
+  app (and each of its stages) gets its own, and none can read another's.
+  The key's id (`kid`) goes in everything it seals, so values from before a
+  reset are told apart (`SealedUnreadable`, `other-key`).
+- **The handoff:** `Vault.unlock()` makes a one-time X25519 key pair, keeps
+  the private key in the app's IndexedDB with a random `state`, and goes to
+  `<vault>/unlock?to&key&user&state`. The private key is kept as PKCS#8
+  bytes: WebKit stores an X25519 CryptoKey but can't read one back. It opens
+  only the answer to its own `state`, and is deleted when that arrives.
+  - The vault opens the root on its own origin with a passkey (or the
+    recovery key).
+  - It then works out which app stage `to` belongs to: core `vaultTarget`, in
+    the vault's static code, from the URL alone. So whoever runs the vault's
+    server can't steer one app's key to another origin. Only https app
+    hosts and their aliases qualify, never a redirect host or the vault
+    itself.
+  - It wraps that stage's key to the app's public key: ECDH, then HKDF over
+    both public keys, the origin and the state.
+  - It sends the browser back with the answer in the URL's fragment, which
+    never reaches a server. The browser lands on
+    `/__platform/vault/return`, a page the SDK serves rather than the app.
+    That page keeps the fragment in the tab's `sessionStorage` and goes on
+    to the page `to` named. Browsers carry a fragment through redirects, so
+    returning straight to an app page would hand the answer to wherever
+    that page redirects.
+  - The app's page unwraps the answer into a non-extractable AES-GCM key in
+    its own IndexedDB.
+- **A redirect, not an iframe:** a vault iframe on every app would skip the
+  trip, but WebKit gives a cross-origin iframe its own storage, apart from
+  the vault's top-level page, and refuses WebAuthn in one. That leaves each
+  app holding its own key.
+- **How long keys stay:** an app's key stays on the device until the user
+  signs out. On load, the client asks `GET /__platform/vault` who is signed
+  in, and drops a key it holds for anyone else. Offline, it keeps the key.
+  The vault keeps the opened root (non-extractable) on its own origin until
+  "Lock this device".
+- **Formats:**
+  - A value is `sealed1.<kid>.<data>`: AES-256-GCM of its schema's JSON, with
+    `sealed1.<kid>[.<bind>]` as associated data. `bind` (a document's id)
+    stops a value copied into another document from opening there.
+  - A file is a header, then 64 KiB chunks, each sealed with a nonce made
+    of a prefix, a counter and a last-chunk flag (STREAM). Truncated,
+    reordered or swapped chunks fail to open.
+- **Writes to a vault** need a proof, HKDF(root, `write-proof`); the vault
+  stores only its hash. A stolen session alone can't add a passkey or
+  replace the recovery key. A reset (a new root, and losing what the old one
+  sealed) needs only the session, as the user may have lost everything else.
+  Every app shares the vault's site, so `SameSite` doesn't keep the vault's
+  cookie off a post from another app's page: the vault's writes and unlocks
+  refuse a browser request whose `Origin` or `Sec-Fetch-Site` names anywhere
+  but the vault.
+- **What the operator can still do:**
+  - Serve different code. Whatever a page runs can read what it opens. The
+    vault is the platform's own app: only the platform's deploy ships it,
+    the API refuses to deploy, destroy, delete or move `vault`, its CSP runs
+    only its own files, and an hourly action (`vault-check.yml`) builds
+    `main` and compares the result with what's served. An app's own pages
+    are its developers' code: e2ee keeps data from the platform, AWS and the
+    app's server, not from the app's own front end.
+  - See the metadata above.
+  - Not replays: an e2ee app's session replays mask all text.
+- **Post-quantum:** what's stored is sealed with symmetric cryptography alone
+  (AES-256-GCM, HKDF-SHA-256), so recorded data can't be opened later by a
+  quantum computer. The handoff's X25519 is classical but lives only in a
+  fragment between the vault's page and the app's. It moves to X-Wing when
+  browsers ship ML-KEM.
+- **Tests and `plat dev`:** `PlatformTest.seal` and `open` seal as the
+  browser does, with a key per user id. `plat dev` serves a stand-in vault
+  at `/__plat_dev/vault`, which derives keys from a local root without
+  passkeys.
+
 ## Isolation and security
 
 - App repos have no AWS access. Only the control plane provisions.
@@ -2273,3 +2366,8 @@ docs                     DESIGN.md (this), SETUP.md (one-time runbook)
 | The router copies `Authorization` into a header of its own                                                                                    | OAC (`always-amz-auth`) overwrites `Authorization`, so bearer tokens (native apps, an MCP connector's) never reached a Web Function. A copy, not a move: request-mode servers on an older SDK keep reading `Authorization`, and the cache key keeps naming it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Response headers: a policy for the defaults, a viewer-response function for apps'                                                             | A response headers policy is one per behavior, so it can't be per host; Lambda@Edge would add an origin-response function per uncached request and per-region logs. The policy covers every status and the router's own answers; the function reads the host's set from the route store after the cache, so cached files serve every host's. CloudFront runs no viewer-response function on an origin's 4xx and 5xx, so the not-found origin and the SDK apply the set there. The platform merges its sources into an app's CSP rather than making apps list them: apps can't name the storage bucket or the login host, and a missing source fails quietly in a browser.                                                                                                                                                                                                                |
 | The engine, CLI and foundation are Effect programs; the CLI keeps commander                                                                   | Eric's call (2026-12-02). Effect was already a runtime dependency through core, and the control plane, SDK and console use it. One `Aws` service sends every call with the fiber's AbortSignal and classifies failures once (`AwsError`, by reason), so interrupting a deploy stops it; schedules replace hand-rolled polls and retries; scopes release what `plat dev` and `plat test` start however they end; the CLI calls the API through a client generated from `PlatformApi`. Kept: commander (78 commands, help texts agents rely on); `analytics/` and the edge Lambdas stay promise-based for their cold starts.                                                                                                                                                                                                                                                               |
+| App data end-to-end encrypted in the browser, with keys from a platform vault                                                                 | Eric asked (2026-12-09) for app data that no one but its user can read: not admins, not AWS. Sealing in the browser, with the server holding sealed values, is the only place that excludes the server. One vault for every app means one setup and one set of passkeys per user, and the platform, not each app, owns the code that holds root keys.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| The vault hands an app its key by a redirect, not an iframe                                                                                   | WebKit keeps a cross-origin iframe's storage apart from the vault's own pages and refuses WebAuthn in it, so an iframe vault would ask Safari users to unlock on every app, every visit. A redirect costs one trip per device per app, and leaves each app with a non-extractable key of its own.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Passkey PRF and a required recovery key; no passphrase                                                                                        | Eric's call (2026-12-09). Whoever reads the vault's table could guess a passphrase offline. PRF output and a 160-bit recovery key can't be guessed. The recovery key covers losing every passkey.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Private per-user data only; reset, no rotation                                                                                                | Eric's call (2026-12-09): sharing (per-recipient wrapping) and rotation (re-sealing everything) can come later on the same formats. The kid in each value tells a reset's new key from the old one's.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| An e2ee app's replays mask all text                                                                                                           | Eric's call (2026-12-09): a replay records what the page shows, which is what was opened. Marking each sealed field would miss text derived from them.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |

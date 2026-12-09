@@ -5,6 +5,7 @@
  * either copied with a press. The collection and partition are in the URL, so
  * a view can be linked to.
  */
+import { isEnvelope } from '@ericminassian/platform-core';
 import { absurd, Effect, Queue, Schema, Stream } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Command, Component, Head, Mount, Router, Subscription, UiSchema, type View } from 'effect/ui';
@@ -21,6 +22,7 @@ import { CopyText } from '../../../ui/clipboard.ts';
 import { ErrorState } from '../../../ui/ErrorState.ts';
 import { Page } from '../../../ui/Page.ts';
 import {
+  Badge,
   Button,
   EmptyLoading,
   EmptyState,
@@ -73,9 +75,16 @@ const kindOf = (field: string, present: ReadonlyArray<unknown>): FieldKind => {
   return 'value';
 };
 
+/**
+ * A value an `e2ee` app's browsers sealed (core `isEnvelope`): ciphertext only the user's key opens,
+ * which says nothing to anyone here.
+ */
+const isSealed = (v: unknown): v is string => typeof v === 'string' && isEnvelope(v);
+
 /** What names an item: its value of the table's first field, the way the table shows it. */
 const nameOf = (item: Item, field: string | undefined): string => {
   const first = field === undefined ? undefined : item[field];
+  if (isSealed(first)) return 'sealed item';
   if (typeof first === 'string' || typeof first === 'number' || typeof first === 'boolean')
     return String(first);
   return first === undefined || first === null ? 'item' : JSON.stringify(first);
@@ -629,6 +638,8 @@ const itemsLoading = (h: Html.H<Msg>, listed: Listed | null, partition: string) 
 const value = (h: Html.H<Msg>, v: unknown, kind: FieldKind, when: (iso: string) => string) => {
   if (v === undefined) return h.span.class('t-secondary').children('—');
   if (v === null) return h.span.class('mono t-secondary').children('null');
+  // The ciphertext on hover, and whole in the item's JSON.
+  if (isSealed(v)) return Badge(h, 'Sealed').attr('title', v);
   if (typeof v === 'string') {
     if (kind === 'moment' && ISO_MOMENT.test(v)) {
       return h.time.class('whitespace-nowrap tabular').attrs({ datetime: v, title: v }).children(when(v));

@@ -17,14 +17,20 @@ import {
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { Clock, Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
-import { strToU8, zipSync } from 'fflate';
+import { strFromU8, strToU8, zipSync } from 'fflate';
 import { agentBundle } from '../src/agent-bundle.ts';
 import { COMPILE_CACHE_FUNCTION } from '../src/compile-cache/build.ts';
 import { ensureRealtimePlatform } from '../src/drivers/appsync.ts';
 import { deleteKey, putKey, syncPlatformEntry } from '../src/drivers/kvs.ts';
 import { ensureFunction } from '../src/drivers/lambda.ts';
 import { publishRequestFunction } from '../src/drivers/request-function.ts';
-import { type DeployStageInput, type DeployStageResult, StageEngine } from '../src/index.ts';
+import {
+  type DeployStageInput,
+  type DeployStageResult,
+  LOCAL_VAULT_PATH,
+  StageEngine,
+  vaultUrlFor,
+} from '../src/index.ts';
 import { deployStage, destroyStage, rollbackStage } from '../src/stage.ts';
 import { cacheControlFor, IMMUTABLE } from '../src/static.ts';
 import { backoff, ROLE_PROPAGATION, waitFor } from '../src/util.ts';
@@ -993,6 +999,69 @@ describe('the stage’s user pool client', () => {
       expect(result.bindings.auth).toMatchObject({ account: true, native: urls });
     }),
   );
+});
+
+describe('an `e2ee` stage', () => {
+  const page = '<!doctype html><html><head><title>Shop</title></head><body></body></html>';
+  const withPage = {
+    handlers: {
+      GetObjectCommand: () => ({
+        Body: { transformToByteArray: async () => zipSync({ 'index.html': strToU8(page) }) },
+      }),
+    },
+  };
+  const e2ePlatform = platform({
+    userPoolId: 'us-east-1_pool',
+    loginUrl: 'https://login.example.com',
+    analytics: { replayBucket: 'replays' },
+  });
+  const html = (aws: ReturnType<typeof fakeAccount>) => {
+    const body = aws.sent('PutObjectCommand').find((p) => p.Key === 'shop/prod/d2/index.html')?.Body;
+    return body instanceof Uint8Array ? strFromU8(body) : String(body);
+  };
+
+  it.effect('binds the platform’s vault, and its pages’ replays record no text', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ params: remembered('e1'), ...withPage });
+      const result = yield* deploy(
+        aws,
+        { auth: true, e2ee: true, analytics: { replay: true } },
+        { liveRoute: null, platform: e2ePlatform },
+      );
+      expect(result.bindings.e2ee).toEqual({ vault: 'https://vault.example.com' });
+      expect(result.bindings.analytics).toMatchObject({ maskText: true });
+      expect(html(aws)).toContain(
+        `<script async src="${agentPath(agentBundle.agent.hash)}" data-rev="d2" data-mask="text"></script>`,
+      );
+    }),
+  );
+
+  it.effect('leaves an app without `e2ee` as it was', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({ params: remembered('e1'), ...withPage });
+      const result = yield* deploy(
+        aws,
+        { auth: true, analytics: { replay: true } },
+        { liveRoute: null, platform: e2ePlatform },
+      );
+      expect(result.bindings).not.toHaveProperty('e2ee');
+      expect(result.bindings.analytics).not.toHaveProperty('maskText');
+      expect(html(aws)).not.toContain('data-mask');
+    }),
+  );
+
+  it('points `plat dev`’s stages at its stand-in on their own origin', () => {
+    const local = platform({
+      target: 'emulator',
+      domain: 'localhost',
+      publicScheme: 'http',
+      publicPort: 3000,
+    });
+    expect(vaultUrlFor(local, 'http://shop.localhost:3000')).toBe(
+      `http://shop.localhost:3000${LOCAL_VAULT_PATH}`,
+    );
+    expect(vaultUrlFor(platform(), 'https://shop.example.com')).toBe('https://vault.example.com');
+  });
 });
 
 describe('static files’ caching', () => {

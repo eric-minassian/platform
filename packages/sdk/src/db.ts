@@ -19,6 +19,7 @@ import {
   type StoreWrite,
   TransactionCanceled,
 } from './runtime/db.ts';
+import { isSealedSchema } from './sealed.ts';
 
 export type { GetOptions, KeyValue, QueryAllOptions, QueryOptions } from './runtime/db.ts';
 export { ConditionFailed, DocumentExists, DocumentNotFound, TransactionCanceled } from './runtime/db.ts';
@@ -336,6 +337,17 @@ function makeCollection<
 ): Collection<S['Type'], P | K> {
   type T = S['Type'];
   const { schema } = options;
+  // A sealed value changes with every write and only the browser can read it: no use as a key.
+  const keyed: ReadonlyArray<unknown> = [
+    options.partition,
+    options.sort,
+    ...Object.values(options.indexes ?? {}).flatMap((i) => [i.partition, i.sort]),
+  ].flat();
+  for (const field of new Set(keyed))
+    if (typeof field === 'string' && isSealedSchema(schema.fields[field]))
+      throw new Error(
+        `collection "${name}": "${field}" is Sealed, so it can't be part of a key or an index (the server can't read it, and it seals differently each time)`,
+      );
   const raw = backend.collection(name, options);
   const encode = (document: object) => Effect.orDie(Schema.encodeEffect(schema)(document));
   // Stored items are untrusted: an older revision may have written another shape.

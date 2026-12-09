@@ -24,7 +24,8 @@ import {
   VIEWER_ADDRESS_HEADER,
   VIEWER_COUNTRY_HEADER,
 } from '@ericminassian/platform-core';
-import { Config, Context, Effect, Layer, type Scope } from 'effect';
+import { appKeyFor, type SealedUnreadable } from '@ericminassian/platform-core/vault';
+import { Config, Context, Effect, Layer, type Schema, type Scope } from 'effect';
 import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http';
 import { type HttpApi, HttpApiClient } from 'effect/http-api';
 import { clientInfoFromHeaders } from './client-info.ts';
@@ -41,6 +42,8 @@ import { payloadsLayer, withPayloads } from './runtime/payloads.ts';
 import { type EdgeServices, type FetchHandlerLike, makeEdge, type ServeOptions } from './runtime/server.ts';
 import { TelemetrySink } from './runtime/telemetry.ts';
 import { type JobRun, runInvoke, runJobPayload, WorkerId } from './runtime/worker.ts';
+import type { SealableSchema, Sealed } from './sealed.ts';
+import { openValue, sealValue } from './vault-client.ts';
 import type { Worker } from './worker.ts';
 
 export type { CapturedEmail } from '@ericminassian/platform-core';
@@ -290,12 +293,54 @@ export const platformClient = <A extends HttpApi.Constraint, E>(
  */
 const payloads = (app: AppConfig): Layer.Layer<never> => payloadsLayer(app);
 
+// ---------------------------------------------------------------- end-to-end encryption
+
+export interface TestVaultOptions {
+  /** Whose key: each user id has its own, the same every run. Default `'test-user'`. */
+  readonly user?: string;
+  /** The app stage the key is for; `testBindings()`'s by default. */
+  readonly bindings?: Partial<StageBindings>;
+}
+
+/** A user's key for an app stage in tests: derived as the vault derives one, from a root that is the user id's hash. */
+const testVaultKey = (options: TestVaultOptions) =>
+  Effect.gen(function* () {
+    const user = options.user ?? 'test-user';
+    const { app, stage } = testBindings(options.bindings);
+    const root = new Uint8Array(
+      yield* Effect.promise(() =>
+        globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(`platform-test-vault\0${user}`)),
+      ),
+    );
+    return yield* appKeyFor(root, app, stage);
+  });
+
+/**
+ * `value` sealed as the browser's `Vault.seal` seals it, with a test key
+ * for `options.user`: a `Sealed` field's value for a test's requests.
+ */
+const seal = <S extends SealableSchema>(
+  schema: S,
+  value: S['Type'],
+  options: TestVaultOptions & { readonly bind?: string } = {},
+): Effect.Effect<Sealed<S['Type']>> =>
+  Effect.flatMap(testVaultKey(options), (key) => sealValue(key, schema, value, options.bind));
+
+/** What `seal` sealed for `options.user`, as `Vault.open` opens it. */
+const open = <A>(
+  sealed: Sealed<A>,
+  options: TestVaultOptions & { readonly bind?: string; readonly schema?: Schema.Codec<A, unknown> } = {},
+): Effect.Effect<A, SealedUnreadable> =>
+  Effect.flatMap(testVaultKey(options), (key) => openValue(key, sealed, options));
+
 /** Running an app the way the platform does, without AWS. */
 export const PlatformTest = {
   bindings: testBindings,
   fetch: fetchThrough,
   client: platformClient,
   payloads,
+  seal,
+  open,
 };
 
 // ---------------------------------------------------------------- plat test's inbox

@@ -12,11 +12,17 @@
 /** Receives a flag's value: the ingest's, or the tag's default when it can't be reached. */
 export type FlagAnswer = (value: boolean | string | undefined) => void;
 
+/** How the recorder records: what the agent read from its tag. */
+export interface RecorderOptions {
+  /** `data-mask="text"` (an `e2ee` stage): no text, only the page's structure. */
+  readonly maskText?: boolean;
+}
+
 /**
  * The recorder's entry: start recording session `sid`, numbering chunks from
  * `seq` (`REPLAY_PATH`). Returns the function that stops it (and sends what's left).
  */
-export type RecorderStart = (sid: string, seq: number) => () => void;
+export type RecorderStart = (sid: string, seq: number, options?: RecorderOptions) => () => void;
 
 export type AgentCall =
   // Props as the page passed them: the agent keeps only what the ingest takes.

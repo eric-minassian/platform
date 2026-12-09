@@ -1,0 +1,93 @@
+/*
+ * The console's design tokens (services/control-plane/web/src/ui/tokens.css), the ones the vault
+ * paints with: zinc neutrals with hairline borders, true black in the dark, one blue for the next
+ * action and focus. Colours are `light-dark()` pairs that follow the device's scheme.
+ */
+:root {
+  color-scheme: light dark;
+
+  --font-ui: 'Geist Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-code: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+
+  --radius-control: 8px;
+  --radius-container: 12px;
+  --radius-badge: 6px;
+  --control-height: 32px;
+  --control-height-s: 28px;
+
+  --canvas: light-dark(#f4f4f5, #000000);
+  --surface: light-dark(#ffffff, #0a0a0b);
+  --subtle: light-dark(#fafafa, #0e0e10);
+  --input: light-dark(#ffffff, rgba(255, 255, 255, 0.03));
+  --input-disabled: light-dark(#f4f4f5, rgba(255, 255, 255, 0.02));
+  --code: light-dark(rgba(9, 9, 11, 0.04), rgba(255, 255, 255, 0.05));
+
+  --text: light-dark(#27272a, #d4d4d8);
+  --text-2: light-dark(#71717a, #a1a1aa);
+  --heading: light-dark(#09090b, #fafafa);
+  --form-label: light-dark(#27272a, #e4e4e7);
+  --placeholder: light-dark(#a1a1aa, #71717a);
+  --text-disabled: light-dark(#a1a1aa, #52525b);
+  --link: light-dark(#09090b, #fafafa);
+  --link-line: light-dark(rgba(9, 9, 11, 0.22), rgba(255, 255, 255, 0.24));
+
+  --divider: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.08));
+  --divider-2: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.055));
+  --input-border: light-dark(rgba(9, 9, 11, 0.14), rgba(255, 255, 255, 0.12));
+  --input-border-disabled: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.06));
+  --input-focus: light-dark(#2563eb, #3b82f6);
+  --focus: light-dark(#2563eb, #3b82f6);
+  --focus-ring: light-dark(rgba(37, 99, 235, 0.22), rgba(59, 130, 246, 0.3));
+
+  --btn-primary: #2563eb;
+  --btn-primary-hover: light-dark(#1d4ed8, #3b82f6);
+  --btn-primary-active: light-dark(#1e40af, #1d4ed8);
+  --btn-primary-disabled: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.06));
+  --btn-primary-text: #ffffff;
+  --btn-primary-text-disabled: light-dark(#a1a1aa, #52525b);
+  --btn: light-dark(#ffffff, rgba(255, 255, 255, 0.035));
+  --btn-hover: light-dark(#f4f4f5, rgba(255, 255, 255, 0.07));
+  --btn-active: light-dark(#e4e4e7, rgba(255, 255, 255, 0.1));
+  --btn-disabled: light-dark(#ffffff, transparent);
+  --btn-border: light-dark(rgba(9, 9, 11, 0.12), rgba(255, 255, 255, 0.1));
+  --btn-border-hover: light-dark(rgba(9, 9, 11, 0.18), rgba(255, 255, 255, 0.16));
+  --btn-border-disabled: light-dark(rgba(9, 9, 11, 0.07), rgba(255, 255, 255, 0.06));
+  --btn-text: light-dark(#18181b, #e4e4e7);
+  --btn-text-hover: light-dark(#09090b, #fafafa);
+  --btn-text-disabled: light-dark(#a1a1aa, #52525b);
+  --btn-link-hover: light-dark(rgba(9, 9, 11, 0.05), rgba(255, 255, 255, 0.06));
+  --btn-link-active: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.09));
+  --btn-link-text: light-dark(#3f3f46, #d4d4d8);
+  --btn-link-text-hover: light-dark(#09090b, #fafafa);
+
+  --ok: light-dark(#15803d, #4ade80);
+  --warn: light-dark(#b45309, #fbbf24);
+  --bad: light-dark(#dc2626, #f87171);
+  --info: light-dark(#1d4ed8, #60a5fa);
+  --ok-chip: light-dark(rgba(22, 163, 74, 0.09), rgba(34, 197, 94, 0.13));
+  --neutral-chip: light-dark(rgba(9, 9, 11, 0.055), rgba(255, 255, 255, 0.07));
+  --bad-edge: light-dark(#dc2626, #ef4444);
+  --bad-chip: light-dark(rgba(220, 38, 38, 0.08), rgba(239, 68, 68, 0.15));
+
+  --ok-flash: light-dark(rgba(22, 163, 74, 0.06), rgba(34, 197, 94, 0.08));
+  --info-flash: light-dark(rgba(37, 99, 235, 0.05), rgba(59, 130, 246, 0.08));
+  --bad-flash: light-dark(rgba(220, 38, 38, 0.05), rgba(239, 68, 68, 0.08));
+  --warn-flash: light-dark(rgba(217, 119, 6, 0.06), rgba(245, 158, 11, 0.08));
+  --ok-flash-border: light-dark(rgba(22, 163, 74, 0.22), rgba(34, 197, 94, 0.22));
+  --info-flash-border: light-dark(rgba(37, 99, 235, 0.2), rgba(59, 130, 246, 0.24));
+  --bad-flash-border: light-dark(rgba(220, 38, 38, 0.2), rgba(239, 68, 68, 0.26));
+  --warn-flash-border: light-dark(rgba(217, 119, 6, 0.24), rgba(245, 158, 11, 0.24));
+
+  --motion-fast: 100ms;
+  --ease-responsive: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  --shadow-container: 0 1px 2px rgba(9, 9, 11, 0.03);
+  --shadow-control: 0 1px 1px rgba(9, 9, 11, 0.04);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --shadow-container: none;
+    --shadow-control: none;
+  }
+}

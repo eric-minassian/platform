@@ -3,22 +3,23 @@ import { request as httpsRequest } from 'node:https';
 import { pipeline } from 'node:stream/promises';
 
 /**
- * `plat dev`'s upload relay (`DEV_UPLOAD_PATH` in core): a browser PUTs to the
- * app's local host with a presigned URL in `?to=`, and the relay forwards it to
- * the AWS Emulator without the `Origin` header, which makes the emulator refuse
- * the presigned request (S3 accepts it). Only presigned URLs on the emulator's
- * own endpoint are relayed, so this is no open proxy.
+ * `plat dev`'s storage relay (`DEV_STORAGE_PATH` in core): a browser sends a
+ * presigned PUT, GET or HEAD to the app's local host with the URL in `?to=`,
+ * and the relay forwards it to the AWS Emulator without the `Origin` header,
+ * which makes the emulator refuse the presigned request (S3 accepts it). Only
+ * presigned URLs on the emulator's own endpoint are relayed, so this is no open
+ * proxy.
  */
-export interface UploadRelayOptions {
+export interface StorageRelayOptions {
   /** The emulator's endpoint (`AWS_ENDPOINT_URL`). */
   endpoint: string;
   /** The emulator's CA, for an https endpoint. */
   ca?: Buffer;
-  /** The local router's port: browser origins on `localhost` or `*.localhost` at it may upload. */
+  /** The local router's port: browser origins on `localhost` or `*.localhost` at it may use the relay. */
   port: number;
 }
 
-/** Request headers that describe the browser or the hop, not the object being uploaded. */
+/** Request headers that describe the browser or the hop, not the object. */
 const DROPPED = new Set([
   'host',
   'origin',
@@ -38,30 +39,46 @@ export function allowedOrigin(origin: string | undefined, port: number): string 
   return local.test(origin) ? origin : undefined;
 }
 
-export async function relayUpload(
+const METHODS = new Set(['GET', 'HEAD', 'PUT']);
+
+/** What S3 answers that the browser needs: the object's own headers and a range's. */
+const PASSED = [
+  'content-type',
+  'content-length',
+  'content-disposition',
+  'content-range',
+  'accept-ranges',
+  'cache-control',
+  'etag',
+  'last-modified',
+  'x-amz-request-id',
+];
+
+export async function relayStorage(
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
-  opts: UploadRelayOptions,
+  opts: StorageRelayOptions,
 ): Promise<void> {
   const origin = allowedOrigin(req.headers.origin, opts.port);
   const cors: Record<string, string> = origin
     ? { 'access-control-allow-origin': origin, vary: 'Origin' }
     : {};
 
-  // Same-origin uploads need no preflight; one from the app's other local host does.
+  // Same-origin requests need no preflight; one from the app's other local host does.
   if (req.method === 'OPTIONS') {
     if (!origin) return void res.writeHead(403).end();
     return void res
       .writeHead(204, {
         ...cors,
-        'access-control-allow-methods': 'PUT',
+        'access-control-allow-methods': 'GET, HEAD, PUT',
         'access-control-allow-headers': req.headers['access-control-request-headers'] ?? '*',
         'access-control-max-age': '3600',
       })
       .end();
   }
-  if (req.method !== 'PUT') return void res.writeHead(405, { allow: 'PUT, OPTIONS' }).end();
+  const method = req.method ?? 'GET';
+  if (!METHODS.has(method)) return void res.writeHead(405, { allow: 'GET, HEAD, PUT, OPTIONS' }).end();
   if (req.headers.origin && !origin) return void res.writeHead(403).end();
 
   const target = parseTarget(url.searchParams.get('to'), opts.endpoint);
@@ -80,18 +97,19 @@ export async function relayUpload(
   const upstream = await new Promise<IncomingMessage>((resolve, reject) => {
     const out = send(
       target,
-      { method: 'PUT', headers, ...(target.protocol === 'https:' && opts.ca ? { ca: opts.ca } : {}) },
+      { method, headers, ...(target.protocol === 'https:' && opts.ca ? { ca: opts.ca } : {}) },
       resolve,
     );
     out.once('error', reject);
-    pipeline(req, out).catch(reject);
+    if (method === 'PUT') pipeline(req, out).catch(reject);
+    else out.end();
   });
   const passed: Record<string, string | string[]> = { ...cors };
-  for (const name of ['content-type', 'etag', 'x-amz-request-id']) {
+  for (const name of PASSED) {
     const value = upstream.headers[name];
     if (value !== undefined) passed[name] = value;
   }
-  if (origin) passed['access-control-expose-headers'] = 'ETag';
+  if (origin) passed['access-control-expose-headers'] = 'ETag, Content-Range, Content-Disposition';
   res.writeHead(upstream.statusCode ?? 502, passed);
   await pipeline(upstream, res);
 }

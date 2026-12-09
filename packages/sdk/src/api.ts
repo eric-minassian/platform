@@ -150,6 +150,12 @@ export const reauthUrl: (redirect?: string) => string = reauthPath;
  */
 export const addPasskeyUrl: (redirect?: string) => string = addPasskeyPath;
 
+// ---------------------------------------------------------------- end-to-end encryption (`e2ee`)
+
+export { isSealed, Sealed, type SealableSchema, type SealedOptions } from './sealed.ts';
+/** A sealed value or file that can't be opened: `reason` says whether it was sealed with another key, changed, or isn't one. */
+export { SealedUnreadable } from '@ericminassian/platform-core/vault';
+
 // ---------------------------------------------------------------- account security (`auth.account`)
 
 /** A passkey the user signs in with. */

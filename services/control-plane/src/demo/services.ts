@@ -634,6 +634,16 @@ export const DemoRealtime: Layer.Layer<AppRealtime> = Layer.succeed(
 // Data, storage, secrets
 // ---------------------------------------------------------------------------
 
+/**
+ * A sealed value's form (core vault.ts): `sealed1.<kid>.<iv ‖ ciphertext ‖ tag>`, here of made-up
+ * bytes, `plain` long.
+ */
+const demoSealed = (seed: number, plain: number) => {
+  let bin = '';
+  for (let i = 0; i < 12 + plain + 16; i++) bin += String.fromCharCode((seed * 131 + i * 197) % 256);
+  return `sealed1.q3F0bWFrZXk.${btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
+};
+
 export const DemoData: Layer.Layer<DataBrowser> = Layer.succeed(
   DataBrowser,
   DataBrowser.of({
@@ -657,21 +667,30 @@ export const DemoData: Layer.Layer<DataBrowser> = Layer.succeed(
     items: (o) =>
       Effect.succeed({
         items: Array.from({ length: 25 }, (_, i) =>
-          o.collection === 'sources'
+          o.collection === 'notes'
             ? {
-                id: `src_${i + 1}`,
-                title: `Source ${i + 1}`,
-                feedUrl: `https://news${i % 4}.example.org/feed.xml`,
-                lastFetched: iso(T0 - i * 7 * MIN),
-                items: 40 + i * 3,
+                id: `note_${i + 1}`,
+                owner: `user_${(i % 3) + 1}`,
+                // An `e2ee` app's fields as its browsers sealed them.
+                title: demoSealed(i * 2, 24 + (i % 5) * 6),
+                body: demoSealed(i * 2 + 1, 180 + i * 37),
+                updatedAt: iso(T0 - i * 53 * MIN),
               }
-            : {
-                id: `item_${i + 1}`,
-                source: `src_${(i % 12) + 1}`,
-                title: `Item ${i + 1}`,
-                published: iso(T0 - i * 41 * MIN),
-                tags: ['feeds', i % 2 ? 'web' : 'search'],
-              },
+            : o.collection === 'sources'
+              ? {
+                  id: `src_${i + 1}`,
+                  title: `Source ${i + 1}`,
+                  feedUrl: `https://news${i % 4}.example.org/feed.xml`,
+                  lastFetched: iso(T0 - i * 7 * MIN),
+                  items: 40 + i * 3,
+                }
+              : {
+                  id: `item_${i + 1}`,
+                  source: `src_${(i % 12) + 1}`,
+                  title: `Item ${i + 1}`,
+                  published: iso(T0 - i * 41 * MIN),
+                  tags: ['feeds', i % 2 ? 'web' : 'search'],
+                },
         ),
         ...(o.cursor ? {} : { cursor: 'page2' }),
       }),

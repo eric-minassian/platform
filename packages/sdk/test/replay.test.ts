@@ -8,6 +8,7 @@ import {
   type RecordedEvent,
   type RecorderEnv,
   startRecorder,
+  textMasker,
 } from '../src/agent/replay.ts';
 
 beforeEach(() => {
@@ -19,11 +20,13 @@ afterEach(() => {
 
 function fakeRecorder(options: { gzip?: (text: string) => Promise<Uint8Array>; refuse?: boolean } = {}) {
   let emit: ((e: RecordedEvent) => void) | undefined;
+  const started: Array<{ maskText: boolean }> = [];
   const hidden: Array<() => void> = [];
   const posts: Array<{ url: URL; events: RecordedEvent[]; keepalive: boolean; bytes: number }> = [];
   const stopped = vi.fn<() => void>();
   const env: RecorderEnv = {
-    record: (fn) => {
+    record: (fn, opts) => {
+      started.push(opts);
       if (options.refuse) return undefined;
       emit = fn;
       return stopped;
@@ -45,6 +48,7 @@ function fakeRecorder(options: { gzip?: (text: string) => Promise<Uint8Array>; r
   return {
     env,
     posts,
+    started,
     stopped,
     event: (extra: Record<string, unknown> = {}) => emit?.({ timestamp: Date.now(), ...extra }),
     hide: () => {
@@ -141,5 +145,136 @@ describe('startRecorder', () => {
     stop();
     await vi.advanceTimersByTimeAsync(CHUNK_MS);
     expect(r.posts).toEqual([]);
+  });
+});
+
+// rrweb's events as `@rrweb/record` 2.2 emits them (event, incremental source and node types).
+const text = (id: number, textContent: string) => ({ type: 3, id, textContent });
+const el = (
+  id: number,
+  tagName: string,
+  attributes: Record<string, unknown> = {},
+  childNodes: unknown[] = [],
+) => ({
+  type: 2,
+  id,
+  tagName,
+  attributes,
+  childNodes,
+});
+const snapshot = (node: unknown) => ({
+  type: 2,
+  timestamp: 1,
+  data: { node, initialOffset: { top: 0, left: 0 } },
+});
+const mutation = (data: Record<string, unknown>) => ({
+  type: 3,
+  timestamp: 2,
+  data: { source: 0, texts: [], attributes: [], removes: [], adds: [], ...data },
+});
+
+describe('textMasker', () => {
+  const page = snapshot({
+    type: 0,
+    id: 1,
+    childNodes: [
+      el(2, 'html', {}, [
+        el(3, 'head', {}, [
+          el(4, 'title', {}, [text(5, 'Ada’s notes')]),
+          el(6, 'style', { _cssText: '.a { color: red; }' }, [text(7, '.a{color:red}')]),
+        ]),
+        el(8, 'body', { class: 'app' }, [
+          el(9, 'p', { title: 'Lunch with Bo', 'aria-label': 'Note 1', 'data-id': 'n1', href: '/n/1' }, [
+            text(10, 'Lunch with Bo'),
+          ]),
+          // Text right inside a shadow root: rrweb's selectors don't look there.
+          el(11, 'note-card', {}, [{ ...text(12, 'Pay rent'), isShadow: true }]),
+          { type: 5, id: 13, textContent: 'draft' },
+          el(14, 'script', {}, [text(15, 'SCRIPT_PLACEHOLDER')]),
+        ]),
+      ]),
+    ],
+  });
+
+  it('masks every word of a snapshot, and keeps its structure, classes, links and CSS', () => {
+    const out = JSON.stringify(textMasker()(page));
+    for (const word of ['Ada', 'Lunch', 'Bo', 'Note 1', 'Pay rent', 'draft']) expect(out).not.toContain(word);
+    expect(out).toContain('"textContent":"*****"'); // the comment: as rrweb masks, length for length
+    expect(out).toContain('"textContent":"***** *****"'); // the page's <title>
+    for (const kept of [
+      '.a { color: red; }',
+      '.a{color:red}',
+      'SCRIPT_PLACEHOLDER',
+      '"class":"app"',
+      '"data-id":"n1"',
+      '"href":"/n/1"',
+      '"tagName":"note-card"',
+    ])
+      expect(out).toContain(kept);
+    expect(out).toContain('"title":"***** **** **"');
+  });
+
+  it('masks what changes later: added nodes, text changes, attributes and inputs, but not CSS', () => {
+    const mask = textMasker();
+    mask(page);
+    const later = mask(
+      mutation({
+        adds: [
+          { parentId: 8, nextId: null, node: el(20, 'style') },
+          { parentId: 20, nextId: null, node: text(21, '.b{color:blue}') },
+          { parentId: 11, nextId: null, node: { ...text(22, 'Call Cy'), isShadow: true } },
+          { parentId: 8, nextId: null, node: el(23, 'img', { alt: 'Cy’s photo', src: 'blob:x' }) },
+        ],
+        texts: [
+          { id: 12, value: 'Pay rent today' },
+          { id: 21, value: '.b{color:green}' },
+          { id: 7, value: '.a{color:blue}' },
+          { id: 10, value: null },
+        ],
+        attributes: [{ id: 9, attributes: { title: 'Dinner', style: { color: 'red' }, placeholder: null } }],
+      }),
+    );
+    const out = JSON.stringify(later);
+    for (const words of ['Call Cy', 'Pay rent', 'Dinner', 'photo']) expect(out).not.toContain(words);
+    for (const kept of [
+      '.b{color:blue}',
+      '.b{color:green}',
+      '.a{color:blue}',
+      'blob:x',
+      '"color":"red"',
+      '"placeholder":null',
+    ])
+      expect(out).toContain(kept);
+    const input = mask({
+      type: 3,
+      timestamp: 3,
+      data: { source: 5, id: 30, text: 'hunter 2', isChecked: false },
+    } as RecordedEvent);
+    expect(input).toMatchObject({ data: { text: '****** *' } });
+    // Mouse moves and the like have no words.
+    const move = { type: 3, timestamp: 4, data: { source: 1, positions: [] } } as RecordedEvent;
+    expect(mask(move)).toBe(move);
+  });
+
+  it('leaves rrweb’s own objects as they were: it keeps the nodes it emits', () => {
+    const before = JSON.stringify(page);
+    textMasker()(page);
+    expect(JSON.stringify(page)).toBe(before);
+  });
+
+  it('masks what startRecorder posts when the agent says so, and asks rrweb to mask too', async () => {
+    const r = fakeRecorder();
+    startRecorder(r.env, 's', 0, { maskText: true });
+    r.event({ type: 3, data: { source: 5, id: 1, text: 'secret' } });
+    await vi.advanceTimersByTimeAsync(CHUNK_MS);
+    expect(r.started).toEqual([{ maskText: true }]);
+    expect(r.posts[0]!.events).toMatchObject([{ data: { text: '******' } }]);
+
+    const plain = fakeRecorder();
+    startRecorder(plain.env, 's', 0);
+    plain.event({ type: 3, data: { source: 5, id: 1, text: 'shown' } });
+    await vi.advanceTimersByTimeAsync(CHUNK_MS);
+    expect(plain.started).toEqual([{ maskText: false }]);
+    expect(plain.posts[0]!.events).toMatchObject([{ data: { text: 'shown' } }]);
   });
 });

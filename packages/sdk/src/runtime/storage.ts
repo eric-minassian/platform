@@ -2,7 +2,7 @@ import type { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import {
   APP_CONFIG_FILE,
   contentTypeFor,
-  DEV_UPLOAD_PATH,
+  DEV_STORAGE_PATH,
   storagePath,
   uploadLengthError,
 } from '@ericminassian/platform-core';
@@ -128,9 +128,9 @@ export const makeStorage = Effect.gen(function* () {
     );
   });
 
-  /** Under `plat dev`, the router's upload relay for a presigned PUT (see `DEV_UPLOAD_PATH`); elsewhere the URL itself. */
+  /** Under `plat dev`, the router's relay for a presigned URL a browser uses (see `DEV_STORAGE_PATH`); elsewhere the URL itself. */
   const forBrowser = (signed: string) =>
-    env.uploadRelay ? `${b.url}${DEV_UPLOAD_PATH}?to=${encodeURIComponent(signed)}` : signed;
+    env.storageRelay ? `${b.url}${DEV_STORAGE_PATH}?to=${encodeURIComponent(signed)}` : signed;
 
   // A key that would leave the store is a defect, as `objectKey` says.
   const keyIn = (prefix: string, key: string) => Effect.sync(() => objectKey(prefix, key));
@@ -252,7 +252,7 @@ export const makeStorage = Effect.gen(function* () {
               ? { ResponseContentDisposition: `attachment; filename="${options.filename.replace(/"/g, '')}"` }
               : {}),
           });
-          return yield* sign(command, seconds(options?.expiresIn));
+          return forBrowser(yield* sign(command, seconds(options?.expiresIn)));
         }).pipe(sdkSpan('storage.sign', name)),
       // A private store has no `publicUrl` in its type; called anyway, it's a defect.
       publicUrl: (key) =>
