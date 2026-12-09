@@ -2,7 +2,7 @@ import { describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 import { HtmlLocator } from 'effect/ui/html/testing';
 import { Locator } from 'effect/ui/testing';
-import { confirmButton, unnamedControls, withConsole } from '../../../testing/console.ts';
+import { confirmButton, linksToNowhere, unnamedControls, withConsole } from '../../../testing/console.ts';
 
 const button = (name: string | RegExp) => HtmlLocator.role('button', { name });
 const orgCard = HtmlLocator.role('region', { name: 'Org' });
@@ -101,6 +101,7 @@ describe('settings', () => {
         yield* play
           .expect(HtmlLocator.role('link', { name: '/v1/public/apps' }).pipe(Locator.inside(directory)))
           .toExist();
+        expect(linksToNowhere(play.root.container)).toEqual([]);
       }),
     ),
   );

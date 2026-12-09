@@ -2,7 +2,7 @@ import { describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 import { HtmlLocator } from 'effect/ui/html/testing';
 import { Locator } from 'effect/ui/testing';
-import { withConsole } from '../testing/console.ts';
+import { linksToNowhere, withConsole } from '../testing/console.ts';
 
 describe('sign-in', () => {
   it.live('signing in goes through GitHub and comes back to the page asked for', () =>
@@ -12,6 +12,8 @@ describe('sign-in', () => {
         yield* play
           .expect(HtmlLocator.role('link', { name: 'Sign in with GitHub' }))
           .toHaveAttribute('href', '/auth/github/login?redirect=%2Fapps%2Fatlas%2Flogs');
+        // The sign-in and the guide are the server's: followed in the page, they'd come back here.
+        expect(linksToNowhere(play.root.container)).toEqual([]);
         expect(play.root.head().title).toBe('Sign in · Platform');
       }),
     ),

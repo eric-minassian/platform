@@ -50,9 +50,22 @@ export const IconButton = <M>(
     title: options.label,
   });
 
-/** A link, always underlined; `plain` for one that lists a name (a table's first column), underlined on hover. */
-export const Link = <M>(h: Html.H<M>, href: string, options: { readonly plain?: boolean | undefined } = {}) =>
-  h.a.class('link').attrs({ href, 'data-plain': options.plain ? '' : undefined });
+/**
+ * A link, always underlined; `plain` for one that lists a name (a table's first column), underlined on hover.
+ * `server` for a path the server answers rather than a console page (`/llms.txt`, the API). The routes
+ * end in a catch-all, so the router would follow such a link in the page, to Not found or, signed out,
+ * back to sign-in; `rel="external"` has the browser load it instead.
+ */
+export const Link = <M>(
+  h: Html.H<M>,
+  href: string,
+  options: { readonly plain?: boolean | undefined; readonly server?: boolean | undefined } = {},
+) =>
+  h.a.class('link').attrs({
+    href,
+    rel: options.server ? 'external' : undefined,
+    'data-plain': options.plain ? '' : undefined,
+  });
 
 /** A link out of the console, in a new tab, marked as such. */
 export const ExternalLink = <M>(h: Html.H<M>, href: string, text: string) =>
