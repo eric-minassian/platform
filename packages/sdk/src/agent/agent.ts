@@ -31,7 +31,14 @@ import { instrumentCalls } from './calls.ts';
 import { type ClickLike, watchClicks } from './clicks.ts';
 import type { AgentEnv, VitalReport } from './env.ts';
 import { bytes, cleanProps, cut, describeError } from './events.ts';
-import type { AgentCall, AgentHandle, FlagAnswer, PlatformGlobal, RecorderStart } from './protocol.ts';
+import type {
+  AgentCall,
+  AgentHandle,
+  FlagAnswer,
+  PlatformGlobal,
+  RecorderOptions,
+  RecorderStart,
+} from './protocol.ts';
 
 /** What the agent reads from its own tag. */
 export interface AgentTag {
@@ -41,6 +48,8 @@ export interface AgentTag {
   flags: Readonly<Record<string, boolean | string>>;
   /** The replay recorder's path, baked in by the generator. */
   recorder?: string | undefined;
+  /** `data-mask="text"`: replays record no text (an `e2ee` stage). */
+  maskText?: boolean | undefined;
 }
 
 export const FLUSH_MS = 5_000;
@@ -180,6 +189,7 @@ export function startAgent(env: AgentEnv, tag: AgentTag): void {
   let recordFrom: number | undefined;
   let stopRecording: (() => void) | undefined;
   let recorderLoaded = false;
+  const recorderOptions: RecorderOptions = tag.maskText ? { maskText: true } : {};
   const views: View[] = [];
   let lastScroll = 0;
 
@@ -456,7 +466,7 @@ export function startAgent(env: AgentEnv, tag: AgentTag): void {
   function record(n: number): void {
     if (stopRecording || nav.globalPrivacyControl === true || !tag.recorder || !sid) return;
     recordFrom = n * REPLAY_SEQ_PER_PAGE;
-    if (recorder) stopRecording = recorder(sid, recordFrom);
+    if (recorder) stopRecording = recorder(sid, recordFrom, recorderOptions);
     else if (!recorderLoaded) {
       recorderLoaded = true;
       env.loadScript(tag.recorder);
@@ -475,7 +485,8 @@ export function startAgent(env: AgentEnv, tag: AgentTag): void {
       case 'recorder':
         if (typeof c[1] !== 'function' || recorder) return;
         recorder = c[1];
-        if (recordFrom !== undefined && sid && !stopRecording) stopRecording = recorder(sid, recordFrom);
+        if (recordFrom !== undefined && sid && !stopRecording)
+          stopRecording = recorder(sid, recordFrom, recorderOptions);
         return;
     }
   }

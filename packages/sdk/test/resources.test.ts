@@ -1,7 +1,7 @@
 import { assert, describe, it } from '@effect/vitest';
 import {
   type Bindings as StageBindings,
-  DEV_UPLOAD_PATH,
+  DEV_STORAGE_PATH,
   type TelemetryEvent,
 } from '@ericminassian/platform-core';
 import { Cause, DateTime, Effect, Exit, Fiber, Layer, Option, Redacted, Schema } from 'effect';
@@ -315,11 +315,11 @@ describe('Storage', () => {
           /contentLength must be a whole number of bytes/,
         );
 
-      // Under `plat dev`, the browser uploads through the router's relay, which forwards to that URL.
+      // Under `plat dev`, the browser reaches the bucket through the router's relay, which forwards to that URL.
       const local = yield* Effect.provide(
         Storage,
         realS3(
-          { uploadRelay: true },
+          { storageRelay: true },
           {
             url: 'http://todo.localhost:3000',
             storage: { bucket: 'storage-bucket', prefix: 'todo/local/', stores: ['uploads'] },
@@ -329,10 +329,17 @@ describe('Storage', () => {
       const relay = new URL(
         yield* local.store('uploads').uploadUrl('covers/a.png', { contentType: 'image/png' }),
       );
-      assert.strictEqual(`${relay.origin}${relay.pathname}`, `http://todo.localhost:3000${DEV_UPLOAD_PATH}`);
+      assert.strictEqual(`${relay.origin}${relay.pathname}`, `http://todo.localhost:3000${DEV_STORAGE_PATH}`);
       const to = new URL(relay.searchParams.get('to')!);
       assert.include(to.pathname, 'todo/local/uploads/covers/a.png');
       assert.isTrue(to.searchParams.has('X-Amz-Signature'));
+      // Downloads too: a script fetching one (as `Vault.openFile` does) sends an `Origin`.
+      const download = new URL(yield* local.store('uploads').downloadUrl('covers/a.png'));
+      assert.strictEqual(
+        `${download.origin}${download.pathname}`,
+        `http://todo.localhost:3000${DEV_STORAGE_PATH}`,
+      );
+      assert.include(new URL(download.searchParams.get('to')!).pathname, 'todo/local/uploads/covers/a.png');
     }),
   );
 });

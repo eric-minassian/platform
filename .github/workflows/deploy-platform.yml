@@ -1,8 +1,8 @@
 # Deploys the platform itself (the platform-foundation CDK stack, then the
-# control plane) after CI passes on main. Uses the `platform-ci` role, trusted
-# only for this repo's main branch (no GitHub environment here: that would
-# change the OIDC subject the role trusts). Account-specific values live in
-# repository variables, not in this public repo.
+# control plane and the vault) after CI passes on main. Uses the `platform-ci`
+# role, trusted only for this repo's main branch (no GitHub environment here:
+# that would change the OIDC subject the role trusts). Account-specific values
+# live in repository variables, not in this public repo.
 #
 # A commit that changes nothing deployed (docs, the app template, other
 # workflows, tests) since the last commit this deployed is skipped. A
@@ -48,7 +48,7 @@ jobs:
         id: changes
         env:
           # Paths no phase of the deploy reads.
-          NOT_DEPLOYED: '^(docs|templates)/|^\.github/workflows/(app|ci|claude|release)\.yml$|\.md$|(^|/)test/|\.test\.tsx?$|(^|/)vitest[^/]*\.config\.ts$'
+          NOT_DEPLOYED: '^(docs|templates)/|^\.github/workflows/(app|ci|claude|release|vault-check)\.yml$|\.md$|(^|/)test/|\.test\.tsx?$|(^|/)vitest[^/]*\.config\.ts$'
         run: |
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             echo "deploy=true" >> "$GITHUB_OUTPUT"

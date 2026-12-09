@@ -6,7 +6,9 @@
  *
  * Privacy: every input is masked, `[data-plat-mask]` masks an element's text,
  * `[data-plat-block]` leaves an element out, and canvases, fonts, images'
- * pixels and cross-origin frames aren't recorded.
+ * pixels and cross-origin frames aren't recorded. On an `e2ee` stage
+ * (`maskText`) no text is: every element masks its own, and `textMasker`
+ * masks what rrweb's selectors can't reach.
  */
 import { record } from '@rrweb/record';
 import type { AgentCall, PlatformGlobal, RecorderStart } from './protocol.ts';
@@ -31,14 +33,14 @@ try {
   const g = globalThis as unknown as RecorderGlobals;
   const Gzip = g.CompressionStream;
   if (Gzip) {
-    const start: RecorderStart = (sid, seq) =>
+    const start: RecorderStart = (sid, seq, options) =>
       startRecorder(
         {
-          record: (emit) =>
+          record: (emit, { maskText }) =>
             record<RecordedEvent>({
               emit,
               maskAllInputs: true,
-              maskTextSelector: '[data-plat-mask]',
+              maskTextSelector: maskText ? '*' : '[data-plat-mask]',
               blockSelector: '[data-plat-block]',
               recordCanvas: false,
               recordCrossOriginIframes: false,
@@ -62,6 +64,7 @@ try {
         },
         sid,
         seq,
+        options,
       );
     const call: AgentCall = ['recorder', start];
     const q = (g.__platform ??= []);

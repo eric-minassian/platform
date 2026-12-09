@@ -37,6 +37,10 @@ import {
   SESSION_HEADER,
   SESSION_ID_PATTERN,
   TRACE_HEADER,
+  VAULT_CONFIG_PATH,
+  VAULT_RETURN_PATH,
+  VAULT_RETURN_SCRIPT_PATH,
+  type VaultConfigBody,
   VIEWER_COUNTRY_HEADER,
 } from '@ericminassian/platform-core';
 import { Cause, Clock, Config, Context, Effect, Layer, ManagedRuntime, Tracer } from 'effect';
@@ -66,6 +70,7 @@ import {
   toError,
 } from './telemetry.ts';
 import { installFetchInstrumentation, rootSpan } from './tracer.ts';
+import { vaultReturnPage, vaultReturnScript } from './vault-return.ts';
 
 /** A web-standard fetch: what `toFetchHandler` returns, or a bare function. */
 export type FetchHandlerLike =
@@ -152,6 +157,25 @@ export function makeEdge(
         return Response.json(body, { headers: { 'cache-control': 'no-store' } });
       }
       const sessions = yield* AuthSessions;
+      // `e2ee`: where the browser client gets its key, and whose: a key held for anyone else (a
+      // session that ended, another user on the same browser) is dropped.
+      if (url.pathname === VAULT_CONFIG_PATH) {
+        if (!b.e2ee)
+          return Response.json(
+            {
+              error: {
+                code: 'not_found',
+                message: 'End-to-end encryption is off: add `e2ee: true` to plat.config.ts',
+              },
+            },
+            { status: 404, headers: { 'cache-control': 'no-store' } },
+          );
+        const user = yield* sessions.user(request);
+        const body: VaultConfigBody = { vault: b.e2ee.vault, user: user?.id ?? null };
+        return Response.json(body, { headers: { 'cache-control': 'no-store' } });
+      }
+      if (b.e2ee && url.pathname === VAULT_RETURN_PATH) return vaultReturnPage();
+      if (b.e2ee && url.pathname === VAULT_RETURN_SCRIPT_PATH) return vaultReturnScript();
       return (
         (yield* sessions.route(request)) ??
         (yield* realtimeTokenRoute(request)) ??

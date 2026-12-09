@@ -391,6 +391,12 @@ describe('the server wrapper', () => {
     expect(await run([own])).toBe(own);
   });
 
+  it('marks an `e2ee` stage’s tag, so its replays record no text', async () => {
+    const masked = { ...withAnalytics, analytics: { agent: '/__platform/page.abc.js', maskText: true } };
+    const res = await serve(page(['<head></head>']), new Request('http://localhost/'), masked);
+    expect(await res.text()).toBe(`<head>${tag.replace('></script>', ' data-mask="text"></script>')}</head>`);
+  });
+
   it('leaves a fragment as it is', async () => {
     expect(await run(['<li>one</li>', '<li>two', '</li>'])).toBe('<li>one</li><li>two</li>');
     expect(await run(['<header>x</header><bo'])).toBe('<header>x</header><bo');

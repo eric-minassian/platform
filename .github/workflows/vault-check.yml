@@ -1,0 +1,109 @@
+name: Vault served code
+
+# The vault's page holds users' root keys, so what it serves must be what main says. Hourly, this
+# reads the commit the live page was built from (/build.json), checks that commit is on main,
+# builds the page at it, and compares every file of the build with what the vault serves, byte
+# for byte. Any difference, or a commit that isn't on main, fails the run.
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vault-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Served code is main's
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VAULT: https://vault.ericminassian.com
+    steps:
+      - name: Read the build stamp
+        id: stamp
+        run: |
+          commit=$(curl -fsS --compressed "$VAULT/build.json" | jq -er '.commit | select(test("^[0-9a-f]{40}$"))') || {
+            echo "::error::$VAULT/build.json has no commit"
+            exit 1
+          }
+          echo "Serving $commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check the commit is on main
+        env:
+          COMMIT: ${{ steps.stamp.outputs.commit }}
+        run: |
+          git merge-base --is-ancestor "$COMMIT" origin/main || {
+            echo "::error::The vault serves $COMMIT, which isn't on main"
+            exit 1
+          }
+          git checkout --detach "$COMMIT"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Enable pnpm (corepack)
+        run: corepack enable
+      - name: Find the pnpm store
+        id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      # CI saves the store on main; this only reads it.
+      - name: Restore the pnpm store
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: pnpm-store-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Build the page at that commit
+        run: pnpm --filter @ericminassian/platform-vault web:build
+      - name: Compare every served file with the build
+        working-directory: services/vault/web/dist
+        env:
+          COMMIT: ${{ steps.stamp.outputs.commit }}
+        run: |
+          failed=0
+          served="$RUNNER_TEMP/served"
+          # The page's own file at `path`, as the vault serves it (decoded when sent compressed).
+          compare() {
+            local path=$1 file=$2
+            if ! curl -fsS --compressed -o "$served" "$VAULT$path"; then
+              echo "::error::$path isn't served"
+              failed=1
+            elif ! cmp -s "$file" "$served"; then
+              echo "::error::$path differs from the build of $COMMIT"
+              failed=1
+            else
+              echo "ok $path"
+            fi
+          }
+          while IFS= read -r -d '' file; do
+            compare "/${file#./}" "$file"
+          done < <(find . -type f -print0 | sort -z)
+          # Its pages are the single-page app's index.html.
+          for route in / /unlock; do
+            compare "$route" index.html
+          done
+          # The headers that keep other code out of the page: each directive whole, wherever it sits.
+          headers=$(curl -fsS -o /dev/null -D - "$VAULT/unlock" | tr -d '\r')
+          csp=$(grep -i '^content-security-policy:' <<< "$headers" | cut -d: -f2-)
+          for directive in "default-src 'none'" "script-src 'self'" "style-src 'self'" "frame-ancestors 'none'"; do
+            if ! tr ';' '\n' <<< "$csp" | sed 's/^ *//; s/ *$//' | grep -qxF "$directive"; then
+              echo "::error::/unlock's Content-Security-Policy lacks \`$directive\`: $csp"
+              failed=1
+            fi
+          done
+          for header in 'cross-origin-opener-policy: same-origin' 'referrer-policy: no-referrer'; do
+            if ! grep -qixF "$header" <<< "$headers"; then
+              echo "::error::/unlock is served without \`$header\`"
+              failed=1
+            fi
+          done
+          exit $failed

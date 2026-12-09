@@ -57,6 +57,7 @@ import {
   supportsEdgeSession,
   toSchedulerExpression,
   validateStageName,
+  VAULT_APP,
   type WebCompute,
   workerHandlers,
   webMaxEnvironments,
@@ -171,6 +172,20 @@ const DEPLOYMENTS_KEPT = 3;
 export function hostFor(platform: PlatformRuntimeConfig, app: string, stage: string): string {
   if (platform.target === 'emulator' && stage === LOCAL_STAGE) return `${app}.${platform.domain}`;
   return stageHost(app, stage, platform.domain);
+}
+
+/** Where `plat dev`'s stand-in vault answers, on the stage's own origin (the CLI's router serves it). */
+export const LOCAL_VAULT_PATH = '/__plat_dev/vault';
+
+/**
+ * The vault an `e2ee` stage's browsers get their app key from: the
+ * platform's (`https://vault.<domain>`), or under the emulator `plat dev`'s
+ * stand-in on the stage's own origin, `stageUrl`.
+ */
+export function vaultUrlFor(platform: PlatformRuntimeConfig, stageUrl: string): string {
+  return platform.target === 'emulator'
+    ? `${stageUrl}${LOCAL_VAULT_PATH}`
+    : publicUrl(platform, stageHost(VAULT_APP, PROD_STAGE, platform.domain));
 }
 
 function statementId(prefix: string, name: string): string {
@@ -309,6 +324,7 @@ export const deployStage = Effect.fn('deployStage')(function* (
                           path: agent,
                           rev: deploymentId,
                           ...(declaredFlags ? { flags: declaredFlags } : {}),
+                          ...(m.e2ee ? { maskText: true } : {}),
                         }),
                       ),
                     maps: {
@@ -430,9 +446,12 @@ export const deployStage = Effect.fn('deployStage')(function* (
                       ...(m.analytics.replay > 0
                         ? { replay: m.analytics.replay, recorder: agentPath(agentBundle.recorder.hash) }
                         : {}),
+                      // Pages show what the user's key opens: replays record no text.
+                      ...(m.e2ee ? { maskText: true } : {}),
                     },
                   }
                 : {}),
+              ...(m.e2ee ? { e2ee: { vault: vaultUrlFor(platform, url) } } : {}),
               ...(declaredFlags ? { flags: { table: platform.telemetryTable } } : {}),
               ...(hasWorker ? { worker: workerName } : {}),
               stageKey: s.stageKey,

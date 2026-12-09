@@ -47,15 +47,18 @@ export const STORAGE_CACHE_HOST = '__storage';
 export const STORAGE_DEFAULT_CACHE_CONTROL = 'no-cache';
 
 /**
- * `plat dev` only: where its router relays browser uploads to the AWS Emulator,
- * with the presigned URL in `?to=`. The emulator refuses a presigned request
- * that carries an `Origin` header (`InvalidAccessKeyId`), which every browser
- * upload sends and S3 accepts; the router forwards the PUT without it. The SDK
- * returns relay URLs when `DEV_UPLOAD_RELAY_ENV` is set, which only `plat dev`
- * does (`plat test` and deployed stages get the presigned URL itself).
+ * `plat dev` only: where its router relays browser requests for presigned
+ * storage URLs to the AWS Emulator, with the presigned URL in `?to=`. The
+ * emulator refuses a presigned request that carries an `Origin` header
+ * (`InvalidAccessKeyId`), which every browser upload and every script's
+ * download (`fetch`, as `Vault.openFile` does) sends and S3 accepts, and
+ * browsers don't trust its certificate; the router forwards the request without
+ * the header. The SDK returns relay URLs from `uploadUrl` and `downloadUrl` when
+ * `DEV_STORAGE_RELAY_ENV` is set, which only `plat dev` does (`plat test` and
+ * deployed stages get the presigned URL itself).
  */
-export const DEV_UPLOAD_PATH = '/__plat_dev/upload';
-export const DEV_UPLOAD_RELAY_ENV = 'PLATFORM_DEV_UPLOAD_RELAY';
+export const DEV_STORAGE_PATH = '/__plat_dev/storage';
+export const DEV_STORAGE_RELAY_ENV = 'PLATFORM_DEV_STORAGE_RELAY';
 
 /** The most one upload URL takes: S3's limit for a single PUT (5 GiB). */
 export const MAX_UPLOAD_BYTES = 5 * 1024 ** 3;

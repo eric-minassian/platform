@@ -1,5 +1,5 @@
 /**
- * Deploy the platform itself, in three phases. Safe to re-run.
+ * Deploy the platform itself, in four phases (src/phases.ts). Safe to re-run.
  *
  *  1. foundation     the platform-foundation stack (CDK), plus the session
  *                    key and the analytics ingest's secret (generated secrets
@@ -10,7 +10,10 @@
  *                    subscribe key and route-store entry, the route-store
  *                    entries of `hosts`, and the edge floor alarm's
  *                    permission to invoke the worker
- *  3. telemetry      the account-level log subscription and the router access
+ *  3. vault          services/vault as the `vault` app, through the engine
+ *                    like any other app, with a stage role of its own; the
+ *                    API refuses to deploy it, so its code comes from here alone
+ *  4. telemetry      the account-level log subscription and the router access
  *                    log's, into the telemetry stream (foundation stack), and
  *                    the worker's permission for the rule that hands it each
  *                    buffer; the worker exists only from phase 2
@@ -55,10 +58,10 @@ import {
 } from '@ericminassian/platform-engine';
 import { Cause, Effect, Layer, Logger, References, Schema } from 'effect';
 import config from '../../platform.config.ts';
-import { deployControlPlane } from './control-plane.ts';
+import { CONTROL_PLANE, deployPlatformApp, VAULT } from './control-plane.ts';
+import { parsePhases } from './phases.ts';
 import { ANALYTICS_URL_OUTPUT, CONTROL_PLANE_APP, FOUNDATION_STACK, TELEMETRY_OUTPUTS } from './stack.ts';
 
-const PHASES = ['foundation', 'control-plane', 'telemetry'] as const;
 /** The worker's resource-policy statement that lets the edge floor's trigger invoke it. */
 const EDGE_FLOOR_PERMISSION = 'platform-edge-floor';
 /** The one that lets the telemetry buffers' rule invoke it. */
@@ -66,20 +69,9 @@ const TELEMETRY_PERMISSION = 'platform-telemetry';
 /** The one that let CloudWatch Logs deliver to it, before the subscriptions went to the stream. */
 const LOGS_PERMISSION = 'cloudwatch-logs-account-subscription';
 const ACCOUNT_SUBSCRIPTION = 'platform-telemetry';
-type Phase = (typeof PHASES)[number];
 
 const foundationDir = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
-
-function parsePhases(args: string[]): Phase[] {
-  const i = args.indexOf('--only');
-  if (i < 0) return [...PHASES];
-  const wanted = (args[i + 1] ?? '').split(',').filter(Boolean);
-  const unknown = wanted.filter((p) => !(PHASES as readonly string[]).includes(p));
-  if (!wanted.length || unknown.length)
-    throw new Error(`--only takes a comma-separated list of: ${PHASES.join(', ')}`);
-  return PHASES.filter((p) => wanted.includes(p));
-}
 
 function printEngineLog(e: EngineLogEntry) {
   const mark = e.level === 'error' ? '✗' : e.level === 'warn' ? '!' : '·';
@@ -206,7 +198,8 @@ const main = Effect.gen(function* () {
   if (phases.includes('control-plane')) {
     yield* say(`▸ control-plane: app "${CONTROL_PLANE_APP}" (stage ${PROD_STAGE})`);
     const runtime = yield* runtimeConfig;
-    const result = yield* deployControlPlane({
+    const result = yield* deployPlatformApp({
+      app: CONTROL_PLANE,
       config,
       runtime,
       roleArn: yield* stackOutput('ControlPlaneRoleArn'),
@@ -234,6 +227,13 @@ const main = Effect.gen(function* () {
     // platform.config.ts `hosts`: each is an entry in the route store, which no app deploy writes.
     const hosts = yield* engine.ensureHosts(runtime);
     yield* say(`    hosts: ${hosts.length ? `updated ${hosts.join(', ')}` : 'current'}`);
+  }
+
+  if (phases.includes('vault')) {
+    yield* say(`▸ vault: app "${VAULT.name}" (stage ${PROD_STAGE})`);
+    // No role passed: the engine makes the vault's stage a scoped role of its own, as for any app.
+    const result = yield* deployPlatformApp({ app: VAULT, config, runtime: yield* runtimeConfig, repoRoot });
+    yield* say(`    vault ${result.deploymentId} → ${result.url}`);
   }
 
   if (phases.includes('telemetry')) {

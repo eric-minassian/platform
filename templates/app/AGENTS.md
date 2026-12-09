@@ -93,12 +93,13 @@ import {
   addPasskeyUrl,
   Authentication,
   RateLimited,
+  Sealed,
   User,
   loginUrl,
   logoutUrl,
   reauthUrl,
 } from '@ericminassian/platform/api'; // browser-safe
-import { captureError, flag, RealtimeClient, track } from '@ericminassian/platform/client'; // browser only
+import { captureError, flag, RealtimeClient, track, Vault } from '@ericminassian/platform/client'; // browser only
 ```
 
 | Export                           | Example                                                                                                   |
@@ -125,6 +126,8 @@ import { captureError, flag, RealtimeClient, track } from '@ericminassian/platfo
 | `track` (browser)                | `track('todo.completed', { open: 3 })`: an event declared under `analytics.events`, with its props        |
 | `flag` (browser)                 | `await flag('open-count')` → `true`/`false` or a variant; `undefined` where there's no agent (tests)      |
 | `captureError` (browser)         | `captureError(error)` from an error boundary: grouped with the app's other errors                         |
+| `Sealed`                         | `title: Sealed(Title)` in a schema: a field only the user's browser can read (`e2ee`, below)              |
+| `Vault` (browser)                | `Vault.seal(Title, text, { bind: id })`, `Vault.open(note.title, { bind: id })`, `sealFile`, `openFile`   |
 | `Analytics`                      | `yield* analytics.track('todo.completed', { open })` on the server or worker, with the request's user     |
 | `Flags`                          | `yield* flags.get('open-count')` for the request's user or session; a worker passes `{ key: user.id }`    |
 | `Authentication`, `CurrentUser`  | `.middleware(Authentication)` on a group, then `yield* CurrentUser` in its handlers; signed out → 401     |
@@ -286,6 +289,31 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
      site), `AccountRoutesOff` (no `auth.account` on this stage), `RateLimited`.
 
   Locally the authenticator app works against the emulator; adding a passkey needs a deployed stage.
+
+- **End-to-end encryption (`e2ee`).** For what only its user should read (notes, a journal, health data):
+  set `e2ee: true` (needs `auth` and `web.server`). The browser seals it with a key only the user holds, so
+  the server, the database, the platform's operators and AWS hold only the sealed form.
+  1. Declare the private fields `Sealed` in `src/domain.ts`: `title: Sealed(Title)`. The server stores,
+     returns and compares them but can't read them, so it can't validate, search, sort or index by them (a
+     `Sealed` field in a collection's key or index throws). Keep what the server works with plain: ids,
+     the owner, timestamps, flags.
+  2. In the browser, `yield* Vault.status` says where the user stands: `unlocked`; `locked` (show a button
+     that runs `Vault.unlock()`, which goes to the platform's vault and back: the first time, the user
+     sets up a passkey and saves a recovery key there); `signed-out`. The key stays on the device until
+     the user signs out.
+  3. Seal before sending and open after reading: `yield* Vault.seal(Title, text, { bind: id })`, then
+     `yield* Vault.open(note.title, { bind: note.id })`. `bind` ties a value to its document, so the server
+     can't move it to another; make the id in the browser (`crypto.randomUUID()`) so it can be bound. A
+     value that won't open fails `SealedUnreadable` (`reason: 'other-key'` once the user has reset their
+     encryption): show a placeholder for it rather than failing the page.
+  4. Files: `const sealed = yield* Vault.sealFile(file)`, then upload `sealed` to a private store's
+     `uploadUrl` with `contentType: 'application/octet-stream'` and `contentLength: sealed.size`; after
+     downloading, `yield* Vault.openFile(blob, { type })`.
+  - Tests: `yield* PlatformTest.seal(Title, 'Buy milk', { user: alice.id, bind: id })` makes a field's value
+    as the browser would; `PlatformTest.open` reads one back. `plat dev` runs a stand-in vault without
+    passkeys.
+  - It doesn't hide which documents exist, their sizes and timestamps, or anything plain. Session replays
+    of an `e2ee` app mask all text.
 
 - **Native sign-in (iPhone, Android).** Declare where sign-in returns to the app:
   `auth: { native: { callbacks: ['com.example.todo:/callback'] } }`, a private-use scheme in reverse-domain

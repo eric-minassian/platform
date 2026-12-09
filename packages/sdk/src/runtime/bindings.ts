@@ -2,7 +2,7 @@ import {
   BINDINGS_ENV,
   BindingsFromJson,
   type Bindings as StageBindings,
-  DEV_UPLOAD_RELAY_ENV,
+  DEV_STORAGE_RELAY_ENV,
   LOCAL_MAIL_URL_ENV,
 } from '@ericminassian/platform-core';
 import { Config, Context, Layer } from 'effect';
@@ -43,8 +43,8 @@ export class PlatformEnv extends Context.Service<
     readonly localWorkerUrl: string | undefined;
     /** The CLI's local inbox, which takes mail under `plat dev` / `plat test`. */
     readonly localMailUrl: string | undefined;
-    /** `plat dev`'s router relays presigned uploads to the emulator. */
-    readonly uploadRelay: boolean;
+    /** `plat dev`'s router relays presigned storage requests to the emulator. */
+    readonly storageRelay: boolean;
   }
 >()('@ericminassian/platform/PlatformEnv') {
   static readonly layer: Layer.Layer<PlatformEnv, Config.ConfigError> = Layer.effect(
@@ -59,7 +59,7 @@ export class PlatformEnv extends Context.Service<
       pretty: Config.Boolean('PLATFORM_LOG_PRETTY').pipe(Config.withDefault(false)),
       localWorkerUrl: Config.String(LOCAL_WORKER_URL_ENV).pipe(Config.withDefault(undefined)),
       localMailUrl: Config.String(LOCAL_MAIL_URL_ENV).pipe(Config.withDefault(undefined)),
-      uploadRelay: Config.String(DEV_UPLOAD_RELAY_ENV).pipe(
+      storageRelay: Config.String(DEV_STORAGE_RELAY_ENV).pipe(
         Config.map((v) => v !== ''),
         Config.withDefault(false),
       ),
@@ -74,7 +74,7 @@ export class PlatformEnv extends Context.Service<
     pretty: false,
     localWorkerUrl: undefined,
     localMailUrl: undefined,
-    uploadRelay: false,
+    storageRelay: false,
   };
 
   static readonly layerTest = (env: Partial<PlatformEnv['Service']> = {}): Layer.Layer<PlatformEnv> =>

@@ -1,7 +1,7 @@
 /**
  * The agent's browser entry: bundled by `gen:agent` into `page.<hash>.js`
  * (packages/engine/src/agent-bundle.ts), with the recorder's path defined as
- * `__RECORDER_PATH__`. Reads its own tag (`data-rev`, `data-flags`, `nonce`),
+ * `__RECORDER_PATH__`. Reads its own tag (`data-rev`, `data-flags`, `data-mask`, `nonce`),
  * builds the page's `AgentEnv` and starts the agent. Nothing here may throw
  * into the page.
  */
@@ -133,5 +133,6 @@ try {
     rev: script?.getAttribute('data-rev') || 'unknown',
     flags: parseFlags(script?.getAttribute('data-flags')),
     recorder: typeof __RECORDER_PATH__ === 'string' ? __RECORDER_PATH__ : undefined,
+    maskText: script?.getAttribute('data-mask') === 'text',
   });
 } catch {}

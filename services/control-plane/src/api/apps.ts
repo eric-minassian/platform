@@ -37,6 +37,7 @@ import {
   canMoveApp,
   canSeeOrg,
   refusal,
+  vaultUnchanged,
 } from '../authz.ts';
 import { Settings } from '../config.ts';
 import { Dns } from '../dns.ts';
@@ -280,6 +281,7 @@ export const AppsLive = HttpApiBuilder.group(
         const { member } = found;
         let { app, org } = found;
         if (payload.org !== undefined && payload.org !== app.org) {
+          yield* vaultUnchanged(app.name, 'move');
           const to = yield* orgRepo.get(payload.org);
           if (Option.isNone(to) || !canSeeOrg(member, to.value))
             return yield* NotFound.of(`org ${payload.org}`);
@@ -320,6 +322,7 @@ export const AppsLive = HttpApiBuilder.group(
             message: `${params.app} is the console, where viewers of protected stages sign in: it stays open`,
           });
         }
+        yield* vaultUnchanged(params.app, 'protect');
         const { app } = yield* access.memberApp(params.app);
         const members: string[] = [];
         for (const login of payload.members) {
@@ -354,6 +357,7 @@ export const AppsLive = HttpApiBuilder.group(
       }),
 
       remove: Effect.fn('apps.remove')(function* ({ params }) {
+        yield* vaultUnchanged(params.app, 'delete');
         const { app } = yield* access.memberApp(params.app);
         const live = (yield* stageRepo.list(app.name)).filter((s) => s.status !== 'destroyed');
         if (live.length) {

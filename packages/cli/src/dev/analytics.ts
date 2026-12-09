@@ -200,6 +200,7 @@ export function startLocalAnalytics(
       path: agentPath(agent.hash),
       rev: stage.deploymentId,
       flags: flagDefaults(manifest.flags),
+      ...(manifest.e2ee ? { maskText: true } : {}),
     }),
     ingest,
     secret,

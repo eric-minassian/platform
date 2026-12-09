@@ -30,6 +30,8 @@ export {
   loginUrl,
   logoutUrl,
   RateLimited,
+  Sealed,
+  SealedUnreadable,
   Unauthorized,
   User,
 } from './api.ts';

@@ -1,9 +1,9 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { relative, resolve } from 'node:path';
 import {
-  DEV_UPLOAD_PATH,
-  DEV_UPLOAD_RELAY_ENV,
+  DEV_STORAGE_PATH,
+  DEV_STORAGE_RELAY_ENV,
   EMAIL_INBOX_PATH,
   edgeSessionKey,
   headerNeeds,
@@ -34,7 +34,8 @@ import {
   startLocalRouter,
 } from './router.ts';
 import { signalled } from './signals.ts';
-import { relayUpload } from './upload-relay.ts';
+import { relayStorage } from './storage-relay.ts';
+import { localVault, localVaultFile } from './vault.ts';
 import { startWebDev } from './web-dev.ts';
 import { acquireLocalWorker, acquireWorkerDispatch, type Dispatcher } from './worker.ts';
 
@@ -49,8 +50,8 @@ export interface DevOptions {
 
 export const DEV_CONTROL_PREFIX = '/__plat_dev/';
 
-/** Environment for `plat dev`'s processes: upload URLs go through the router's relay (see `DEV_UPLOAD_PATH`). */
-const DEV_UPLOADS = { [DEV_UPLOAD_RELAY_ENV]: '1' };
+/** Environment for `plat dev`'s processes: storage URLs go through the router's relay (see `DEV_STORAGE_PATH`). */
+const DEV_STORAGE = { [DEV_STORAGE_RELAY_ENV]: '1' };
 
 /**
  * `plat dev`: the whole app locally against the AWS Emulator.
@@ -190,7 +191,7 @@ const dev = Effect.fnUntraced(function* (opts: DevOptions) {
     const worker = yield* acquireLocalWorker(stage, manifest, root, {
       mailUrl,
       jobsUrl: `http://127.0.0.1:${jobsPort}/`,
-      env: DEV_UPLOADS,
+      env: DEV_STORAGE,
     });
     const out = prefixer(pc.yellow('worker│'), (s) => process.stdout.write(s), { spans: opts.spans });
     worker.child.stdout!.on('data', out);
@@ -284,12 +285,23 @@ const dev = Effect.fnUntraced(function* (opts: DevOptions) {
     );
   }
 
+  // ------------------------------------------------------------ vault
+  // `e2ee`: the stage's bindings name this stand-in, which hands the app each local user's key.
+  const vault = manifest.e2ee
+    ? localVault({
+        root,
+        app: manifest.name,
+        port: opts.port,
+        onHandoff: (user) => info(pc.dim(`vault │ handed ${manifest.name} its key for user ${user}`)),
+      })
+    : undefined;
+
   // ------------------------------------------------------------ router
   const emulatorCa = readFileSync(stage.conn.caFile);
   const intercept: Interceptor[] = [
     async (req, res, url) => {
-      if (url.pathname !== DEV_UPLOAD_PATH) return false;
-      await relayUpload(req, res, url, {
+      if (url.pathname !== DEV_STORAGE_PATH) return false;
+      await relayStorage(req, res, url, {
         endpoint: stage.conn.endpoint,
         ca: emulatorCa,
         port: opts.port,
@@ -310,6 +322,7 @@ const dev = Effect.fnUntraced(function* (opts: DevOptions) {
         }
         return true;
       }
+      if (vault && (await vault.handle(req, res, url))) return true;
       if (url.pathname === `${DEV_CONTROL_PREFIX}status`) {
         res
           .writeHead(200, { 'content-type': 'application/json' })
@@ -330,7 +343,7 @@ const dev = Effect.fnUntraced(function* (opts: DevOptions) {
     (router) => Effect.sync(() => router.close()),
   );
 
-  printBanner(manifest, stage, opts.port, crons, inboxUrl, flags);
+  printBanner(manifest, stage, opts.port, crons, inboxUrl, flags, root);
   return yield* Effect.never;
 });
 
@@ -363,7 +376,7 @@ export async function spawnWebServer(
   const env = localEnv(stage, manifest, {
     AWS_LAMBDA_HTTP_ENDPOINT: `127.0.0.1:${port}`,
     PLATFORM_LOG_PRETTY: '1',
-    ...DEV_UPLOADS,
+    ...DEV_STORAGE,
     PLATFORM_ENTRY: resolve(root, manifest.web.server),
     PLATFORM_SDK_SERVER: resolveFromApp(root, SDK_SERVER),
     // Queue sends and `Jobs.invoke` locally: the SDK posts to the dispatcher instead of invoking the
@@ -387,6 +400,7 @@ function printBanner(
   crons: CronScheduler | undefined,
   inboxUrl: string,
   flags: Readonly<Record<string, boolean | string>> | undefined,
+  root: string,
 ): void {
   const b = stage.bindings;
   const lines = [
@@ -421,6 +435,12 @@ function printBanner(
     const replay = manifest.analytics.replay > 0 ? ', replays recorded' : '';
     lines.push(
       `  ${pc.dim('➜')} Analytics: ${pc.dim(`beacons answered locally${replay}; page errors and poor vitals print here`)}`,
+    );
+  }
+  if (manifest.e2ee) {
+    const keys = relative(root, localVaultFile(root));
+    lines.push(
+      `  ${pc.dim('➜')} E2EE:      ${pc.dim(`a stand-in vault hands out each user's key, kept in ${keys}`)}`,
     );
   }
   if (flags) {

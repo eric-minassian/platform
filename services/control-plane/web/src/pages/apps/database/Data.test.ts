@@ -27,6 +27,24 @@ describe('database', () => {
     ),
   );
 
+  it.live('a sealed value shows as Sealed, its ciphertext on hover and whole in the item’s JSON', () =>
+    withConsole('/apps/notes/database', (play) =>
+      Effect.gen(function* () {
+        // Named by its id: the sealed title says nothing.
+        const row = HtmlLocator.role('row', { name: 'note_1' });
+        yield* play.expect(row).toExist();
+        yield* play.expect(Locator.text('Sealed', { exact: true }).pipe(Locator.inside(row))).toHaveCount(2);
+        yield* play.expect(Locator.attr('title', /^sealed1\./).pipe(Locator.inside(row))).toHaveCount(2);
+        yield* play.expect(Locator.text('sealed1.').pipe(Locator.inside(row))).toBeAbsent();
+        yield* play.click(row);
+        const panel = HtmlLocator.role('region', { name: 'Item' });
+        yield* play
+          .expect(Locator.text('"title": "sealed1.q3F0bWFrZXk.').pipe(Locator.inside(panel)))
+          .toExist();
+      }),
+    ),
+  );
+
   it.live("items that couldn't be read say so once, with no count and no empty state", () =>
     withConsole(
       '/apps/atlas/database',
