@@ -256,7 +256,11 @@ queue send and `fetch` is traced automatically. Don't add your own tracing or me
   3. Locally, put `STRIPE_KEY=...` in `.env.local`.
   4. Read it in a layer or handler: `Redacted.value(yield* secrets.get('STRIPE_KEY'))`.
 - **Protected endpoints.** Add `.middleware(Authentication)` to the group and read `yield* CurrentUser`.
-  To require sign-in for everything, including pages, set `auth: { required: true }`.
+  To require sign-in for everything, including pages, set `auth: { required: true }`. The edge then
+  sends a signed-out page load to sign-in before any of the app's code runs, and answers the server's
+  other requests with the platform's 401. Scripts, images and the web manifest stay public: anyone may
+  make an account, and browsers fetch a manifest without cookies. So keep anything private behind the
+  server, not in the web build.
 - **Two-step sign-in (`user.mfa`).** Every account signs in with a password or a passkey, and can turn on
   an authenticator app as a second step. `user.mfa` is `true` once it's on: signing in then takes a
   passkey, or a password and a code. To require it, check it where it matters and fail with a tagged

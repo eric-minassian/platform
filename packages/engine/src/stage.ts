@@ -41,6 +41,7 @@ import {
   names,
   newId,
   newPinKey,
+  edgeSessionKey,
   originSecret,
   ownFunctionHandlers,
   type PlatformRuntimeConfig,
@@ -53,6 +54,7 @@ import {
   type RouteRecord,
   realtimeEndpoints,
   stageHost,
+  supportsEdgeSession,
   toSchedulerExpression,
   validateStageName,
   type WebCompute,
@@ -575,6 +577,11 @@ export const deployStage = Effect.fn('deployStage')(function* (
       ...(servedStores.length ? { p: servedStores } : {}),
       ...(m.analytics ? { an: m.analytics.replay > 0 ? { r: m.analytics.replay } : {} } : {}),
       ...headerFields(headerChunks),
+      // `auth.required`: the edge sees sign-in before the server does, with the cookie that only
+      // a build on a recent SDK sets (core access.ts).
+      ...(server && m.auth?.required && supportsEdgeSession(input.sdk)
+        ? { u: yield* Effect.promise(() => edgeSessionKey(b.stageKey)) }
+        : {}),
     };
     // The pin key goes from route to route: the deployer signs this deployment's pin with it, and
     // edges check the pin against the route they still hold.

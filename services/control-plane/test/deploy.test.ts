@@ -690,6 +690,32 @@ describe('Deployer.run', () => {
     });
   });
 
+  it.effect('tells the engine which SDK the build has, which decides whether the edge checks sign-in', () => {
+    const inputs: DeployStageInput[] = [];
+    const run = (sdk?: string) =>
+      Deployer.use((d) => d.run('d1')).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [deployment('d1', sdk ? { sdk } : {})],
+            stages: [liveStage],
+            deploy: (input) =>
+              Effect.sync(() => {
+                inputs.push(input);
+                return deployed;
+              }),
+          }),
+        ),
+      );
+    return Effect.gen(function* () {
+      yield* run('0.13.0');
+      yield* run();
+      assert.deepStrictEqual(
+        inputs.map((i) => i.sdk),
+        ['0.13.0', undefined],
+      );
+    });
+  });
+
   it.effect('checks the edge as soon as the route is written, while the engine cleans up', () => {
     const seen: string[] = [];
     return Effect.gen(function* () {

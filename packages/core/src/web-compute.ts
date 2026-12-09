@@ -52,11 +52,16 @@ export const REQUEST_MODE_MIN_SDK = '0.4.0';
 
 /** Whether a bundle built with this SDK version can run in request mode. */
 export function supportsRequestMode(sdk: string | undefined): boolean {
+  return sdkAtLeast(sdk, REQUEST_MODE_MIN_SDK);
+}
+
+/** Whether `sdk` (a build's `@ericminassian/platform` version) is `min` or later; unknown is never. */
+export function sdkAtLeast(sdk: string | undefined, min: string): boolean {
   const v = sdk ? /^(\d+)\.(\d+)\.(\d+)(-.+)?$/.exec(sdk.trim()) : null;
   if (!v) return false;
-  const min = REQUEST_MODE_MIN_SDK.split('.').map(Number);
+  const want = min.split('.').map(Number);
   const got = [Number(v[1]), Number(v[2]), Number(v[3])];
-  for (let i = 0; i < 3; i++) if (got[i] !== min[i]) return got[i]! > min[i]!;
+  for (let i = 0; i < 3; i++) if (got[i] !== want[i]) return got[i]! > want[i]!;
   // A prerelease of the minimum predates it.
   return v[4] === undefined;
 }
@@ -131,23 +136,23 @@ export function webMaxEnvironments(web: { maxEnvironments?: number | undefined }
 const ORIGIN_SECRET_INFO = 'platform:origin:v1';
 
 /**
- * What the router sends a stage's request-mode server in `ORIGIN_HEADER`:
- * HKDF of the stage key, so the engine (which writes it into the route) and
- * the SDK (which checks it) agree without storing another secret.
+ * A secret for one purpose (`info`), derived from a stage key: HKDF of it, so
+ * the engine (which writes the secret into the route) and the stage's code
+ * (which uses it) agree without storing another secret. Unpadded base64url.
  */
-export async function originSecret(stageKey: string): Promise<string> {
+export async function stageSecret(stageKey: string, info: string): Promise<string> {
   const raw = await crypto.subtle.importKey('raw', fromBase64url(stageKey), 'HKDF', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits(
-    {
-      name: 'HKDF',
-      hash: 'SHA-256',
-      salt: new Uint8Array(0),
-      info: new TextEncoder().encode(ORIGIN_SECRET_INFO),
-    },
+    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new TextEncoder().encode(info) },
     raw,
     256,
   );
   return base64url(new Uint8Array(bits));
+}
+
+/** What the router sends a stage's request-mode server in `ORIGIN_HEADER`, which the SDK checks. */
+export function originSecret(stageKey: string): Promise<string> {
+  return stageSecret(stageKey, ORIGIN_SECRET_INFO);
 }
 
 // ---------------------------------------------------------------------------

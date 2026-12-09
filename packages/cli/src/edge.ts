@@ -15,6 +15,10 @@
  * deploy a stage may mint its access token, so `plat deploy` passes one in
  * (`access`), and the check reads `index.html` as an open stage's.
  *
+ * An `auth.required` stage's edge serves its pages to signed-in browsers
+ * alone, so its check reads `/__platform/health` only, which its server
+ * answers with the deployment it runs.
+ *
  * A deployment whose route changed nothing but its build has a pin instead
  * (`DEPLOYMENT_HEADER`): the platform calls it live at once, and requests
  * carrying the pin are served it at every edge. When the caller says the
@@ -82,8 +86,12 @@ export function edgeChecksFor(opts: {
   // The server answers health; for a stage without one, the edge router does.
   const health = decide(record, HEALTH_PATH).t !== 'notfound';
   // `serverRoutes` can claim `/index.html` for the server; only a static answer is the built file.
+  // A page of an `auth.required` stage is no one's to read without signing in.
   const index =
-    opts.hasStatic && manifest.web?.static && decide(record, INDEX_PATH).t === 'static'
+    opts.hasStatic &&
+    manifest.web?.static &&
+    !manifest.auth?.required &&
+    decide(record, INDEX_PATH).t === 'static'
       ? join(resolve(opts.root, manifest.web.static), 'index.html')
       : undefined;
   return { health, ...(index && existsSync(index) ? { indexHtml: readFileSync(index) } : {}) };

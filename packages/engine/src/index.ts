@@ -104,6 +104,12 @@ export interface DeployStageInput {
    * idle) until the manifest drops `web.server` or the stage is destroyed.
    */
   webCompute?: WebCompute;
+  /**
+   * The `@ericminassian/platform` version the bundles were built with. An
+   * `auth.required` stage's route carries its edge session key only for a
+   * build whose server sets the cookie (core `supportsEdgeSession`).
+   */
+  sdk?: string;
   /** Use this role instead of creating the per-stage role (the control plane runs privileged). */
   roleArn?: string;
   /**

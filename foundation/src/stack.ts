@@ -32,7 +32,6 @@ import {
   TELEMETRY_FAILED_PREFIX,
   telemetryKeys,
 } from '@ericminassian/platform-core';
-import { buildRouterFunctionCode } from '@ericminassian/platform-core/cloudfront-function';
 import { DEFAULT_RESPONSE_HEADERS, HEADERS_FILE } from '@ericminassian/platform-core/headers';
 import { buildHeadersFunctionCode, HEADERS_FUNCTION } from '@ericminassian/platform-core/headers-function';
 import { platformTags, policies } from '@ericminassian/platform-engine';
@@ -67,6 +66,7 @@ import { FunctionUrlOrigin, S3BucketOrigin } from 'aws-cdk-lib/aws-cloudfront-or
 import { NodejsFunction, OutputFormat } from 'aws-cdk-lib/aws-lambda-nodejs';
 import { CloudFrontTarget, UserPoolDomainTarget } from 'aws-cdk-lib/aws-route53-targets';
 import type { Construct, IConstruct } from 'constructs';
+import { routerFunctionCode } from './router-code.ts';
 
 export const FOUNDATION_STACK = 'platform-foundation';
 /** The stack output holding the analytics ingest's function URL. */
@@ -295,7 +295,7 @@ export class FoundationStack extends Stack {
       runtime: cloudfront.FunctionRuntime.JS_2_0,
       keyValueStore: routes,
       code: cloudfront.FunctionCode.fromInline(
-        buildRouterFunctionCode({ kvsId: routes.keyValueStoreId, consoleHost: config.consoleHost }),
+        routerFunctionCode({ kvsId: routes.keyValueStoreId, consoleHost: config.consoleHost }),
       ),
       autoPublish: true,
     });
@@ -1379,7 +1379,7 @@ class PublicStorageOrigin extends cloudfront.OriginBase {
  * string from one synth to the next; the store itself never changes).
  */
 export function routerFunctionName(consoleHost: string): string {
-  const code = buildRouterFunctionCode({ kvsId: 'routes', consoleHost });
+  const code = routerFunctionCode({ kvsId: 'routes', consoleHost });
   return `${platformNames.routerFunction}-${createHash('sha256').update(code).digest('hex').slice(0, 10)}`;
 }
 

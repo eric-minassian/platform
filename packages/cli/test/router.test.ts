@@ -4,13 +4,18 @@ import { type AddressInfo, createServer as createTcpServer, type Server as TcpSe
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import {
+  AUTH_ROUTES,
   type CapturedEmail,
   EMAIL_INBOX_PATH,
+  edgeSessionKey,
   LOCAL_MAIL_URL_ENV,
   REALTIME_PATH,
   REALTIME_TOKEN_PATH,
   type RealtimeEdgeEntry,
+  SESSION_COOKIE_LOCAL,
   STORAGE_PATH,
+  signSessionCookie,
+  UNAUTHORIZED_BODY,
 } from '@ericminassian/platform-core';
 import { localInbox, waitForEmail } from '@ericminassian/platform/testing';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -24,6 +29,7 @@ import {
   localRouteRecord,
   type PublicFiles,
   safeJoin,
+  signInNeeded,
   startLocalRouter,
   viewerAddress,
 } from '../src/dev/router.ts';
@@ -231,6 +237,77 @@ describe('startLocalRouter', () => {
     expect(await js.text()).toBe('console.log(1)');
     expect(await (await fetch(`${base}/some/page`)).text()).toBe('<p>spa</p>');
     expect((await fetch(`${base}/missing.png`)).status).toBe(404);
+  });
+
+  describe('on an auth.required stage, like the edge', () => {
+    const signedIn = async () => {
+      const key = await edgeSessionKey('dGVzdC1vbmx5LXN0YWdlLWtleS1ub3QtYS1zZWNyZXQ');
+      return { key, record: localRouteRecord({ ...shop(), sessionKey: key }) };
+    };
+    const shop = () => ({
+      app: 'shop',
+      stage: 'local',
+      deploymentId: 'd1',
+      hasServer: true,
+      hasStatic: true,
+      serverRoutes: ['/api/'],
+      spa: true,
+    });
+    const page = { accept: 'text/html', 'sec-fetch-mode': 'navigate' };
+
+    it('decides as the edge: pages and the server need the session cookie, other files and /__platform/ don’t', async () => {
+      const { key, record: gated } = await signedIn();
+      expect(gated.u).toBe(key);
+      const ask = (url: string, headers: Record<string, string> = {}, method = 'GET') =>
+        signInNeeded(gated, { method, url, headers });
+      expect(await ask('/search?q=1', page)).toBe('page');
+      expect(await ask('/index.html')).toBe('refuse');
+      expect(await ask('/api/items')).toBe('refuse');
+      expect(await ask('/api/items', page, 'POST')).toBe('refuse');
+      expect(await ask('/assets/app.js')).toBeUndefined();
+      expect(await ask(AUTH_ROUTES.login, page)).toBeUndefined();
+      expect(await ask('/api/items', { authorization: 'Bearer native' })).toBeUndefined();
+      const cookie = `a=1; ${SESSION_COOKIE_LOCAL}=${await signSessionCookie(key, Date.now() / 1000 + 60)}`;
+      expect(await ask('/search', { ...page, cookie })).toBeUndefined();
+      const stale = `${SESSION_COOKIE_LOCAL}=${await signSessionCookie(key, Date.now() / 1000 - 1)}`;
+      expect(await ask('/search', { ...page, cookie: stale })).toBe('page');
+      expect(await ask('/search', { ...page, cookie: `${SESSION_COOKIE_LOCAL}=1.forged` })).toBe('page');
+      // A stage that only offers sign-in has no key: everything goes through.
+      expect(
+        await signInNeeded(localRouteRecord(shop()), { method: 'GET', url: '/api/x', headers: {} }),
+      ).toBeUndefined();
+    });
+
+    it('sends a page load to sign in, refuses the server’s requests, and keeps the cookie from origins', async () => {
+      const { key, record: gated } = await signedIn();
+      const staticDir = tempDir();
+      writeFileSync(join(staticDir, 'index.html'), '<p>spa</p>');
+      writeFileSync(join(staticDir, 'manifest.webmanifest'), '{}');
+      const up = { host: '127.0.0.1', port: (upstream.address() as AddressInfo).port };
+      const gate = await startLocalRouter({
+        port: 0,
+        state: () => ({ record: gated, server: up, staticDir }),
+      });
+      try {
+        const at = `http://127.0.0.1:${(gate.address() as AddressInfo).port}`;
+        const load = await fetch(`${at}/search?q=a`, { headers: page, redirect: 'manual' });
+        expect(load.status).toBe(302);
+        expect(load.headers.get('location')).toBe(
+          `${AUTH_ROUTES.login}?redirect=${encodeURIComponent('/search?q=a')}`,
+        );
+        const api = await fetch(`${at}/api/items`);
+        expect(api.status).toBe(401);
+        expect(await api.json()).toEqual(UNAUTHORIZED_BODY);
+        expect((await fetch(`${at}/manifest.webmanifest`)).status).toBe(200);
+        const cookie = `${SESSION_COOKIE_LOCAL}=${await signSessionCookie(key, Date.now() / 1000 + 60)}; theme=dark`;
+        expect(await (await fetch(`${at}/api/items`, { headers: { cookie } })).text()).toBe(
+          'server:GET /api/items',
+        );
+        expect(seen.at(-1)?.cookie).toBe('theme=dark');
+      } finally {
+        gate.close();
+      }
+    });
   });
 
   it('answers a file the build doesn’t have with its 404 page, like the edge', async () => {

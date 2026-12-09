@@ -30,7 +30,10 @@ import { tempDir } from './helpers.ts';
 
 const INDEX = '<!doctype html><script type="module" src="/assets/index-new.js"></script>';
 
-function checksFor(web: AppConfig['web'], opts: { index?: boolean; hasStatic?: boolean } = {}) {
+function checksFor(
+  web: AppConfig['web'],
+  opts: { index?: boolean; hasStatic?: boolean; auth?: AppConfig['auth'] } = {},
+) {
   const root = tempDir();
   if (opts.index !== false) {
     mkdirSync(join(root, 'dist'), { recursive: true });
@@ -38,7 +41,12 @@ function checksFor(web: AppConfig['web'], opts: { index?: boolean; hasStatic?: b
   }
   return edgeChecksFor({
     root,
-    manifest: parseManifestSync({ name: 'shop', ...(web ? { web } : {}), queues: { jobs: {} } }),
+    manifest: parseManifestSync({
+      name: 'shop',
+      ...(web ? { web } : {}),
+      ...(opts.auth ? { auth: opts.auth } : {}),
+      queues: { jobs: {} },
+    }),
     stage: 'prod',
     deploymentId: 'd-new',
     hasStatic: opts.hasStatic ?? !!web?.static,
@@ -65,6 +73,12 @@ describe('edgeChecksFor', () => {
     expect(checksFor({ server: 'src/server.ts', static: 'dist', serverRoutes: ['/'] })).toEqual({
       health: true,
     });
+  });
+
+  it('checks only the revision of an `auth.required` app, whose pages the edge keeps to signed-in browsers', () => {
+    const web = { server: 'src/server.ts', static: 'dist' };
+    expect(checksFor(web, { auth: { required: true } })).toEqual({ health: true });
+    expect(checksFor(web, { auth: true }).indexHtml?.toString()).toBe(INDEX);
   });
 
   it('checks only health for a static site without index.html', () => {

@@ -607,7 +607,13 @@ export interface AnalyticsConfig {
  * passwords, passkeys, and an authenticator app as a second step.
  */
 export interface AuthConfig {
-  /** Guard every non-platform route: signed-out pages go to sign-in, everything else gets a 401. Default `false`. */
+  /**
+   * Only signed-in users get the app's pages and server: a signed-out page
+   * load goes to sign-in, anything else for the server gets a 401. The edge
+   * checks it before the request reaches the server, and the server again.
+   * Other files (scripts, images, the manifest) and `/__platform/*` stay
+   * anyone's. Default `false`.
+   */
   required?: boolean;
   /**
    * The account routes under `/__platform/auth/account`, for the app's own

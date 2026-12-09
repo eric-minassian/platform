@@ -14,6 +14,7 @@ import {
   ANALYTICS_REPLAY_HEADER,
   ANALYTICS_STAGE_HEADER,
 } from './analytics.ts';
+import { AUTH_ROUTES, UNAUTHORIZED_BODY } from './auth.ts';
 import {
   ACCESS_COOKIE,
   DEPLOYMENT_COOKIE,
@@ -22,6 +23,7 @@ import {
   HOST_HEADER,
   NOT_FOUND_ORIGIN_ID,
   ORIGIN_HEADER,
+  SESSION_COOKIE,
   SITES_ORIGIN_ID,
   VIEWER_AUTHORIZATION_HEADER,
 } from './constants.ts';
@@ -57,6 +59,15 @@ export const ORIGIN_KEEPALIVE_SECONDS = 60;
  * console's `CONSOLE_ACCESS_PATH` on `consoleHost`, and anything else gets a
  * 401. `ACCESS_PATH` turns the grant the console sends back into the cookie;
  * `ACCESS_SIGNOUT_PATH` clears it. No origin ever sees the cookie.
+ *
+ * An `auth.required` stage (its record has an edge session key `u`) serves
+ * its pages and its server, but for `/__platform/*`, only to requests with a
+ * `SESSION_COOKIE` signed with that key, which the app's server sets with the
+ * session; a server request with an `Authorization` header (a native app's
+ * token) is the server's to check. Without one, a page load goes to the
+ * app's own sign-in, and anything else gets the platform's 401
+ * (`UNAUTHORIZED_BODY`). A pin doesn't open it: a pin says which build to
+ * serve, not who's signed in. No origin sees this cookie either.
  *
  * A server request carries the viewer's `Authorization` again in
  * `VIEWER_AUTHORIZATION_HEADER` (a viewer's own copy of that is dropped): OAC
@@ -156,12 +167,13 @@ function found(to) {
   return res(302, 'Found', { location: { value: to } });
 }
 
-// A page load without access signs in at the console; anything else is refused.
-function gate(req, host) {
+// A page load without access goes to sign in at \`to\`, with where it was going (after \`p\`) to come
+// back to; anything else is refused with \`body\` of type \`t\`.
+function gate(req, to, p, t, body) {
   var h = req.headers, m = h['sec-fetch-mode'], a = h.accept;
   if ((req.method || 'GET') === 'GET' && ((m && m.value === 'navigate') || (a && a.value.indexOf('text/html') !== -1)))
-    return found(${JSON.stringify(`${accessUrl}?to=`)} + encodeURIComponent('https://' + host + req.uri + query(req.querystring)));
-  return res(401, 'Unauthorized', typed('text/plain'), 'Sign in to open ' + host + '.');
+    return found(to + encodeURIComponent(p + req.uri + query(req.querystring)));
+  return res(401, 'Unauthorized', typed(t), body);
 }
 
 // The console's grant for this host becomes the cookie, and the viewer goes on to \`to\`, a path here.
@@ -255,8 +267,9 @@ async function handler(event) {
   }
   var live = rec;
   if (pv) rec = pinned(rec, pv.value);
-  var ac = req.cookies[${JSON.stringify(ACCESS_COOKIE)}];
+  var ac = req.cookies[${JSON.stringify(ACCESS_COOKIE)}], sc = req.cookies[${JSON.stringify(SESSION_COOKIE)}];
   delete req.cookies[${JSON.stringify(ACCESS_COOKIE)}];
+  delete req.cookies[${JSON.stringify(SESSION_COOKIE)}];
   if (req.uri === ${JSON.stringify(ACCESS_PATH)}) return admit(req, rec, host);
   if (req.uri === ${JSON.stringify(ACCESS_SIGNOUT_PATH)}) {
     var out = found(${JSON.stringify(`${accessUrl}/signout?to=`)} + encodeURIComponent('https://' + host + '/'));
@@ -264,8 +277,13 @@ async function handler(event) {
     return out;
   }
   // A valid pin is the deploy's own caller, who may see what it deployed.
-  if (rec.g && rec === live && req.uri !== ${JSON.stringify(HEALTH_PATH)} && !signed(rec.g, 'c.', ac && ac.value)) return gate(req, host);
+  if (rec.g && rec === live && req.uri !== ${JSON.stringify(HEALTH_PATH)} && !signed(rec.g, 'c.', ac && ac.value))
+    return gate(req, ${JSON.stringify(`${accessUrl}?to=`)}, 'https://' + host, 'text/plain', 'Sign in to open ' + host + '.');
   var d = decide(rec, req.uri, req.method);
+  // auth.required: a page or the server, but for the platform's own paths and a request with
+  // credentials of its own, needs the app's sign-in. Other files are anyone's.
+  if (rec.u && (d.t === 'server' ? req.uri.indexOf('/__platform/') && !req.headers.authorization : d.t === 'static' && d.key.slice(-5) === '.html') && !signed(rec.u, 's.', sc && sc.value))
+    return gate(req, ${JSON.stringify(`${AUTH_ROUTES.login}?redirect=`)}, '', 'application/json', ${JSON.stringify(JSON.stringify(UNAUTHORIZED_BODY))});
   if (d.t === 'notfound') return notFound();
   if (d.t === 'health') return json({ ok: true, app: rec.app, stage: rec.stage, revision: rec.d });
   if (d.t === 'realtime') return await realtime(req, rec);

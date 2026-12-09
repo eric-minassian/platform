@@ -313,10 +313,20 @@ used by `plat dev`):
   only GET, HEAD and OPTIONS, so a POST to a file path still gets S3's 403.
   The distribution holds the origin through a behavior on
   `/__platform/not-found`, where the router runs as everywhere else.
+- An `auth.required` stage's pages and server are signed-in browsers' alone
+  (see `auth.required` at the edge under [Identity](#identity)).
 - The function is `platform-router-<hash of its code>`. A function updated in
   place reaches the edges before a distribution change does, so code that
   needs a new origin would run without it for minutes; a new function is
   switched to in the same distribution update that adds the origin.
+- CloudFront Functions are capped at 10 KB, which isn't adjustable. The
+  foundation deploys core's code with esbuild's whitespace minification
+  (`foundation/src/router-code.ts`): 8.7 KB of a 9.8 KB budget, from 10 KB as
+  written. Names and expressions stay as written. Minifying syntax could
+  move an `await` into a call's arguments, which the runtime refuses.
+  A test there holds the minified code to the budget and to core's answers.
+  Run against the real runtime (TestFunction, December 2026), it answered
+  as the unminified code did.
 
 While the whole edge is busy, an AWS WAF web ACL runs before the function:
 the edge floor, which answers a client sending one host more than
@@ -1731,6 +1741,48 @@ the edge instead of reusing a day-old copy of their own.
     HttpOnly cookies on the app's own host, and refresh. `reauth` signs in
     again with `prompt=login` (a fresh `auth_time`, even with a managed login
     session).
+  - **`auth.required` at the edge.** The router keeps the stage's pages and
+    server to signed-in browsers before a request reaches the server. A
+    signed-out page load goes straight to `/__platform/auth/login`. Anything
+    else for the server gets the platform's 401 (`UNAUTHORIZED_BODY`). The
+    server's own gate stays, and it is the authority on who is signed in.
+    - **Why a cookie of the platform's own.** CloudFront Functions' crypto
+      is hashes and HMAC only, so the edge can't check Cognito's RS256
+      tokens. The stage's server sets `__Host-plat-session` beside the
+      session's cookies, and the edge checks that.
+    - **The cookie.** Its value is `<expires>.<HMAC of s.<expires>>`, the
+      access cookie's form, under the route's `u`: HKDF of the stage key,
+      which the engine writes and the server derives. It is set with every
+      session the server signs in or refreshes. It lasts as long as those
+      (`AUTH_SESSION_SECONDS`) and leaves with them at sign-out or a refused
+      refresh. No origin sees it.
+    - **What it covers.** It covers what `decide()` serves as a page (a
+      static key ending `.html`, the SPA's fallback included) and the
+      server outside `/__platform/`. A server request with an
+      `Authorization` header of its own (a native app's token) is the
+      server's to check.
+    - **What stays open.** Other files stay anyone's. Anyone may make an
+      account on the shared pool, so hiding scripts would keep nothing
+      from anyone, and browsers fetch a web manifest without cookies (a
+      gated one leaves the app uninstallable).
+    - **Pins.** A pin doesn't open it: a pin says which build to serve, not
+      who's signed in.
+    - **Login while signed in.** `login` with a session that holds answers
+      with the cookie and goes straight back. That covers sessions from
+      before the cookie and browser tests that hold only the session's
+      cookies.
+    - **Which routes carry `u`.** The engine gives a route `u` only for a
+      build on an SDK that sets the cookie (`EDGE_SESSION_MIN_SDK`, from
+      the deployment's `sdk`). An older build's sign-in would land back at
+      the edge's redirect for good. A rollback writes the route its
+      deployment had, `u` or none.
+    - **Deploy checks.** `plat deploy`'s edge check reads only
+      `/__platform/health` on such a stage. `plat dev`'s router checks the
+      same, with the cookie named `plat-session`: a `__Host-` cookie needs
+      https.
+    - **Revocation.** A revoked session keeps the cookie until it lapses.
+      That only gets it pages and files, which anyone with an account
+      gets; the server refuses it everything else.
   - The result is one account across all of Eric's apps.
   - An app can graduate to a dedicated pool; Cognito's lazy-migration trigger
     moves users as they sign in.
@@ -1842,6 +1894,9 @@ the edge instead of reusing a day-old copy of their own.
 - A protected stage is served only to viewers with its access cookie or a
   deployment pin (see Access under Identity); its origins never see the
   cookie, and a request without it never reaches them.
+- An `auth.required` stage's server sees no request without its session
+  cookie or an `Authorization` header (see `auth.required` at the edge under
+  Identity), and checks the session again itself.
 - CI tokens are bound to a repo and a stage (prod only from main).
 - The platform's own CI role trusts only `eric-minassian/platform` on `main`.
 - This repo is public: no account ids, ARNs or emails are committed. They

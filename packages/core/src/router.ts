@@ -62,6 +62,15 @@ export const RouteRecordSchema = Schema.Struct({
    */
   g: Schema.optional(Schema.String),
   /**
+   * The stage's edge session key (access.ts `edgeSessionKey`), present while
+   * the app has `auth.required` and its build an SDK that sets the session
+   * cookie (`supportsEdgeSession`): the router then serves the stage's pages
+   * (files ending `.html`) and its server, but for `/__platform/*`, only to
+   * requests with a `SESSION_COOKIE` signed with it. A server request with an
+   * `Authorization` header of its own (a native app's) is the server's to check.
+   */
+  u: Schema.optional(Schema.String),
+  /**
    * Response headers (`web.headers`): how many pieces of the stage's header
    * set the store holds next to this record (`headersKvsKey`), which the
    * edge's viewer-response function puts on its responses. Absent: the

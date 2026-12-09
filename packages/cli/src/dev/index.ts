@@ -5,6 +5,7 @@ import {
   DEV_UPLOAD_PATH,
   DEV_UPLOAD_RELAY_ENV,
   EMAIL_INBOX_PATH,
+  edgeSessionKey,
   headerNeeds,
   LOCAL_MAIL_URL_ENV,
   LOCAL_STAGE,
@@ -110,6 +111,10 @@ const dev = Effect.fnUntraced(function* (opts: DevOptions) {
   );
   success(`provisioned ${manifest.name} (${stage.result.resources.length} resources) in the emulator`);
 
+  // `auth.required`: the router checks sign-in before the server, as the edge does, with the key
+  // the local server signs the session cookie with.
+  const stageKey = manifest.auth?.required ? stage.bindings.stageKey : undefined;
+  const sessionKey = stageKey ? yield* Effect.promise(() => edgeSessionKey(stageKey)) : undefined;
   const state: LocalRouterState = {
     record: localRouteRecord({
       app: manifest.name,
@@ -129,6 +134,7 @@ const dev = Effect.fnUntraced(function* (opts: DevOptions) {
         : {}),
       publicStores: publicStores(manifest),
       ...(manifest.analytics ? { analytics: { replay: manifest.analytics.replay } } : {}),
+      ...(sessionKey ? { sessionKey } : {}),
     }),
     ...(manifest.web?.static ? { staticDir: resolve(root, manifest.web.static) } : {}),
     ...(stage.realtime ? { realtime: stage.realtime } : {}),

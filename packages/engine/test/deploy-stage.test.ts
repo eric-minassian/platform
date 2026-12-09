@@ -1,6 +1,8 @@
 import { describe, expect, it } from '@effect/vitest';
 import {
   agentPath,
+  EDGE_SESSION_MIN_SDK,
+  edgeSessionKey,
   encodeHeaderChunks,
   HEADERS_FILE,
   headerSetFingerprint,
@@ -947,6 +949,29 @@ describe('the stage’s user pool client', () => {
         expect(result.bindings.auth).not.toHaveProperty('account');
         expect(result.bindings.auth).not.toHaveProperty('native');
         expect(result.bindings.auth?.domain).toBe('example.com');
+      }),
+  );
+
+  it.effect(
+    'gives an `auth.required` route its edge session key, for a build whose server sets the cookie',
+    () =>
+      Effect.gen(function* () {
+        const aws = fakeAccount({ route: route('d1'), params: remembered('e1') });
+        const required = { auth: { required: true } };
+        const sdk = EDGE_SESSION_MIN_SDK;
+        const result = yield* deploy(aws, required, { liveRoute: route('d1'), ...pooled, sdk });
+        const key = yield* Effect.promise(() => edgeSessionKey(result.bindings.stageKey!));
+        expect(result.route?.u).toBe(key);
+        expect(JSON.parse(aws.kvs.keys.get('shop.example.com')!)).toMatchObject({ u: key });
+        // An older build, one that doesn't say, or an app that only offers sign-in: none.
+        for (const [config, over] of [
+          [required, { sdk: '0.12.1' }],
+          [required, {}],
+          [{ auth: true }, { sdk }],
+        ] as const) {
+          const other = yield* deploy(aws, config, { liveRoute: route('d1'), ...pooled, ...over });
+          expect(other.route).not.toHaveProperty('u');
+        }
       }),
   );
 
