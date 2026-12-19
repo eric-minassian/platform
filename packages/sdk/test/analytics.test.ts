@@ -372,6 +372,12 @@ describe('the server wrapper', () => {
     expect(await run(['<head></header>', '</head>'])).toBe(`<head></header>${tag}</head>`);
   });
 
+  it('reads past a <body> in a comment or script that chunks split', async () => {
+    expect(
+      await run(['<head><!-- as its <bo', 'dy> begins -', '-><script>"</he', 'ad>"</script></head>']),
+    ).toBe(`<head><!-- as its <body> begins --><script>"</head>"</script>${tag}</head>`);
+  });
+
   it('passes split multi-byte characters through byte for byte, before and after the tag', async () => {
     const e = utf8('é');
     const out = await bytesOf([

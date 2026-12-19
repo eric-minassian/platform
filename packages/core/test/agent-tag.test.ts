@@ -34,6 +34,70 @@ describe('injectAgentTag', () => {
     expect(injectAgentTag(long, TAG)).toBe(long);
   });
 
+  it('reads past <body> and </head> in comments, as a browser does', () => {
+    // The website's head (eric-minassian/website#328): its agent tag landed inside this comment.
+    const comment = '<!--\n  Chrome reads the opt-in as its <body> begins, before </head> is done.\n-->';
+    expect(injectAgentTag(`<head>${comment}<style>a{}</style></head><body></body>`, TAG)).toBe(
+      `<head>${comment}<style>a{}</style>${TAG}</head><body></body>`,
+    );
+    // `<!-->` and `<!--->` end where they begin; `--!>` ends one too.
+    expect(injectAgentTag('<head><!--><!---></head>', TAG)).toBe(`<head><!--><!--->${TAG}</head>`);
+    expect(injectAgentTag('<head><!-- <body> --!></head>', TAG)).toBe(`<head><!-- <body> --!>${TAG}</head>`);
+    expect(injectAgentTag('<head><!---- </head> ----></head>', TAG)).toBe(
+      `<head><!---- </head> ---->${TAG}</head>`,
+    );
+    // Doctypes and bogus comments end at their `>`.
+    expect(injectAgentTag('<!DOCTYPE html><?xml x?><head><!x <body>></head>', TAG)).toBe(
+      `<!DOCTYPE html><?xml x?><head><!x <body>>${TAG}</head>`,
+    );
+    // A comment that never closes holds the rest of the page.
+    expect(injectAgentTag('<head><!-- </head><body>', TAG)).toBe('<head><!-- </head><body>');
+  });
+
+  it('reads past <body> and </head> in scripts, styles, titles and other text elements', () => {
+    const script = '<script>document.write("<body>"); const end = "</head>";</script>';
+    expect(injectAgentTag(`<head>${script}</head>`, TAG)).toBe(`<head>${script}${TAG}</head>`);
+    expect(injectAgentTag('<head><SCRIPT type=module>"</head>"</SCRIPT ></head>', TAG)).toBe(
+      `<head><SCRIPT type=module>"</head>"</SCRIPT >${TAG}</head>`,
+    );
+    // `</scripts>` isn't the script's end.
+    expect(injectAgentTag('<head><script>"</scripts></head>"</script></head>', TAG)).toBe(
+      `<head><script>"</scripts></head>"</script>${TAG}</head>`,
+    );
+    for (const el of ['style', 'title', 'noscript', 'textarea', 'xmp', 'iframe', 'noembed', 'noframes']) {
+      const page = `<head><${el}><body></head></${el}></head>`;
+      expect(injectAgentTag(page, TAG)).toBe(`<head><${el}><body></head></${el}>${TAG}</head>`);
+    }
+    expect(injectAgentTag('<head><noscript><style>.a{}</style></noscript></head>', TAG)).toBe(
+      `<head><noscript><style>.a{}</style></noscript>${TAG}</head>`,
+    );
+    // Past `<plaintext>`, everything is text.
+    expect(injectAgentTag('<plaintext></head><body>', TAG)).toBe('<plaintext></head><body>');
+  });
+
+  it('reads past > and tags in attribute values', () => {
+    expect(injectAgentTag('<head><meta content="a </head> b"><meta content=\'<body>\'></head>', TAG)).toBe(
+      `<head><meta content="a </head> b"><meta content='<body>'>${TAG}</head>`,
+    );
+    expect(injectAgentTag('<body data-x="a>b" class=c>hi', TAG)).toBe(`<body data-x="a>b" class=c>${TAG}hi`);
+    expect(injectAgentTag('<body =x a = "1" b>hi', TAG)).toBe(`<body =x a = "1" b>${TAG}hi`);
+    expect(injectAgentTag('<body/>hi', TAG)).toBe(`<body/>${TAG}hi`);
+    // `<` that starts no tag is text.
+    expect(injectAgentTag('<p>1 < 2 <3</p></>< /head></head>', TAG)).toBe(
+      `<p>1 < 2 <3</p></>< /head>${TAG}</head>`,
+    );
+  });
+
+  it('counts an agent tag only where it runs', () => {
+    const commented = '<head><!-- <script async src="/__platform/page.old.js"></script> --></head>';
+    expect(injectAgentTag(commented, TAG)).toBe(commented.replace('</head>', `${TAG}</head>`));
+    const unquoted = '<head><script async src=/__platform/page.old.js></script></head>';
+    expect(injectAgentTag(unquoted, TAG)).toBe(unquoted);
+    // Another script's `src`, or another attribute naming the path, isn't the agent's.
+    const other = '<head><script src="/app.js" data-x="/__platform/page.x.js"></script></head>';
+    expect(injectAgentTag(other, TAG)).toBe(other.replace('</head>', `${TAG}</head>`));
+  });
+
   it('keeps every character of the page', () => {
     const html = '<head>\u{1F600} \uD800 café</head><body>日本</body>';
     expect(injectAgentTag(html, TAG)).toBe(`<head>\u{1F600} \uD800 café${TAG}</head><body>日本</body>`);
@@ -49,6 +113,23 @@ describe('agentTagPlace', () => {
     expect(agentTagPlace(whole, (first as { wait: number }).wait)).toEqual({ at: 28 });
     expect(agentTagPlace(bytes('<body class="a'))).toEqual({ wait: 0 });
     expect(agentTagPlace(bytes('<'))).toEqual({ wait: 0 });
+  });
+
+  it('waits on an unfinished comment or text element, wherever the bytes end in it', () => {
+    const page = '<head><!-- <body> --><script>"</head>"</script><title>t</title></head><body>';
+    const at = page.indexOf('</head><body>');
+    const whole = bytes(page);
+    // However the page is split, the scan that ends in a comment, script or title waits at its
+    // start, and the scan from there finds the head's end once the rest arrives.
+    for (let cut = 1; cut < whole.length; cut++) {
+      const first = agentTagPlace(whole.subarray(0, cut));
+      const wait = first && 'wait' in first ? first.wait : undefined;
+      expect(wait === undefined || whole[wait] === 0x3c || wait === cut).toBe(true);
+      expect(wait === undefined ? first : agentTagPlace(whole, wait, true)).toEqual({ at });
+    }
+    expect(agentTagPlace(bytes('<head><!-- x --'))).toEqual({ wait: 6 });
+    expect(agentTagPlace(bytes('<head><script>a</scr'))).toEqual({ wait: 6 });
+    expect(agentTagPlace(bytes('<head><!-'))).toEqual({ wait: 6 });
   });
 
   it('gives up at the end of the page or past 64 KB', () => {
