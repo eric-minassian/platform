@@ -465,32 +465,122 @@ export function flagDefaults(flags: Readonly<Record<string, { readonly variants?
 export const AGENT_TAG_WITHIN_BYTES = 65_536;
 
 // Pure: the browser agent bundles this module, and leaves out what it doesn't use.
-const HEAD_END = /* @__PURE__ */ new TextEncoder().encode('</head');
-const BODY_START = /* @__PURE__ */ new TextEncoder().encode('<body');
+const LT = 0x3c;
+const GT = 0x3e;
+const SLASH = 0x2f;
+const BANG = 0x21;
+const QUESTION = 0x3f;
+const DASH = 0x2d;
+const EQUALS = 0x3d;
+
+/**
+ * Elements whose content a browser reads as text up to their own end tag, not
+ * as markup (raw text and RCDATA, and `noscript` as a page with scripts reads
+ * it): a `<body>` or `</head>` inside one isn't a tag.
+ */
+const TEXT_ELEMENTS = /* @__PURE__ */ new Set([
+  'script',
+  'style',
+  'title',
+  'textarea',
+  'noscript',
+  'xmp',
+  'iframe',
+  'noembed',
+  'noframes',
+]);
 
 /** ASCII letters lowercased; every other byte as it is. */
 const lower = (b: number) => (b >= 0x41 && b <= 0x5a ? b | 0x20 : b);
+const isLetter = (b: number) => lower(b) >= 0x61 && lower(b) <= 0x7a;
+const isSpace = (b: number) => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0c || b === 0x0d;
+/** Where a tag or attribute name stops. */
+const endsName = (b: number) => isSpace(b) || b === SLASH || b === GT;
 
 /**
- * Whether `bytes` at `i` start with `word` (lowercase; `caseless` matches
- * ASCII letters of either case); undefined when the bytes end first.
+ * Bytes `[from, to)` as lowercase ASCII, for names: only the first 16 bytes,
+ * more than any name compared with has, so a longer name matches none.
  */
-function startsWith(bytes: Uint8Array, i: number, word: Uint8Array, caseless = true): boolean | undefined {
-  for (let k = 0; k < word.length; k++) {
-    const b = bytes[i + k];
-    if (b === undefined) return undefined;
-    if ((caseless ? lower(b) : b) !== word[k]) return false;
-  }
+function nameOf(bytes: Uint8Array, from: number, to: number): string {
+  let s = '';
+  for (let k = from; k < to && k < from + 16; k++) s += String.fromCharCode(lower(bytes[k]!));
+  return s;
+}
+
+/** Whether `bytes` at `i` start with `prefix` (exact bytes). */
+function hasPrefix(bytes: Uint8Array, i: number, prefix: Uint8Array): boolean {
+  for (let k = 0; k < prefix.length; k++) if (bytes[i + k] !== prefix[k]) return false;
   return true;
 }
 
-const isSpace = (b: number) => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0c || b === 0x0d;
+/**
+ * The `>` that ends the tag whose name ends at `from`, past its attributes as
+ * a browser reads them (so a `>` in a quoted value doesn't end it), and
+ * whether its `src` starts with `srcPrefix`; undefined when the bytes end first.
+ */
+function tagEnd(
+  bytes: Uint8Array,
+  from: number,
+  srcPrefix?: Uint8Array,
+): { gt: number; hasSrc: boolean } | undefined {
+  let hasSrc = false;
+  let i = from;
+  for (;;) {
+    const b = bytes[i];
+    if (b === undefined) return undefined;
+    if (isSpace(b) || b === SLASH) {
+      i++;
+      continue;
+    }
+    if (b === GT) return { gt: i, hasSrc };
+    // An attribute: its name (which may start with `=`), then maybe `=` and a value.
+    const name = i;
+    i++;
+    while (bytes[i] !== undefined && !endsName(bytes[i]!) && bytes[i] !== EQUALS) i++;
+    const nameEnd = i;
+    while (bytes[i] !== undefined && isSpace(bytes[i]!)) i++;
+    if (bytes[i] === undefined) return undefined;
+    if (bytes[i] !== EQUALS) continue;
+    i++;
+    while (bytes[i] !== undefined && isSpace(bytes[i]!)) i++;
+    const q = bytes[i];
+    if (q === undefined) return undefined;
+    let value: number;
+    if (q === 0x22 || q === 0x27) {
+      value = i + 1;
+      i = bytes.indexOf(q, value);
+      if (i === -1) return undefined;
+      i++;
+    } else {
+      value = i;
+      while (bytes[i] !== undefined && !isSpace(bytes[i]!) && bytes[i] !== GT) i++;
+    }
+    if (srcPrefix && nameOf(bytes, name, nameEnd) === 'src' && hasPrefix(bytes, value, srcPrefix))
+      hasSrc = true;
+  }
+}
+
+/**
+ * Where the end tag `</name` closing a text element (`TEXT_ELEMENTS`) starts,
+ * from `from`; -1 when the bytes end first.
+ */
+function textEnd(bytes: Uint8Array, from: number, name: string): number {
+  for (let i = bytes.indexOf(LT, from); i !== -1; i = bytes.indexOf(LT, i + 1)) {
+    if (bytes[i + 1] !== SLASH) continue;
+    const after = bytes[i + 2 + name.length];
+    if (after === undefined) return -1;
+    if (nameOf(bytes, i + 2, i + 2 + name.length) === name && endsName(after)) return i;
+  }
+  return -1;
+}
 
 /**
  * Where the agent's tag goes in the start of an HTML page, as UTF-8 bytes:
- * before `</head>`, or after the opening `<body…>` when that comes first
- * (a page without a head). Matching is on bytes, so a split multi-byte
- * character is never touched.
+ * before the head's end tag, or after the body's start tag when that comes
+ * first (a page without a head). The page is read as a browser tokenizes it,
+ * so a `<body>` or `</head>` in a comment, a script, a style, a title or an
+ * attribute's value isn't taken for the tag. Matching is on bytes, so a split
+ * multi-byte character is never touched.
  *
  * - `{ at }`: insert the tag at that byte.
  * - `{ wait }`: undecided; scan again from `wait` once more bytes arrive.
@@ -504,48 +594,113 @@ export function agentTagPlace(
   from = 0,
   final = false,
 ): { at: number } | { wait: number } | undefined {
-  const end = Math.min(bytes.length, AGENT_TAG_WITHIN_BYTES);
-  let at: number | undefined;
-  let wait: number | undefined;
-  for (let i = from; i < end && at === undefined && wait === undefined; i++) {
-    if (bytes[i] !== 0x3c) continue;
-    const head = startsWith(bytes, i, HEAD_END);
-    if (head) {
-      let j = i + HEAD_END.length;
-      while (j < bytes.length && isSpace(bytes[j]!)) j++;
-      if (j >= bytes.length) wait = i;
-      // `</head>`, not `</header>`.
-      else if (bytes[j] === 0x3e) at = i;
-      continue;
-    }
-    const body = startsWith(bytes, i, BODY_START);
-    if (body) {
-      const next = bytes[i + BODY_START.length];
-      if (next === undefined) wait = i;
-      // `<body>` or `<body class=…>`, not `<bodyguard>`.
-      else if (isSpace(next) || next === 0x3e || next === 0x2f) {
-        const close = bytes.indexOf(0x3e, i + BODY_START.length);
-        if (close === -1) wait = i;
-        else at = close + 1;
-      }
-      continue;
-    }
-    if (head === undefined || body === undefined) wait = i;
-  }
-  if (at !== undefined) {
-    if (at > AGENT_TAG_WITHIN_BYTES || hasAgentSrc(bytes, at)) return undefined;
-    return { at };
-  }
+  const found = findAgentTagPlace(bytes, from);
+  if (found === null) return undefined;
+  if (typeof found === 'number') return found > AGENT_TAG_WITHIN_BYTES ? undefined : { at: found };
   if (final || bytes.length >= AGENT_TAG_WITHIN_BYTES) return undefined;
-  return { wait: wait ?? end };
+  return found;
 }
 
-/** The page's own agent tag before `end` (an old deploy's, or one the app wrote). */
-function hasAgentSrc(bytes: Uint8Array, end: number): boolean {
-  const AGENT_SRC = new TextEncoder().encode(`src="${AGENT_PATH_PREFIX}`);
-  for (let i = bytes.indexOf(AGENT_SRC[0]!); i !== -1 && i < end; i = bytes.indexOf(AGENT_SRC[0]!, i + 1))
-    if (startsWith(bytes, i, AGENT_SRC, false)) return true;
-  return false;
+/**
+ * `agentTagPlace`'s scan from `from`, which is always outside any tag,
+ * comment or text element: the place, `{ wait }` at the start of what the
+ * bytes end inside of (or at their end), or null when no place can follow.
+ * Not modeled: the escape a script's text opens with `<!--<script>`, within
+ * which a `</script>` doesn't end the script.
+ */
+function findAgentTagPlace(bytes: Uint8Array, from: number): number | { wait: number } | null {
+  const limit = Math.min(bytes.length, AGENT_TAG_WITHIN_BYTES);
+  const agentSrc = new TextEncoder().encode(AGENT_PATH_PREFIX);
+  let i = from;
+  while (i < limit) {
+    i = bytes.indexOf(LT, i);
+    if (i === -1 || i >= limit) return { wait: limit };
+    const start = i;
+    const next = bytes[i + 1];
+    if (next === undefined) return { wait: start };
+    if (next === BANG) {
+      if (bytes[i + 2] === DASH && bytes[i + 3] === DASH) {
+        // A comment: `<!-->` and `<!--->` end at once, the rest at `-->` or `--!>`.
+        const a = bytes[i + 4];
+        const b = bytes[i + 5];
+        if (a === undefined || (a === DASH && b === undefined)) return { wait: start };
+        if (a === GT) {
+          i += 5;
+          continue;
+        }
+        if (a === DASH && b === GT) {
+          i += 6;
+          continue;
+        }
+        let close = -1;
+        for (let d = bytes.indexOf(DASH, i + 4); d !== -1; d = bytes.indexOf(DASH, d + 1)) {
+          if (bytes[d + 1] !== DASH) continue;
+          if (bytes[d + 2] === GT) close = d + 3;
+          else if (bytes[d + 2] === BANG && bytes[d + 3] === GT) close = d + 4;
+          if (close !== -1) break;
+        }
+        if (close === -1) return { wait: start };
+        i = close;
+        continue;
+      }
+      if (bytes[i + 2] === undefined || (bytes[i + 2] === DASH && bytes[i + 3] === undefined))
+        return { wait: start };
+      // A doctype, CDATA or bogus comment: to the next `>`.
+      const gt = bytes.indexOf(GT, i + 2);
+      if (gt === -1) return { wait: start };
+      i = gt + 1;
+      continue;
+    }
+    if (next === QUESTION) {
+      const gt = bytes.indexOf(GT, i + 2);
+      if (gt === -1) return { wait: start };
+      i = gt + 1;
+      continue;
+    }
+    if (next === SLASH) {
+      const first = bytes[i + 2];
+      if (first === undefined) return { wait: start };
+      if (first === GT) {
+        i += 3;
+        continue;
+      }
+      if (!isLetter(first)) {
+        const gt = bytes.indexOf(GT, i + 2);
+        if (gt === -1) return { wait: start };
+        i = gt + 1;
+        continue;
+      }
+      let n = i + 3;
+      while (bytes[n] !== undefined && !endsName(bytes[n]!)) n++;
+      const end = tagEnd(bytes, n);
+      if (!end) return { wait: start };
+      if (nameOf(bytes, i + 2, n) === 'head') return start;
+      i = end.gt + 1;
+      continue;
+    }
+    if (!isLetter(next)) {
+      i++;
+      continue;
+    }
+    let n = i + 2;
+    while (bytes[n] !== undefined && !endsName(bytes[n]!)) n++;
+    const name = nameOf(bytes, i + 1, n);
+    const end = tagEnd(bytes, n, name === 'script' ? agentSrc : undefined);
+    if (!end) return { wait: start };
+    // The page's own agent tag (an old deploy's, or one the app wrote).
+    if (end.hasSrc) return null;
+    if (name === 'body') return end.gt + 1;
+    // Everything after it is text.
+    if (name === 'plaintext') return null;
+    if (TEXT_ELEMENTS.has(name)) {
+      const close = textEnd(bytes, end.gt + 1, name);
+      if (close === -1) return { wait: start };
+      i = close;
+      continue;
+    }
+    i = end.gt + 1;
+  }
+  return { wait: limit };
 }
 
 /**

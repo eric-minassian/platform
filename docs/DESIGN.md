@@ -1401,8 +1401,10 @@ console   Analytics, Vitals, Events, Sessions, Flags; Errors, Logs, Traces, Metr
   agent fix reaches an app on its next deploy, as login styles do. The SDK's
   wrapper inserts the same tag into server-rendered HTML (streamed byte for
   byte, with the page's CSP nonce), and `plat dev`'s router into the dev
-  server's. The tag goes before `</head>`, else after `<body>`; a fragment
-  with neither, or a page whose first 64 KB has neither, is left alone. Only
+  server's. The tag goes before `</head>`, else after `<body>`, as a browser
+  reads the page: one in a comment, a script, a style or an attribute's value
+  doesn't count. A fragment with neither, or a page whose first 64 KB has
+  neither, is left alone. Only
   static pages carry the flags' defaults (`data-flags`): Lambda caps a
   function's environment at 4 KB, too small for 100 flags' defaults in the
   bindings.
