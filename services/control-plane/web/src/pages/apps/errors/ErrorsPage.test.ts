@@ -152,8 +152,13 @@ describe('errors', () => {
         expect(href.pathname).toBe('/apps/atlas/errors');
         expect(href.searchParams.get('status')).toBe('all');
         expect(href.searchParams.get('fp')).not.toBeNull();
+        // By its href as well as its name: two groups can share a name (the demo's browser and
+        // server `TypeError`s), and which of them is first moves with the demo's clock.
         yield* play.click(
-          HtmlLocator.role('link', { name: Locator.textOf(link) }).pipe(Locator.inside(table)),
+          HtmlLocator.role('link', { name: Locator.textOf(link) }).pipe(
+            Locator.and(Locator.attr('href', link.attrs?.['href'] ?? '')),
+            Locator.inside(table),
+          ),
         );
         expect((yield* currentRoute).search).toMatchObject({
           status: 'all',
