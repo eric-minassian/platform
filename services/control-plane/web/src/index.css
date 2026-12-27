@@ -1518,12 +1518,20 @@
   .menu-filter .ctl {
     height: 30px;
   }
+  /* The list has the height the filter, the heading and the foot leave it: a height of its own would
+     push its end and the foot past the popup's edge, where they can't be reached. */
   .pop.switcher {
+    display: flex;
+    flex-direction: column;
     width: 280px;
+    max-height: min(440px, var(--available-height));
     overflow: hidden;
   }
+  .pop.switcher > :not(.switch-list) {
+    flex: none;
+  }
   .switch-list {
-    max-height: min(420px, calc(100dvh - 160px));
+    min-height: 0;
     overflow: auto;
     overscroll-behavior: contain;
   }
@@ -1596,9 +1604,6 @@
     .menu-positioner .menu-filter .ctl {
       height: 40px;
       font-size: 16px;
-    }
-    .menu-positioner .switch-list {
-      max-height: calc(100dvh - 200px);
     }
   }
   @media (max-width: 767px) and (prefers-reduced-motion: reduce) {
