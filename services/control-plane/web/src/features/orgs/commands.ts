@@ -5,7 +5,7 @@
  * reads the apps too.
  */
 import { CreateOrgRequest, OrgRecord, OrgRole, UpdateOrgRequest } from '@ericminassian/platform-core';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { Command } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../../api/ConsoleClient.ts';
@@ -93,3 +93,11 @@ export class RemoveMember extends Command.Service<RemoveMember>()('console/orgs/
     ),
   );
 }
+
+export const OrgCommandsLive = Layer.mergeAll(
+  CreateOrg.layer,
+  UpdateOrg.layer,
+  RemoveOrg.layer,
+  SetMember.layer,
+  RemoveMember.layer,
+);

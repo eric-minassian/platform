@@ -12,6 +12,7 @@ import {
   appItem,
   appKey,
   deploymentItems,
+  deploymentManifestKey,
   type LegacyApp,
   type OrgItem,
   orgItem,
@@ -25,6 +26,9 @@ import {
 } from '@ericminassian/platform-control-plane/records';
 import {
   type ArtifactFile,
+  type BuildStep,
+  type ManifestChange,
+  manifestChanges,
   names,
   newDeploymentId,
   type PlatformConfig,
@@ -32,11 +36,11 @@ import {
   PROD_STAGE,
   platformNames,
   RepoVisibility,
-  type ResolvedManifest,
+  ResolvedManifest,
   webComputeFor,
 } from '@ericminassian/platform-core';
 import { Aws, type DeployStageResult, StageEngine } from '@ericminassian/platform-engine';
-import { Effect, Schema } from 'effect';
+import { Effect, Option, Schema } from 'effect';
 
 /**
  * An app of the platform's own that its deploy ships (stage prod), never the
@@ -139,9 +143,11 @@ export const deployPlatformApp = Effect.fn('deployPlatformApp')(function* (opts:
   const spec = '@ericminassian/plat';
   const build = yield* step(`could not build ${app.dir}`, async () => {
     const cli = (await import(spec)) as {
-      buildApp(opts: {
-        cwd: string;
-      }): Promise<{ manifest: ResolvedManifest; files: Partial<Record<ArtifactFile, string>> }>;
+      buildApp(opts: { cwd: string }): Promise<{
+        manifest: ResolvedManifest;
+        files: Partial<Record<ArtifactFile, string>>;
+        steps: ReadonlyArray<BuildStep>;
+      }>;
     };
     return cli.buildApp({ cwd: join(opts.repoRoot, app.dir) });
   });
@@ -215,6 +221,7 @@ export const deployPlatformApp = Effect.fn('deployPlatformApp')(function* (opts:
   yield* step(`could not record ${app.name}’s deployment`, () =>
     registerPlatformApp(ddb, opts.config, runtime, app, build.manifest, deploymentId, result, {
       sdk,
+      steps: build.steps,
       ...(prev ? { prev } : {}),
     }),
   );
@@ -348,6 +355,25 @@ async function getStage(ddb: DynamoDBDocumentClient, runtime: PlatformRuntimeCon
 }
 
 /**
+ * How `manifest` differs from what the stage ran before: undefined on its first deploy, or when that wasn't
+ * kept.
+ */
+async function changesSince(
+  ddb: Pick<DynamoDBDocumentClient, 'send'>,
+  TableName: string,
+  prev: StageItem | undefined,
+  manifest: ResolvedManifest,
+): Promise<ManifestChange[] | undefined> {
+  if (!prev?.currentDeployment) return undefined;
+  const { Item } = await ddb.send(
+    new GetCommand({ TableName, Key: deploymentManifestKey(prev.currentDeployment) }),
+  );
+  // Decoded for the defaults of what a manifest from before had no say on.
+  const before = Schema.decodeUnknownOption(ResolvedManifest)(Item?.manifest);
+  return Option.isSome(before) ? manifestChanges(before.value, manifest) : undefined;
+}
+
+/**
  * Write the records the API would have written for a deploy, so the console
  * lists the app (the public directory too, if its manifest says `listed`),
  * the pinger checks it, and rollback has a previous deployment to return to.
@@ -360,7 +386,7 @@ export async function registerPlatformApp(
   manifest: ResolvedManifest,
   deploymentId: string,
   result: DeployResult,
-  build: { sdk: string; prev?: StageItem },
+  build: { sdk: string; steps: ReadonlyArray<BuildStep>; prev?: StageItem },
   now = new Date().toISOString(),
 ): Promise<void> {
   const TableName = runtime.stateTable;
@@ -420,6 +446,7 @@ export async function registerPlatformApp(
   }
 
   const { prev } = build;
+  const changes = await changesSince(ddb, TableName, prev, manifest);
   const revisionId = result.webFunction?.revisionId;
   const version = result.requestFunction?.version;
   // The chooser's estimate stays; its count toward a switch starts over in a new mode.
@@ -440,6 +467,8 @@ export async function registerPlatformApp(
         startedAt: now,
         finishedAt: now,
         sdk: build.sdk,
+        build: build.steps,
+        ...(changes ? { changes } : {}),
         ...(result.compute ? { compute: result.compute } : {}),
         ...(result.route ? { route: result.route } : {}),
         ...(revisionId ? { revisionId } : {}),

@@ -47,6 +47,18 @@ export const AnalyticsDimension = Schema.Literals([
 ]);
 export type AnalyticsDimension = typeof AnalyticsDimension.Type;
 
+/**
+ * The dimensions a page's vitals are known by, which `leave` lines carry too: how a visit arrived
+ * isn't on the line that reports them.
+ */
+export const VITAL_DIMENSIONS: ReadonlyArray<AnalyticsDimension> = [
+  'page',
+  'country',
+  'device',
+  'browser',
+  'os',
+];
+
 /** Narrows every number on the Analytics, Vitals and Events pages; clicking a row adds one. */
 export const AnalyticsFilter = Schema.Struct({ dim: AnalyticsDimension, value: Schema.String });
 export type AnalyticsFilter = typeof AnalyticsFilter.Type;
@@ -71,6 +83,9 @@ export const AnalyticsPoint = Schema.Struct({
   visitors: Count,
   views: Count,
   sessions: Count,
+  /** Of its sessions, those that saw one page and did nothing. */
+  bounces: optional(Count),
+  visMs: optional(Count),
 });
 export type AnalyticsPoint = typeof AnalyticsPoint.Type;
 
@@ -102,6 +117,11 @@ export const BreakdownRow = Schema.Struct({
   views: optional(Count),
   bounces: optional(Count),
   visMs: optional(Count),
+  /** `by: 'page'`, unfiltered: the sessions that began on the page, and those of them that bounced. */
+  entries: optional(Count),
+  entryBounces: optional(Count),
+  /** `by: 'page'`, unfiltered: JavaScript errors thrown on the page. */
+  errors: optional(Count),
 });
 export type BreakdownRow = typeof BreakdownRow.Type;
 
@@ -135,11 +155,39 @@ export type VitalSummary = typeof VitalSummary.Type;
 /** p75 of each vital in a bucket, page or device (null when none reported it). */
 const VitalP75s = { lcp: P, inp: P, cls: P, fcp: P, ttfb: P };
 
+/** Shares, 0–1, of good, needs-improvement and poor values. */
+export const VitalSplit = Schema.Struct({
+  good: Schema.Finite,
+  needsImprovement: Schema.Finite,
+  poor: Schema.Finite,
+});
+export type VitalSplit = typeof VitalSplit.Type;
+
+const perVital = <S extends Schema.Top>(value: S) =>
+  Schema.Struct({
+    lcp: optional(value),
+    inp: optional(value),
+    cls: optional(value),
+    fcp: optional(value),
+    ttfb: optional(value),
+  });
+
+export const VitalPage = Schema.Struct({
+  route: Schema.String,
+  views: Count,
+  ...VitalP75s,
+  /** How each vital's values split by rating, for the vitals the page's loads reported. */
+  split: optional(perVital(VitalSplit)),
+  /** How many values fell in each of a vital's buckets (`VITAL_SPECS`' bounds), from rollups alone. */
+  hist: optional(perVital(Schema.Array(Count))),
+});
+export type VitalPage = typeof VitalPage.Type;
+
 export const VitalsResponse = Schema.Struct({
   ...Window,
   vitals: Schema.Array(VitalSummary),
   series: Schema.Array(Schema.Struct({ t: Schema.String, ...VitalP75s })),
-  pages: Schema.Array(Schema.Struct({ route: Schema.String, views: Count, ...VitalP75s })),
+  pages: Schema.Array(VitalPage),
   devices: Schema.Array(Schema.Struct({ device: Schema.String, views: Count, ...VitalP75s })),
   source: Source,
 });
@@ -153,6 +201,25 @@ export const VitalElementsResponse = Schema.Struct({
   ),
 });
 export type VitalElementsResponse = typeof VitalElementsResponse.Type;
+
+/** A page's slowest visits by one vital, worst first, each session once: whose session to watch. */
+export const VitalVisitsResponse = Schema.Struct({
+  vital: VitalName,
+  route: Schema.String,
+  rows: Schema.Array(
+    Schema.Struct({
+      sid: Schema.String,
+      /** When the value was reported: as the page loaded (TTFB, FCP), or as it was left. */
+      ts: Schema.String,
+      value: Schema.Finite,
+      user: optional(Schema.String),
+      country: optional(Schema.String),
+      dev: optional(Schema.String),
+      br: optional(Schema.String),
+    }),
+  ),
+});
+export type VitalVisitsResponse = typeof VitalVisitsResponse.Type;
 
 // ---------------------------------------------------------------------------
 // Events, funnels, retention
@@ -191,8 +258,64 @@ export const EventPropNamesResponse = Schema.Struct({
   props: Schema.Array(Schema.Struct({ prop: Schema.String, count: Count })),
   /** The event's lines looked at: its latest in the window, up to a few hundred. */
   seen: Count,
+  /** The newest of those lines. `sid` and `user` are absent where the server tracked it without them. */
+  latest: optional(
+    Schema.Array(
+      Schema.Struct({
+        ts: Schema.String,
+        sid: optional(Schema.String),
+        user: optional(Schema.String),
+        props: optional(
+          Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Finite, Schema.Boolean])),
+        ),
+      }),
+    ),
+  ),
 });
 export type EventPropNamesResponse = typeof EventPropNamesResponse.Type;
+
+/** One prop's value an event is narrowed to, as `EventPropsResponse` writes it. */
+export const EventWhere = Schema.Struct({ prop: Schema.String, value: Schema.String });
+export type EventWhere = typeof EventWhere.Type;
+
+/** What a query's text can't hold: quotes, backslashes, control characters and line breaks. */
+export const UNQUOTABLE = /["\\\p{Cc}\u2028\u2029]/u;
+export const EVENT_VALUE_MAX_CHARS = 200;
+
+/** Whether an event can be narrowed to this value: some of what an app tracks can't be put in a query. */
+export const canNarrowTo = (value: string): boolean =>
+  value.length <= EVENT_VALUE_MAX_CHARS && !UNQUOTABLE.test(value);
+
+/**
+ * One event over time, narrowed by a prop's value and split by a prop. `users` are distinct: signed-in
+ * users, and the sessions of visitors who weren't.
+ */
+export const EventSeriesResponse = Schema.Struct({
+  ...Window,
+  name: Schema.String,
+  count: Count,
+  users: Count,
+  /**
+   * With `by`: its commonest values, then `null` for the lines without the prop. The rest add up to `count`.
+   */
+  groups: optional(Schema.Array(Schema.Struct({ value: Schema.NullOr(Schema.String), count: Count }))),
+  series: Schema.Array(
+    Schema.Struct({
+      t: Schema.String,
+      count: Count,
+      users: Count,
+      /** Each of `groups`' counts, in their order. */
+      groups: optional(Schema.Array(Count)),
+    }),
+  ),
+});
+export type EventSeriesResponse = typeof EventSeriesResponse.Type;
+
+/** How many did each event: signed-in users, and the sessions of visitors who weren't. */
+export const EventUsersResponse = Schema.Struct({
+  rows: Schema.Array(Schema.Struct({ name: Schema.String, users: Count })),
+});
+export type EventUsersResponse = typeof EventUsersResponse.Type;
 
 /** A funnel step or retention event: a `track()` event, or a view of a page (route). */
 export const AnalyticsStep = ExperimentGoal;
@@ -237,6 +360,12 @@ export type FunnelResponse = typeof FunnelResponse.Type;
 
 export const RetentionPeriod = Schema.Literals(['day', 'week']);
 export type RetentionPeriod = typeof RetentionPeriod.Type;
+
+/** How long a retention period is. */
+export const RETENTION_PERIOD_MS: Record<RetentionPeriod, number> = {
+  day: 86_400_000,
+  week: 7 * 86_400_000,
+};
 
 /** Signed-in users by the period they first did `start`, and how many did `return` in each period after. */
 export const RetentionResponse = Schema.Struct({
@@ -289,6 +418,8 @@ export const SessionSummary = Schema.Struct({
   errors: Count,
   events: Count,
   replay: Schema.Boolean,
+  /** The pages (routes) it saw in order, one seen again straight after itself once; its first few dozen. */
+  path: optional(Schema.Array(Schema.String)),
 });
 export type SessionSummary = typeof SessionSummary.Type;
 
@@ -328,6 +459,8 @@ export type ReplayResponse = typeof ReplayResponse.Type;
 
 export const FlagSummary = Schema.Struct({
   name: Schema.String,
+  /** What it's for, where the config says. */
+  description: optional(Schema.String),
   /** Its variants; absent for an on/off flag. */
   variants: optional(Schema.Array(Schema.String)),
   /** Still in the live deployment's `flags` (an undeclared one is kept until it's deleted). */
@@ -337,6 +470,10 @@ export const FlagSummary = Schema.Struct({
   updatedBy: optional(Schema.String),
   /** Exposures over the last 24 hours, by variant. */
   exposures: Schema.Record(Schema.String, Count),
+  /** The same by the hour, oldest first: `from` starts the first one. Absent without any. */
+  exposureHours: optional(
+    Schema.Struct({ from: Schema.String, counts: Schema.Record(Schema.String, Schema.Array(Count)) }),
+  ),
 });
 export type FlagSummary = typeof FlagSummary.Type;
 

@@ -13,18 +13,10 @@ import { Deployments } from '../src/repos/deployments.ts';
 import { Stages } from '../src/repos/stages.ts';
 import { StageRow } from '../src/repos/telemetry.ts';
 import { TelemetryQuery, toStageTraffic } from '../src/telemetry/query.ts';
-import { awsLayer, decodeRows, memoryState, type SeedApp } from './support.ts';
+import { awsLayer, decodeRows, memoryState, shop } from './support.ts';
 
 const now = Date.parse('2026-11-16T07:30:00.000Z');
 const MINUTE = 60_000;
-
-const shop: SeedApp = {
-  name: 'shop',
-  repo: 'bob/shop',
-  owners: ['bob'],
-  createdBy: 'bob',
-  createdAt: '2026-11-01T00:00:00Z',
-};
 
 const live = (over: Partial<DeploymentItem> = {}): DeploymentItem => ({
   id: 'd1',

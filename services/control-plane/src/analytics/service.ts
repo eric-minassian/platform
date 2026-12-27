@@ -14,7 +14,10 @@ import {
   type BreakdownResponse,
   type EventPropNamesResponse,
   type EventPropsResponse,
+  type EventSeriesResponse,
   type EventsResponse,
+  type EventUsersResponse,
+  type EventWhere,
   type Experiment,
   type FunnelResponse,
   type FunnelWithin,
@@ -24,6 +27,7 @@ import {
   type ReplayResponse,
   type RetentionPeriod,
   type RetentionResponse,
+  routeHash,
   type SessionFilters,
   type SessionResponse,
   type SessionsResponse,
@@ -31,8 +35,10 @@ import {
   type TelemetryEvent,
   telemetryKeys,
   utcDay,
+  type Vital,
   type VitalElementsResponse,
   type VitalsResponse,
+  type VitalVisitsResponse,
 } from '@ericminassian/platform-core';
 import { BadRequest, NotFound } from '@ericminassian/platform-core/platform-api';
 import { Clock, Context, Effect, Layer, Option, Stream } from 'effect';
@@ -58,10 +64,15 @@ import { type SeriesRange, seriesBuckets, seriesPlan } from '../telemetry/query.
 import {
   breakdownOf,
   breakdownQuery,
+  EVENT_LINES_SHOWN,
   eventLinesQuery,
   eventPropNamesOf,
   eventPropsOf,
   eventPropsQuery,
+  eventSeriesOf,
+  eventSeriesQueries,
+  eventUsersOf,
+  eventUsersQuery,
   experimentCountsOf,
   experimentQuery,
   FUNNEL_WINDOW_MS,
@@ -73,6 +84,8 @@ import {
   sampleShare,
   sessionCountsQuery,
   sessionLinesQuery,
+  sessionPath,
+  sessionPathsQuery,
   sessionsOf,
   sessionsQuery,
   sessionsWithQuery,
@@ -85,6 +98,8 @@ import {
   vitalSeriesOf,
   vitalSummariesOf,
   vitalsQueries,
+  vitalVisitsOf,
+  vitalVisitsQuery,
 } from './queries.ts';
 import {
   analyticsSeries,
@@ -161,6 +176,18 @@ export class Analytics extends Context.Service<
         readonly limit: number;
       },
     ): Effect.Effect<VitalElementsResponse, BadRequest>;
+    vitalVisits(
+      app: string,
+      stage: string,
+      o: {
+        readonly vital: Vital;
+        readonly route: string;
+        readonly filters: AnalyticsFilters;
+        readonly from: number;
+        readonly to: number;
+        readonly limit: number;
+      },
+    ): Effect.Effect<VitalVisitsResponse, BadRequest>;
     /** `declared`: the live deployment's events. */
     events(
       app: string,
@@ -168,6 +195,21 @@ export class Analytics extends Context.Service<
       range: SeriesRange,
       declared: ReadonlyArray<string>,
     ): Effect.Effect<EventsResponse>;
+    eventUsers(
+      app: string,
+      stage: string,
+      o: { readonly from: number; readonly to: number },
+    ): Effect.Effect<EventUsersResponse, BadRequest>;
+    eventSeries(
+      app: string,
+      stage: string,
+      range: SeriesRange,
+      o: {
+        readonly name: string;
+        readonly by: string | undefined;
+        readonly where: EventWhere | undefined;
+      },
+    ): Effect.Effect<EventSeriesResponse, BadRequest>;
     eventPropNames(
       app: string,
       stage: string,
@@ -225,13 +267,13 @@ export class Analytics extends Context.Service<
       stage: string,
       o: { readonly sid: string; readonly from: number; readonly to: number },
     ): Effect.Effect<ReplayResponse, NotFound>;
-    /** Exposures by flag and variant in `from`..`to`, from hourly rollups. */
+    /** Exposures by flag and variant, each hour's from the one holding `from` up to `to`. */
     exposures(
       app: string,
       stage: string,
       from: number,
       to: number,
-    ): Effect.Effect<ReadonlyMap<string, Readonly<Record<string, number>>>>;
+    ): Effect.Effect<ReadonlyMap<string, Readonly<Record<string, ReadonlyArray<number>>>>>;
     /** Units exposed and converted per variant of an experiment, from its start to `to`. */
     experimentCounts(
       app: string,
@@ -506,6 +548,33 @@ export class Analytics extends Context.Service<
         return { vital: o.vital, rows: vitalElementsOf(o.vital, rows) } satisfies VitalElementsResponse;
       });
 
+      const vitalVisits = Effect.fn('Analytics.vitalVisits')(function* (
+        app: string,
+        stage: string,
+        o: {
+          readonly vital: Vital;
+          readonly route: string;
+          readonly filters: AnalyticsFilters;
+          readonly from: number;
+          readonly to: number;
+          readonly limit: number;
+        },
+      ) {
+        const rows = yield* insights({
+          app,
+          stage,
+          from: o.from,
+          to: o.to,
+          what: 'the slowest visits',
+          query: vitalVisitsQuery(o),
+        });
+        return {
+          vital: o.vital,
+          route: o.route,
+          rows: vitalVisitsOf(o.vital, rows, o.limit),
+        } satisfies VitalVisitsResponse;
+      });
+
       const events = Effect.fn('Analytics.events')(function* (
         app: string,
         stage: string,
@@ -521,6 +590,54 @@ export class Analytics extends Context.Service<
           res: plan.range.res,
           ...toEvents(items, previous, declared, plan.range),
         } satisfies EventsResponse;
+      });
+
+      const eventUsers = Effect.fn('Analytics.eventUsers')(function* (
+        app: string,
+        stage: string,
+        o: { readonly from: number; readonly to: number },
+      ) {
+        const rows = yield* insights({
+          app,
+          stage,
+          streams: EVERY_STREAM,
+          ...o,
+          what: 'the events’ users',
+          query: eventUsersQuery(o),
+        });
+        return { rows: eventUsersOf(rows) } satisfies EventUsersResponse;
+      });
+
+      const eventSeries = Effect.fn('Analytics.eventSeries')(function* (
+        app: string,
+        stage: string,
+        range: SeriesRange,
+        o: {
+          readonly name: string;
+          readonly by: string | undefined;
+          readonly where: EventWhere | undefined;
+        },
+      ) {
+        const { from, to, res } = range;
+        const queries = eventSeriesQueries({ ...o, from, to, res });
+        const run = (query: string) =>
+          insights({ app, stage, streams: EVERY_STREAM, from, to, query, what: 'the event over time' });
+        const [totals, series, groups] = yield* Effect.all(
+          [
+            run(queries.totals),
+            run(queries.series),
+            queries.groups === undefined ? Effect.succeed(undefined) : run(queries.groups),
+          ],
+          { concurrency: 'unbounded' },
+        );
+        return {
+          stage,
+          from: iso(from),
+          to: iso(to),
+          res,
+          name: o.name,
+          ...eventSeriesOf({ totals, series, groups }, seriesBuckets(range).times, res),
+        } satisfies EventSeriesResponse;
       });
 
       const eventPropNames = Effect.fn('Analytics.eventPropNames')(function* (
@@ -545,6 +662,12 @@ export class Analytics extends Context.Service<
           name: o.name,
           props: eventPropNamesOf(lines),
           seen: lines.length,
+          latest: lines.slice(0, EVENT_LINES_SHOWN).map((line) => ({
+            ts: iso(line.ts),
+            ...(line.sid ? { sid: line.sid } : {}),
+            ...(line.user ? { user: line.user } : {}),
+            ...(line.props ? { props: line.props } : {}),
+          })),
         } satisfies EventPropNamesResponse;
       });
 
@@ -646,6 +769,28 @@ export class Analytics extends Context.Service<
         return retentionOf(rows, { period: o.period, from: o.from, to: o.to, sampled });
       });
 
+      /**
+       * The routes behind the hashes of listed sessions' views: their entry pages, else every page viewed.
+       */
+      const routeNames = Effect.fnUntraced(function* (
+        app: string,
+        stage: string,
+        from: number,
+        to: number,
+        entries: ReadonlySet<string>,
+        hashes: ReadonlySet<string>,
+      ) {
+        const routes = new Map([...entries].map((entry) => [routeHash(entry), entry]));
+        if ([...hashes].every((hash) => routes.has(hash))) return routes;
+        for (const page of toBreakdown(
+          yield* coarseRows(BROWSER_PAGE, app, stage, from, to),
+          'page',
+          Number.POSITIVE_INFINITY,
+        ))
+          routes.set(routeHash(page.value), page.value);
+        return routes;
+      });
+
       const sessions = Effect.fn('Analytics.sessions')(function* (
         app: string,
         stage: string,
@@ -658,7 +803,12 @@ export class Analytics extends Context.Service<
       ) {
         const { from, to } = o;
         const listed = yield* orInsights(
-          listSessions(lists, settings.platform, { app, stage, ...o }),
+          listSessions(lists, settings.platform, {
+            app,
+            stage,
+            ...o,
+            routes: (entries, hashes) => routeNames(app, stage, from, to, entries, hashes),
+          }),
           'session',
         );
         if (Option.isSome(listed)) return { sessions: listed.value } satisfies SessionsResponse;
@@ -673,8 +823,13 @@ export class Analytics extends Context.Service<
         if (only?.length === 0) return { sessions: [] } satisfies SessionsResponse;
         const views = yield* run(sessionsQuery({ filters: o.filters, sids: only, from, to, limit: o.limit }));
         const sids = views.flatMap((r) => (r.sid ? [r.sid] : []));
-        const counts = sids.length ? yield* run(sessionCountsQuery({ sids, from, to })) : [];
-        let list = sessionsOf(views, counts);
+        const [counts, paths] = sids.length
+          ? yield* Effect.all(
+              [run(sessionCountsQuery({ sids, from, to })), run(sessionPathsQuery({ sids, from, to }))],
+              { concurrency: 'unbounded' },
+            )
+          : [[], []];
+        let list = sessionsOf(views, counts, paths);
         // The second filter, when both are asked for.
         if (o.filters?.errors && o.filters.replay) list = list.filter((s) => s.replay);
         return { sessions: list } satisfies SessionsResponse;
@@ -787,6 +942,8 @@ export class Analytics extends Context.Service<
         const [a, b] = coarseBounds(from, to, '1h');
         return exposuresByFlag(
           yield* readRows(BROWSER_EXPOSURE, telemetryKeys.browserExposure(app, stage, '1h'), a, b),
+          from,
+          to,
         );
       });
 
@@ -814,7 +971,10 @@ export class Analytics extends Context.Service<
         breakdown,
         vitals,
         vitalElements,
+        vitalVisits,
         events,
+        eventUsers,
+        eventSeries,
         eventPropNames,
         eventProps,
         funnel,
@@ -867,5 +1027,6 @@ export function sessionSummary(
     errors: sorted.filter((e) => e.t === 'err').length,
     events: sorted.filter((e) => e.t === 'track').length,
     replay: sorted.some((e) => e.t === 'replay'),
+    path: sessionPath(views.map((e) => e.route)),
   };
 }

@@ -4,7 +4,7 @@
  * and history can hold it), and the console says what happened from it.
  */
 import { Cause, Option, Schema, SchemaIssue } from 'effect';
-import { HttpClient, HttpClientError } from 'effect/http';
+import { HttpClientError } from 'effect/http';
 import { AsyncResult } from 'effect/reactivity';
 
 export const ApiFailureKind = Schema.Literals([
@@ -113,16 +113,13 @@ export function toApiFailure(error: unknown): ApiFailure {
     if (reason._tag === 'TransportError') {
       return new ApiFailure({
         kind: 'unreachable',
-        message: "Couldn't reach the platform. Check your connection.",
+        message: 'Couldn’t reach the platform. Check your connection.',
       });
     }
     return new ApiFailure({ kind: 'invalid', message: error.message });
   }
   return new ApiFailure({ kind: 'invalid', message: error instanceof Error ? error.message : String(error) });
 }
-
-/** Whether a failure is worth reading again: nothing answered, or the API failed. */
-export const isTransient = (error: unknown): boolean => HttpClient.isTransientError(error);
 
 /** The text the console shows for a failure. */
 export const failureMessage = (failure: ApiFailure): string =>

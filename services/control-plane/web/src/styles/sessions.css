@@ -1,0 +1,1096 @@
+/* Sessions: the list, and one with its replay and timeline. */
+@layer pages {
+  /* ── Sessions: the list ────────────────────────────────────────────────── */
+  .ses-count {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    white-space: nowrap;
+  }
+  /* Beside an open sidebar on a small laptop, a filtered list's count makes room for Clear filters. */
+  @media (max-width: 1100px) {
+    .subbar:has(> .subbar-filters > .btn) .ses-count {
+      display: none;
+    }
+  }
+  /*
+   * One grid for the header and every row, whose columns are sized by the list's own width (`page`, the
+   * frame's body), so a folded sidebar gives Journey the room back. Journey tells sessions apart: the
+   * others give way first. Events go and Country shortens to its code, then Device goes, then Country,
+   * then Duration.
+   */
+  .ses-list {
+    --ses-cols: 132px minmax(220px, 1fr) 128px 56px 128px 152px 64px 88px;
+  }
+  .ses-heads,
+  .ses-row {
+    display: grid;
+    grid-template-columns: var(--ses-cols);
+    align-items: center;
+    gap: 16px;
+    padding: 0 var(--gutter);
+  }
+  .ses-heads {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    height: 32px;
+    border-bottom: 1px solid var(--divider);
+    background: var(--surface);
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-weight: 500;
+  }
+  .ses-rows {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    transition: opacity var(--motion-moderate) var(--ease-responsive);
+  }
+  .ses-rows[data-waiting] {
+    opacity: 0.6;
+  }
+  .ses-row {
+    height: 40px;
+    border-bottom: 1px solid var(--divider-2);
+    color: var(--text);
+    font-size: var(--fs-1);
+    text-decoration: none;
+    transition: background var(--motion-fast) var(--ease-responsive);
+  }
+  a.ses-row:hover {
+    background: var(--hover);
+  }
+  a.ses-row:focus-visible {
+    outline-offset: -2px;
+  }
+  .ses-list :is(.ses-heads, .ses-row) > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* With no problems to name, their room is the journey's. */
+  .ses-row > [data-cell='problems']:empty {
+    display: none;
+  }
+  @media (min-width: 768px) {
+    .ses-row > [data-cell='journey']:has(+ :empty) {
+      grid-column: span 2;
+    }
+  }
+  .ses-list [data-cell='events'],
+  .ses-list [data-cell='duration'],
+  .ses-list [data-cell='started'] {
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+  }
+  .ses-row > [data-cell='visitor'] {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--heading);
+  }
+  .ses-who {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ses-recorded {
+    display: inline-flex;
+    flex: none;
+    color: var(--text-2);
+  }
+  .ses-arrow,
+  .ses-row > [data-cell='country'],
+  .ses-row > [data-cell='device'],
+  .ses-row > [data-cell='started'] {
+    color: var(--text-2);
+  }
+  .ses-row > [data-cell='device'] {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .ses-row > [data-cell='device'] > .icon {
+    flex: none;
+  }
+  .ses-row > [data-cell='device'] > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ses-country-code {
+    display: none;
+  }
+  .ses-list > .show-more {
+    display: flex;
+    justify-content: center;
+    padding: 16px 0 24px;
+  }
+  .ses-list > .show-more[data-done] {
+    padding: 0;
+  }
+  .ses-note {
+    padding: 16px var(--gutter) 0;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    text-align: center;
+  }
+  /* Filters that match nothing, or a list that couldn't be read: one framed line where the rows would be. */
+  .ses-none {
+    margin: 16px var(--gutter);
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+  }
+  .ses-none .empty-title > .mono {
+    font-size: var(--fs-1);
+  }
+  @container page (max-width: 1159px) {
+    .ses-list {
+      --ses-cols: 132px minmax(220px, 1fr) 112px 48px 152px 64px 88px;
+    }
+    .ses-list [data-cell='events'] {
+      display: none;
+    }
+    .ses-country {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    .ses-country-code {
+      display: inline;
+    }
+    .ses-heads > [data-cell='country'] {
+      overflow: visible;
+    }
+  }
+  @container page (max-width: 1019px) {
+    .ses-list {
+      --ses-cols: 132px minmax(220px, 1fr) 112px 48px 64px 88px;
+    }
+    .ses-list [data-cell='device'] {
+      display: none;
+    }
+  }
+  @container page (max-width: 779px) {
+    .ses-list {
+      --ses-cols: 124px minmax(200px, 1fr) 104px 64px 84px;
+    }
+    .ses-list [data-cell='country'] {
+      display: none;
+    }
+  }
+  @media (min-width: 768px) {
+    @container page (max-width: 711px) {
+      .ses-list {
+        --ses-cols: 116px minmax(0, 1fr) 96px 84px;
+      }
+      .ses-list [data-cell='duration'] {
+        display: none;
+      }
+    }
+  }
+  /* A phone's cards: who, how long and when, then the journey, then what went wrong. */
+  @media (max-width: 767px) {
+    .frame-rest:has(.ses-list, .ses-none) > .subbar {
+      position: sticky;
+      top: 52px;
+      z-index: 20;
+      background: var(--surface);
+    }
+    .subbar-end:has(> .ses-count) {
+      display: none;
+    }
+    .ses-heads {
+      display: none;
+    }
+    .ses-row {
+      grid-template-areas: 'visitor duration started' 'journey journey journey' 'problems problems problems';
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      gap: 4px 12px;
+      height: auto;
+      padding: 10px var(--gutter);
+    }
+    .ses-row > [data-cell='visitor'] {
+      grid-area: visitor;
+    }
+    .ses-row > [data-cell='journey'] {
+      grid-area: journey;
+    }
+    .ses-row > [data-cell='problems'] {
+      grid-area: problems;
+    }
+    .ses-row > [data-cell='duration'] {
+      grid-area: duration;
+      color: var(--text-2);
+      font-size: var(--fs-2);
+    }
+    .ses-row > [data-cell='started'] {
+      grid-area: started;
+      font-size: var(--fs-2);
+    }
+  }
+
+  /* ── A session: the replay over its journey, the timeline beside both ──── */
+  /*
+   * The timeline stands where an inspector would, beside the page from 960px. Narrower, one scroller
+   * holds both, the timeline under the page; on a phone that's the document.
+   */
+  .ses-stage {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 16px;
+    width: 100%;
+    max-width: 1040px;
+    container: ses-stage / inline-size;
+  }
+  /* Its one action is an icon: it stays level with the name where a page's buttons go under it. */
+  .ses-stage > .item-head {
+    flex-wrap: nowrap;
+  }
+  .ses-id {
+    color: var(--text-2);
+    font-size: var(--fs-1);
+  }
+  .item-head-beside:has(.ses-id) {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .item-head-beside .ses-id {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ses-unrecorded {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    color: var(--text-2);
+    font-size: var(--fs-1);
+  }
+
+  /* The journey: a row for each page. */
+  .ses-legs {
+    border-top: 1px solid var(--divider);
+  }
+  .ses-leg-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .ses-leg-head,
+  .ses-leg {
+    display: grid;
+    grid-template-columns: 56px minmax(0, 1.3fr) 150px minmax(0, 1.5fr);
+    align-items: center;
+    gap: 16px;
+  }
+  .ses-leg-head {
+    height: 32px;
+    border-bottom: 1px solid var(--divider);
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-weight: 500;
+  }
+  .ses-leg-head > :first-child,
+  .ses-leg-at {
+    padding-left: 8px;
+  }
+  .ses-leg {
+    width: 100%;
+    min-height: 40px;
+    padding: 0;
+    border: 0;
+    border-bottom: 1px solid var(--divider-2);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-1);
+    text-align: left;
+    transition: background var(--motion-fast) var(--ease-responsive);
+  }
+  button.ses-leg {
+    cursor: pointer;
+  }
+  button.ses-leg:hover {
+    background: var(--hover);
+  }
+  .ses-leg:focus-visible {
+    outline-offset: -2px;
+  }
+  li[aria-current] > .ses-leg {
+    background: var(--selected);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .ses-leg-at {
+    color: var(--text-2);
+  }
+  .ses-leg-path {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--heading);
+    font-size: var(--fs-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ses-leg-time {
+    white-space: nowrap;
+  }
+  .ses-leg-idle,
+  .ses-leg-none {
+    color: var(--text-2);
+  }
+  .ses-leg-trouble {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 12px;
+    min-width: 0;
+    padding: 6px 0;
+  }
+  .ses-leg-trouble > .status {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  @container ses-stage (max-width: 599px) {
+    .ses-leg-head {
+      display: none;
+    }
+    .ses-leg {
+      grid-template-areas: 'at path time' '. trouble trouble';
+      grid-template-columns: 40px minmax(0, 1fr) auto;
+      gap: 2px 10px;
+      padding: 8px 8px 8px 0;
+    }
+    .ses-leg-at {
+      grid-area: at;
+    }
+    .ses-leg-path {
+      grid-area: path;
+    }
+    .ses-leg-time {
+      grid-area: time;
+      text-align: right;
+    }
+    .ses-leg-trouble {
+      grid-area: trouble;
+      padding: 0;
+    }
+    .ses-leg-trouble:has(> .ses-leg-none) {
+      display: none;
+    }
+  }
+
+  /* The timeline. */
+  .ses-timeline {
+    display: grid;
+    grid-area: 1 / 2 / 3 / 3;
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+    width: var(--inspector);
+    min-width: 0;
+    min-height: 0;
+    border-left: 1px solid var(--divider);
+    background: var(--surface);
+  }
+  .ses-timeline-head {
+    display: flex;
+    align-items: stretch;
+    height: 44px;
+    padding: 0 6px;
+    border-bottom: 1px solid var(--divider);
+  }
+  .ses-timeline-head > .tabs {
+    min-width: 0;
+    margin-bottom: -1px;
+    padding-bottom: 1px;
+    border-bottom: 0;
+  }
+  .ses-timeline-head .tab {
+    padding: 0 10px;
+  }
+  .ses-timeline-none {
+    padding: 24px 16px;
+    color: var(--text-2);
+    font-size: var(--fs-1);
+    text-align: center;
+  }
+  .ses-lines {
+    min-height: 0;
+    margin: 0;
+    padding: 4px 0 16px;
+    overflow: auto;
+    list-style: none;
+    scroll-padding-block: 8px;
+  }
+  .ses-line {
+    position: relative;
+    display: grid;
+    grid-template-columns: 40px 18px minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 8px;
+    padding: 6px 12px;
+    font-size: var(--fs-1);
+  }
+  /* The thread runs through the middle of the icons (12 + 40 + 8 + 9). */
+  .ses-line::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 68px;
+    width: 1px;
+    background: var(--divider-2);
+  }
+  .ses-line:first-child::before {
+    top: 14px;
+  }
+  .ses-line:last-child::before {
+    bottom: auto;
+    height: 14px;
+  }
+  .ses-line:only-child::before {
+    display: none;
+  }
+  .ses-line-at {
+    height: 20px;
+    padding: 0 4px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--text-2);
+    font: inherit;
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+    line-height: 20px;
+    text-align: left;
+  }
+  button.ses-line-at {
+    cursor: pointer;
+  }
+  button.ses-line-at:hover {
+    background: var(--hover);
+    color: var(--heading);
+  }
+  .ses-line-icon {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    place-items: center;
+    width: 18px;
+    height: 20px;
+    background: var(--surface);
+    color: var(--text-2);
+  }
+  .ses-line[data-kind='page'] > .ses-line-icon {
+    color: var(--heading);
+  }
+  .ses-line[data-kind='error'] > .ses-line-icon {
+    color: var(--bad);
+  }
+  .ses-line-body {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    padding-top: 1px;
+  }
+  .ses-line-main {
+    min-width: 0;
+    color: var(--text);
+    line-height: 18px;
+    overflow-wrap: anywhere;
+  }
+  .ses-line-main:is(.mono),
+  .ses-line-main .mono {
+    font-size: var(--fs-2);
+  }
+  .ses-line[data-kind='page'] .ses-line-main {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .ses-line[data-kind='error'] .ses-line-main,
+  .ses-line-bad {
+    color: var(--bad);
+  }
+  .ses-line-sub {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+    line-height: 16px;
+    overflow-wrap: anywhere;
+  }
+  .ses-line-status {
+    margin-right: 6px;
+  }
+  .ses-line-status[data-tone='warn'] {
+    color: var(--warn);
+  }
+  .ses-line-status[data-tone='bad'] {
+    color: var(--bad);
+  }
+  /* A page's vitals wrap by group (felt, then loaded), never inside one. */
+  .ses-vitals,
+  .ses-vitals-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    line-height: 16px;
+  }
+  .ses-vital {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .ses-vital > .tabular {
+    color: var(--text);
+  }
+  /* Still to come: quieter words over a dashed thread. What goes wrong keeps its red: it's what's looked for.
+     Still to come: quieter words over a dashed thread. What goes wrong keeps its red: it's what's looked for. */
+  .ses-line[data-ahead]:not([data-kind='error']) .ses-line-main,
+  .ses-line[data-ahead] .ses-vital > .tabular {
+    color: var(--text-2);
+  }
+  .ses-line[data-ahead]:not([data-kind='error']) > .ses-line-icon {
+    color: var(--placeholder);
+  }
+  .ses-line[data-ahead]::before {
+    background: repeating-linear-gradient(to bottom, var(--placeholder) 0 2px, transparent 2px 6px);
+    opacity: 0.6;
+  }
+  .ses-line[aria-current] {
+    background: var(--selected);
+  }
+  .ses-line[aria-current]::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 2px;
+    background: var(--accent);
+  }
+  .ses-line[aria-current] > .ses-line-icon {
+    background: transparent;
+  }
+  /* A line's way out shows as it's pointed at, so a column of them doesn't compete with the moments. */
+  .ses-line-way {
+    margin-top: -2px;
+    opacity: 0;
+    transition: opacity var(--motion-fast) var(--ease-responsive);
+  }
+  :is(.ses-line:hover, .ses-line:focus-within, .ses-line[aria-current]) > .ses-line-way {
+    opacity: 1;
+  }
+  @media (hover: none) {
+    .ses-line-way {
+      opacity: 1;
+    }
+  }
+  @media (max-width: 1200px) {
+    .ses-timeline {
+      width: 360px;
+    }
+  }
+  @media (min-width: 768px) and (max-width: 959px) {
+    .frame-rest:has(> .frame-work > .ses-timeline) {
+      display: block;
+      overflow: auto;
+    }
+    .frame-rest:has(> .frame-work > .ses-timeline) .frame-body {
+      overflow: visible;
+    }
+    .frame-rest:has(> .frame-work > .ses-timeline) .page {
+      padding-bottom: 24px;
+    }
+    .ses-timeline {
+      width: auto;
+      border-top: 1px solid var(--divider);
+      border-left: 0;
+    }
+    .ses-timeline-head {
+      padding: 0 calc(var(--gutter) - 10px);
+    }
+    .ses-lines {
+      padding-bottom: 32px;
+      overflow: visible;
+    }
+    .ses-line {
+      padding-inline: var(--gutter);
+    }
+    .ses-line::before {
+      left: calc(var(--gutter) + 57px);
+    }
+  }
+  @media (max-width: 767px) {
+    .page:has(> .ses-stage) {
+      padding-bottom: 20px;
+    }
+    .ses-stage {
+      gap: 12px;
+    }
+    /* The strip says what went wrong, so the facts don't say it twice. */
+    .ses-stage:has(.ses-strip) .item-facts > :has(> .status) {
+      display: none;
+    }
+    .ses-timeline {
+      width: auto;
+      padding-bottom: calc(96px + env(safe-area-inset-bottom));
+      border-top: 1px solid var(--divider);
+      border-left: 0;
+    }
+    .ses-lines {
+      overflow: visible;
+    }
+    .ses-line-way {
+      opacity: 1;
+    }
+    .ses-leg-at {
+      padding-left: 0;
+    }
+    li[aria-current] > .ses-leg {
+      box-shadow: none;
+    }
+    /* A line's time plays from it: the row is 40px tall and the time's hit area fills it. */
+    .ses-line {
+      min-height: 40px;
+      padding-block: 10px;
+    }
+    .ses-line:first-child::before {
+      top: 20px;
+    }
+    .ses-line-at {
+      position: relative;
+      min-width: 40px;
+    }
+    button.ses-line-at::before {
+      content: '';
+      position: absolute;
+      inset: -10px -4px;
+    }
+    .ses-timeline-head .tab {
+      justify-content: center;
+      min-width: 40px;
+    }
+  }
+
+  /* ── The replay player ─────────────────────────────────────────────────── */
+  .replay {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    min-width: 0;
+  }
+  .replay:focus {
+    outline: none;
+  }
+  .replay:focus-visible > .replay-window {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  /* The browser it was recorded in, always light, as the page in it nearly always is. */
+  .replay-window {
+    position: relative;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--subtle);
+  }
+  .replay-window > * {
+    color-scheme: light;
+    filter: brightness(var(--recording-light));
+  }
+  .replay-chrome {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    height: 36px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--divider);
+    background: var(--canvas);
+  }
+  .replay-dots {
+    display: flex;
+    flex: none;
+    gap: 5px;
+  }
+  .replay-dots > i {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--input-border);
+  }
+  .replay-url {
+    display: flex;
+    flex: 0 1 420px;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 11px;
+    background: var(--surface);
+    color: var(--text-2);
+    font: var(--fs-micro) / 1 var(--font-code);
+  }
+  .replay-url > .icon {
+    flex: none;
+    width: 10px;
+    height: 10px;
+  }
+  .replay-url > span {
+    min-width: 0;
+    overflow: hidden;
+    line-height: 16px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .replay-frame {
+    position: relative;
+    display: flex;
+    width: 100%;
+    overflow: hidden;
+  }
+  .replay-frame[data-zoom='actual'] {
+    overflow: auto;
+  }
+  /* In a sheet the frame has the recording's proportions (`fillStyle`), loading as loaded. A
+     recording read at other proportions than its place was drawn at (a phone's, where a laptop's
+     was guessed) eases the sheet to its height rather than jumping there. */
+  .replay[data-fill] {
+    flex: 0 1 auto;
+    grid-template-rows: minmax(0, 1fr) auto auto;
+    min-height: 0;
+  }
+  .replay[data-fill] .replay-frame {
+    min-height: 0;
+    max-height: 100%;
+    transition: aspect-ratio var(--motion-expand) var(--ease-drawer);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .replay[data-fill] .replay-frame {
+      transition: none;
+    }
+  }
+  .replay[data-full] {
+    grid-template-rows: minmax(0, 1fr) auto auto;
+    width: 100%;
+    height: 100%;
+    padding: 12px 16px;
+    background: var(--surface);
+  }
+  .replay-stage {
+    position: relative;
+    flex: none;
+    margin: auto;
+  }
+  .replay-root {
+    position: absolute;
+    top: 0;
+    left: 0;
+    transform-origin: top left;
+  }
+  .replay-root iframe {
+    border: 0;
+    background: white;
+  }
+  .replay-cover {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: var(--subtle);
+  }
+  /* The track: each page's stretch, thin where the visitor sat idle; clicks over it, calls under it and
+     errors across it. */
+  .replay-track {
+    position: relative;
+    height: 22px;
+  }
+  .replay-track[data-disabled] {
+    opacity: 0.5;
+  }
+  .replay-track-drawn {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+  .replay-track-drawn > * {
+    position: absolute;
+  }
+  .replay-track[data-disabled]:empty::before {
+    content: '';
+    position: absolute;
+    inset: 8px 0;
+    border-radius: 3px;
+    background: var(--data-soft);
+  }
+  .replay-stretch {
+    top: 8px;
+    height: 6px;
+    margin-left: 1px;
+    border-radius: 3px;
+    background: var(--data-soft);
+  }
+  .replay-idle {
+    top: 8px;
+    height: 6px;
+    background:
+      linear-gradient(var(--surface), var(--surface)) top / 100% 2px no-repeat,
+      linear-gradient(var(--surface), var(--surface)) bottom / 100% 2px no-repeat,
+      var(--data-soft);
+  }
+  .replay-done {
+    top: 8px;
+    left: 0;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--data);
+  }
+  .replay-mark {
+    top: 16px;
+    width: 2px;
+    height: 4px;
+    margin-left: -1px;
+    border-radius: 1px;
+    background: var(--data);
+  }
+  .replay-mark[data-kind='click'] {
+    top: 2px;
+    background: var(--data-strong);
+  }
+  .replay-mark[data-kind='error'] {
+    top: 0;
+    height: 22px;
+    background: var(--bad-edge);
+  }
+  .replay-head {
+    top: 3px;
+    width: 4px;
+    height: 16px;
+    margin-left: -2px;
+    border-radius: 2px;
+    background: var(--heading);
+    box-shadow: 0 0 0 2px var(--surface);
+  }
+  .replay-range {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .replay-range:disabled {
+    cursor: default;
+  }
+  /* The keyboard's focus rings the head its arrows move, not the whole track. */
+  .replay-track:has(> .replay-range:focus-visible) .replay-head {
+    box-shadow:
+      0 0 0 2px var(--surface),
+      0 0 0 4px var(--focus);
+  }
+  .replay-tip {
+    bottom: calc(100% + 4px);
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .replay-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+  .replay-controls > .grow {
+    flex: 1;
+  }
+  .btn.replay-play {
+    width: 32px;
+    padding: 0;
+  }
+  .replay-clock {
+    margin-left: 8px;
+    color: var(--text-2);
+    font-size: var(--fs-1);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .replay-clock > b {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .replay-at {
+    margin-left: 12px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .replay-skip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-right: 12px;
+    color: var(--text);
+    font-size: var(--fs-1);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .btn.replay-speed {
+    display: none;
+    min-width: 40px;
+    font-variant-numeric: tabular-nums;
+  }
+  /* A narrow player (beside the timeline on a small window, or in a phone's sheet): the time of day
+     goes, and the speeds are one button that steps through them. */
+  @container ses-stage (max-width: 679px) {
+    .replay-at,
+    .replay-speeds {
+      display: none;
+    }
+    .btn.replay-speed {
+      display: inline-flex;
+    }
+    .replay-skip {
+      margin-right: 4px;
+    }
+  }
+
+  /* ── On a phone: a strip that opens the player in a sheet ──────────────── */
+  .ses-strip {
+    display: grid;
+    grid-template-columns: 112px minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    padding: 8px 12px 8px 8px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-1);
+    text-align: left;
+  }
+  button.ses-strip {
+    cursor: pointer;
+  }
+  button.ses-strip:active {
+    background: var(--hover);
+  }
+  .ses-strip-thumb {
+    position: relative;
+    display: block;
+    aspect-ratio: 16 / 10;
+    overflow: hidden;
+    border: 1px solid var(--divider);
+    border-radius: 6px;
+    background: var(--subtle);
+  }
+  .ses-strip-bar {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    height: 10px;
+    padding: 0 5px;
+    border-bottom: 1px solid var(--divider);
+    background: var(--canvas);
+  }
+  .ses-strip-bar > i {
+    width: 3px;
+    height: 3px;
+    border-radius: 50%;
+    background: var(--input-border);
+  }
+  .ses-strip-play {
+    position: absolute;
+    inset: 10px 0 0;
+    display: grid;
+    place-items: center;
+    color: var(--heading);
+  }
+  .ses-strip-play > .icon {
+    width: 16px;
+    height: 16px;
+    fill: currentColor;
+  }
+  .ses-strip-main {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+  }
+  .ses-strip-main b {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .ses-strip-quiet,
+  .ses-strip-main > .status {
+    font-size: var(--fs-2);
+  }
+  .ses-strip-quiet {
+    color: var(--text-2);
+  }
+  .ses-strip-at {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ses-strip-at > .mono {
+    font-size: var(--fs-micro);
+  }
+  .psheet.ses-sheet {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    max-width: none;
+    padding: 10px 12px calc(16px + env(safe-area-inset-bottom));
+    container: ses-stage / inline-size;
+  }
+  .ses-sheet > .psheet-grip {
+    flex: none;
+    align-self: center;
+  }
+  .ses-sheet-head {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    margin-top: -4px;
+  }
+  .ses-sheet-head > h2 {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-1);
+    font-weight: 400;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ses-sheet-head b {
+    color: var(--heading);
+    font-weight: 600;
+  }
+  .ses-sheet-head .mono {
+    font-size: var(--fs-2);
+  }
+}

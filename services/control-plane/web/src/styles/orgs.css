@@ -1,0 +1,204 @@
+/* Orgs, and one org with its members and GitHub account. */
+@layer pages {
+  /* ── Orgs ──────────────────────────────────────────────────────────────── */
+  .orgs {
+    container: orgs / inline-size;
+  }
+  .orgs-table {
+    table-layout: fixed;
+  }
+  .tbl.orgs-table > tbody > tr > td {
+    height: 52px;
+    padding-block: 8px;
+  }
+  .orgs-table > thead th:nth-child(1) {
+    width: 48%;
+  }
+  .orgs-table > thead th:nth-child(3) {
+    width: 104px;
+  }
+  .orgs-table > thead th:nth-child(4) {
+    padding-left: 24px;
+  }
+  .orgs-table > tbody > tr:not(.orgs-new) > td:nth-child(4) {
+    padding-left: 24px;
+  }
+  .orgs-table > thead th:nth-child(5) {
+    width: 48px;
+  }
+  .orgs-help {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .orgs-org {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .orgs-org .row-name {
+    display: inline-block;
+    max-width: 100%;
+    vertical-align: top;
+  }
+  .orgs-sub {
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 16px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  @media (max-width: 767px) {
+    .orgs-sub {
+      white-space: normal;
+    }
+  }
+  .orgs-role {
+    display: none;
+  }
+  .orgs-apps {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .orgs-go {
+    color: var(--text-2);
+    text-align: right;
+  }
+  .tbl > tbody > tr:is(.orgs-new, .org-add) > td {
+    height: auto;
+    padding-block: 10px;
+    background: var(--subtle);
+    white-space: normal;
+  }
+  /* A row that adds one to its table: the field, its buttons, and what's wrong under them. */
+  .row-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .row-form > :is(.ctl, .picker-field) {
+    width: 260px;
+  }
+  .row-form > p {
+    flex-basis: 100%;
+  }
+  .row-form > .picker-field .select-field {
+    width: 100%;
+    height: var(--control-height-s);
+  }
+  @container orgs (max-width: 600px) {
+    /* Kept as columns without width: the new org's row spans them all. */
+    .orgs-table > thead th[data-fold],
+    .tbl.orgs-table > tbody > tr > td[data-fold] {
+      width: 0;
+      padding: 0;
+    }
+    .orgs-table [data-fold] > * {
+      display: none;
+    }
+    .orgs-table > thead th:nth-child(1) {
+      width: auto;
+    }
+    .orgs-table > thead th:nth-child(4) {
+      width: 128px;
+    }
+    .orgs-table > thead th:nth-child(5) {
+      width: 36px;
+    }
+    .orgs-role {
+      display: inline;
+    }
+    .row-form > :is(.ctl, .picker-field) {
+      width: 100%;
+    }
+  }
+
+  /* ── An org ────────────────────────────────────────────────────────────── */
+  .org-head {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding-bottom: 24px;
+    border-bottom: 1px solid var(--divider);
+    outline: none;
+  }
+  .org-head > .item-head {
+    flex: 1;
+    align-items: center;
+  }
+  .org-github {
+    color: inherit;
+    text-decoration: none;
+  }
+  .org-github:hover {
+    color: var(--heading);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .org-parts {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 32px;
+    padding-top: 12px;
+  }
+  .org-members {
+    table-layout: fixed;
+  }
+  .org-members > thead th:nth-child(1) {
+    width: 39%;
+  }
+  .org-members > thead th:nth-child(4) {
+    width: 56px;
+  }
+  .tbl.org-members > tbody > tr:not(.org-add) > td {
+    height: 40px;
+    padding-block: 5px;
+  }
+  .org-members .org-more {
+    padding-inline: 0 12px;
+    text-align: right;
+  }
+  .org-form {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    max-width: 640px;
+  }
+  .org-label {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .org-delete {
+    max-width: 640px;
+    color: var(--text);
+    line-height: 20px;
+  }
+  @container page (max-width: 640px) {
+    .org-head,
+    .org-head > .item-head {
+      align-items: flex-start;
+    }
+    .org-members > thead th:nth-child(1) {
+      width: auto;
+    }
+    .org-members > thead th:nth-child(2) {
+      width: 88px;
+    }
+    /* Kept as a column without width: the row that adds one spans them all. */
+    .org-members > thead th[data-fold],
+    .tbl.org-members > tbody > tr > td[data-fold] {
+      width: 0;
+      padding: 0;
+    }
+    .org-members [data-fold] > * {
+      display: none;
+    }
+  }
+}

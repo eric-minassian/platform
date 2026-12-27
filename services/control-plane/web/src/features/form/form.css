@@ -1,0 +1,197 @@
+/*
+ * A form drawn from a schema (`features/form/form.ts`): a document's fields, a job's payload, an
+ * event for a channel. Each field is its label, the control for what it takes and what's wrong.
+ */
+@layer components {
+  .sf-form {
+    display: grid;
+    gap: 14px;
+  }
+  .sf-form .ctl-wrap > .ctl {
+    padding-left: 30px;
+  }
+  .sf-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .sf-label > .icon {
+    color: var(--text-2);
+  }
+  .sf-label .mono {
+    font-size: var(--fs-2);
+  }
+  .sf-note {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-weight: 400;
+    white-space: nowrap;
+  }
+  .sf-field {
+    min-width: 0;
+  }
+  .sf-field > .sf-label {
+    align-items: baseline;
+  }
+  .sf-field > .sf-label > .field-label {
+    display: flex;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .sf-field > .sf-label > .sf-note {
+    align-self: center;
+  }
+  .sf-field > .sf-label > .field-label > .mono {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .field-note {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .sf-type {
+    flex: none;
+    max-width: 200px;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-weight: 400;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sf-clear {
+    display: inline-grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    color: var(--text-2);
+  }
+  .sf-clear:hover {
+    background: var(--active);
+    color: var(--heading);
+  }
+  .sf-field .seg {
+    max-width: 100%;
+    justify-self: start;
+  }
+  .ctl[data-locked] {
+    border-color: var(--divider);
+    background: var(--input-disabled);
+    color: var(--text);
+  }
+  .sf-long {
+    field-sizing: content;
+    max-height: 320px;
+  }
+  .sf-json {
+    font-size: var(--fs-2);
+    line-height: 18px;
+    white-space: pre;
+    overflow-x: auto;
+  }
+  .sf-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-height: 32px;
+    padding: 3px;
+    border: 1px solid var(--input-border);
+    border-radius: var(--radius-control);
+    background: var(--input);
+  }
+  .sf-list:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring, 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent));
+  }
+  .sf-list-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+    height: 24px;
+    padding: 0 3px 0 8px;
+    border-radius: 6px;
+    background: var(--neutral-chip);
+    color: var(--heading);
+    font-size: var(--fs-2);
+  }
+  .sf-list-next {
+    flex: 1;
+    min-width: 80px;
+    height: 24px;
+    padding: 0 6px;
+    border: 0;
+    outline: none;
+    background: none;
+    color: var(--heading);
+    font-size: 13px;
+  }
+  .sf-list-next::placeholder {
+    color: var(--placeholder);
+  }
+  .sf-nested {
+    display: grid;
+    gap: 12px;
+    padding-left: 12px;
+    border-left: 1px solid var(--divider);
+  }
+  .sf-nested-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+    align-items: start;
+  }
+  .sf-entry-next {
+    display: flex;
+    gap: 6px;
+  }
+
+  /* A payload: its form or its JSON, and whether it fits. */
+  .payload {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+  }
+  .payload-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 28px;
+  }
+  .payload-head > .seg {
+    margin-left: auto;
+  }
+  .payload-json {
+    max-height: 480px;
+    font-size: var(--fs-2);
+    line-height: 18px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow: auto;
+    resize: vertical;
+  }
+  .payload-fits {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .payload-cut {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 6px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+}

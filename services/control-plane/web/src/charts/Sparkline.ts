@@ -1,7 +1,7 @@
 /**
  * A trend in a table cell or a figure: a small line over a faint area, its
  * shape against its own peak, or for sparse counts (an error's events) a row
- * of columns on a baseline. Plain SVG: tables hold dozens of these, and they
+ * of columns. Plain SVG: tables hold dozens of these, and they
  * need no axes, focus or tooltip. No dot on the last value: the newest bucket
  * is usually still filling, and a dot would make its dip look like the news.
  */
@@ -27,30 +27,6 @@ export const SPARKLINE_POINTS = 32;
 
 const HEIGHT = 20;
 const STROKE = 1.5;
-/** Columns at least this wide with their gap: narrower, neighbouring buckets add up into one. */
-const COLUMN_PX = 3;
-/** The least a column chart's top stands for: a few events here and there read as few, not as peaks. */
-const COLUMN_TOP = 4;
-
-/** Counts summed into columns at least `COLUMN_PX` wide with their gap, in a box `width` wide. */
-const columnSums = (values: ReadonlyArray<number | null>, width: number): number[] => {
-  const per = Math.max(1, Math.ceil((values.length * COLUMN_PX) / width));
-  const sums: number[] = [];
-  for (let i = 0; i < values.length; i += per) {
-    sums.push(
-      values.slice(i, i + per).reduce<number>((n, v) => n + (v !== null && Number.isFinite(v) ? v : 0), 0),
-    );
-  }
-  return sums;
-};
-
-/**
- * The tallest column of these counts' sparklines at `width`: a list's rows pass the largest of
- * theirs as `top`, so their columns share a scale and one event is as tall in every row.
- */
-export const columnPeak = (rows: ReadonlyArray<ReadonlyArray<number | null>>, width: number): number =>
-  Math.max(0, ...rows.flatMap((values) => columnSums(values, width)));
-
 export const Sparkline = <M>(
   h: Html.H<M>,
   values: ReadonlyArray<number | null>,
@@ -58,31 +34,24 @@ export const Sparkline = <M>(
     readonly width?: number;
     readonly height?: number;
     readonly color?: string;
-    readonly label?: string;
-    /**
-     * Counts as columns: a line joining sparse counts (0, 0, 3, 0) is all spikes. The bucket still
-     * counting stays: for counts of trouble it's the one that matters.
-     */
-    readonly columns?: boolean;
-    /** Columns: what the box's top stands for, shared by a list's rows (`columnPeak`); else the row's own peak. */
-    readonly top?: number;
+    /** As wide as its box: the line stretches, not its stroke. */
+    readonly fluid?: boolean;
+    /** Without the faint area under it. */
+    readonly line?: boolean;
   } = {},
 ) => {
   const width = options.width ?? 88;
   const height = options.height ?? HEIGHT;
   const color = options.color ?? 'var(--chart-1)';
-  if (options.columns === true)
-    return columns(h, values, { width, height, color, label: options.label, top: options.top });
   const points = values.map((v) => (v === null || !Number.isFinite(v) ? null : v));
   const max = Math.max(0, ...points.filter((v): v is number => v !== null));
   const svg = h.svg.attrs({
-    width: String(width),
+    width: options.fluid ? '100%' : String(width),
     height: String(height),
     viewBox: `0 0 ${width} ${height}`,
+    preserveAspectRatio: options.fluid ? 'none' : undefined,
     class: 'block overflow-visible',
-    role: options.label === undefined ? undefined : 'img',
-    'aria-label': options.label,
-    'aria-hidden': options.label === undefined ? 'true' : undefined,
+    'aria-hidden': 'true',
   });
   if (points.length < 2) return svg;
   const step = width / (points.length - 1);
@@ -109,7 +78,7 @@ export const Sparkline = <M>(
     .map((r) => `${trace(r)}L${r.at(-1)![0]} ${height}L${r[0]![0]} ${height}Z`)
     .join('');
   return svg.children(
-    area === '' ? null : h.path.attrs({ d: area, fill: color, 'fill-opacity': '0.1' }),
+    area === '' || options.line ? null : h.path.attrs({ d: area, fill: color, 'fill-opacity': '0.1' }),
     line === ''
       ? null
       : h.path.attrs({
@@ -124,56 +93,47 @@ export const Sparkline = <M>(
   );
 };
 
+const COLUMNS_WIDTH = 48;
+const COLUMNS_HEIGHT = 16;
+/** A column with its gap; narrower, neighbouring buckets add up into one. */
+const COLUMN_PX = 2;
+const COLUMN_WIDTH = 1.4;
+/** The least the top stands for: a few events here and there read as few, not as peaks. */
+const COLUMN_TOP = 5;
+
 /**
- * Counts as columns on a hairline baseline, buckets too narrow for a column summed with their
- * neighbours. Heights go by the square root: a burst stays the tallest, and a trickle of ones and
- * threes beside it still reads as ones and threes, not one flat row at the least height.
+ * Sparse counts (an issue's events) as columns, as a line joining 0, 0, 3, 0 would be all spikes. The
+ * bucket still counting stays: for counts of trouble it's the one that matters, and `hot` says so.
  */
-const columns = <M>(
+export const Columns = <M>(
   h: Html.H<M>,
-  values: ReadonlyArray<number | null>,
-  options: {
-    readonly width: number;
-    readonly height: number;
-    readonly color: string;
-    readonly label?: string | undefined;
-    readonly top?: number | undefined;
-  },
+  values: ReadonlyArray<number>,
+  options: { readonly hot: boolean },
 ) => {
-  const { width, height, color } = options;
-  const sums = columnSums(values, width);
-  const max = Math.max(COLUMN_TOP, options.top ?? 0, ...sums);
-  const slot = width / Math.max(sums.length, 1);
-  const bar = Math.max(1, slot - 1);
+  const per = Math.max(1, Math.ceil((values.length * COLUMN_PX) / COLUMNS_WIDTH));
+  const sums = Array.from({ length: Math.ceil(values.length / per) }, (_, i) =>
+    values.slice(i * per, (i + 1) * per).reduce((n, v) => n + v, 0),
+  );
+  const max = Math.max(COLUMN_TOP, ...sums);
+  const slot = COLUMNS_WIDTH / Math.max(sums.length, 1);
   return h.svg
     .attrs({
-      width: String(width),
-      height: String(height),
-      viewBox: `0 0 ${width} ${height}`,
-      class: 'block',
-      role: options.label === undefined ? undefined : 'img',
-      'aria-label': options.label,
-      'aria-hidden': options.label === undefined ? 'true' : undefined,
+      width: String(COLUMNS_WIDTH),
+      height: String(COLUMNS_HEIGHT),
+      viewBox: `0 0 ${COLUMNS_WIDTH} ${COLUMNS_HEIGHT}`,
+      class: 'block shrink-0',
+      'aria-hidden': 'true',
     })
     .children(
-      h.rect.attrs({
-        x: '0',
-        y: String(height - 1),
-        width: String(width),
-        height: '1',
-        fill: 'var(--divider)',
-      }),
       sums.map((v, i) => {
-        if (v <= 0) return null;
-        // Any count at all stands 2px over the baseline: one event in a quiet range still shows.
-        const tall = Math.max(3, Math.sqrt(v / max) * height);
+        // Any count at all stands 2px tall, and none is a tick: one event in a quiet day still shows.
+        const tall = Math.max(v > 0 ? 2 : 0.75, (v / max) * COLUMNS_HEIGHT);
         return h.rect.key(String(i)).attrs({
           x: (i * slot).toFixed(2),
-          y: (height - tall).toFixed(2),
-          width: bar.toFixed(2),
+          y: (COLUMNS_HEIGHT - tall).toFixed(2),
+          width: String(COLUMN_WIDTH),
           height: tall.toFixed(2),
-          rx: '0.5',
-          fill: color,
+          fill: options.hot && i === sums.length - 1 ? 'var(--bad-edge)' : 'var(--data)',
         });
       }),
     );

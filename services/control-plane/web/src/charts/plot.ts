@@ -2,7 +2,7 @@
  * Hosting a TanStack chart over a time axis in an element, for the charts
  * beside `TimeChart` (a scatter of trace durations, a latency heatmap): it
  * draws when the page's frames let it (`ChartFrames`), refits to a new width
- * once the navigation stops folding, paints the deployment markers and a
+ * once the navigation stops folding, paints the deployments and a
  * drag's selection over the plot, and reports a drag across it (a window to
  * zoom to) and a picked point.
  */
@@ -13,10 +13,13 @@ import { timeFormat } from '#domain/time';
 import type { ChartFramesService } from './ChartFrames.ts';
 import {
   type ChartMarker,
-  clusterMarkers,
   geometryOf,
-  markerLabelTop,
+  markerDots,
   markersWithin,
+  NAME_INSET,
+  nameWidth,
+  PLOT_TOP_PX,
+  type PlotBox,
   type PlotGeometry,
 } from './overlay.ts';
 
@@ -37,48 +40,110 @@ export interface PlotOptions<TDatum, TXValue extends ChartValue, TYValue extends
   readonly ariaLabel: string;
 }
 
-/** Paints the deployment markers and a drag's selection over the plot. */
-function paintOverlay(
+/** When a marker was, as its name says it: a day's date alone. */
+const markerTime = (utc: boolean) => {
+  const moment = timeFormat(utc, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const day = timeFormat(utc, { month: 'short', day: 'numeric' });
+  return (marker: ChartMarker) =>
+    marker.day === true ? day(marker.ts) : `${moment(marker.ts)}${utc ? ' UTC' : ''}`;
+};
+
+/** A chart's name with what its marks say: its deployments in the window, which are dots to look at. */
+export const describePlot = (
+  label: string,
+  args: { readonly markers: ReadonlyArray<ChartMarker>; readonly utc: boolean },
+  window: { readonly from: number; readonly to: number },
+): string => {
+  const when = markerTime(args.utc);
+  const said = markersWithin(args.markers, window.from, window.to).map((m) => `${m.detail}, ${when(m)}`);
+  return [label, ...said].join('. ');
+};
+
+/** Paints the deployments, the reference lines' names and a drag's selection over the plot. */
+export function paintOverlay(
   overlay: HTMLElement,
-  args: PlotOverlay,
+  args: Pick<PlotOverlay, 'markers' | 'utc'>,
   geometry: PlotGeometry,
   selection: readonly [number, number] | null,
+  names: ReadonlyArray<{ readonly text: string; readonly at: PlotBox }> = [],
 ): void {
   const doc = overlay.ownerDocument;
   const { plot, domain } = geometry;
-  const when = timeFormat(args.utc, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  const parts: HTMLElement[] = [];
-  const el = (className: string, style: Partial<CSSStyleDeclaration>, text?: string) => {
+  const when = markerTime(args.utc);
+  const el = (
+    className: string,
+    style: Partial<CSSStyleDeclaration>,
+    ...children: ReadonlyArray<Node | string>
+  ) => {
     const node = doc.createElement('div');
     node.className = className;
     Object.assign(node.style, style);
-    if (text !== undefined) node.textContent = text;
-    parts.push(node);
+    node.append(...children);
     return node;
   };
-  for (const c of clusterMarkers(markersWithin(args.markers, domain[0], domain[1]), geometry.map, plot)) {
-    for (const x of c.xs) {
-      el('chart-marker-line', { left: `${Math.round(x)}px`, top: `${plot.y}px`, height: `${plot.height}px` });
-    }
-    const label = el(
-      'chart-marker-label',
-      { left: `${c.left}px`, width: `${c.width}px`, top: `${markerLabelTop(plot.y)}px` },
-      c.text,
-    );
-    const said = c.markers.map((m) => `${m.detail} · ${when(m.ts)}`).join('\n');
-    label.title = said;
-    label.setAttribute('aria-label', said.replaceAll('\n', '; '));
-    label.setAttribute('role', 'img');
-  }
-  if (selection !== null) {
-    el('chart-selection', {
-      left: `${selection[0]}px`,
-      width: `${selection[1] - selection[0]}px`,
+  const within = markersWithin(args.markers, domain[0], domain[1]);
+  const line = (at: number) =>
+    el('chart-marker-line', {
+      left: `${Math.round(at)}px`,
       top: `${plot.y}px`,
       height: `${plot.height}px`,
     });
+  const dots = markerDots(
+    within.filter((marker) => marker.day !== true),
+    geometry.map,
+  );
+  const parts = dots.flatMap(({ markers, xs, x }) => {
+    const tip = el(
+      'chart-marker-tip',
+      // It keeps to the plot: at its left end it opens to the right, at its right end to the left.
+      { translate: `${(-100 * (x - plot.x)) / plot.width}% 0` },
+      ...markers.map((marker) =>
+        el(
+          'chart-marker-row',
+          {},
+          el('chart-marker-name', {}, marker.label),
+          el('chart-marker-when', {}, when(marker)),
+        ),
+      ),
+    );
+    const count = markers.length > 1 ? [String(markers.length)] : [];
+    const dot = el('chart-marker', { left: `${x}px`, top: `${plot.y + plot.height}px` }, ...count, tip);
+    dot.dataset['marker'] = String(markers[0]!.ts);
+    if (count.length > 0) dot.dataset['count'] = '';
+    dot.tabIndex = 0;
+    dot.setAttribute('role', 'img');
+    dot.setAttribute('aria-label', markers.map((m) => `${m.detail}, ${when(m)}`).join('; '));
+    return [...xs.map(line), dot];
+  });
+  for (const day of within.filter((marker) => marker.day === true)) {
+    const at = geometry.map(day.ts);
+    const name = el(
+      'chart-day',
+      { left: `${Math.round(at)}px`, top: `${plot.y - PLOT_TOP_PX}px` },
+      day.label,
+    );
+    // Before its line where the plot ends too soon after it.
+    if (plot.x + plot.width - at < nameWidth(day.label) + NAME_INSET) name.dataset['before'] = '';
+    parts.push(line(at), name);
   }
+  for (const { text, at } of names)
+    parts.push(el('chart-reference', { left: `${plot.x + at.x0}px`, top: `${plot.y + at.y0}px` }, text));
+  if (selection !== null)
+    parts.push(
+      el('chart-selection', {
+        left: `${selection[0]}px`,
+        width: `${selection[1] - selection[0]}px`,
+        top: `${plot.y}px`,
+        height: `${plot.height}px`,
+      }),
+    );
+  // The marker in focus stays so as a new answer repaints it.
+  const focused = overlay.contains(doc.activeElement)
+    ? doc.activeElement?.getAttribute('data-marker')
+    : undefined;
   overlay.replaceChildren(...parts);
+  if (focused !== undefined && focused !== null)
+    overlay.querySelector<HTMLElement>(`[data-marker="${focused}"]`)?.focus({ preventScroll: true });
 }
 
 /**
@@ -199,10 +264,53 @@ export function dragToZoom(
 }
 
 /**
+ * Fits a chart to its element: a new width is `fit`, but not on each frame of the navigation folding,
+ * when the drawing keeps its width, clipped, until the frame settles. Returns what stops it.
+ */
+export function followWidth(
+  frames: ChartFramesService,
+  node: HTMLElement,
+  surface: HTMLElement,
+  options: { readonly drawn: () => number; readonly fit: (width: number) => void },
+): () => void {
+  const widthNow = () => Math.round(node.getBoundingClientRect().width);
+  // Fits in the next frame: drawing in the observer's own callback is a "ResizeObserver loop" the
+  // browser reports as an error.
+  let pending = 0;
+  const observer = new ResizeObserver(() => {
+    const next = widthNow();
+    if (frames.moving() || next === options.drawn() || pending !== 0) return;
+    pending = requestAnimationFrame(() => {
+      pending = 0;
+      options.fit(next);
+    });
+  });
+  observer.observe(node);
+  const offMoves = frames.onMoves(() => {
+    surface.style.width = `${surface.offsetWidth}px`;
+    node.style.overflow = 'hidden';
+  });
+  const offSettled = frames.onSettled(() => {
+    surface.style.width = '';
+    const next = widthNow();
+    if (next !== options.drawn()) options.fit(next);
+    // The new drawing is in with the next frame: until then the old one would spill past the element.
+    requestAnimationFrame(() => {
+      if (!frames.moving()) node.style.overflow = '';
+    });
+  });
+  return () => {
+    cancelAnimationFrame(pending);
+    observer.disconnect();
+    offMoves();
+    offSettled();
+  };
+}
+
+/**
  * Draws a chart into `node` and keeps it drawn until the scope closes, when `frames` lets it.
- * `options` builds the chart
- * for its args and width; `redraw` (returned) draws new args in place. A drag across the plot calls
- * `onZoom` with the window it covered, and a picked point calls `onSelect` with its datum.
+ * `options` builds the chart for its args and width; `redraw` (returned) draws new args in place. A
+ * drag across the plot calls `onZoom` with the window it covered.
  */
 export const hostPlot = Effect.fnUntraced(function* <
   A extends PlotOverlay,
@@ -214,10 +322,7 @@ export const hostPlot = Effect.fnUntraced(function* <
   node: HTMLElement,
   initial: A,
   options: (args: A, width: number) => PlotOptions<TDatum, TXValue, TYValue>,
-  handlers: {
-    readonly onZoom: (from: number, to: number) => void;
-    readonly onSelect?: ((datum: TDatum) => void) | undefined;
-  },
+  onZoom: (from: number, to: number) => void,
 ) {
   // The page's first frame paints before the plots, one a frame.
   yield* frames.turn;
@@ -236,7 +341,6 @@ export const hostPlot = Effect.fnUntraced(function* <
   };
   const hostOptions = (): ChartHostOptions<TDatum, TXValue, TYValue> => {
     const built = options(args, width);
-    const { onSelect } = handlers;
     return {
       definition: built.definition,
       height: built.height,
@@ -247,13 +351,6 @@ export const hostPlot = Effect.fnUntraced(function* <
         geometry = next;
         repaint();
       },
-      ...(onSelect === undefined
-        ? {}
-        : {
-            onSelect: (point) => {
-              if (point !== null) onSelect(point.datum);
-            },
-          }),
     };
   };
   const host = yield* Effect.acquireRelease(
@@ -266,35 +363,13 @@ export const hostPlot = Effect.fnUntraced(function* <
   );
   const redraw = () => host.update(hostOptions());
 
-  // A new width redraws, but not on each frame of the navigation folding: the drawing keeps its
-  // width, clipped, until the frame settles, then fits once.
-  // Redraws in the next frame: drawing in the observer's own callback is a "ResizeObserver loop"
-  // the browser reports as an error.
-  let pending = 0;
-  const observer = new ResizeObserver(() => {
-    const next = Math.round(node.getBoundingClientRect().width);
-    if (frames.moving() || next === width || pending !== 0) return;
-    pending = requestAnimationFrame(() => {
-      pending = 0;
+  const offWidth = followWidth(frames, node, surface, {
+    drawn: () => width,
+    fit: (next) => {
       width = next;
       redraw();
-    });
+    },
   });
-  observer.observe(node);
-  const offMoves = frames.onMoves(() => {
-    surface.style.width = `${surface.offsetWidth}px`;
-    node.style.overflow = 'hidden';
-  });
-  const offSettled = frames.onSettled(() => {
-    surface.style.width = '';
-    node.style.overflow = '';
-    const next = Math.round(node.getBoundingClientRect().width);
-    if (next !== width) {
-      width = next;
-      redraw();
-    }
-  });
-
   const offDrag = dragToZoom(node, {
     geometry: () => geometry,
     zoomable: () => args.zoomable,
@@ -302,14 +377,11 @@ export const hostPlot = Effect.fnUntraced(function* <
       selection = next;
       repaint();
     },
-    onZoom: handlers.onZoom,
+    onZoom,
   });
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
-      cancelAnimationFrame(pending);
-      observer.disconnect();
-      offMoves();
-      offSettled();
+      offWidth();
       offDrag();
     }),
   );

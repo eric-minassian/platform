@@ -10,7 +10,8 @@
  * frame: charts keep their drawing until the frame comes to rest, then refit
  * one a frame.
  */
-import { Context, Effect, Layer } from 'effect';
+import { Context, Effect, Layer, Schema } from 'effect';
+import { Command } from 'effect/ui';
 
 export interface ChartFramesService {
   /** Waits for this chart's frame to draw; at once where there are no frames (tests). */
@@ -90,4 +91,23 @@ export class ChartFrames extends Context.Service<ChartFrames, ChartFramesService
       },
     });
   });
+}
+
+/**
+ * The page's width starts to change, for `ms`: its charts keep their drawing. Under reduced motion it has
+ * already changed.
+ */
+export class HoldCharts extends Command.Service<HoldCharts>()('console/charts/HoldCharts', {
+  args: { ms: Schema.Finite },
+}) {
+  static readonly layer = this.toLayer(
+    Effect.map(
+      ChartFrames,
+      (frames) =>
+        ({ ms }: { readonly ms: number }) =>
+          Effect.suspend(() =>
+            frames.moves(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : ms),
+          ),
+    ),
+  );
 }

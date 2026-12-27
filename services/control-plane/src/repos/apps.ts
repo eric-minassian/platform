@@ -7,7 +7,7 @@ import { AlreadyExists, OrgGone, type Patch, setExpression, StateTable } from '.
 export class Apps extends Context.Service<
   Apps,
   {
-    get(name: string): Effect.Effect<Option.Option<AppItem>>;
+    get(name: string, consistent?: boolean): Effect.Effect<Option.Option<AppItem>>;
     readonly list: Effect.Effect<ReadonlyArray<AppItem>>;
     /** Registers the app and adds it to its org's apps, together. */
     create(app: AppItem): Effect.Effect<void, AlreadyExists | OrgGone>;
@@ -18,8 +18,11 @@ export class Apps extends Context.Service<
      * false, changing nothing, when it's no longer in `from` or `to` is gone.
      */
     move(name: string, from: string, to: string): Effect.Effect<boolean>;
-    /** Removes the app and takes it out of its org's apps. */
-    delete(app: Pick<AppItem, 'name' | 'org'>): Effect.Effect<void>;
+    /**
+     * Removes the app and takes it out of its org's apps. One registered under its name since is
+     * another, and stays.
+     */
+    delete(app: Pick<AppItem, 'name' | 'org' | 'createdAt'>): Effect.Effect<void>;
   }
 >()('@ericminassian/platform-control-plane/Apps') {
   static readonly layer: Layer.Layer<Apps, never, StateTable> = Layer.effect(
@@ -41,8 +44,8 @@ export class Apps extends Context.Service<
         },
       });
 
-      const get = Effect.fn('Apps.get')(function* (name: string) {
-        const item = yield* table.get(appKey(name));
+      const get = Effect.fn('Apps.get')(function* (name: string, consistent?: boolean) {
+        const item = yield* table.get(appKey(name), { consistent: consistent ?? false });
         return Option.isSome(item) ? Option.some(yield* decode(item.value)) : Option.none();
       }, Effect.orDie);
 
@@ -116,15 +119,22 @@ export class Apps extends Context.Service<
         return yield* decode(res.Attributes);
       }, Effect.orDie);
 
-      const del = Effect.fn('Apps.delete')(function* (app: Pick<AppItem, 'name' | 'org'>) {
-        yield* table
-          .transactWrite([{ Delete: { Key: appKey(app.name) } }, orgApps(app.org, 'DELETE', app.name)])
-          .pipe(
-            // Its org is gone (nothing deletes an org with apps, so only by hand): the app alone.
-            Effect.catchTag('TransactionCancelled', (e) =>
-              e.byCondition(1) ? table.delete({ Key: appKey(app.name) }) : Effect.die(e),
-            ),
-          );
+      const del = Effect.fn('Apps.delete')(function* (app: Pick<AppItem, 'name' | 'org' | 'createdAt'>) {
+        const item = {
+          Key: appKey(app.name),
+          ConditionExpression: 'createdAt = :created',
+          ExpressionAttributeValues: { ':created': app.createdAt },
+        };
+        yield* table.transactWrite([{ Delete: item }, orgApps(app.org, 'DELETE', app.name)]).pipe(
+          Effect.catchTag('TransactionCancelled', (e) =>
+            e.byCondition(0)
+              ? Effect.void
+              : // Its org is gone (nothing deletes an org with apps, so only by hand): the app alone.
+                e.byCondition(1)
+                ? Effect.catchTag(table.delete(item), 'ConditionFailed', () => Effect.void)
+                : Effect.die(e),
+          ),
+        );
       }, Effect.orDie);
 
       return Apps.of({ get, list, create, update, move, delete: del });

@@ -199,6 +199,15 @@ describe('Storage', () => {
         Key: 'todo/test/uploads/a/b.txt',
         ContentType: 'text/plain',
       });
+      // S3 refuses a file with more than 2 KB of metadata: what put it is cut to fit.
+      const tel = captureTelemetry();
+      const long = { method: 'GET', path: `/${'é'.repeat(3_000)}`, route: `/${'é'.repeat(3_000)}` };
+      yield* s
+        .put('b.txt', 'hey')
+        .pipe(Effect.provideService(RequestContext, { ...newContext(tel.sink, 0n), request: long }));
+      const { Metadata = {} } = s3.inputs()[1] as { Metadata?: Record<string, string> };
+      assert.match(Metadata['plat-by'] ?? '', /^route%3AGET%20%2F%C3%A9/);
+      assert.isBelow(Object.entries(Metadata).flat().join('').length, 2_048);
       assert.isTrue(Option.isNone(yield* s.get('missing.txt')));
       assert.deepStrictEqual(yield* s.list('a/'), { objects: [{ key: 'a/b.txt', size: 3 }], cursor: 'n' });
       assert.match(defect(yield* Effect.exit(s.put('../escape', 'x'))), /Invalid storage key/);

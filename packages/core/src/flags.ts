@@ -27,6 +27,8 @@ export const VARIANT_MESSAGE = 'must be 1-20 chars of a-z, 0-9 and hyphens, star
 export const MAX_VARIANTS = 10;
 /** Declared flags per app. */
 export const MAX_FLAGS = 100;
+/** Users one flag pins at most. */
+export const MAX_FLAG_USERS = 100;
 
 /** How long the SDK and the ingest keep a stage's rules before reading them again. */
 export const FLAGS_CACHE_MS = 30_000;
@@ -96,14 +98,24 @@ export interface FlagEvaluation {
   unit?: 'user' | 'session' | 'key';
 }
 
-const variantsOf = (s: Pick<FlagState, 'variants'>): readonly string[] => s.variants ?? BOOLEAN_VARIANTS;
+/** A flag's variants, the default first: its declared ones, or `false`, `true`. */
+export const flagVariants = (s: Pick<FlagState, 'variants'>): ReadonlyArray<string> =>
+  s.variants ?? BOOLEAN_VARIANTS;
+
+/** Enough of an email to pin a user by: one `@`, no spaces, no quotes. */
+const EMAIL = /^[^\s@"\\]{1,64}@[^\s@"\\]{1,190}$/;
+/** A user hash as `req` lines carry it (`fingerprint([sub])`). */
+const USER_HASH = /^[0-9a-f]{8}$/;
+
+/** Whether a flag can pin `who`: the email someone signs in with, or their user hash. */
+export const isFlagUser = (who: string): boolean => EMAIL.test(who) || USER_HASH.test(who);
 
 const valueOf = (s: Pick<FlagState, 'variants'>, variant: string): boolean | string =>
   s.variants ? variant : variant === 'true';
 
 /** A flag's default: off, or its first variant. */
 export function flagDefault(s: Pick<FlagState, 'variants'>): FlagEvaluation {
-  const variant = variantsOf(s)[0]!;
+  const variant = flagVariants(s)[0]!;
   return { variant, value: valueOf(s, variant), reason: 'disabled' };
 }
 
@@ -115,7 +127,7 @@ export function flagBucket(flag: string, salt: string, unit: string, purpose = '
 /** Evaluate one flag for one unit. */
 export function evaluateFlag(flag: string, state: FlagState | undefined, unit: FlagUnit): FlagEvaluation {
   if (!state) return { ...flagDefault({}), reason: 'unknown' };
-  const variants = variantsOf(state);
+  const variants = flagVariants(state);
   const fallback = flagDefault(state);
   if (!state.enabled) return fallback;
   const override =

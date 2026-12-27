@@ -20,7 +20,10 @@ import { memoryDynamo } from '../src/aws/memory.ts';
 import { Deployer, DeployFailed, StageEngine } from '../src/deploy.ts';
 import { Dns, type Resolver } from '../src/dns.ts';
 import { Flags } from '../src/flags.ts';
+import { WorkerJobs } from '../src/jobs/call.ts';
 import type { DeploymentItem, FlagItem, StageItem } from '../src/records.ts';
+import { Removal } from '../src/removal.ts';
+import { Apps } from '../src/repos/apps.ts';
 import { Deployments } from '../src/repos/deployments.ts';
 import { StageFlags } from '../src/repos/stage-flags.ts';
 import { Stages } from '../src/repos/stages.ts';
@@ -28,20 +31,13 @@ import {
   awsLayer,
   dnsResolver,
   memoryState,
+  type SeedApp,
   settingsLayer,
+  shop,
   type StateRepos,
   telemetryTable,
-  type SeedApp,
   withAccessKey,
 } from './support.ts';
-
-const shop: SeedApp = {
-  name: 'shop',
-  repo: 'bob/shop',
-  owners: ['bob'],
-  createdBy: 'bob',
-  createdAt: '2026-11-01T00:00:00Z',
-};
 
 const deployment = (id: string, over: Partial<DeploymentItem> = {}): DeploymentItem => ({
   id,
@@ -87,6 +83,7 @@ const deployer = (options: {
   /** Artifacts that were uploaded (default: server.zip). */
   readonly files?: ReadonlyArray<ArtifactFile>;
   readonly deploy?: StageEngine['Service']['deploy'];
+  readonly destroy?: StageEngine['Service']['destroy'];
   readonly rollback?: (input: RollbackStageInput) => void;
   /** The deployment the edge serves: always the same one, or as the test has it at each request. */
   readonly served?: string | (() => string);
@@ -147,7 +144,7 @@ const deployer = (options: {
                   log({ level: 'info', msg: 'table shop--prod', resource: 'table shop--prod' });
                   return deployed;
                 })),
-            destroy: () => Effect.void,
+            destroy: options.destroy ?? (() => Effect.void),
             // The engine answers the route it wrote, which can differ from the target's recorded one.
             rollback: (input) =>
               Effect.sync(() => {
@@ -167,6 +164,7 @@ const deployer = (options: {
         ),
       ),
       settingsLayer(),
+      Removal.layer.pipe(Layer.provide(Layer.mock(WorkerJobs, {}))),
     ]),
     Layer.provideMerge(
       wrapRepos(
@@ -358,6 +356,48 @@ describe('Deployer.run', () => {
         }),
       ),
     );
+  });
+
+  it.effect('records how its plat.config.ts differs from the live one’s', () => {
+    const web = { server: 'src/server.ts' };
+    const run = (over: Partial<DeploymentItem>, stages: ReadonlyArray<StageItem>) =>
+      Effect.gen(function* () {
+        yield* Deployer.use((d) => d.run('d1'));
+        return (yield* read).dep.changes;
+      }).pipe(
+        Effect.provide(
+          deployer({
+            deployments: [
+              deployment('d0', {
+                status: 'succeeded',
+                manifest: parseManifestSync({ name: 'shop', web, secrets: ['API_KEY'], env: { MODE: 'a' } }),
+              }),
+              deployment('d1', { createdAt: '2026-11-02T00:00:00.000Z', ...over }),
+            ],
+            stages,
+            manifest: { name: 'shop', web, storage: ['covers'], env: { MODE: 'b' } },
+          }),
+        ),
+      );
+    return Effect.gen(function* () {
+      const changes = yield* run({}, [liveStage]);
+      assert.sameDeepMembers(
+        (changes ?? []).map((c) => [c.change, c.what, c.name]),
+        [
+          ['added', 'store', 'covers'],
+          ['removed', 'secret', 'API_KEY'],
+          ['changed', 'env', 'MODE'],
+        ],
+      );
+      // An environment variable's value isn't said.
+      assert.deepStrictEqual(
+        changes?.find((c) => c.what === 'env'),
+        { change: 'changed', what: 'env', name: 'MODE' },
+      );
+      // A stage's first deployment replaces nothing.
+      const { currentDeployment: _, route: _route, ...fresh } = liveStage;
+      assert.isUndefined(yield* run({}, [fresh]));
+    });
   });
 
   it.effect('records a failure, leaving the live deployment in place', () =>
@@ -1323,6 +1363,53 @@ describe('Deployer.rollback', () => {
     ),
   );
 
+  it.effect('goes forward again to one rolled back, which is no rollback of the one it leaves', () =>
+    Effect.gen(function* () {
+      const statuses = Effect.gen(function* () {
+        const deploymentRepo = yield* Deployments;
+        return yield* Effect.forEach(['d0', 'd1'], (id) =>
+          Effect.map(deploymentRepo.get(id), (d) => Option.getOrThrow(d).status),
+        );
+      });
+      const switches = Effect.gen(function* () {
+        const deploymentRepo = yield* Deployments;
+        return yield* Effect.forEach(['d0', 'd1'], (id) =>
+          Effect.map(deploymentRepo.get(id), (d) =>
+            Option.getOrThrow(d).switchedTo?.map(({ by, from }) => [from, by]),
+          ),
+        );
+      });
+      yield* Deployer.use((d) => d.rollback('shop', 'prod', undefined, 'bob'));
+      assert.deepStrictEqual(yield* statuses, ['succeeded', 'rolled_back']);
+      assert.deepStrictEqual(yield* switches, [[['d1', 'bob']], undefined]);
+      const live = yield* Deployer.use((d) => d.rollback('shop', 'prod', 'd1', 'ada'));
+      assert.strictEqual(live.currentDeployment, 'd1');
+      assert.deepStrictEqual(yield* statuses, ['succeeded', 'succeeded']);
+      // Each says when it was switched to, by whom, and what it took over from.
+      assert.deepStrictEqual(yield* switches, [[['d1', 'bob']], [['d0', 'ada']]]);
+      yield* Deployer.use((d) => d.rollback('shop', 'prod', 'd0'));
+      assert.deepStrictEqual((yield* switches)[0], [
+        ['d1', 'bob'],
+        ['d1', undefined],
+      ]);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [previous, deployment('d1', { status: 'succeeded', route: route('d1') })],
+          stages: [
+            {
+              ...liveStage,
+              status: 'active',
+              currentDeployment: 'd1',
+              previousDeployment: 'd0',
+              route: route('d1'),
+            },
+          ],
+        }),
+      ),
+    ),
+  );
+
   it.effect('records a deployment’s response headers, and hands them to a rollback to it', () => {
     const inputs: RollbackStageInput[] = [];
     const headers = { 'permissions-policy': 'camera=()' };
@@ -1732,4 +1819,61 @@ describe('flags across deploys', () => {
       ),
     );
   });
+});
+
+describe('an app being deleted', () => {
+  const deleting = { ...shop, deleting: { at: '2026-12-10T12:00:00.000Z', by: 'bob' } };
+  const going = { ...liveStage, status: 'destroying' as const };
+  const preview = { ...going, stage: 'pr-7', preview: true };
+  const app = Apps.use((apps) => Effect.map(apps.get('shop'), Option.getOrUndefined));
+
+  it.effect('goes with the last of its stages', () =>
+    Effect.gen(function* () {
+      yield* Deployer.use((d) => d.destroy('shop', 'pr-7'));
+      assert.isDefined(yield* app);
+      yield* Deployer.use((d) => d.destroy('shop', 'prod'));
+      assert.isUndefined(yield* app);
+    }).pipe(Effect.provide(deployer({ deployments: [], app: deleting, stages: [going, preview] }))),
+  );
+
+  it.effect('stays when one can’t be destroyed, which says why', () =>
+    Effect.gen(function* () {
+      yield* Deployer.use((d) => d.destroy('shop', 'pr-7'));
+      const failed = yield* Effect.flip(Deployer.use((d) => d.destroy('shop', 'prod')));
+      assert.strictEqual(failed.message, 'the table is being backed up');
+      const { stage } = yield* read;
+      assert.deepInclude(stage, { status: 'failed', destroyError: 'the table is being backed up' });
+      assert.deepStrictEqual((yield* app)?.deleting, deleting.deleting);
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [deployment('d1')],
+          app: deleting,
+          stages: [going, preview],
+          destroy: ({ stage }) =>
+            stage === 'prod'
+              ? Effect.fail(new DeployFailed({ message: 'the table is being backed up' }))
+              : Effect.void,
+        }),
+      ),
+    ),
+  );
+
+  it.effect('takes no deployment that was started before, whose stage is the destroy’s', () =>
+    Effect.gen(function* () {
+      yield* Deployer.use((d) => d.run('d1'));
+      const { dep, stage } = yield* read;
+      assert.deepInclude(dep, { status: 'failed', error: 'shop is being deleted' });
+      assert.strictEqual(stage.status, 'destroying');
+    }).pipe(
+      Effect.provide(
+        deployer({
+          deployments: [deployment('d1')],
+          app: deleting,
+          stages: [going],
+          deploy: () => Effect.die(new Error('deployed')),
+        }),
+      ),
+    ),
+  );
 });

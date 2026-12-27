@@ -252,7 +252,7 @@ describe.skipIf(!findEmulatorBinary())('local email on the AWS Emulator', () => 
     name: 'basic-email',
     // The fixture server sends what it's given; paths resolve from the app's root.
     web: { ...manifest.web!, server: '../email-server.ts' },
-    email: { name: 'Basic', dailyLimit: 2 },
+    email: { name: 'Basic', dailyLimit: 2, keepBodies: false },
   };
   let stage: LocalStage & { stop(): Promise<void> };
   let router: Server;

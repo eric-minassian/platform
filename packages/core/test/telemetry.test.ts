@@ -1,6 +1,7 @@
 import { Schema } from 'effect';
 import { describe, expect, it } from 'vitest';
 import {
+  countedRange,
   isPageView,
   listKeys,
   newTraceId,
@@ -76,6 +77,43 @@ describe('page views', () => {
     expect(isPageView('GET', '/docs', 304, '-')).toBe(true);
     expect(isPageView('GET', '/index.html', 304, '-')).toBe(true);
     expect(isPageView('GET', '/assets/app-1a2b.css', 304, '-')).toBe(false);
+  });
+});
+
+describe('what a count covers', () => {
+  const now = Date.parse('2026-12-27T03:28:30.000Z');
+  const over = (from: string, to?: string) => {
+    const counted = countedRange(
+      { from: Date.parse(from), to: to === undefined ? now : Date.parse(to) },
+      now,
+    );
+    return [counted.res, new Date(counted.from).toISOString(), new Date(counted.to).toISOString()];
+  };
+
+  it('is whole minutes of a short range, and whole hours or days of a longer one, up to now', () => {
+    expect(over('2026-12-27T03:13:30.000Z')).toEqual([
+      '1m',
+      '2026-12-27T03:13:00.000Z',
+      new Date(now).toISOString(),
+    ]);
+    expect(over('2026-12-26T03:28:30.000Z')).toEqual([
+      '1h',
+      '2026-12-26T03:00:00.000Z',
+      new Date(now).toISOString(),
+    ]);
+    expect(over('2026-12-01T09:00:00.000Z', '2026-12-20T09:00:00.000Z')).toEqual([
+      '1d',
+      '2026-12-01T00:00:00.000Z',
+      '2026-12-21T00:00:00.000Z',
+    ]);
+  });
+
+  it('is what’s still kept of a range of the past', () => {
+    const half = ['T10:20:00.000Z', 'T10:50:00.000Z'] as const;
+    const on = (day: string) => over(day + half[0], day + half[1]);
+    expect(on('2026-12-25')).toEqual(['1m', '2026-12-25T10:20:00.000Z', '2026-12-25T10:50:00.000Z']);
+    expect(on('2026-12-22')).toEqual(['1h', '2026-12-22T10:00:00.000Z', '2026-12-22T11:00:00.000Z']);
+    expect(on('2026-11-02')).toEqual(['1d', '2026-11-02T00:00:00.000Z', '2026-11-03T00:00:00.000Z']);
   });
 });
 

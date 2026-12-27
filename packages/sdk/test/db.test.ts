@@ -1,37 +1,19 @@
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { it } from '@effect/vitest';
-import type { TelemetryEvent } from '@ericminassian/platform-core';
+import type { QueryOptions, TelemetryEvent } from '@ericminassian/platform-core';
 import { Cause, Effect, Exit, Fiber, Layer, Schema } from 'effect';
 import { TestClock } from 'effect/testing';
-import { describe, expect } from 'vitest';
+import { describe, expect, vi } from 'vitest';
 import { InvalidCursor } from '../src/api.ts';
-import { ConditionFailed, Db, DocumentNotFound, TransactionCanceled } from '../src/index.ts';
+import { ConditionFailed, Db, DocumentNotFound, Sealed, TransactionCanceled } from '../src/index.ts';
 import { observability } from '../src/observability.ts';
 import type { AwsCommand } from '../src/runtime/clients.ts';
 import { newContext, RequestContext } from '../src/runtime/context.ts';
 import { makeCursors } from '../src/runtime/cursor.ts';
-import {
-  conditionExpression,
-  createKeyMapper,
-  type Doc,
-  dynamoBackend,
-  incrementExpression,
-  type QueryOptions,
-  setExpression,
-  stripInternal,
-} from '../src/runtime/db.ts';
+import { type Doc, dynamoBackend, incrementExpression } from '../src/runtime/db.ts';
 import { rootSpan } from '../src/runtime/tracer.ts';
 import { captureTelemetry, testBindings } from '../src/testing.ts';
 import { stage, UNSAMPLED } from './support.ts';
-
-interface Todo extends Record<string, unknown> {
-  userId: string;
-  id: string;
-  title: string;
-  status?: string;
-  createdAt?: string;
-  expiresAt?: number;
-}
 
 const opts = {
   partition: 'userId',
@@ -40,120 +22,7 @@ const opts = {
   ttl: 'expiresAt',
 } as const;
 
-describe('key mapping', () => {
-  const m = createKeyMapper<Todo>('todos', opts);
-
-  it('builds primary, index and ttl attributes', () => {
-    const item = m.toItem({
-      userId: 'u1',
-      id: 't1',
-      title: 'x',
-      status: 'open',
-      createdAt: '2026-01-01',
-      expiresAt: 123.9,
-    });
-    expect(item).toMatchObject({
-      pk: 'todos#u1',
-      sk: 't1',
-      _c: 'todos',
-      gsi2pk: 'todos#byStatus#u1#open',
-      gsi2sk: '2026-01-01',
-      _ttl: 123,
-    });
-  });
-
-  it('leaves sparse indexes and ttl off when fields are missing', () => {
-    const item = m.toItem({ userId: 'u1', id: 't1', title: 'x' });
-    expect(item).not.toHaveProperty('gsi2pk');
-    expect(item).not.toHaveProperty('_ttl');
-  });
-
-  it('uses # as the sort key without a sort field', () => {
-    const m2 = createKeyMapper<{ email: string } & Record<string, unknown>>('users', { partition: 'email' });
-    expect(m2.primaryKey({ email: 'a@b.c' })).toEqual({ pk: 'users#a@b.c', sk: '#' });
-  });
-
-  it('rejects missing key attributes and slot collisions', () => {
-    expect(() => m.primaryKey({ userId: 'u1' })).toThrow(/missing key attribute "id"/);
-    expect(() =>
-      createKeyMapper<Todo>('x', {
-        partition: 'userId',
-        indexes: { a: { slot: 1, partition: 'id' }, b: { slot: 1, partition: 'title' } },
-      }),
-    ).toThrow(/slot 1/);
-  });
-
-  it('builds queries with sort conditions, index and order', () => {
-    const q = m.queryInput({ userId: 'u1' }, { beginsWith: 't', limit: 5, reverse: true }, 'tbl');
-    expect(q).toEqual({
-      TableName: 'tbl',
-      KeyConditionExpression: '#pk = :pk AND begins_with(#sk, :b)',
-      ExpressionAttributeNames: { '#pk': 'pk', '#sk': 'sk' },
-      ExpressionAttributeValues: { ':pk': 'todos#u1', ':b': 't' },
-      ScanIndexForward: false,
-      Limit: 5,
-    });
-    const ix = m.queryInput(
-      { userId: 'u1', status: 'open' },
-      { index: 'byStatus', between: ['2026-01', '2026-02'] },
-      'tbl',
-    );
-    expect(ix.IndexName).toBe('gsi2');
-    expect(ix.ExpressionAttributeNames).toEqual({ '#pk': 'gsi2pk', '#sk': 'gsi2sk' });
-    expect(ix.ExpressionAttributeValues).toEqual({
-      ':pk': 'todos#byStatus#u1#open',
-      ':lo': '2026-01',
-      ':hi': '2026-02',
-    });
-    expect(() => m.queryInput({ userId: 'u1' }, { gt: 1, lt: 2 }, 't')).toThrow(/between/);
-    expect(() => m.queryInput({ userId: 'u1' }, { index: 'nope' }, 't')).toThrow(/no index/);
-  });
-
-  it('strips internal attributes', () => {
-    expect(stripInternal({ pk: 'a', sk: 'b', gsi1pk: 'c', _c: 'x', _ttl: 1, title: 't' })).toEqual({
-      title: 't',
-    });
-  });
-
-  it('rebuilds index and ttl attributes from an update patch alone', () => {
-    // byStatus is userId (from the key) + status, sorted by createdAt.
-    const key = { userId: 'u1', id: 't1' };
-    expect(m.derivedForPatch(key, { title: 'x' })).toEqual({});
-    expect(m.derivedForPatch(key, { status: 'done', createdAt: '2026-02-01', expiresAt: 9.5 })).toEqual({
-      gsi2pk: 'todos#byStatus#u1#done',
-      gsi2sk: '2026-02-01',
-      _ttl: 9,
-    });
-    expect(m.derivedForPatch(key, { status: null, createdAt: '2026', expiresAt: null })).toEqual({
-      gsi2pk: null,
-      gsi2sk: null,
-      _ttl: null,
-    });
-    expect(() => m.derivedForPatch(key, { status: 'done' })).toThrow(
-      /changes "status" must also set "createdAt", so index "byStatus"/,
-    );
-    // Only key fields come from the key: a stale document passed as one doesn't fill in the rest.
-    expect(() => m.derivedForPatch({ ...key, createdAt: 'stale' }, { status: 'done' })).toThrow(
-      /must also set "createdAt"/,
-    );
-  });
-
-  it('builds SET/REMOVE update expressions', () => {
-    expect(setExpression({ title: 'x', status: undefined, id: 'k' }, new Set(['id']))).toEqual({
-      expr: 'SET #f0 = :v0 REMOVE #f1',
-      names: { '#f0': 'title', '#f1': 'status' },
-      values: { ':v0': 'x' },
-    });
-  });
-
-  it('builds conditions: equal values, and absent or null fields for undefined', () => {
-    expect(conditionExpression({ status: 'open', assignee: undefined, version: 0 })).toEqual({
-      expr: 'attribute_exists(#pk) AND #i0 = :i0 AND (attribute_not_exists(#i1) OR attribute_type(#i1, :i1)) AND #i2 = :i2',
-      names: { '#pk': 'pk', '#i0': 'status', '#i1': 'assignee', '#i2': 'version' },
-      values: { ':i0': 'open', ':i1': 'NULL', ':i2': 0 },
-    });
-  });
-
+describe('increment expressions', () => {
   it('builds increments: SET, SET where missing, then ADD', () => {
     expect(incrementExpression({ userId: 'u1' }, { title: 't' }, { n: 2 })).toEqual({
       expr: 'SET #f0 = :v0, #f1 = if_not_exists(#f1, :v1) ADD #f2 :v2',
@@ -1006,6 +875,96 @@ describe('increments and conditional updates', () => {
       yield* u.update(key, { strokes: 2 });
       expect(sent[3]!.input).not.toHaveProperty('ReturnValuesOnConditionCheckFailure');
       expect(sent[3]!.input.ConditionExpression).toBe('attribute_exists(#pk)');
+    }),
+  );
+});
+
+describe('what a collection says of itself', () => {
+  const Item = Schema.Struct({
+    owner: Schema.String,
+    id: Schema.String,
+    title: Schema.String,
+    note: Schema.optionalKey(Sealed(Schema.String)),
+    expiresAt: Schema.optionalKey(Schema.Finite),
+  });
+  const items = {
+    schema: Item,
+    partition: 'owner',
+    sort: 'id',
+    indexes: { byTitle: { slot: 1, partition: ['owner', 'title'] } },
+    ttl: 'expiresAt',
+  } as const;
+  const tags = { schema: Schema.Struct({ id: Schema.String }), partition: 'id' } as const;
+
+  /**
+   * `use` on the live `Db` over a table that holds nothing; the `coll` lines it wrote, `expected` of them.
+   */
+  const reported = (expected: number, use: (db: Db['Service']) => Effect.Effect<unknown, unknown>) =>
+    Effect.gen(function* () {
+      const tel = captureTelemetry();
+      const layer = Db.layer.pipe(
+        Layer.provide(stage({ bindings: { table: 'app--test' }, aws: { ddb: () => ({}) } })),
+        Layer.provideMerge(tel.layer),
+      );
+      yield* Effect.flatMap(Db, use).pipe(Effect.provide(layer));
+      const lines = () => tel.events.flatMap((e) => (e.t === 'coll' ? [e.def] : []));
+      yield* Effect.promise(() => vi.waitFor(() => expect(lines()).toHaveLength(expected)));
+      return lines();
+    });
+
+  it.effect('is written once, when a request or job first uses it', () =>
+    Effect.gen(function* () {
+      const lines = yield* reported(1, (db) => {
+        db.collection('tags', tags);
+        const todos = db.collection('items', items);
+        return Effect.andThen(
+          todos.get({ owner: 'u1', id: 'i1' }),
+          db.collection('items', items).get({ owner: 'u1', id: 'i2' }),
+        );
+      });
+      expect(lines).toMatchObject([
+        {
+          name: 'items',
+          partition: ['owner'],
+          sort: ['id'],
+          indexes: [{ name: 'byTitle', slot: 1, partition: ['owner', 'title'], sort: [] }],
+          ttl: 'expiresAt',
+          schema: { type: 'object', required: ['owner', 'id', 'title'] },
+          sealed: ['note'],
+        },
+      ]);
+    }),
+  );
+
+  it.effect('counts a transaction’s writes as a use of each collection', () =>
+    Effect.gen(function* () {
+      const lines = yield* reported(2, (db) =>
+        db.transact([
+          db.collection('tags', tags).tx.put({ id: 't1' }),
+          db.collection('items', items).tx.delete({ owner: 'u1', id: 'i1' }),
+        ]),
+      );
+      expect(lines.map((d) => d.name)).toEqual(['tags', 'items']);
+    }),
+  );
+
+  it.effect('leaves out a schema with no JSON form, or too large to log', () =>
+    Effect.gen(function* () {
+      const fields = Object.fromEntries(
+        Array.from({ length: 1_000 }, (_, i) => [`field_${i}_of_many`, Schema.String]),
+      );
+      const wide = Schema.Struct({ id: Schema.String, ...fields });
+      const odd = Schema.Struct({
+        id: Schema.String,
+        [Symbol.for('kind')]: Schema.optionalKey(Schema.String),
+      });
+      const lines = yield* reported(2, (db) =>
+        Effect.andThen(
+          db.collection('wide', { schema: wide, partition: 'id' }).delete({ id: 'w' }),
+          db.collection('odd', { schema: odd, partition: 'id' }).delete({ id: 'o' }),
+        ),
+      );
+      for (const line of lines) expect(line).not.toHaveProperty('schema');
     }),
   );
 });

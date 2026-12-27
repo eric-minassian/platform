@@ -1,5 +1,5 @@
 /** How a status reads: its tone (what kind of news it is) and its words. */
-import { type AppRecord, stageProtected } from '@ericminassian/platform-core';
+import { type AppRecord, type AppSummary, stageProtected } from '@ericminassian/platform-core';
 import type { Tone } from './format.ts';
 
 export function statusTone(status: string): Tone {
@@ -11,15 +11,13 @@ export function statusTone(status: string): Tone {
   return 'muted';
 }
 
-/** `rolled_back` reads "Rolled back". */
-export const statusText = (status: string): string => {
-  const words = status.replace(/_/g, ' ');
-  return words.charAt(0).toUpperCase() + words.slice(1);
-};
-
 /** Whether the app's access closes `stage` to everyone it doesn't let in. */
 export const isProtected = (app: Pick<AppRecord, 'access'> | undefined, stage: string): boolean =>
   stageProtected(app?.access?.protect, stage);
+
+/** Whether nothing of the app was ever deployed, on any stage. */
+export const neverDeployed = (summary: Pick<AppSummary, 'stages'>): boolean =>
+  summary.stages.every((stage) => stage.currentDeployment === undefined);
 
 /**
  * Apps by org, orgs by name, when they're in more than one; otherwise one group without a name.

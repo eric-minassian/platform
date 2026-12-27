@@ -32,10 +32,12 @@ import { getKey, putKey, syncPlatformEntry } from './kvs.ts';
  */
 
 /**
- * How a namespace authorizes. Browsers never publish: only the stage role
- * (IAM, `appsync:EventPublish` on this namespace) can. Public stages
- * subscribe with the platform's API key; signed-in stages with a token the
- * platform's Lambda authorizer checks.
+ * How a namespace authorizes. Browsers never publish: only IAM can, the stage
+ * role on its own namespace (`appsync:EventPublish`) and the control plane.
+ * Public stages subscribe with the platform's API key; signed-in stages with
+ * a token the platform's Lambda authorizer checks. Subscribing with IAM is
+ * the control plane's, for the console's live view: no stage role may, and a
+ * browser has no AWS credentials to sign with.
  */
 export function namespaceAuthModes(subscribe: RealtimeSubscribe): {
   publishAuthModes: AuthMode[];
@@ -43,7 +45,10 @@ export function namespaceAuthModes(subscribe: RealtimeSubscribe): {
 } {
   return {
     publishAuthModes: [{ authType: 'AWS_IAM' }],
-    subscribeAuthModes: [{ authType: subscribe === 'public' ? 'API_KEY' : 'AWS_LAMBDA' }],
+    subscribeAuthModes: [
+      { authType: subscribe === 'public' ? 'API_KEY' : 'AWS_LAMBDA' },
+      { authType: 'AWS_IAM' },
+    ],
   };
 }
 
@@ -89,7 +94,7 @@ export const ensureChannelNamespace = Effect.fn('ensureChannelNamespace')(
           'appsync',
           new UpdateChannelNamespaceCommand({ apiId: spec.apiId, name: spec.name, ...modes }),
         );
-        yield* Effect.logInfo(`subscribers now ${spec.subscribe}`);
+        yield* Effect.logInfo(`updated who may subscribe (${spec.subscribe})`);
       }
       return {
         name: spec.name,

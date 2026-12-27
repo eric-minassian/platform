@@ -9,16 +9,19 @@ import {
   type EmailBindings,
   type EmailMessage,
   emailUsageDay,
+  encodeEmailTags,
   formatMailbox,
   isReservedEmailDomain,
+  type KeptEmailBody,
   LOCAL_MAIL_URL_ENV,
+  names,
   PROD_STAGE,
   telemetryKeys,
 } from '@ericminassian/platform-core';
 import { Clock, DateTime, Effect, Schema } from 'effect';
 import { Bindings, PlatformEnv } from './bindings.ts';
 import { AwsClients, aws, catchAws, AwsError, orDieAws } from './clients.ts';
-import { RequestContext } from './context.ts';
+import { nodeOf, RequestContext } from './context.ts';
 import { sdkSpan, uninstrumentedFetch } from './tracer.ts';
 
 /**
@@ -59,10 +62,8 @@ interface Normalized {
   subject: string;
   text: string;
   html?: string;
+  tag?: string;
 }
-
-/** SES message tag values: ASCII letters, digits, `_` and `-`, up to 256. */
-const TAG_VALUE = /^[A-Za-z0-9_-]{1,256}$/;
 
 export const makeEmail = Effect.gen(function* () {
   const b = yield* Bindings;
@@ -179,6 +180,30 @@ export const makeEmail = Effect.gen(function* () {
     return { id: mail.id };
   });
 
+  /**
+   * Keeps a sent message's body for the console (`email.keepBodies`). Best effort: it was sent, so a
+   * failure here is logged rather than the send's.
+   */
+  const keepBody = Effect.fnUntraced(function* (bucket: string, id: string, m: Normalized) {
+    const body: KeptEmailBody = {
+      ...(m.text ? { text: m.text } : {}),
+      ...(m.html ? { html: m.html } : {}),
+    };
+    const s3 = yield* clients.s3;
+    const { PutObjectCommand } = yield* Effect.promise(() => import('@aws-sdk/client-s3'));
+    yield* aws((signal) =>
+      s3.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: names.emailBodyKey(b.app, b.stage, id),
+          Body: JSON.stringify(body),
+          ContentType: 'application/json; charset=utf-8',
+        }),
+        { abortSignal: signal },
+      ),
+    );
+  });
+
   const deliverWithSes = Effect.fnUntraced(function* (e: EmailBindings, m: Normalized) {
     const to = m.to.filter((a) => !isReservedEmailDomain(a));
     const reserved = m.to.filter(isReservedEmailDomain);
@@ -191,7 +216,8 @@ export const makeEmail = Effect.gen(function* () {
     const day = yield* countRecipients(e, to.length);
     const ses = yield* clients.sesv2;
     const { SendEmailCommand } = yield* Effect.promise(() => import('@aws-sdk/client-sesv2'));
-    const trace = (yield* RequestContext)?.trace;
+    const ctx = yield* RequestContext;
+    const by = nodeOf(ctx);
     const out = yield* aws((signal) =>
       ses.send(
         new SendEmailCommand({
@@ -211,7 +237,15 @@ export const makeEmail = Effect.gen(function* () {
           // configuration set is the resource the tenant is tied to.
           ConfigurationSetName: e.tenant,
           TenantName: e.tenant,
-          ...(trace && TAG_VALUE.test(trace) ? { EmailTags: [{ Name: 'trace', Value: trace }] } : {}),
+          EmailTags: encodeEmailTags({
+            app: b.app,
+            stage: b.stage,
+            ...(m.tag === undefined ? {} : { tag: m.tag }),
+            ...(by === undefined ? {} : { by }),
+            ...(ctx ? { trace: ctx.trace } : {}),
+            bytes: Buffer.byteLength(m.subject + m.text + (m.html ?? '')),
+            kept: e.bodies !== undefined,
+          }),
         }),
         { abortSignal: signal },
       ),
@@ -219,6 +253,14 @@ export const makeEmail = Effect.gen(function* () {
       Effect.tapError(() => returnRecipients(e, day, to.length)),
       Effect.catchTag('AwsError', (err) => sesFailure(err, e.tenant, b.stage)),
     );
+    if (e.bodies !== undefined && out.MessageId !== undefined)
+      yield* keepBody(e.bodies, out.MessageId, m).pipe(
+        // The message is out: a bucket that stalls until the job runs out of time would send it again.
+        Effect.timeout('2 seconds'),
+        Effect.catchCause((cause) =>
+          Effect.logWarning('email.send: the message was sent, but its body was not kept', cause),
+        ),
+      );
     return { id: out.MessageId ?? randomUUID() };
   });
 
@@ -236,6 +278,7 @@ export const makeEmail = Effect.gen(function* () {
           subject: message.subject,
           text: message.text,
           ...(message.html !== undefined ? { html: message.html } : {}),
+          ...(message.tag !== undefined ? { tag: message.tag } : {}),
         };
         return yield* e.mode === 'local' ? deliverLocally(e, m) : deliverWithSes(e, m);
       }).pipe(sdkSpan('email.send', e.tenant));

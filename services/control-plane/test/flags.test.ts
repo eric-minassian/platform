@@ -7,6 +7,7 @@ import {
 } from '@ericminassian/platform-core';
 import { AppName, BadRequest } from '@ericminassian/platform-core/platform-api';
 import { Effect, Schema } from 'effect';
+import { TestClock } from 'effect/testing';
 import { describe, it } from 'vitest';
 import { flagSummary } from '../src/api/flags.ts';
 import { compare, DECIDE_MIN_UNITS, experimentResults, normalCdf } from '../src/experiments.ts';
@@ -20,7 +21,7 @@ import {
   withVariants,
 } from '../src/flags.ts';
 import type { DeploymentItem, ExperimentItem, FlagItem } from '../src/records.ts';
-import { apiTest, memoryState, refusal, type TestServices, testServices, type SeedApp } from './support.ts';
+import { apiTest, memoryState, refusal, shop, type TestServices, testServices } from './support.ts';
 
 const NOW = Date.parse('2026-11-28T12:00:00.000Z');
 
@@ -291,14 +292,6 @@ describe('experiment statistics', () => {
 
 // ------------------------------------------------------------------ the API
 
-const shop: SeedApp = {
-  name: 'shop',
-  repo: 'bob/shop',
-  owners: ['bob'],
-  createdBy: 'bob',
-  createdAt: '2026-11-01T00:00:00Z',
-};
-
 const live: DeploymentItem = {
   id: 'd1',
   app: 'shop',
@@ -373,9 +366,15 @@ describe('flags API', () => {
         const { flags } = yield* setup(
           { flags: [item('retired', { enabled: true, rollout: 10 })] },
           {
-            analytics: { exposures: () => Effect.succeed(new Map([['pricing', { control: 4, cheap: 3 }]])) },
+            analytics: {
+              exposures: () => Effect.succeed(new Map([['pricing', { control: [1, 3], cheap: [0, 3] }]])),
+            },
           },
         );
+        assert.deepStrictEqual((yield* flags())[1]?.exposureHours?.counts, {
+          control: [1, 3],
+          cheap: [0, 3],
+        });
         assert.deepStrictEqual(
           (yield* flags()).map((f) => [
             f.name,
@@ -454,6 +453,7 @@ describe('flags API', () => {
     'runs an experiment: starts it, refuses what it owns, stops it shipping a variant, and keeps it',
     () =>
       Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
         const counted: unknown[] = [];
         const { bob, document } = yield* setup(
           {},
@@ -524,6 +524,18 @@ describe('flags API', () => {
         assert.deepStrictEqual(
           yield* refusal(bob.flags.stopExperiment({ ...shopExperiment(x.id), payload: {} })),
           ['Conflict', 'stopped'],
+        );
+        // Both are in the app's activity, with the rules they changed; reverting is a new experiment's.
+        const { events } = yield* bob.changes.activity({
+          params: { app: AppName.make('shop') },
+          query: { group: 'flags' },
+        });
+        assert.sameDeepMembers(
+          events.map((e) => [e.kind, e.target, e.note, e.revert]),
+          [
+            ['experiment.start', 'pricing', undefined, undefined],
+            ['experiment.stop', 'pricing', 'Shipped cheap', undefined],
+          ],
         );
       }),
   );

@@ -1,0 +1,555 @@
+/*
+ * A list of lines or requests, wherever one is (`rows.ts`), the count of them over time over it, and a
+ * request opened in its row with its trace.
+ */
+@layer components {
+  /* ── The count over time ─────────────────────────────────────────────── */
+  .logs-hist {
+    flex: none;
+    padding: 0 var(--gutter) 4px calc(var(--gutter) - 8px);
+    border-bottom: 1px solid var(--divider);
+  }
+  p.logs-hist-none {
+    padding: 0 var(--gutter) 12px;
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 18px;
+  }
+  .logs-hist-head {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    min-width: 0;
+    height: 24px;
+    padding-left: 8px;
+    color: var(--text-2);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .logs-hist-n {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .logs-hist-n > strong {
+    color: var(--heading);
+    font-weight: 600;
+  }
+  .logs-hist-n > .dot {
+    width: 6px;
+    height: 6px;
+  }
+  .logs-hist-since {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .logs-hist-legend {
+    margin-left: auto;
+  }
+  .logs-hist-words {
+    padding: 4px 8px 8px;
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 18px;
+  }
+
+  /* ── Rows: a request, a run, a page view, or a line as it arrives ───────── */
+  .logs-flash {
+    flex: none;
+    padding: 12px var(--gutter);
+  }
+  .logs-rows {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .logs-row {
+    display: grid;
+    grid-template-columns: 96px 88px minmax(0, 1fr) 168px 64px;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    height: 32px;
+    padding: 0 var(--gutter);
+    border: 0;
+    border-bottom: 1px solid var(--divider-2);
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .logs-row:hover {
+    background: var(--hover);
+  }
+  .logs-row:focus-visible {
+    border-radius: 0;
+    outline-offset: -2px;
+  }
+  .logs-row[data-loading] {
+    cursor: default;
+  }
+  .logs-row[data-loading]:hover {
+    background: none;
+  }
+  .logs-head {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    flex: none;
+    height: 32px;
+    border-bottom: 1px solid var(--divider);
+    background: var(--surface);
+    color: var(--text-2);
+    font: 500 12px/16px var(--font-ui);
+    cursor: default;
+  }
+  .logs-head:hover {
+    background: var(--surface);
+  }
+  .logs-item[data-open] > .logs-row,
+  .logs-row[aria-selected='true'] {
+    border-bottom: 0;
+    background: var(--selected);
+    box-shadow: inset 2px 0 0 var(--selected-border);
+  }
+  /* A line that has just arrived: its row lights up, once. */
+  .logs-row[data-fresh] {
+    animation: logs-fresh 1.4s var(--ease-responsive);
+  }
+  @keyframes logs-fresh {
+    from {
+      background: var(--active);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .logs-row[data-fresh] {
+      animation: none;
+    }
+  }
+  .logs-time {
+    overflow: hidden;
+    color: var(--text-2);
+    font: 400 12px/18px var(--font-code);
+    white-space: nowrap;
+  }
+  .logs-status {
+    min-width: 0;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .logs-status.mono {
+    font-size: 12px;
+  }
+  .logs-status[data-tone='bad'] {
+    color: var(--bad);
+  }
+  .logs-status[data-tone='warn'] {
+    color: var(--warn);
+  }
+  .logs-what {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .logs-verb {
+    flex: none;
+    min-width: 40px;
+    color: var(--text-2);
+    font: 400 11px/16px var(--font-code);
+  }
+  .logs-name,
+  .logs-note {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    font: 400 12px/18px var(--font-code);
+    text-overflow: ellipsis;
+  }
+  .logs-name {
+    color: var(--heading);
+  }
+  /* A box a hundredth of a pixel short of its name would cut it to an ellipsis. */
+  .logs-name:has(+ .logs-note) {
+    flex-shrink: 0;
+    max-width: 100%;
+  }
+  .logs-name[data-tone='bad'] {
+    color: var(--bad);
+  }
+  .logs-name[data-tone='warn'] {
+    color: var(--warn);
+  }
+  .logs-note {
+    color: var(--text-2);
+  }
+  .logs-error {
+    flex: none;
+    max-width: 40%;
+    overflow: hidden;
+    color: var(--bad);
+    font: 400 12px/18px var(--font-code);
+    text-overflow: ellipsis;
+  }
+  .logs-dur {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 52px;
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
+    font-size: 12px;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .logs-dur-bar {
+    height: 4px;
+    overflow: hidden;
+    border-radius: 2px;
+    background: var(--data-soft);
+  }
+  .logs-dur-bar > span {
+    display: block;
+    height: 100%;
+    border-radius: 2px;
+    background: var(--data);
+  }
+  .logs-row[data-loading] .logs-dur > .skeleton:last-child {
+    justify-self: end;
+  }
+  .logs-source {
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .log-match {
+    border-radius: 2px;
+    background: var(--warn-chip);
+    box-shadow: 0 0 0 1px var(--warn-edge);
+    color: inherit;
+  }
+
+  /* ── A row, opened: everything it did ────────────────────────────────── */
+  .logs-open {
+    padding: 4px var(--gutter) 16px;
+    border-bottom: 1px solid var(--divider);
+    background: var(--selected);
+    box-shadow: inset 2px 0 0 var(--selected-border);
+  }
+  .logs-open-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 32px;
+    margin-bottom: 6px;
+  }
+  .logs-open-meta {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .logs-open-meta .mono {
+    font-size: 12px;
+  }
+  .logs-open-meta > :not(:last-child)::after {
+    content: '·';
+    display: inline-block;
+    margin: 0 8px;
+    color: var(--text-2);
+  }
+  .logs-open-ways {
+    display: flex;
+    flex: none;
+    gap: 2px;
+  }
+  .logs-open-note {
+    margin-top: 10px;
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 18px;
+    text-wrap: pretty;
+  }
+
+  /* ── A trace as a tree: its spans, and under each what it logged ─────────── */
+  .tree {
+    --tree-name: 300px;
+    --tree-indent: 14px;
+    overflow: hidden;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+  }
+  .tree-axis,
+  .tree-span {
+    display: grid;
+    grid-template-columns: var(--tree-name) minmax(0, 1fr) 60px;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    padding: 0 12px;
+  }
+  .tree-axis {
+    height: 26px;
+    border-bottom: 1px solid var(--divider-2);
+    color: var(--text-2);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tree-span {
+    height: 28px;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  div.tree-span {
+    cursor: default;
+  }
+  button.tree-span:hover {
+    background: var(--hover);
+  }
+  .tree-span[aria-expanded='true'] {
+    background: var(--nav-current);
+  }
+  .tree-span:focus-visible {
+    border-radius: 0;
+    outline-offset: -2px;
+  }
+  .tree-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding-left: calc(var(--depth) * var(--tree-indent));
+    color: var(--heading);
+    font: 400 12px/18px var(--font-code);
+  }
+  .tree-name > .icon {
+    flex: none;
+    color: var(--text-2);
+  }
+  .tree-track {
+    position: relative;
+    height: 16px;
+  }
+  .tree-bar {
+    position: absolute;
+    top: 4px;
+    height: 8px;
+    min-width: 2px;
+    overflow: hidden;
+    border-radius: 2px;
+    background: var(--data-strong);
+  }
+  .tree-span[data-root] .tree-bar {
+    background: var(--data);
+  }
+  /* Bars stay neutral: a span that failed ends in red, where it stopped. */
+  .tree-span[data-failed] .tree-bar::after {
+    content: '';
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: 3px;
+    background: var(--bad-edge);
+  }
+  .tree-dur {
+    color: var(--text-2);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .tree-line {
+    display: grid;
+    grid-template-columns: 58px 38px minmax(0, 1fr);
+    gap: 8px;
+    padding: 2px 12px 2px calc(16px + var(--depth) * var(--tree-indent));
+    font: 400 12px/18px var(--font-code);
+  }
+  .tree-line[data-tone='bad'] {
+    box-shadow: inset 2px 0 0 var(--bad-edge);
+  }
+  .tree-line-at,
+  .tree-line-level {
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .tree-line[data-tone='bad'] :is(.tree-line-level, .tree-line-text) {
+    color: var(--bad);
+  }
+  .tree-line[data-tone='warn'] .tree-line-level {
+    color: var(--warn);
+  }
+  .tree-line-text {
+    min-width: 0;
+    color: var(--heading);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .tree-line-frame {
+    display: block;
+    color: var(--text-2);
+  }
+  .tree-attrs {
+    display: grid;
+    gap: 4px;
+    margin: 0;
+    padding: 6px 12px 8px calc(16px + var(--depth) * var(--tree-indent));
+    border-block: 1px solid var(--divider-2);
+    background: var(--subtle);
+    font-size: 12px;
+  }
+  .tree-attrs > div {
+    display: grid;
+    grid-template-columns: 110px minmax(0, 1fr);
+    gap: 12px;
+  }
+  .tree-attrs dt {
+    color: var(--text-2);
+    line-height: 18px;
+  }
+  .tree-attrs dd {
+    min-width: 0;
+    margin: 0;
+    overflow-wrap: anywhere;
+    color: var(--heading);
+    font: 400 12px/18px var(--font-code);
+  }
+  .tree-rest {
+    display: block;
+    padding: 6px 12px 8px;
+    border-top: 1px solid var(--divider-2);
+    font-size: 12px;
+  }
+  @media (max-width: 767px) {
+    .logs-hist {
+      padding: 0 8px 4px 0;
+    }
+    .logs-hist-head {
+      padding-left: var(--gutter);
+    }
+    .logs-hist-words {
+      padding-inline: var(--gutter) 8px;
+    }
+    .logs-hist-legend,
+    .logs-hist-since {
+      display: none;
+    }
+    .logs-row.logs-head {
+      display: none;
+    }
+    .logs-row {
+      grid-template-areas:
+        'what status'
+        'time dur';
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 4px 12px;
+      height: auto;
+      min-height: 52px;
+      padding: 8px var(--gutter);
+    }
+    .logs-row > .contents > .logs-what,
+    .logs-row > .logs-what {
+      grid-area: what;
+    }
+    .logs-row .logs-status {
+      grid-area: status;
+      justify-self: end;
+    }
+    .logs-row .logs-time {
+      grid-area: time;
+      font-size: 11px;
+    }
+    .logs-row .logs-dur {
+      grid-area: dur;
+      display: block;
+    }
+    .logs-row .logs-source,
+    .logs-row .logs-dur-bar {
+      display: none;
+    }
+    .logs-row[data-loading] > span {
+      display: flex;
+      align-items: center;
+      min-height: 18px;
+    }
+    .logs-verb {
+      min-width: 0;
+    }
+    .logs-open {
+      padding: 4px var(--gutter) 12px;
+    }
+    .logs-open-head {
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 4px 0;
+    }
+    .logs-open-meta {
+      flex: 1 0 100%;
+      flex-wrap: wrap;
+    }
+    .logs-open-ways {
+      flex-wrap: wrap;
+      margin-left: -8px;
+    }
+    .logs-open-ways > .btn {
+      height: 36px;
+    }
+    .tree {
+      --tree-indent: 10px;
+    }
+    /* The bars run the screen's width, and so does their ruler. */
+    .tree-axis {
+      grid-template-columns: minmax(0, 1fr);
+      padding: 0 10px;
+    }
+    .tree-axis > :not(.trace-ruler) {
+      display: none;
+    }
+    .tree-span {
+      grid-template-areas:
+        'name dur'
+        'track track';
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 4px 8px;
+      height: auto;
+      padding: 8px 10px;
+    }
+    .tree > .contents ~ .contents > .tree-span {
+      border-top: 1px solid var(--divider-2);
+    }
+    .tree-name {
+      grid-area: name;
+    }
+    .tree-dur {
+      grid-area: dur;
+    }
+    .tree-track {
+      grid-area: track;
+    }
+    .tree-line {
+      grid-template-columns: auto minmax(0, 1fr);
+      padding: 2px 10px 4px calc(10px + var(--depth) * var(--tree-indent));
+    }
+    .tree-line-at {
+      display: none;
+    }
+    .tree-attrs {
+      padding-left: 10px;
+    }
+    .tree-attrs > div {
+      grid-template-columns: 90px minmax(0, 1fr);
+    }
+  }
+}

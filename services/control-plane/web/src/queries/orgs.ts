@@ -1,5 +1,5 @@
 import { OrgRecord, PlatformMember } from '@ericminassian/platform-core';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { Query } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
@@ -55,3 +55,5 @@ export class ListMembers extends Query.Service<ListMembers>()('console/orgs/List
     ),
   );
 }
+
+export const OrgsLive = Layer.mergeAll(ListOrgs.layer, GetOrg.layer, ListMembers.layer);

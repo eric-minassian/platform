@@ -8,7 +8,7 @@ describe('sign-in', () => {
   it.live('signing in goes through GitHub and comes back to the page asked for', () =>
     withConsole('/login?redirect=%2Fapps%2Fatlas%2Flogs', (play) =>
       Effect.gen(function* () {
-        yield* play.expect(HtmlLocator.role('heading', { name: 'Sign in' })).toExist();
+        yield* play.expect(HtmlLocator.role('heading', { name: 'Sign in to Platform' })).toExist();
         yield* play
           .expect(HtmlLocator.role('link', { name: 'Sign in with GitHub' }))
           .toHaveAttribute('href', '/auth/github/login?redirect=%2Fapps%2Fatlas%2Flogs');
@@ -23,7 +23,7 @@ describe('sign-in', () => {
     withConsole('/login?denied=octocat', (play) =>
       play
         .expect(HtmlLocator.role('alert').pipe(Locator.inside(HtmlLocator.role('main'))))
-        .toHaveText(/@octocat isn't a member/),
+        .toHaveText(/@octocat isn’t a member/),
     ),
   );
 });

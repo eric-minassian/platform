@@ -10,9 +10,11 @@ import {
   type AnalyticsDimension,
   type AnalyticsFilters,
   type AnalyticsStep,
+  autoQueryResolution,
   type BreakdownRow,
   type BrowserDimension,
   type ErrorGroup,
+  type EventWhere,
   type Experiment,
   type FlagState,
   type FunnelWithin,
@@ -29,14 +31,18 @@ import {
   VITALS,
   type Vital,
   vitalAttr,
-  vitalShares,
+  storedHorizonMs,
 } from '@ericminassian/platform-core';
+import { EVENT_GROUPS, EVENT_LINES_SHOWN, sessionPath } from '../analytics/queries.ts';
+import { vitalSpread, vitalSummaries } from '../analytics/rollups.ts';
 import type { VariantCounts } from '../experiments.ts';
 import { traceSummary } from '../insights.ts';
 import { toLogLine } from '../logs.ts';
 import { vitalPct } from '../telemetry/query.ts';
-import { type DemoApp, diurnal, inIncident, noise, nowMinute, T0 } from './data.ts';
-import { requestsAt, revAt, type Window } from './observe.ts';
+import { type DemoApp, diurnal, inIncident, lnCdf, noise, nowMinute, revAt, stageScale, T0 } from './data.ts';
+import { passesTrace, type TracePicks } from './jobs.ts';
+import { requestsAt, type Window } from './observe.ts';
+import { recordingOf } from './recording.ts';
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
@@ -79,7 +85,9 @@ export interface DemoAnalytics {
   readonly replay: number;
   /** Share of sessions signed in. */
   readonly signedIn: number;
-  readonly flags: Readonly<Record<string, { readonly variants?: ReadonlyArray<string> }>>;
+  readonly flags: Readonly<
+    Record<string, { readonly description?: string; readonly variants?: ReadonlyArray<string> }>
+  >;
 }
 
 const dims = <T extends string>(...rows: ReadonlyArray<readonly [T, number]>) => rows;
@@ -208,9 +216,9 @@ const ANALYTICS: Record<string, DemoAnalytics> = {
     replay: 0.25,
     signedIn: 0.34,
     flags: {
-      'new-ranking': {},
-      'source-health': {},
-      'search-layout': { variants: ['list', 'cards'] },
+      'new-ranking': { description: 'Ranks results with api.example.net instead of by date' },
+      'source-health': { description: 'Shows each source’s last fetch and failures in the list' },
+      'search-layout': { variants: ['list', 'cards'], description: 'How search results are laid out' },
     },
   },
   notes: {
@@ -239,7 +247,7 @@ const ANALYTICS: Record<string, DemoAnalytics> = {
     ],
     replay: 0,
     signedIn: 0.71,
-    flags: { 'cursor-trails': {} },
+    flags: { 'cursor-trails': { description: 'Draws a fading trail behind other people’s cursors' } },
   },
   shortlinks: {
     peak: 0.6,
@@ -258,8 +266,6 @@ const ANALYTICS: Record<string, DemoAnalytics> = {
   },
 };
 
-export const analyticsOf = (app: string): DemoAnalytics | undefined => ANALYTICS[app];
-
 /** What a demo app's `plat.config.ts` says of analytics and flags. */
 export function manifestAnalytics(app: string) {
   const a = ANALYTICS[app];
@@ -270,12 +276,13 @@ export function manifestAnalytics(app: string) {
       replay: a.replay || false,
     },
     flags: Object.fromEntries(
-      Object.entries(a.flags).map(([name, f]) => [name, f.variants ? { variants: [...f.variants] } : {}]),
+      Object.entries(a.flags).map(([name, { description, variants }]) => [
+        name,
+        { ...(description ? { description } : {}), ...(variants ? { variants: [...variants] } : {}) },
+      ]),
     ),
   };
 }
-
-const scaleFor = (stage: string) => (stage === 'prod' ? 1 : 0.04);
 
 // ---------------------------------------------------------------------------
 // Traffic
@@ -285,18 +292,26 @@ const scaleFor = (stage: string) => (stage === 'prod' ? 1 : 0.04);
 export function viewsAt(a: DemoAnalytics, stage: string, ts: number): number {
   // The demo's clock runs, as the rest of its telemetry's does: there are views up to now.
   if (ts > nowMinute()) return 0;
-  const rate = a.peak * diurnal(ts) * (0.75 + 0.5 * noise(ts, 401)) * scaleFor(stage);
+  const rate = a.peak * diurnal(ts) * (0.75 + 0.5 * noise(ts, 401)) * stageScale(stage);
   return Math.max(0, Math.round(rate + noise(ts, 402) - 0.5));
 }
 
-/** Page views over `[from, from + step)`: every minute up to an hour, a scaled sample of 30 beyond. */
+/**
+ * Page views over `[from, from + step)`: every minute up to half an hour, a scaled sample of about 30
+ * beyond. The minutes sampled are the clock's (every fifth hour, say), not counted from `from`, so
+ * the last seven days come to the same a minute later.
+ */
 export function viewsIn(a: DemoAnalytics, stage: string, from: number, step: number): number {
   const minutes = Math.max(1, Math.round(step / MIN));
-  const sample = Math.min(minutes, 30);
-  const stride = minutes / sample;
+  const stride = Math.ceil(minutes / 30) * MIN;
+  const start = stride === MIN ? from : Math.ceil(from / stride) * stride;
   let views = 0;
-  for (let i = 0; i < sample; i++) views += viewsAt(a, stage, from + Math.floor(i * stride) * MIN);
-  return Math.round(views * stride);
+  let sampled = 0;
+  for (let t = start; t < from + minutes * MIN; t += stride) {
+    views += viewsAt(a, stage, t);
+    sampled++;
+  }
+  return Math.round((views * minutes) / Math.max(sampled, 1));
 }
 
 /** A share of a count, jittered per key so rows differ from period to period. */
@@ -338,15 +353,19 @@ interface Totals {
 /** Errors per page view: the incident broke `/sources` in the browser too. */
 const errorRate = (ts: number) => (inIncident(ts) ? 0.035 : 0.0035);
 
+/**
+ * One bucket's counts, not rounded: a small share of it is less than one of anything, and rounded a
+ * bucket at a time a day of them would add up to nothing. `whole` rounds what's shown.
+ */
 function totalsIn(a: DemoAnalytics, stage: string, from: number, step: number, share = 1): Totals {
-  const views = Math.round(viewsIn(a, stage, from, step) * share);
-  const started = Math.round(views / a.pagesPerSession);
+  const views = viewsIn(a, stage, from, step) * share;
+  const started = views / a.pagesPerSession;
   return {
-    visitors: Math.round(started * 0.83),
+    visitors: started * 0.83,
     views,
     sessions: started,
-    bounces: Math.round(started * a.bounceRate * (0.9 + 0.2 * noise(from, 411))),
-    visMs: Math.round(views * a.visibleMs * (0.85 + 0.3 * noise(from, 412))),
+    bounces: started * a.bounceRate * (0.9 + 0.2 * noise(from, 411)),
+    visMs: views * a.visibleMs * (0.85 + 0.3 * noise(from, 412)),
     errors: Math.round(views * errorRate(from + step / 2) + noise(from, 413) * 0.8),
   };
 }
@@ -364,6 +383,15 @@ const addTotals = (into: Totals, t: Totals) => {
   for (const k of Object.keys(into) as Array<keyof Totals>) into[k] += t[k];
 };
 
+const whole = (t: Totals): Totals => ({
+  visitors: Math.round(t.visitors),
+  views: Math.round(t.views),
+  sessions: Math.round(t.sessions),
+  bounces: Math.round(t.bounces),
+  visMs: Math.round(t.visMs),
+  errors: t.errors,
+});
+
 const zero = (): Totals => ({ visitors: 0, views: 0, sessions: 0, bounces: 0, visMs: 0, errors: 0 });
 
 export function summary(
@@ -377,14 +405,21 @@ export function summary(
   const step = QUERY_RESOLUTION_MS[res];
   const share = a ? filterShare(a, filters) : 0;
   const series = buckets(w, res).map((t) => {
-    const b = a ? totalsIn(a, stage, t, step, share) : zero();
-    return { t: iso(t), visitors: b.visitors, views: b.views, sessions: b.sessions };
+    const b = a ? whole(totalsIn(a, stage, t, step, share)) : zero();
+    return {
+      t: iso(t),
+      visitors: b.visitors,
+      views: b.views,
+      sessions: b.sessions,
+      bounces: b.bounces,
+      visMs: b.visMs,
+    };
   });
   const sum = (from: number, to: number) => {
     const out = zero();
     if (!a) return out;
     for (const t of buckets({ from, to }, res)) addTotals(out, totalsIn(a, stage, t, step, share));
-    return out;
+    return whole(out);
   };
   const length = w.to - w.from;
   const live = a ? Math.round(viewsIn(a, stage, nowMinute() - 5 * MIN, 5 * MIN) / a.pagesPerSession) : 0;
@@ -401,6 +436,25 @@ export function summary(
   };
 }
 
+/** The sessions that began on a page, a view each so never more than its views, and those that bounced. */
+const entriesOf = (
+  a: DemoAnalytics,
+  /** Every page's sessions, and this one's views. */
+  of: { readonly sessions: number; readonly views: number },
+  p: DemoPage,
+  i: number,
+  at: number,
+) => {
+  const entries = Math.min(part(of.sessions, p.entry, 60 + i, at), Math.round(of.views * 0.9));
+  return { entries, entryBounces: Math.round(entries * a.bounceRate * (0.7 + 0.6 * noise(at, 70 + i))) };
+};
+
+/** The page the demo's browser errors are thrown on (`browserErrorGroups`). */
+const erroredPage = (app: string) => (app === 'atlas' ? '/sources' : undefined);
+/** A window's browser errors, by the hour, so an incident's are counted at its own rate. */
+const errorsIn = (a: DemoAnalytics, stage: string, w: Window) =>
+  buckets(w, '1h').reduce((n, t) => n + totalsIn(a, stage, t, HOUR).errors, 0);
+
 export function breakdown(
   app: DemoApp,
   stage: string,
@@ -412,50 +466,53 @@ export function breakdown(
   const a = ANALYTICS[app.record.name];
   const source = filters?.length ? ('insights' as const) : ('rollups' as const);
   if (!a) return { by, rows: [], source };
-  const total = totalsIn(
-    a,
-    stage,
-    w.from,
-    w.to - w.from,
-    filterShare(
-      a,
-      filters?.filter((f) => f.dim !== by),
-    ),
-  );
+  const others = filters?.filter((f) => f.dim !== by) ?? [];
+  const total = totalsIn(a, stage, w.from, w.to - w.from, filterShare(a, others));
+  // A value counts what the summary filtered to it does, so picking one shows the same figures.
+  const res = autoQueryResolution(w.from, w.to, w.to, Infinity, 60);
+  const counted = (value: string) => {
+    const share = filterShare(a, [...others, { dim: by, value }]);
+    const sum = zero();
+    for (const t of buckets(w, res)) addTotals(sum, totalsIn(a, stage, t, QUERY_RESOLUTION_MS[res], share));
+    return whole(sum);
+  };
   const rows: BreakdownRow[] =
     by === 'page'
-      ? a.pages.map((p, i) => ({
-          value: p.route,
-          views: part(total.views, p.share, 20 + i, w.from),
-          ...(source === 'rollups' ? { visMs: part(total.visMs, p.share, 30 + i, w.from) } : {}),
-          ...(source === 'insights'
-            ? {
-                sessions: part(total.sessions, p.share * 1.3, 40 + i, w.from),
-                visitors: part(total.visitors, p.share * 1.3, 50 + i, w.from),
-              }
-            : {}),
-        }))
+      ? a.pages.map((p, i) => {
+          const seen = counted(p.route);
+          return {
+            value: p.route,
+            views: seen.views,
+            ...(source === 'rollups'
+              ? {
+                  visMs: seen.visMs,
+                  ...entriesOf(a, { sessions: total.sessions, views: seen.views }, p, i, w.from),
+                  errors: erroredPage(app.record.name) === p.route ? errorsIn(a, stage, w) : 0,
+                }
+              : { sessions: seen.sessions, visitors: seen.visitors }),
+          };
+        })
       : by === 'entry'
         ? a.pages.map((p, i) => {
-            const started = part(total.sessions, p.entry, 60 + i, w.from);
-            return {
-              value: p.route,
-              sessions: started,
-              bounces: Math.round(started * a.bounceRate * (0.7 + 0.6 * noise(w.from, 70 + i))),
-            };
+            const { entries, entryBounces } = entriesOf(
+              a,
+              { sessions: total.sessions, views: total.views * p.share },
+              p,
+              i,
+              w.from,
+            );
+            return { value: p.route, sessions: entries, bounces: entryBounces };
           })
-        : DIMENSIONS[by].map(([value, share], i) => {
-            const started = part(total.sessions, share, 80 + i, w.from);
-            const counted = by !== 'referrer' && !by.startsWith('utm_');
+        : DIMENSIONS[by].map(([value], i) => {
+            const seen = counted(value);
+            const rolledUp = by !== 'referrer' && !by.startsWith('utm_');
             return {
               value,
-              sessions: started,
-              visitors: Math.round(started * 0.83),
-              ...(counted || source === 'insights'
-                ? { views: part(total.views, share, 90 + i, w.from) }
-                : {}),
-              ...(counted && source === 'rollups'
-                ? { bounces: Math.round(started * a.bounceRate * (0.8 + 0.4 * noise(w.from, 100 + i))) }
+              sessions: seen.sessions,
+              visitors: seen.visitors,
+              ...(rolledUp || source === 'insights' ? { views: seen.views } : {}),
+              ...(rolledUp && source === 'rollups'
+                ? { bounces: Math.round(seen.sessions * a.bounceRate * (0.8 + 0.4 * noise(w.from, 100 + i))) }
                 : {}),
             };
           });
@@ -478,36 +535,27 @@ export function breakdown(
 // Vitals
 // ---------------------------------------------------------------------------
 
-function erf(x: number): number {
-  const s = Math.sign(x);
-  const t = 1 / (1 + 0.3275911 * Math.abs(x));
-  return (
-    s *
-    (1 -
-      ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) *
-        t *
-        Math.exp(-x * x))
-  );
-}
+/** How widely a page's loads spread: CLS is mostly near zero with a long tail, the timings less so. */
+const spreadOf = (vital: Vital) => (vital === 'cls' ? 1.1 : 0.55);
 
 /** `count` values of a vital spread log-normally around `median` over its buckets. */
 export function vitalHistogramFor(vital: Vital, count: number, median: number): number[] {
   const { bounds } = VITAL_SPECS[vital];
-  // CLS is mostly near zero with a long tail; the timings spread less.
-  const sigma = vital === 'cls' ? 1.1 : 0.55;
+  const sigma = spreadOf(vital);
   const mu = Math.log(Math.max(median, 1e-4));
-  const cdf = (x: number) => (x <= 0 ? 0 : 0.5 * (1 + erf((Math.log(x) - mu) / (sigma * Math.SQRT2))));
   const edges = [0, ...bounds, Number.POSITIVE_INFINITY];
-  return edges.slice(0, -1).map((lo, i) => {
-    const hi = edges[i + 1]!;
-    return Math.round(count * ((hi === Number.POSITIVE_INFINITY ? 1 : cdf(hi)) - cdf(lo)));
-  });
+  return edges
+    .slice(0, -1)
+    .map((lo, i) => Math.round(count * (lnCdf(edges[i + 1]!, mu, sigma) - lnCdf(lo, mu, sigma))));
 }
 
 const DEVICE_FACTOR: Record<string, number> = { desktop: 0.85, mobile: 1.45, tablet: 1.15 };
 
-/** A page's median of a vital at `ts` on a device: `/sources` loaded slowly during the incident. */
-function medianOf(p: DemoPage, vital: Vital, ts: number, device = 1): number {
+/**
+ * A page's median of a vital at `ts` on a device: `/sources` loaded slowly during the incident. It
+ * wanders a little from one `wander` to the next.
+ */
+function medianOf(p: DemoPage, vital: Vital, ts: number, device = 1, wander = ts): number {
   const base =
     vital === 'lcp'
       ? p.lcp
@@ -519,7 +567,15 @@ function medianOf(p: DemoPage, vital: Vital, ts: number, device = 1): number {
             ? p.lcp * 0.62
             : p.lcp * 0.21;
   const slow = p.route === '/sources' && vital === 'lcp' && inIncident(ts) ? 1.9 : 1;
-  return base * device * slow * (0.9 + 0.2 * noise(ts, 120 + p.route.length));
+  return base * device * slow * (0.9 + 0.2 * noise(wander, 120 + p.route.length));
+}
+
+/** One load's value: its page's median, spread as `vitalHistogramFor` spreads them all. */
+function loadOf(p: DemoPage, vital: Vital, ts: number, dev: DemoSession['dev']): number {
+  const u = Math.min(0.999, Math.max(0.001, noise(ts, 230 + VITALS.indexOf(vital))));
+  // The logistic's quantile, scaled to the normal's.
+  const z = Math.log(u / (1 - u)) / 1.7;
+  return medianOf(p, vital, ts, DEVICE_FACTOR[dev]) * Math.exp(spreadOf(vital) * z);
 }
 
 function vitalHistograms(
@@ -531,6 +587,10 @@ function vitalHistograms(
   device = 1,
 ) {
   const views = viewsIn(a, stage, from, step);
+  const middle = from + step / 2;
+  // A window's own medians hold still while it slides by the minute, for as long as it is, or a day.
+  const held = Math.min(step, DAY);
+  const wander = Math.floor(middle / held) * held;
   return Object.fromEntries(
     VITALS.map((vital) => {
       const hist = Array.from({ length: VITAL_SPECS[vital].bounds.length + 1 }, () => 0);
@@ -540,7 +600,7 @@ function vitalHistograms(
         const h = vitalHistogramFor(
           vital,
           views * p.share * reported,
-          medianOf(p, vital, from + step / 2, device),
+          medianOf(p, vital, middle, device, wander),
         );
         h.forEach((n, i) => (hist[i]! += n));
       }
@@ -579,33 +639,33 @@ export function vitals(
       source,
     };
   const all = vitalHistograms(a, stage, w.from, w.to - w.from, pages, device);
-  const views = viewsIn(a, stage, w.from, w.to - w.from);
+  const views =
+    viewsIn(a, stage, w.from, w.to - w.from) *
+    filterShare(
+      a,
+      filters?.filter((f) => f.dim !== 'page'),
+    );
   return {
     stage,
     from: iso(w.from),
     to: iso(w.to),
     res,
-    vitals: VITALS.map((vital) => {
-      const shares = vitalShares(vital, all[vital]);
-      const r = (x: number) => Math.round(x * 10_000) / 10_000;
-      return {
-        vital,
-        count: all[vital].reduce((s, n) => s + n, 0),
-        p75: vitalPct(vital, all[vital], 75),
-        good: shares ? r(shares.good) : 0,
-        needsImprovement: shares ? r(shares.needsImprovement) : 0,
-        poor: shares ? r(shares.poor) : 0,
-      };
-    }),
+    vitals: vitalSummaries(all),
     series: buckets(w, res).map((t) => ({
       t: iso(t),
       ...p75s(vitalHistograms(a, stage, t, step, pages, device)),
     })),
-    pages: pages.map((p) => ({
-      route: p.route,
-      views: Math.round(views * p.share),
-      ...p75s(vitalHistograms(a, stage, w.from, w.to - w.from, [p], device)),
-    })),
+    pages: pages.map((p) => {
+      const h = vitalHistograms(a, stage, w.from, w.to - w.from, [p], device);
+      const { split, hist } = vitalSpread(h);
+      return {
+        route: p.route,
+        views: Math.round(views * p.share),
+        ...p75s(h),
+        split,
+        ...(source === 'rollups' ? { hist } : {}),
+      };
+    }),
     devices: DIMENSIONS.device
       .filter(([d]) => !deviceFilter || d === deviceFilter)
       .map(([d, share]) => ({
@@ -673,6 +733,75 @@ export function vitalElements(
   };
 }
 
+/** How many sessions back the demo looks for a page's slowest visits. */
+const VISITS_LOOKED_THROUGH = 3_000;
+
+/**
+ * The page's slowest visits: the values its sessions' own lines report (`sessionItems`), each session once.
+ */
+export function vitalVisits(
+  app: DemoApp,
+  stage: string,
+  w: Window,
+  o: {
+    readonly vital: Vital;
+    readonly route: string;
+    readonly filters: AnalyticsFilters;
+    readonly limit: number;
+  },
+) {
+  const a = ANALYTICS[app.record.name];
+  const kept = (dim: AnalyticsDimension, value: string) => {
+    const wanted = o.filters.filter((f) => f.dim === dim).map((f) => f.value);
+    return wanted.length === 0 || wanted.includes(value);
+  };
+  const line = o.vital === 'ttfb' || o.vital === 'fcp' ? 'view' : 'leave';
+  const rows: Array<{
+    sid: string;
+    ts: string;
+    value: number;
+    user?: string;
+    country: string;
+    dev: string;
+    br: string;
+  }> = [];
+  let looked = 0;
+  if (a)
+    for (const s of sessionsBack(a, stage, w)) {
+      if (++looked > VISITS_LOOKED_THROUGH) break;
+      if (!s.pages.some((p) => p.route === o.route)) continue;
+      if (
+        !kept('country', s.country) ||
+        !kept('device', s.dev) ||
+        !kept('browser', s.br) ||
+        !kept('os', s.os)
+      )
+        continue;
+      const worst = sessionItems(app, stage, s)
+        .flatMap(({ ts, event }) =>
+          event.t === line && 'route' in event && event.route === o.route
+            ? [{ ts, value: (event as Partial<Record<Vital, number>>)[o.vital] }]
+            : [],
+        )
+        .flatMap(({ ts, value }) => (value === undefined ? [] : [{ ts, value }]))
+        .toSorted((x, y) => y.value - x.value)[0];
+      if (worst)
+        rows.push({
+          sid: s.sid,
+          ...worst,
+          ...(s.user ? { user: s.user } : {}),
+          country: s.country,
+          dev: s.dev,
+          br: s.br,
+        });
+    }
+  return {
+    vital: o.vital,
+    route: o.route,
+    rows: rows.toSorted((x, y) => y.value - x.value).slice(0, o.limit),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Events, funnels, retention
 // ---------------------------------------------------------------------------
@@ -713,15 +842,53 @@ const eventCount = (a: DemoAnalytics, stage: string, e: DemoEvent, from: number,
       noise(from, 600 + e.name.length),
   );
 
-/** The props an event's latest lines carry: the demo's events carry every one of theirs on each line. */
-export function eventPropNames(app: DemoApp, stage: string, w: Window, name: string) {
+/** An event's count over a window, by the buckets a chart of the window would use, so the two agree. */
+const eventTotal = (a: DemoAnalytics, stage: string, e: DemoEvent, w: Window) => {
+  const res = autoQueryResolution(w.from, w.to, Date.now(), storedHorizonMs('1m'));
+  return buckets(w, res).reduce((n, t) => n + eventCount(a, stage, e, t, QUERY_RESOLUTION_MS[res]), 0);
+};
+
+const eventOf = (app: DemoApp, name: string) => {
   const a = ANALYTICS[app.record.name];
   const e = a?.events.find((x) => x.name === name);
-  const seen = a && e ? Math.min(500, Math.round(viewsIn(a, stage, w.from, w.to - w.from) * e.rate)) : 0;
+  return a && e ? { a, e } : undefined;
+};
+
+/** Who did an event `count` times: fewer than the times it was done, in a bucket as in a window. */
+const peopleOf = (count: number, share: number) => (count ? Math.max(1, Math.round(count * share)) : 0);
+
+/** How many sessions back the demo looks for an event's newest lines. */
+const LINES_LOOKED_THROUGH = 4_000;
+
+/** The props an event's latest lines carry (the demo's events carry every one of theirs), and the newest. */
+export function eventPropNames(app: DemoApp, stage: string, w: Window, name: string) {
+  const found = eventOf(app, name);
+  const seen = found ? Math.min(500, eventTotal(found.a, stage, found.e, w)) : 0;
+  const latest: Array<{
+    ts: string;
+    sid: string;
+    user?: string;
+    props?: Readonly<Record<string, string>>;
+  }> = [];
+  if (found && seen) {
+    let looked = 0;
+    for (const s of sessionsBack(found.a, stage, w)) {
+      if (latest.length >= EVENT_LINES_SHOWN || ++looked > LINES_LOOKED_THROUGH) break;
+      for (const line of s.events)
+        if (line.name === name && line.at <= Math.min(w.to, Date.now()))
+          latest.push({
+            ts: iso(line.at),
+            sid: s.sid,
+            ...(s.user ? { user: s.user } : {}),
+            ...(line.props ? { props: line.props } : {}),
+          });
+    }
+  }
   return {
     name,
-    props: seen ? Object.keys(e?.props ?? {}).map((prop) => ({ prop, count: seen })) : [],
+    props: seen ? Object.keys(found?.e.props ?? {}).map((prop) => ({ prop, count: seen })) : [],
     seen,
+    latest: latest.toSorted((x, y) => y.ts.localeCompare(x.ts)),
   };
 }
 
@@ -733,17 +900,84 @@ export function eventProps(
   prop: string,
   limit: number,
 ) {
-  const a = ANALYTICS[app.record.name];
-  const e = a?.events.find((x) => x.name === name);
-  const values = e?.props?.[prop] ?? [];
-  const total = a && e ? Math.round(viewsIn(a, stage, w.from, w.to - w.from) * e.rate) : 0;
+  const found = eventOf(app, name);
+  const total = found ? eventTotal(found.a, stage, found.e, w) : 0;
   return {
     name,
     prop,
-    rows: values
-      .map(([value, share], i) => ({ value, count: part(total, share, 160 + i, w.from) }))
+    rows: (found?.e.props?.[prop] ?? [])
+      .map(([value, share]) => ({ value, count: Math.round(total * share) }))
       .toSorted((x, y) => y.count - x.count)
       .slice(0, limit),
+  };
+}
+
+/** One event over time, narrowed by a prop's value and split by a prop: a share of its count each. */
+export function eventSeries(
+  app: DemoApp,
+  stage: string,
+  w: Window,
+  res: QueryResolution,
+  o: { readonly name: string; readonly by: string | undefined; readonly where: EventWhere | undefined },
+) {
+  const found = eventOf(app, o.name);
+  const kept =
+    o.where === undefined
+      ? 1
+      : (found?.e.props?.[o.where.prop]?.find(([value]) => value === o.where?.value)?.[1] ?? 0);
+  // Narrowed to one of its own values, a prop has only that one.
+  const values =
+    o.by === undefined
+      ? undefined
+      : (found?.e.props?.[o.by] ?? [])
+          .map(
+            ([value, share]) =>
+              [value, o.where?.prop === o.by ? Number(value === o.where?.value) : share] as const,
+          )
+          .filter(([, share]) => share > 0)
+          .toSorted((x, y) => y[1] - x[1])
+          .slice(0, EVENT_GROUPS);
+  const series = buckets(w, res).map((t) => {
+    const all = found ? eventCount(found.a, stage, found.e, t, QUERY_RESOLUTION_MS[res]) : 0;
+    const count = kept === 1 ? all : Math.floor(all * kept + noise(t, 610));
+    // Dithered as the counts are, and never more than are left.
+    let left = count;
+    const groups = values?.map(([, share], i) => {
+      const hits = Math.min(left, share === 1 ? count : Math.floor(count * share + noise(t, 611 + i)));
+      left -= hits;
+      return hits;
+    });
+    return { t: iso(t), count, users: peopleOf(count, 0.82), ...(groups ? { groups } : {}) };
+  });
+  const count = series.reduce((n, b) => n + b.count, 0);
+  return {
+    stage,
+    from: iso(w.from),
+    to: iso(w.to),
+    res,
+    name: o.name,
+    count,
+    users: peopleOf(count, 0.46),
+    ...(values
+      ? {
+          groups: values.map(([value], i) => ({
+            value,
+            count: series.reduce((n, b) => n + (b.groups?.[i] ?? 0), 0),
+          })),
+        }
+      : {}),
+    series,
+  };
+}
+
+/** Who did each event over a window, as its series counts them. */
+export function eventUsers(app: DemoApp, stage: string, w: Window) {
+  const a = ANALYTICS[app.record.name];
+  return {
+    rows: (a?.events ?? [])
+      .map((e) => ({ name: e.name, users: peopleOf(eventTotal(a!, stage, e, w), 0.46) }))
+      .filter((r) => r.users > 0)
+      .toSorted((x, y) => y.users - x.users),
   };
 }
 
@@ -828,14 +1062,36 @@ export function retention(app: DemoApp, stage: string, w: Window, period: Retent
 // Sessions
 // ---------------------------------------------------------------------------
 
-/** Session ids that encode their start minute and index, so a session can be rebuilt from its id. */
+/** Odd, so multiplying by it modulo a power of two can be undone, by its inverse there. */
+const SID_BITS = 40n;
+const SID_FACTOR = 0x9e3779b97fn;
+const SID_INVERSE = (() => {
+  // Newton's iteration: each step doubles the bits that are right.
+  let inverse = 1n;
+  for (let i = 0; i < 6; i++)
+    inverse = BigInt.asUintN(Number(SID_BITS), inverse * (2n - SID_FACTOR * inverse));
+  return inverse;
+})();
+/** The most sessions one minute starts. */
+const SID_MINUTE = 1_296;
+
+/**
+ * Session ids that encode their start minute and index, so a session can be rebuilt from its id, but
+ * mixed, so no two that follow each other look alike.
+ */
 const sidOf = (minute: number, index: number) =>
-  `s${Math.floor(minute / MIN).toString(36)}${index.toString(36).padStart(2, '0')}demo`;
+  `${BigInt.asUintN(
+    Number(SID_BITS),
+    (BigInt(minute / MIN) * BigInt(SID_MINUTE) + BigInt(index)) * SID_FACTOR,
+  )
+    .toString(16)
+    .padStart(10, '0')}demo`;
 
 export function decodeSid(sid: string): { minute: number; index: number } | undefined {
-  const m = /^s([0-9a-z]+)([0-9a-z]{2})demo$/.exec(sid);
+  const m = /^([0-9a-f]{10})demo$/.exec(sid);
   if (!m) return undefined;
-  return { minute: Number.parseInt(m[1]!, 36) * MIN, index: Number.parseInt(m[2]!, 36) };
+  const packed = Number(BigInt.asUintN(Number(SID_BITS), BigInt(`0x${m[1]!}`) * SID_INVERSE));
+  return { minute: Math.floor(packed / SID_MINUTE) * MIN, index: packed % SID_MINUTE };
 }
 
 const pick = (table: ReadonlyArray<readonly [string, number]>, r: number) => {
@@ -865,7 +1121,11 @@ interface DemoSession {
   readonly os: string;
   readonly user?: string;
   readonly errors: number;
-  readonly events: ReadonlyArray<{ readonly name: string; readonly at: number }>;
+  readonly events: ReadonlyArray<{
+    readonly name: string;
+    readonly at: number;
+    readonly props?: Readonly<Record<string, string>>;
+  }>;
   readonly replay: boolean;
   readonly end: number;
 }
@@ -884,10 +1144,16 @@ export function sessionOf(a: DemoAnalytics, sid: string): DemoSession | undefine
   const count = bounced
     ? 1
     : Math.min(9, 2 + Math.floor(-Math.log(Math.max(r(2), 1e-6)) * (a.pagesPerSession - 1.4)));
-  const entry = pick(
-    a.pages.map((p) => [p.route, p.entry] as const),
-    r(3),
-  );
+  const shown = a.flags['source-health'] !== undefined && start >= HEALTH_SHOWN;
+  // The list is opened minutes after it first shows a source's health, whatever the hour the demo starts at.
+  const opened =
+    shown && d.index === 0 && d.minute >= HEALTH_SHOWN + 3 * MIN && d.minute < HEALTH_SHOWN + 6 * MIN;
+  const entry = opened
+    ? '/sources'
+    : pick(
+        a.pages.map((p) => [p.route, p.entry] as const),
+        r(3),
+      );
   const pages: Array<DemoSession['pages'][number]> = [];
   let at = start;
   for (let i = 0; i < count; i++) {
@@ -948,11 +1214,29 @@ export function sessionOf(a: DemoAnalytics, sid: string): DemoSession | undefine
               {
                 name: e.name,
                 at: pages[Math.floor(r(70 + i) * pages.length)]!.at + 2_000 + Math.floor(r(80 + i) * 9_000),
+                ...(e.props
+                  ? {
+                      props: Object.fromEntries(
+                        Object.entries(e.props).map(([prop, values], k) => [
+                          prop,
+                          pick(values, r(90 + i * 4 + k)),
+                        ]),
+                      ),
+                    }
+                  : {}),
               },
             ]
           : [],
       );
-  const errors = r(9) < errorRate(start) * count * 2.5 ? 1 : 0;
+  // The sources' list has thrown on some of its rows since it showed their health, and nothing else has.
+  const broken = shown ? pages.find((p) => p.route === '/sources') : undefined;
+  const errors = (
+    shown ? broken !== undefined && (opened || r(9) < 0.12) : r(9) < errorRate(start) * count * 2.5
+  )
+    ? 1
+    : 0;
+  if (broken !== undefined && errors > 0 && r(15) < 0.4)
+    tracked.push({ name: '$rage_click', at: broken.at + 4_200, props: { el: 'button#add' } });
   const end = Math.max(at, ...tracked.map((e) => e.at));
   return {
     sid,
@@ -999,7 +1283,19 @@ const toSummary = (s: DemoSession): SessionSummary => ({
   errors: s.errors,
   events: s.events.length,
   replay: s.replay,
+  path: sessionPath(s.pages.map((p) => p.route)),
 });
+
+/**
+ * A stage's sessions, newest first, back to the window's start: up to now, as its page views are (`viewsAt`).
+ */
+function* sessionsBack(a: DemoAnalytics, stage: string, w: Window): Generator<DemoSession> {
+  const end = Math.min(w.to, Date.now());
+  for (let m = Math.floor(end / MIN) * MIN; m >= w.from; m -= MIN)
+    yield* Array.from({ length: sessionsAt(a, stage, m) }, (_, i) => sessionOf(a, sidOf(m, i))!)
+      .filter((s) => s.start <= end)
+      .toSorted((x, y) => y.start - x.start);
+}
 
 export function sessions(
   app: DemoApp,
@@ -1011,20 +1307,15 @@ export function sessions(
   const a = ANALYTICS[app.record.name];
   if (!a) return { sessions: [] };
   const out: SessionSummary[] = [];
-  // Up to now: the demo's clock runs, as its page views' does (`viewsAt`).
-  const now = Date.now();
-  for (let m = Math.floor(Math.min(w.to, now) / MIN) * MIN; m >= w.from && out.length < limit; m -= MIN) {
-    for (let i = sessionsAt(a, stage, m) - 1; i >= 0 && out.length < limit; i--) {
-      const s = sessionOf(a, sidOf(m, i))!;
-      if (s.start > Math.min(w.to, now)) continue;
-      if (f?.errors && !s.errors) continue;
-      if (f?.replay && !s.replay) continue;
-      if (f?.user && s.user !== f.user) continue;
-      if (f?.page && !s.pages.some((p) => p.route === f.page)) continue;
-      if (f?.country && s.country !== f.country) continue;
-      if (f?.device && s.dev !== f.device) continue;
-      out.push(toSummary(s));
-    }
+  for (const s of sessionsBack(a, stage, w)) {
+    if (out.length >= limit) break;
+    if (f?.errors && !s.errors) continue;
+    if (f?.replay && !s.replay) continue;
+    if (f?.user && s.user !== f.user) continue;
+    if (f?.page && !s.pages.some((p) => p.route === f.page)) continue;
+    if (f?.country && s.country !== f.country) continue;
+    if (f?.device && s.dev !== f.device) continue;
+    out.push(toSummary(s));
   }
   return { sessions: out };
 }
@@ -1100,7 +1391,10 @@ function buildItems(app: DemoApp, stage: string, s: DemoSession): SessionItem[] 
       sb: hashOf(s.sid) % 100,
       sw: s.dev === 'mobile' ? 390 : 1440,
       ...(i === 0
-        ? { ttfb: Math.round(medianOf(page, 'ttfb', p.at)), fcp: Math.round(medianOf(page, 'fcp', p.at)) }
+        ? {
+            ttfb: Math.round(loadOf(page, 'ttfb', p.at, s.dev)),
+            fcp: Math.round(loadOf(page, 'fcp', p.at, s.dev)),
+          }
         : {}),
       ...(i === 1 ? { unb: { entry: s.pages[0]!.route, ch: s.ch, at: s.start } } : {}),
     });
@@ -1131,9 +1425,9 @@ function buildItems(app: DemoApp, stage: string, s: DemoSession): SessionItem[] 
       route: p.route,
       ms: p.ms,
       scroll: Math.round(30 + 70 * noise(p.at, 210)),
-      lcp: Math.round(medianOf(page, 'lcp', p.at, DEVICE_FACTOR[s.dev])),
-      ...(i % 2 === 0 ? { inp: Math.round(medianOf(page, 'inp', p.at, DEVICE_FACTOR[s.dev])) } : {}),
-      cls: Math.round(medianOf(page, 'cls', p.at) * 1000) / 1000,
+      lcp: Math.round(loadOf(page, 'lcp', p.at, s.dev)),
+      ...(i % 2 === 0 ? { inp: Math.round(loadOf(page, 'inp', p.at, s.dev)) } : {}),
+      cls: Math.round(loadOf(page, 'cls', p.at, s.dev) * 1000) / 1000,
       ...(s.pages.length === 1 && p.ms >= 10_000 ? { unb: { entry: p.route, ch: s.ch, at: s.start } } : {}),
     });
     if (name === 'atlas' && i === 0) {
@@ -1151,13 +1445,20 @@ function buildItems(app: DemoApp, stage: string, s: DemoSession): SessionItem[] 
     }
   });
   for (const e of s.events)
-    push('browser', { ...base(e.at), ...who, t: 'track', name: e.name, src: 'browser' });
+    push('browser', {
+      ...base(e.at),
+      ...who,
+      t: 'track',
+      name: e.name,
+      src: 'browser',
+      ...(e.props ? { props: e.props } : {}),
+    });
   if (s.errors) {
-    const p = s.pages.find((x) => x.route.startsWith('/sources')) ?? s.pages[0]!;
+    const p = erredOn(s);
     const trace = viewTrace(s.sid, s.pages.indexOf(p));
     const span = viewSpan(trace);
     push('browser', {
-      ...base(p.at + 1_400),
+      ...base(p.at + THREW_MS),
       ...who,
       t: 'err',
       source: 'browser',
@@ -1165,10 +1466,7 @@ function buildItems(app: DemoApp, stage: string, s: DemoSession): SessionItem[] 
       view: span,
       path: p.path,
       route: p.route,
-      name: 'TypeError',
-      message: "Cannot read properties of null (reading 'health')",
-      stack: BROWSER_STACK,
-      fingerprint: 'fp_health',
+      ...(s.start >= HEALTH_SHOWN ? NO_HEALTH : NO_ANSWER),
     });
     push('browser', {
       ...base(p.at + 1_300),
@@ -1197,10 +1495,29 @@ function buildItems(app: DemoApp, stage: string, s: DemoSession): SessionItem[] 
   return items.toSorted((x, y) => x.event.ts - y.event.ts);
 }
 
-export const BROWSER_STACK = `TypeError: Cannot read properties of null (reading 'health')
+/** What the sources' list has thrown since it showed their health. */
+const NO_HEALTH = {
+  name: 'TypeError',
+  message: "Cannot read properties of null (reading 'health')",
+  stack: `TypeError: Cannot read properties of null (reading 'health')
     at SourceRow (src/web/sources/row.tsx:41:23)
     at renderWithHooks (react-dom.production.js:1:44521)
-    at SourceList (src/web/sources/list.tsx:18:9)`;
+    at SourceList (src/web/sources/list.tsx:18:9)`,
+  fingerprint: 'fp_health',
+};
+/** What a page threw before then, when the call for what it lists failed. */
+const NO_ANSWER = {
+  name: 'TypeError',
+  message: "Cannot read properties of undefined (reading 'map')",
+  stack: `TypeError: Cannot read properties of undefined (reading 'map')
+    at List (src/web/list.tsx:12:20)
+    at renderWithHooks (react-dom.production.js:1:44521)`,
+  fingerprint: 'fp_noanswer',
+};
+/** How long after a page opened it threw. */
+const THREW_MS = 1_400;
+/** The page of a session that threw. */
+const erredOn = (s: DemoSession) => s.pages.find((x) => x.route.startsWith('/sources')) ?? s.pages[0]!;
 
 export function session(app: DemoApp, stage: string, sid: string) {
   const a = ANALYTICS[app.record.name];
@@ -1247,117 +1564,22 @@ export function replay(app: DemoApp, stage: string, sid: string) {
   };
 }
 
-/** rrweb's serialized node types and event types, as `@rrweb/record` writes them. */
-const NODE = { document: 0, doctype: 1, element: 2, text: 3 } as const;
-const EVENT = { fullSnapshot: 2, incremental: 3, meta: 4 } as const;
-const SOURCE = { mouseMove: 1, mouseInteraction: 2, scroll: 3, input: 5 } as const;
-
 /**
- * One chunk of a demo recording: rrweb events as JSON, as a browser reads a
- * real chunk (the ingest stores them gzip-encoded, so a fetch decodes them).
- * The first holds the page's snapshot; the rest move the pointer, scroll and
- * click. Like a real recording, it ends when the session does: the last
- * chunk is flushed as the page goes.
+ * One chunk of a demo recording: rrweb events as JSON, as a browser reads a real chunk (the ingest
+ * stores them gzip-encoded, so a fetch decodes them): what was recorded in its 10 s. Like a real
+ * recording, it ends when the session does: the last chunk is flushed as the page goes.
  */
 export function replayChunk(app: DemoApp, sid: string, chunk: number): Uint8Array | undefined {
   const a = ANALYTICS[app.record.name];
   const s = a ? sessionOf(a, sid) : undefined;
   const seq = chunk - REPLAY_SEQ_PER_PAGE;
   if (!s || !s.replay || !Number.isInteger(seq) || seq < 0 || seq >= replayChunks(s)) return undefined;
-  let id = 1;
-  const el = (tagName: string, attributes: Record<string, string>, childNodes: unknown[] = []) => ({
-    type: NODE.element,
-    tagName,
-    attributes,
-    childNodes,
-    id: id++,
-  });
-  const text = (textContent: string) => ({ type: NODE.text, textContent, id: id++ });
-  const t0 = s.start + seq * 10_000;
-  const recorded: Array<{ type: number; data: unknown; timestamp: number }> = [];
-  if (seq === 0) {
-    const style = el('style', {}, [
-      text(
-        'body{font:14px system-ui;margin:0;color:#111}header{padding:12px 20px;border-bottom:1px solid #eee;font-weight:600}' +
-          'main{padding:20px}input{width:360px;padding:8px;border:1px solid #ccc;border-radius:6px}' +
-          'article{padding:12px 0;border-bottom:1px solid #f0f0f0}article h2{font-size:15px;margin:0 0 4px}',
-      ),
-    ]);
-    const items = [
-      'Release notes for 0.6',
-      'Indexing feeds faster',
-      'A smaller search index',
-      'Notes from the meetup',
-    ];
-    const doc = {
-      type: NODE.document,
-      id: id++,
-      childNodes: [
-        { type: NODE.doctype, name: 'html', publicId: '', systemId: '', id: id++ },
-        el('html', { lang: 'en' }, [
-          el('head', {}, [style]),
-          el('body', {}, [
-            el('header', {}, [text(app.record.name)]),
-            el('main', {}, [
-              el('input', { type: 'search', name: 'q', placeholder: 'Search items', value: '' }),
-              ...items.map((title) =>
-                el('article', {}, [
-                  el('h2', {}, [text(title)]),
-                  el('p', {}, [text('example.org · 3 h ago')]),
-                ]),
-              ),
-            ]),
-          ]),
-        ]),
-      ],
-    };
-    recorded.push({
-      type: EVENT.meta,
-      data: { href: `https://${app.record.name}.example.com${s.pages[0]!.path}`, width: 1280, height: 800 },
-      timestamp: t0,
-    });
-    recorded.push({
-      type: EVENT.fullSnapshot,
-      data: { node: doc, initialOffset: { left: 0, top: 0 } },
-      timestamp: t0 + 5,
-    });
-  }
-  for (let i = 0; i < 8; i++) {
-    const at = t0 + 400 + i * 1_200;
-    const x = Math.round(200 + 700 * noise(at, 240));
-    const y = Math.round(120 + 500 * noise(at, 241));
-    recorded.push({
-      type: EVENT.incremental,
-      data: { source: SOURCE.mouseMove, positions: [{ x, y, id: 1, timeOffset: 0 }] },
-      timestamp: at,
-    });
-    if (i % 3 === 2)
-      recorded.push({
-        type: EVENT.incremental,
-        data: { source: SOURCE.mouseInteraction, type: 2, id: 1, x, y },
-        timestamp: at + 300,
-      });
-    if (i % 4 === 3)
-      recorded.push({
-        type: EVENT.incremental,
-        data: { source: SOURCE.scroll, id: 1, x: 0, y: Math.round(400 * noise(at, 242)) },
-        timestamp: at + 500,
-      });
-  }
-  if (seq === 0)
-    recorded.push({
-      type: EVENT.incremental,
-      data: { source: SOURCE.input, id: 9, text: '*****', isChecked: false },
-      timestamp: t0 + 3_000,
-    });
-  const kept = recorded.filter((e) => e.type !== EVENT.incremental || e.timestamp <= s.end);
-  if (seq === replayChunks(s) - 1)
-    kept.push({
-      type: EVENT.incremental,
-      data: { source: SOURCE.mouseMove, positions: [{ x: 640, y: 400, id: 1, timeOffset: 0 }] },
-      timestamp: s.end,
-    });
-  return new TextEncoder().encode(JSON.stringify(kept));
+  const from = s.start + seq * 10_000;
+  const to = seq === replayChunks(s) - 1 ? s.end + 1 : from + 10_000;
+  const recorded = recordingOf(app.record.name, s, (key) => noise(s.start + key * MIN, 240));
+  return new TextEncoder().encode(
+    JSON.stringify(recorded.filter(({ timestamp }) => timestamp >= from && timestamp < to)),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1373,9 +1595,16 @@ export interface DemoFlag {
   updatedBy: string;
 }
 
-const flag = (app: string, name: string, state: FlagState, at: number, by = 'demo'): DemoFlag => ({
+const flag = (
+  app: string,
+  name: string,
+  state: FlagState,
+  at: number,
+  by = 'demo',
+  stage = 'prod',
+): DemoFlag => ({
   app,
-  stage: 'prod',
+  stage,
   name,
   state,
   updatedAt: iso(at),
@@ -1383,16 +1612,34 @@ const flag = (app: string, name: string, state: FlagState, at: number, by = 'dem
 });
 
 export const EXPERIMENT_START = T0 - 9 * DAY - 3 * HOUR;
+/**
+ * new-ranking went to half of prod soon after the deployment that changed the ranking, and timeouts began.
+ */
+export const RANKING_RAISED = T0 - 3 * HOUR + 15 * MIN;
+/** source-health was turned back on once a deployment showed it in the list, whose rows then broke. */
+export const HEALTH_SHOWN = T0 - 2.2 * DAY + 13 * MIN;
+/** The preview's flags were turned on soon after its last deployment. */
+export const PREVIEW_FLAGS = T0 - 5.8 * HOUR;
 
 /** The demo's flags as it starts. */
 const initialFlags = (): Array<readonly [string, DemoFlag]> =>
   [
-    flag('atlas', 'new-ranking', { enabled: true, rollout: 50, salt: '5f1c09ab2e7d4c61' }, T0 - 2 * DAY),
+    flag(
+      'atlas',
+      'new-ranking',
+      {
+        enabled: true,
+        rollout: 50,
+        users: { 'demo@example.com': 'true', 'jo-marsh@example.com': 'true' },
+        salt: '5f1c09ab2e7d4c61',
+      },
+      RANKING_RAISED,
+    ),
     flag(
       'atlas',
       'source-health',
       { enabled: true, rollout: 100, serve: 'true', salt: '91d3e0c2b7a8f415' },
-      T0 - 12 * DAY,
+      HEALTH_SHOWN,
     ),
     flag(
       'atlas',
@@ -1411,12 +1658,43 @@ const initialFlags = (): Array<readonly [string, DemoFlag]> =>
       },
       EXPERIMENT_START,
     ),
-    // Removed from plat.config.ts two deploys ago; its rules wait to be deleted or declared again.
+    // The deploy that broke refreshes took it out of plat.config.ts; its rules wait to be deleted or
+    // declared again.
     flag(
       'atlas',
       'digest-preview',
       { enabled: true, rollout: 10, users: { 'ada@example.com': 'true' }, salt: '0a7e3d915cf284b6' },
       T0 - 30 * DAY,
+    ),
+    flag(
+      'atlas',
+      'source-health',
+      { enabled: true, rollout: 100, salt: '3b90d7e15fc2a846' },
+      PREVIEW_FLAGS,
+      'jo-marsh',
+      'pr-41',
+    ),
+    flag(
+      'atlas',
+      'new-ranking',
+      { enabled: true, rollout: 100, users: { 'demo@example.com': 'false' }, salt: '6ce1f48a07b93d25' },
+      PREVIEW_FLAGS + 4 * MIN,
+      'demo',
+      'pr-41',
+    ),
+    flag(
+      'atlas',
+      'search-layout',
+      {
+        variants: ['list', 'cards'],
+        enabled: true,
+        rollout: 100,
+        serve: 'cards',
+        salt: 'e2750b9cd68f1a34',
+      },
+      PREVIEW_FLAGS + 6 * MIN,
+      'demo',
+      'pr-41',
     ),
     flag('notes', 'cursor-trails', { enabled: false, rollout: 0, salt: '7b2f84c0e19ad653' }, T0 - 6 * DAY),
   ].map((f) => [`${f.app}/${f.stage}/${f.name}`, f] as const);
@@ -1459,34 +1737,56 @@ const EXPERIMENTS: ReadonlyArray<Experiment & { readonly app: string }> = [
 /** The demo's experiments, running and past, as it starts (its writes add and stop them). */
 export const demoExperimentsAtStart = (): Array<Experiment & { readonly app: string }> => [...EXPERIMENTS];
 
-/** Exposures of a stage's flags over the last 24 hours, by variant. */
+/** What a flag served before its demo rules did, where that shows in the last day's exposures. */
+const servedBefore = (app: string, stage: string, name: string): FlagState | undefined =>
+  app === 'atlas' && stage === 'prod' && name === 'new-ranking'
+    ? { enabled: true, rollout: 25, salt: '5f1c09ab2e7d4c61' }
+    : undefined;
+
+/**
+ * A flag's exposures by variant in each hour from the one holding `from` up to `to`, by the rules
+ * the stage had then: `rule` since it was set, and before that what the demo started with.
+ */
 export function flagExposures(
   app: string,
   stage: string,
   name: string,
-  state: FlagState,
-): Record<string, number> {
+  rule: { readonly state: FlagState; readonly updatedAt?: string | undefined },
+  from: number,
+  to: number,
+): Record<string, number[]> {
   const a = ANALYTICS[app];
-  if (!a || !(name in a.flags) || !state.enabled) return {};
-  const views = viewsIn(a, stage, T0 - DAY, DAY);
-  const variants = state.variants ?? ['false', 'true'];
-  const reads = views * (name === 'source-health' ? 0.12 : 0.6);
-  if (state.split) {
-    const total = Object.values(state.split).reduce((s, w) => s + w, 0) || 1;
-    return Object.fromEntries(
-      Object.entries(state.split).map(([v, w], i) => [
-        v,
-        part(reads * (state.rollout / 100), w / total, 250 + i, T0),
-      ]),
-    );
+  if (!a || !(name in a.flags)) return {};
+  const start = initialFlags().find(([key]) => key === `${app}/${stage}/${name}`)?.[1];
+  const stateAt = (t: number): FlagState | undefined => {
+    const set = rule.updatedAt === undefined ? 0 : Date.parse(rule.updatedAt);
+    if (t >= set) return rule.state;
+    return start !== undefined && t >= Date.parse(start.updatedAt)
+      ? start.state
+      : servedBefore(app, stage, name);
+  };
+  const first = Math.floor(from / HOUR);
+  const hours = Math.floor((to - 1) / HOUR) - first + 1;
+  const out: Record<string, number[]> = {};
+  for (let i = 0; i < hours; i++) {
+    const t = (first + i) * HOUR;
+    const state = stateAt(t + HOUR / 2);
+    if (state === undefined || !state.enabled) continue;
+    const variants = state.variants ?? ['false', 'true'];
+    const reads = viewsIn(a, stage, t, HOUR) * (name === 'source-health' ? 0.12 : 0.6);
+    const share = state.rollout / 100;
+    const served = state.serve ?? variants[1] ?? variants[0]!;
+    const weights = state.split ?? { [served]: 1 };
+    const total = Object.values(weights).reduce((sum, weight) => sum + weight, 0) || 1;
+    const shares = new Map<string, number>([[variants[0]!, 1 - share]]);
+    for (const [variant, weight] of Object.entries(weights))
+      shares.set(variant, (shares.get(variant) ?? 0) + (share * weight) / total);
+    for (const [variant, of] of shares) {
+      const count = of === 0 ? 0 : part(reads, of, 250 + variants.indexOf(variant), t);
+      if (count > 0) (out[variant] ??= Array.from({ length: hours }, () => 0))[i] = count;
+    }
   }
-  const served = state.serve ?? variants[1] ?? variants[0]!;
-  const inRollout = Math.round(reads * (state.rollout / 100));
-  const counts: Array<readonly [string, number]> = [
-    [served, inRollout],
-    [variants[0]!, Math.round(reads - inRollout)],
-  ];
-  return Object.fromEntries(counts.filter(([, n]) => n > 0));
+  return out;
 }
 
 /**
@@ -1513,7 +1813,7 @@ export function experimentCounts(
 }
 
 /** Page views that started traces in `w`, newest first, as the trace list shows them. */
-export function viewTraceSummaries(app: DemoApp, stage: string, w: Window, limit: number) {
+export function viewTraceSummaries(app: DemoApp, stage: string, w: Window, picks: TracePicks, limit: number) {
   const a = ANALYTICS[app.record.name];
   const out: TraceSummary[] = [];
   if (!a) return out;
@@ -1526,11 +1826,18 @@ export function viewTraceSummaries(app: DemoApp, stage: string, w: Window, limit
       const items = sessionItems(app, stage, s);
       const view = items.find((it) => it.event.t === 'view' && it.event.trace === viewTrace(s.sid, 0))?.event;
       const row = view && traceSummary(view);
-      if (row) out.push(row);
+      if (row && passesTrace(row, picks)) out.push(row);
     }
   }
   return out;
 }
+
+/** The sessions of a minute whose lines the logs have, and how long after it. */
+const sampled = (a: DemoAnalytics, stage: string, minute: number): ReadonlyArray<DemoSession> =>
+  Array.from({ length: Math.min(sessionsAt(a, stage, minute), 2) }, (_, i) =>
+    sessionOf(a, sidOf(minute, i))!,
+  ).toReversed();
+const LISTED_MS = 5 * MIN;
 
 /** The browser's log lines of the minute at `minute`: a sample of the sessions active in it. */
 export function browserLines(app: DemoApp, stage: string, minute: number): LogLine[] {
@@ -1541,9 +1848,8 @@ function buildLines(app: DemoApp, stage: string, minute: number): LogLine[] {
   const a = ANALYTICS[app.record.name];
   if (!a) return [];
   const lines: LogLine[] = [];
-  for (let m = minute - 5 * MIN; m <= minute; m += MIN) {
-    for (let i = Math.min(sessionsAt(a, stage, m), 2) - 1; i >= 0; i--) {
-      const s = sessionOf(a, sidOf(m, i))!;
+  for (let m = minute - LISTED_MS; m <= minute; m += MIN) {
+    for (const s of sampled(a, stage, m)) {
       if (s.end < minute || s.start > Date.now()) continue;
       for (const item of sessionItems(app, stage, s)) {
         if (item.stream !== 'browser' || item.event.ts < minute || item.event.ts >= minute + MIN) continue;
@@ -1554,27 +1860,60 @@ function buildLines(app: DemoApp, stage: string, minute: number): LogLine[] {
   return lines;
 }
 
+/**
+ * The sessions `NO_HEALTH` was thrown in on prod, oldest first, and when: the ones the logs have lines of.
+ * Kept for the minute.
+ */
+let healthCache: { readonly minute: number; readonly thrown: ReadonlyArray<HealthThrown> } | undefined;
+interface HealthThrown {
+  readonly at: number;
+  readonly s: DemoSession;
+}
+const healthThrown = (a: DemoAnalytics): ReadonlyArray<HealthThrown> => {
+  const minute = nowMinute();
+  if (healthCache?.minute !== minute) {
+    const thrown: HealthThrown[] = [];
+    for (let m = Math.floor(HEALTH_SHOWN / MIN) * MIN; m <= minute; m += MIN)
+      for (const s of sampled(a, 'prod', m)) {
+        const at = erredOn(s).at + THREW_MS;
+        const listed = at < m + LISTED_MS + MIN && at <= Date.now();
+        if (s.errors > 0 && s.start >= HEALTH_SHOWN && listed) thrown.push({ at, s });
+      }
+    healthCache = { minute, thrown: thrown.toSorted((x, y) => x.at - y.at) };
+  }
+  return healthCache.thrown;
+};
+
+/** When a browser error group's events happened. */
+export const browserErrorTimes = (app: DemoApp): number[] => {
+  const a = ANALYTICS[app.record.name];
+  return a === undefined ? [] : healthThrown(a).map(({ at }) => at);
+};
+
 /** Browser error groups: a page of atlas failed to render a source's health. */
 export function browserErrorGroups(app: DemoApp, stage: string): ErrorGroup[] {
-  if (app.record.name !== 'atlas' || stage !== 'prod') return [];
-  const [example] = sessions(app, stage, { from: T0 - 12 * HOUR, to: T0 }, { errors: true }, 1).sessions;
-  const s = example && ANALYTICS.atlas ? sessionOf(ANALYTICS.atlas, example.sid) : undefined;
-  const err = s ? sessionItems(app, stage, s).find((i) => i.event.t === 'err')?.event : undefined;
+  const a = ANALYTICS[app.record.name];
+  if (app.record.name !== 'atlas' || a === undefined || stage !== 'prod') return [];
+  const thrown = healthThrown(a);
+  const last = thrown.at(-1);
+  if (last === undefined) return [];
+  const { fingerprint, name, message, stack } = NO_HEALTH;
+  const err = sessionItems(app, stage, last.s).find((i) => i.event.t === 'err')?.event;
   return [
     {
-      fingerprint: 'fp_health',
+      fingerprint,
       stage,
-      name: 'TypeError',
-      message: "Cannot read properties of null (reading 'health')",
+      name,
+      message,
       source: 'browser',
-      count: 63,
-      firstSeen: iso(T0 - 6 * DAY),
-      lastSeen: err ? iso(err.ts) : iso(T0 - 25 * MIN),
+      count: thrown.length,
+      firstSeen: iso(thrown[0]!.at),
+      lastSeen: iso(last.at),
       status: 'open',
       sample: {
-        stack: BROWSER_STACK,
+        stack,
         route: '/sources',
-        rev: revAt('atlas', 'prod', err?.ts ?? T0),
+        rev: revAt('atlas', 'prod', last.at),
         ...(err && err.t === 'err'
           ? {
               ...(err.path ? { path: err.path } : {}),
@@ -1612,7 +1951,7 @@ export function browserRow(
 ): Readonly<Record<string, number>> | undefined {
   const a = ANALYTICS[app.record.name];
   if (!a) return undefined;
-  const t = totalsIn(a, stage, from, step);
+  const t = whole(totalsIn(a, stage, from, step));
   if (t.views === 0) return undefined;
   const hists = vitalHistograms(a, stage, from, step);
   return {

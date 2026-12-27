@@ -1,12 +1,13 @@
 /**
  * Email (SES): what the console, `plat email` and the pinger read of a
- * stage's sending, and the two things they can change. Each stage that
+ * stage's sending, and what they can change of it. Each stage that
  * declares `email` is an SES tenant (`names.emailTenant`): SES keeps its
  * suppression list, reports its metrics, and pauses it on its own when the
  * tenant's reputation policy finds its bounces or complaints too high.
  */
 import type { ReputationEntity, StatusRecord, SuppressedDestinationSummary } from '@aws-sdk/client-sesv2';
 import {
+  EmailBodyResponse,
   type EmailPoint,
   type EmailRuntimeConfig,
   type EmailSending,
@@ -24,7 +25,7 @@ import {
 import { BadRequest, Conflict, NotFound } from '@ericminassian/platform-core/platform-api';
 import { Clock, Context, Effect, Layer, Option, Schema } from 'effect';
 import { Aws } from './aws/clients.ts';
-import { AwsError } from './aws/error.ts';
+import { AwsError, tryAws } from './aws/error.ts';
 import { cloudWatchRange, denseSeries, readMetrics, sumQueries } from './cloudwatch.ts';
 import { Settings } from './config.ts';
 import { Counter, TelemetryTable } from './repos/telemetry.ts';
@@ -129,6 +130,9 @@ export const SUPPRESSED_PAGE_SIZE = 100;
 /** `mail#<app>#<stage>`, sk the UTC day: recipients the SDK sent to (`n`). */
 const EmailUsageRow = Schema.Struct({ n: Counter });
 
+/** What the SDK keeps of a message at `names.emailBodyKey`. */
+const decodeBody = Schema.decodeUnknownEffect(Schema.fromJsonString(EmailBodyResponse));
+
 export class AppEmail extends Context.Service<
   AppEmail,
   {
@@ -150,13 +154,24 @@ export class AppEmail extends Context.Service<
       stage: string,
       next: string | undefined,
     ): Effect.Effect<SuppressedResponse, BadRequest | NotFound>;
+    /** Stops SES sending to `address` from the stage. */
+    suppress(
+      app: string,
+      stage: string,
+      address: string,
+      reason: SuppressedAddress['reason'],
+    ): Effect.Effect<SuppressedAddress, NotFound>;
     /** Lets SES send to `address` from the stage again. */
     unsuppress(app: string, stage: string, address: string): Effect.Effect<void, NotFound>;
+    /** Stops the stage sending, and answers the state it's then in: a pause already on stays as it is. */
+    pause(app: string, stage: string): Effect.Effect<EmailSending, NotFound>;
     /**
      * Lifts a pause by the reputation policy or by hand, and answers the
      * state the stage is then in (the current one when it isn't paused).
      */
     resume(app: string, stage: string): Effect.Effect<EmailSending, Conflict | NotFound>;
+    /** A sent message's body, by its SES id; none when it wasn't kept (`email.keepBodies`) or has expired. */
+    body(app: string, stage: string, id: string): Effect.Effect<Option.Option<EmailBodyResponse>>;
   }
 >()('@ericminassian/platform-control-plane/AppEmail') {
   static readonly layer: Layer.Layer<AppEmail, never, Aws | Settings | TelemetryTable> = Layer.effect(
@@ -288,6 +303,30 @@ export class AppEmail extends Context.Service<
         } satisfies SuppressedResponse;
       });
 
+      const suppress = Effect.fn('AppEmail.suppress')(function* (
+        app: string,
+        stage: string,
+        address: string,
+        reason: SuppressedAddress['reason'],
+      ) {
+        const name = names.emailTenant(app, stage);
+        yield* aws.sesv2
+          .send(
+            (m) =>
+              new m.PutSuppressedDestinationCommand({
+                EmailAddress: address,
+                Reason: reason === 'complaint' ? 'COMPLAINT' : 'BOUNCE',
+                TenantName: name,
+              }),
+          )
+          .pipe(
+            Effect.catchTag('AwsError', (e) =>
+              noTenant(e) ? Effect.fail(NotFound.of(`email tenant ${name}`)) : Effect.die(e),
+            ),
+          );
+        return { address, reason, since: new Date(yield* Clock.currentTimeMillis).toISOString() };
+      });
+
       const unsuppress = Effect.fn('AppEmail.unsuppress')(function* (
         app: string,
         stage: string,
@@ -313,6 +352,29 @@ export class AppEmail extends Context.Service<
                 : Effect.die(e),
             ),
           );
+      });
+
+      const pause = Effect.fn('AppEmail.pause')(function* (app: string, stage: string) {
+        const name = names.emailTenant(app, stage);
+        const found = yield* tenant(name).pipe(Effect.orDie);
+        if (Option.isNone(found)) return yield* NotFound.of(`email tenant ${name}`);
+        const current = yield* reputation(found.value.arn).pipe(Effect.orDie);
+        if (current.status === 'paused') return current;
+        yield* aws.sesv2
+          .send(
+            (m) =>
+              new m.UpdateReputationEntityCustomerManagedStatusCommand({
+                ReputationEntityType: 'RESOURCE',
+                ReputationEntityReference: found.value.arn,
+                SendingStatus: 'DISABLED',
+              }),
+          )
+          .pipe(Effect.orDie);
+        return {
+          status: 'paused',
+          pausedBy: 'manual',
+          since: new Date(yield* Clock.currentTimeMillis).toISOString(),
+        } satisfies EmailSending;
       });
 
       const resume = Effect.fn('AppEmail.resume')(function* (app: string, stage: string) {
@@ -342,7 +404,24 @@ export class AppEmail extends Context.Service<
         return { status: 'enabled' } satisfies EmailSending;
       });
 
-      return AppEmail.of({ stats, sending, suppressed, unsuppress, resume });
+      const body = Effect.fn('AppEmail.body')(function* (app: string, stage: string, id: string) {
+        // SES's ids are letters, digits and hyphens: anything else could name another stage's file.
+        if (!/^[\w-]+$/.test(id)) return Option.none<EmailBodyResponse>();
+        const { storageBucket } = yield* settings.runtime;
+        const found = yield* aws.s3
+          .send(
+            (m) => new m.GetObjectCommand({ Bucket: storageBucket, Key: names.emailBodyKey(app, stage, id) }),
+          )
+          .pipe(
+            Effect.asSome,
+            Effect.catchIf(AwsError.is('NoSuchKey', 'NotFound'), () => Effect.succeedNone),
+          );
+        if (Option.isNone(found)) return Option.none<EmailBodyResponse>();
+        const json = yield* tryAws(async () => (await found.value.Body?.transformToString()) ?? '');
+        return Option.some(yield* decodeBody(json));
+      }, Effect.orDie);
+
+      return AppEmail.of({ stats, sending, suppressed, suppress, unsuppress, pause, resume, body });
     }),
   );
 }

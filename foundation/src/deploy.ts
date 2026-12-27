@@ -15,8 +15,9 @@
  *                    API refuses to deploy it, so its code comes from here alone
  *  4. telemetry      the account-level log subscription and the router access
  *                    log's, into the telemetry stream (foundation stack), and
- *                    the worker's permission for the rule that hands it each
- *                    buffer; the worker exists only from phase 2
+ *                    the worker's permission for the rules that hand it each
+ *                    buffer and SES's events; the worker exists only from
+ *                    phase 2
  *
  *   node src/deploy.ts                       # everything (admin credentials)
  *   node src/deploy.ts --only control-plane  # a subset of phases
@@ -60,12 +61,20 @@ import { Cause, Effect, Layer, Logger, References, Schema } from 'effect';
 import config from '../../platform.config.ts';
 import { CONTROL_PLANE, deployPlatformApp, VAULT } from './control-plane.ts';
 import { parsePhases } from './phases.ts';
-import { ANALYTICS_URL_OUTPUT, CONTROL_PLANE_APP, FOUNDATION_STACK, TELEMETRY_OUTPUTS } from './stack.ts';
+import {
+  ANALYTICS_URL_OUTPUT,
+  CONTROL_PLANE_APP,
+  EMAIL_EVENTS_OUTPUT,
+  FOUNDATION_STACK,
+  TELEMETRY_OUTPUTS,
+} from './stack.ts';
 
 /** The worker's resource-policy statement that lets the edge floor's trigger invoke it. */
 const EDGE_FLOOR_PERMISSION = 'platform-edge-floor';
 /** The one that lets the telemetry buffers' rule invoke it. */
 const TELEMETRY_PERMISSION = 'platform-telemetry';
+/** The one that lets the rule for SES's events invoke it. */
+const EMAIL_EVENTS_PERMISSION = 'platform-email-events';
 /** The one that let CloudWatch Logs deliver to it, before the subscriptions went to the stream. */
 const LOGS_PERMISSION = 'cloudwatch-logs-account-subscription';
 const ACCOUNT_SUBSCRIPTION = 'platform-telemetry';
@@ -242,7 +251,7 @@ const main = Effect.gen(function* () {
     const workerArn = runtime.telemetryFunctionArn;
     if (!workerArn)
       return yield* new FoundationMissing({ message: 'runtime config has no telemetryFunctionArn' });
-    const telemetry = yield* stackOutputs(Object.values(TELEMETRY_OUTPUTS));
+    const telemetry = yield* stackOutputs([...Object.values(TELEMETRY_OUTPUTS), EMAIL_EVENTS_OUTPUT]);
     const streamArn = telemetry[TELEMETRY_OUTPUTS.stream];
     const roleArn = telemetry[TELEMETRY_OUTPUTS.logsRole];
     // Before the subscriptions move, so the first buffer finds the worker open to its rule.
@@ -252,6 +261,13 @@ const main = Effect.gen(function* () {
       principal: 'events.amazonaws.com',
       action: 'lambda:InvokeFunction',
       sourceArn: telemetry[TELEMETRY_OUTPUTS.trigger],
+    });
+    yield* ensurePermission({
+      functionName: workerArn,
+      statementId: EMAIL_EVENTS_PERMISSION,
+      principal: 'events.amazonaws.com',
+      action: 'lambda:InvokeFunction',
+      sourceArn: telemetry[EMAIL_EVENTS_OUTPUT],
     });
     const before = yield* Effect.all(
       [

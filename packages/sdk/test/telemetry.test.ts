@@ -2,13 +2,17 @@ import { stripVTControlCharacters } from 'node:util';
 import { assert, describe, it } from '@effect/vitest';
 import {
   invokePayload,
+  MAX_CALL_TALLIES,
+  OTHER_HOSTS,
   SLOW_TRACE_MS,
   type TelemetryEvent,
   traceSampled,
+  usesOf,
 } from '@ericminassian/platform-core';
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, Schema } from 'effect';
 import { FetchHttpClient, HttpClient, HttpRouter, HttpServerResponse } from 'effect/http';
 import { TestClock } from 'effect/testing';
+import { Flags } from '../src/analytics.ts';
 import { toFetchHandler } from '../src/http.ts';
 import { observability } from '../src/observability.ts';
 import { newContext, RequestContext } from '../src/runtime/context.ts';
@@ -21,7 +25,7 @@ import {
 } from '../src/runtime/tracer.ts';
 import { captureTelemetry, PlatformTest, type TelemetryCapture, runJob } from '../src/testing.ts';
 import { defineWorker } from '../src/worker.ts';
-import { SAMPLED, UNSAMPLED } from './support.ts';
+import { SAMPLED, stage, UNSAMPLED } from './support.ts';
 
 class Throttled extends Schema.TaggedError<Throttled, { readonly brand: unique symbol }>()('Throttled', {
   message: Schema.String,
@@ -312,6 +316,144 @@ describe('spans of a request or job', () => {
   );
 });
 
+describe('calls tallied on a request’s or job’s line', () => {
+  /** `Flags` on a stage whose rules are never set, so every flag is off. */
+  const flags = () =>
+    Flags.layer.pipe(
+      Layer.provide(
+        stage({
+          bindings: { ...bindings, flags: { table: 'platform-telemetry' } },
+          aws: { ddb: () => ({}) },
+        }),
+      ),
+    );
+  const get = (name: string) => Flags.use((service) => service.get(name, { key: 'account-1' }));
+
+  it.effect('add up by what was called, whether or not their spans are written', () =>
+    Effect.gen(function* () {
+      const tel = capture();
+      const more = Effect.gen(function* () {
+        yield* call('db.query', 'todos', 6);
+        // The app's own span, and a call no part of the stage answers, aren't on its map.
+        yield* call('flags.read', 'new-board').pipe(Effect.withSpan('load'));
+        yield* call('jobs.invoke', 'reindex');
+      });
+      const request = yield* serving(tel, { more });
+      yield* request(UNSAMPLED);
+      yield* request(SAMPLED);
+      const uses = [
+        { op: 'db.query', name: 'todos', n: 2, ms: 10 },
+        { op: 'db.get', name: 'users', n: 1, ms: 4 },
+        { op: 'db.put', name: 'todos', n: 1, ms: 4 },
+        { op: 'jobs.invoke', name: 'reindex', n: 1, ms: 4 },
+      ];
+      assert.deepStrictEqual(
+        ofType(tel)('req').map((r) => r.uses),
+        [uses, uses],
+      );
+    }),
+  );
+
+  it.effect('count failures, but not what the database answers or a call given up on', () =>
+    Effect.gen(function* () {
+      const tel = capture();
+      const failing = (op: string, name: string, failure: Effect.Effect<unknown, unknown>) =>
+        failure.pipe(sdkSpan(op, name), Effect.exit);
+      const more = Effect.gen(function* () {
+        yield* failing('db.put', 'users', Effect.fail(new Throttled({ message: 'already there' })));
+        yield* failing('db.put', 'users', Effect.die(new Error('no table')));
+        yield* failing('email.send', 'todo--prod', Effect.fail(new Throttled({ message: 'paused' })));
+        yield* failing('queue.send', 'emails', Effect.interrupt);
+      });
+      yield* (yield* serving(tel, { more }))(UNSAMPLED);
+      const errors = Object.fromEntries(
+        ofType(tel)('req')[0]!.uses!.map((u) => [`${u.op} ${u.name}`, [u.n, u.err]]),
+      );
+      assert.deepStrictEqual(errors, {
+        'db.get users': [1, undefined],
+        'db.query todos': [1, undefined],
+        'db.put todos': [1, undefined],
+        'db.put users': [2, 1],
+        'email.send todo--prod': [1, 1],
+        'queue.send emails': [1, undefined],
+      });
+    }),
+  );
+
+  it.effect(
+    `name at most ${MAX_CALL_TALLIES}, the stage’s parts first and the rest of the hosts as one`,
+    () =>
+      Effect.gen(function* () {
+        const tel = capture();
+        // More hosts than a line names, and than a request keeps apart, the first called most.
+        const hosts = Array.from({ length: 300 }, (_, i) => `GET h${i}.example.com`);
+        const more = Effect.forEach([hosts[0]!, ...hosts], (host) => call('fetch', host, 1), {
+          discard: true,
+        });
+        yield* (yield* serving(tel, { more }))(UNSAMPLED);
+        const uses = ofType(tel)('req')[0]!.uses!;
+        assert.lengthOf(uses, MAX_CALL_TALLIES);
+        assert.deepStrictEqual(
+          uses.slice(0, 5).map((u) => u.name),
+          ['users', 'todos', 'todos', 'GET h0.example.com', 'GET h1.example.com'],
+        );
+        const others = uses.at(-1)!;
+        assert.strictEqual(others.name, OTHER_HOSTS);
+        const named = uses.filter((u) => u.op === 'fetch' && u !== others);
+        assert.strictEqual(others.n, 301 - named.reduce((n, u) => n + u.n, 0));
+        assert.deepStrictEqual(usesOf(others), [{ to: 'host:*', mode: 'call' }]);
+      }),
+  );
+
+  it.effect('count the flags it evaluated after them, whatever it called', () =>
+    Effect.gen(function* () {
+      const tel = capture();
+      const evaluate = Effect.all([get('beta'), get('layout'), get('beta')]).pipe(Effect.provide(flags()));
+      const more = Effect.forEach(
+        Array.from({ length: 300 }, (_, i) => `GET h${i}.example.com`),
+        (host) => call('fetch', host, 1),
+        { discard: true },
+      ).pipe(Effect.andThen(evaluate));
+      yield* (yield* serving(tel, { more }))(UNSAMPLED);
+      const uses = ofType(tel)('req')[0]!.uses!;
+      assert.deepStrictEqual(uses.slice(MAX_CALL_TALLIES), [
+        { op: 'flags.evaluate', name: 'beta', n: 2, ms: 0 },
+        { op: 'flags.evaluate', name: 'layout', n: 1, ms: 0 },
+      ]);
+    }),
+  );
+
+  it.effect('count a job’s flags, though it called nothing', () =>
+    Effect.gen(function* () {
+      const tel = capture();
+      const worker = defineWorker({ layer: flags(), invoke: { refresh: () => get('beta') } });
+      yield* runJob(worker, invokePayload('refresh', null, UNSAMPLED)).pipe(
+        Effect.provide(Layer.merge(tel.layer, flags())),
+      );
+      assert.deepStrictEqual(ofType(tel)('job')[0]!.uses, [
+        { op: 'flags.evaluate', name: 'beta', n: 1, ms: 0 },
+      ]);
+    }),
+  );
+
+  it.effect('leave out calls that end after the line is written', () =>
+    Effect.gen(function* () {
+      const tel = capture();
+      const late: Array<Fiber.Fiber<unknown>> = [];
+      const more = Effect.forkDetach(Effect.sleep('5 millis').pipe(sdkSpan('queue.send', 'emails'))).pipe(
+        Effect.map((fiber) => void late.push(fiber)),
+      );
+      yield* (yield* serving(tel, { more }))(UNSAMPLED);
+      yield* TestClock.adjust('5 millis');
+      yield* Fiber.joinAll(late);
+      assert.notInclude(
+        ofType(tel)('req')[0]!.uses!.map((u) => u.op),
+        'queue.send',
+      );
+    }),
+  );
+});
+
 describe('outgoing calls', () => {
   // `FetchHttpClient` reads `globalThis.fetch` on each request (since Effect 4.1.6), so its
   // calls go through the platform's instrumented `fetch`: each is one `fetch` span.
@@ -319,7 +461,11 @@ describe('outgoing calls', () => {
     Effect.acquireUseRelease(
       Effect.sync(() => {
         const original = globalThis.fetch;
-        globalThis.fetch = async () => new Response('ok');
+        globalThis.fetch = async (input) => {
+          const { pathname } = new URL(input instanceof Request ? input.url : input);
+          if (pathname === '/down') throw new TypeError('fetch failed');
+          return new Response('ok', { status: Number(/^\/status\/(\d+)/.exec(pathname)?.[1] ?? 200) });
+        };
         installFetchInstrumentation();
         return original;
       }),
@@ -348,6 +494,33 @@ describe('outgoing calls', () => {
           [
             ['GET api.example.com', sync!.span],
             ['POST other.example.com:8443', sync!.span],
+          ],
+        );
+      }),
+    ),
+  );
+
+  it.effect('are tallied by host, with their failed answers and the calls that never got one', () =>
+    withFetch(
+      Effect.gen(function* () {
+        const tel = capture();
+        const more = Effect.gen(function* () {
+          const http = yield* HttpClient.HttpClient;
+          yield* http.get('https://api.example.com/v1/items');
+          yield* http.get('https://api.example.com/status/404');
+          yield* Effect.exit(http.get('https://api.example.com/down'));
+          for (const path of ['status/429', 'status/429', 'status/503', 'x'])
+            yield* Effect.promise(() => fetch(`https://other.example.com/${path}`));
+          yield* Effect.exit(Effect.promise(() => fetch('https://other.example.com/down')));
+        }).pipe(Effect.provide(FetchHttpClient.layer), Effect.orDie);
+        yield* (yield* serving(tel, { more }))(UNSAMPLED);
+        assert.deepStrictEqual(
+          ofType(tel)('req')[0]!
+            .uses!.filter((u) => u.op === 'fetch')
+            .map(({ name, n, err, st }) => ({ name, n, err, st })),
+          [
+            { name: 'GET other.example.com', n: 5, err: 1, st: { 429: 2, 503: 1 } },
+            { name: 'GET api.example.com', n: 3, err: 1, st: { 404: 1 } },
           ],
         );
       }),
@@ -393,6 +566,15 @@ describe('lines', () => {
       plain({ ...base, t: 'job', kind: 'cron', name: 'listen', status: 'error', dur: 185_000 }),
       '09:30:00.000 cron:listen error 3m 05s',
     );
+    const byOwner = { name: 'byOwner', slot: 1 as const, partition: ['owner'], sort: [] };
+    assert.strictEqual(
+      plain({
+        ...base,
+        t: 'coll',
+        def: { name: 'todos', partition: ['list'], sort: ['id'], indexes: [byOwner] },
+      }),
+      '09:30:00.000 collection todos by list + id, byOwner',
+    );
   });
 
   it.effect('pin the bytes a typical request writes', () =>
@@ -409,14 +591,14 @@ describe('lines', () => {
       yield* request(UNSAMPLED); // warm
       const warm = written().slice(1);
       assert.deepStrictEqual(warm, [
-        '{"_p":1,"t":"req","ts":1794830400024,"app":"todo","stage":"prod","rev":"d01m7gsrgesfbngnr0s9yseggvm","trace":"0123456789abcdef0123456789abcdef","method":"GET","route":"/api/todos","status":200,"dur":12,"bytes":12,"country":"US","calls":3,"callMs":12}\n',
+        '{"_p":1,"t":"req","ts":1794830400024,"app":"todo","stage":"prod","rev":"d01m7gsrgesfbngnr0s9yseggvm","trace":"0123456789abcdef0123456789abcdef","method":"GET","route":"/api/todos","status":200,"dur":12,"bytes":12,"country":"US","calls":3,"callMs":12,"uses":[{"op":"db.get","name":"users","n":1,"ms":4},{"op":"db.query","name":"todos","n":1,"ms":4},{"op":"db.put","name":"todos","n":1,"ms":4}]}\n',
       ]);
-      assert.strictEqual(bytes(warm), 251);
+      assert.strictEqual(bytes(warm), 394);
 
       tel.events.length = 0;
       yield* request(SAMPLED);
       assert.lengthOf(written(), 4);
-      assert.strictEqual(bytes(written()), 1_040);
+      assert.strictEqual(bytes(written()), 1_183);
     }),
   );
 });

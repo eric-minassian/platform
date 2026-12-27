@@ -1,30 +1,32 @@
 /**
- * The page's time window: presets from 15 minutes to 30 days, a custom range
- * to the minute (an ISO day and a 24-hour time for each end, as the console
- * writes times), times in UTC, zoom out and back to 24 hours. It writes the
- * URL, so a link and Back keep the window. A popover under its button; on a
- * phone, a sheet from the bottom with room for the custom range, and with zoom
- * out, which the phone's bar has no room for.
+ * The page's time window: five presets, or a custom range to the minute (an
+ * ISO day and a 24-hour time for each end, as the console writes times). What
+ * belongs to times on every page is at its foot: whether they read in UTC, and
+ * how often a window that moves with now reads again. It writes the URL, so a
+ * link and Back keep the window. A popover under its button; on a phone, a
+ * sheet from the bottom, whose range stays in reach above the keyboard.
  */
 import { Clock, DateTime, Option, Schema } from 'effect';
 import { Command, Router, UiSchema, type View } from 'effect/ui';
-import { Html, HtmlCommand, HtmlSubscription } from 'effect/ui/html';
-import { Drawer, ListNavigation, Popover, TimeOfDay } from 'effect/ui/kit';
+import { Html, HtmlCommand } from 'effect/ui/html';
+import { ListNavigation, Popover, TimeOfDay } from 'effect/ui/kit';
+import { REFRESH_INTERVALS, RefreshMs } from '#domain/prefs';
 import {
   DEFAULT_RANGE,
   describeTime,
   RANGE_PRESETS,
-  rangeShort,
   resolveWindow,
   type TimeSearch,
-  timeFormat,
   zoomOut,
   zoomTo,
 } from '#domain/time';
 import { timeOf } from '../links.ts';
 import { TimedRoute } from '../routes.ts';
+import { Segments } from '../ui/Filters.ts';
+import { HoldsKeys } from '../ui/HoldsKeys.ts';
 import { Icon } from '../ui/Icon.ts';
-import { Button, IconButton } from '../ui/parts.ts';
+import { Button } from '../ui/parts.ts';
+import { PhoneSheet } from '../ui/PhoneSheet.ts';
 import { ConsoleKey, ConsoleMessage } from './ConsoleKey.ts';
 
 /** An instant as the custom range keeps it (`2026-11-28T14:30`), in local time or UTC. */
@@ -39,16 +41,12 @@ export function toInput(ms: number, utc: boolean): string {
 
 export const fromInput = (value: string, utc: boolean): number => Date.parse(utc ? `${value}:00Z` : value);
 
-/** The window in a few characters, for a phone's toolbar. */
-const shortTime = (search: TimeSearch, utc: boolean): string => {
-  if (search.from === undefined || search.to === undefined) return rangeShort(search.range ?? DEFAULT_RANGE);
-  const sameDay = toInput(search.from, utc).slice(0, 10) === toInput(search.to, utc).slice(0, 10);
-  const format = timeFormat(
-    utc,
-    sameDay ? { hour: '2-digit', minute: '2-digit' } : { month: 'short', day: 'numeric' },
-  );
-  return `${format(search.from)}–${format(search.to)}`;
-};
+/** What the picker offers; the rest of the presets still read from a link. */
+const OFFERED: ReadonlySet<string> = new Set(['1h', '6h', '24h', '7d', '30d']);
+
+/** The presets the picker lists: what it offers, and the one a link came with. */
+const offeredPresets = (current: string | null) =>
+  RANGE_PRESETS.filter((preset) => OFFERED.has(preset.value) || preset.value === current);
 
 /** The custom range's four fields: each end's day and time. */
 const RangeField = Schema.Literals(['fromDay', 'fromTime', 'toDay', 'toTime']);
@@ -89,7 +87,6 @@ const ReadClock = Command.make('ReadClock', {}, () => Clock.currentTimeMillis);
 const TimePickerMessage = UiSchema.TaggedEnum({
   RequestedOpenPicker: {},
   RequestedClosePicker: {},
-  ChangedPhone: { phone: Schema.Boolean },
   CompletedReadClock: { now: Schema.Finite },
   ClickedPreset: { range: Schema.String },
   PressedPresetKey: { range: Schema.String, key: Schema.String },
@@ -97,24 +94,13 @@ const TimePickerMessage = UiSchema.TaggedEnum({
   LeftField: { field: RangeField },
   SubmittedCustomRange: {},
   ToggledUtc: { utc: Schema.Boolean },
-  ClickedZoomOut: { now: Schema.Finite },
-  ClickedReset: {},
+  PickedRefresh: { refreshMs: RefreshMs },
+  ClickedZoomOut: {},
 });
 type Message = typeof TimePickerMessage.Type;
 
-/** A preset's button, for the arrow keys to move focus along the grid. */
+/** A preset's button, for the arrow keys to move focus along the list. */
 const PresetOption = Html.ref('TimePreset', 'button');
-
-/**
- * Where an arrow key, Home or End moves from the preset at `at` in the two-column grid: Left and
- * Right along the list, Up and Down a row, stopping at the ends.
- */
-const presetTarget = (at: number, key: string): number | undefined => {
-  const last = RANGE_PRESETS.length - 1;
-  if (key === 'ArrowUp') return at - 2 < 0 ? at : at - 2;
-  if (key === 'ArrowDown') return at + 2 > last ? at : at + 2;
-  return ListNavigation.target(key, { at, last, orientation: 'horizontal', loop: 'none' });
-};
 
 interface Model extends Record<RangeField, string> {
   readonly checked: ReadonlyArray<RangeField>;
@@ -138,11 +124,9 @@ const problemOf = (model: Model, end: 'from' | 'to'): string | undefined => {
 
 export const TimePicker = Html.component({
   name: 'TimePicker',
-  props: Schema.Struct({ route: TimedRoute }),
+  props: Schema.Struct({ route: TimedRoute, phone: Schema.Boolean }),
   model: Schema.Struct({
     open: Schema.Boolean,
-    /** Narrower than 640px: the picker is a sheet from the bottom. */
-    phone: Schema.Boolean,
     /** The custom range's fields as typed: what doesn't read stays, and says so. */
     fromDay: Schema.String,
     fromTime: Schema.String,
@@ -152,7 +136,7 @@ export const TimePicker = Html.component({
     checked: Schema.Array(RangeField),
     /** The custom range was changed since the picker opened: Apply becomes the primary action. */
     edited: Schema.Boolean,
-    /** The preset holding the grid's one tab stop, once an arrow moved it off the one in use. */
+    /** The preset holding the list's one tab stop, once an arrow moved it off the one in use. */
     cursor: Schema.NullOr(Schema.String),
   }),
   message: TimePickerMessage,
@@ -161,7 +145,6 @@ export const TimePicker = Html.component({
 }).make({
   init: () => ({
     open: false,
-    phone: false,
     fromDay: '',
     fromTime: '',
     toDay: '',
@@ -176,7 +159,6 @@ export const TimePicker = Html.component({
         ReadClock.make().pipe(Command.map((now) => TimePickerMessage.CompletedReadClock({ now }))),
       ),
     RequestedClosePicker: ($) => $.evolve({ open: false }),
-    ChangedPhone: ($, { phone }) => $.evolve({ phone }),
     // The custom range starts from what the view shows.
     CompletedReadClock: ($, { now }) => {
       const utc = $.reads.prefs.utc;
@@ -198,10 +180,17 @@ export const TimePicker = Html.component({
           Command.asNoop,
         ),
       ),
-    // The grid is one tab stop; the arrows, Home and End move it, and focus with it.
+    // The list is one tab stop; the arrows, Home and End move it, and focus with it.
     PressedPresetKey: ($, { range, key }) => {
-      const at = RANGE_PRESETS.findIndex((p) => p.value === range);
-      const next = RANGE_PRESETS[presetTarget(at, key) ?? at];
+      const presets = offeredPresets(currentPreset(timeOf($.props.route)));
+      const at = presets.findIndex((p) => p.value === range);
+      const to = ListNavigation.target(key, {
+        at,
+        last: presets.length - 1,
+        orientation: 'vertical',
+        loop: 'none',
+      });
+      const next = presets[to ?? at];
       if (next === undefined || next.value === range) return $.model;
       return $.evolve({ cursor: next.value }).run(
         HtmlCommand.Focus.make({ ref: PresetOption.at(next.value) }).pipe(Command.asNoop),
@@ -241,188 +230,156 @@ export const TimePicker = Html.component({
         ConsoleMessage.ChangedPrefs({ prefs: { ...$.reads.prefs, utc } }),
       );
     },
-    // From the bar, or from the phone's sheet, which closes as a preset closes it.
-    ClickedZoomOut: ($, { now }) =>
-      $.evolve({ open: false }).run(
-        Router.patchSearch(TimedRoute, $.props.route, zoomOut(resolveWindow(timeOf($.props.route), now)), {
+    // Offered on a window of its own (a chart zoomed into, a custom range): twice as wide around it.
+    ClickedZoomOut: ($) => {
+      const time = timeOf($.props.route);
+      return $.evolve({ open: false }).run(
+        Router.patchSearch(TimedRoute, $.props.route, zoomOut(resolveWindow(time, time.to ?? 0)), {
           history: 'push',
         }).pipe(Command.asNoop),
-      ),
-    ClickedReset: ($) =>
-      $.evolve({ open: false }).run(
-        Router.patchSearch(TimedRoute, $.props.route, {
-          range: undefined,
-          from: undefined,
-          to: undefined,
-        }).pipe(Command.asNoop),
-      ),
-  },
-  subscriptions: () => [
-    HtmlSubscription.onMediaQuery('(max-width: 639px)', (phone) => TimePickerMessage.ChangedPhone({ phone })),
-  ],
-  view: (h, model) => {
-    const utc = h.reads.prefs.utc;
-    const time = timeOf(h.props.route);
-    const absolute = time.from !== undefined && time.to !== undefined;
-    const current = time.range ?? (absolute ? null : DEFAULT_RANGE);
-    const described = describeTime(time, utc);
-    const customFrom = endOf(model.fromDay, model.fromTime, utc);
-    const customTo = endOf(model.toDay, model.toTime, utc);
-    const backwards = customFrom !== undefined && customTo !== undefined && customFrom >= customTo;
-    const customValid = customFrom !== undefined && customTo !== undefined && !backwards;
-    const triggerLabel = [
-      Icon(h, 'calendar'),
-      h.span.class('tabular md:hidden').children(shortTime(time, utc)),
-      h.span.class('tabular max-md:hidden').children(described),
-      Icon(h, 'angle-down', 's'),
-    ];
-    const triggerAttrs = { type: 'button', 'data-variant': 'link', 'aria-label': `Time range: ${described}` };
-    // The grid's one tab stop: where the arrows left it, or the preset in use, or the first.
-    const stop =
-      RANGE_PRESETS.find((p) => p.value === model.cursor)?.value ??
-      RANGE_PRESETS.find((p) => p.value === current)?.value ??
-      RANGE_PRESETS[0]!.value;
-    const presets = (initialFocus: View.Part<string, []>) => presetList(h, current, stop, initialFocus);
-    const range = rangeFields(h, model, utc, backwards);
-    // Quiet until the range is changed: with the window as it is, the presets are what's being picked.
-    const apply = Button(h, {
-      variant: model.edited ? 'primary' : undefined,
-      type: 'submit',
-      disabled: !customValid,
-    }).children('Apply range');
-    const utcToggle = (className: string) =>
-      h.label.class(`flex items-center justify-between gap-3 ${className}`).children(
-        h.span('Show times in UTC'),
-        h.input
-          .class('toggle')
-          .attrs({ type: 'checkbox', role: 'switch' })
-          .checked(utc)
-          .on('change', ({ checked }) => TimePickerMessage.ToggledUtc({ utc: checked })),
       );
-    return h.div.class('flex items-center gap-1').children(
-      // A phone's bar holds the trigger alone: beside the app and the drawers there's no room for
-      // more, so zoom out is in the sheet, in words, and back to 24 hours is its preset. Hidden by
-      // the width too, so the first paint, before the media query answers, draws them nowhere.
-      absolute && !model.phone
-        ? [
-            IconButton(h, { icon: 'zoom-out', label: 'Zoom out' })
-              .key('zoom-out')
-              .class('max-sm:hidden')
-              .on('click', TimePickerMessage.ClickedZoomOut({ now: time.to ?? 0 })),
-            IconButton(h, { icon: 'close', label: 'Back to the last 24 hours' })
-              .key('reset')
-              .class('max-sm:hidden')
-              .on('click', TimePickerMessage.ClickedReset()),
-          ]
-        : null,
-      model.phone
-        ? // A sheet over the page's bottom: presets two by two, the range at full width under them,
-          // and Apply always in reach under the fields, above the keyboard.
-          Drawer(h, {
-            key: 'sheet',
-            props: { open: model.open, swipeDirection: 'down', virtualKeyboard: true },
-            onEmit: {
-              RequestedOpen: () => TimePickerMessage.RequestedOpenPicker(),
-              RequestedClose: () => TimePickerMessage.RequestedClosePicker(),
-              Settled: () => undefined,
-              Snapped: () => undefined,
-            },
-            view: (drawer) =>
-              h.div.class('contents').children(
-                drawer.trigger(h.button.class('btn time-trigger').attrs(triggerAttrs)).children(triggerLabel),
-                drawer.portal(h.div)?.children(
-                  drawer.backdrop(h.div.class('dlg-backdrop')),
-                  drawer.viewport(h.div.class('time-sheet-viewport')).children(
-                    drawer.popup(h.div.class('time-sheet')).children(
-                      h.form
-                        .class('time-sheet-form')
-                        .on('submit', TimePickerMessage.SubmittedCustomRange())
-                        .children(
-                          h.header.class('time-sheet-header').children(
-                            drawer.title(h.h2.class('drawer-title')).children('Time range'),
-                            drawer
-                              .close(
-                                h.button.class('btn').attrs({
-                                  type: 'button',
-                                  'data-variant': 'icon',
-                                  'aria-label': 'Close the time range',
-                                }),
-                              )
-                              .children(Icon(h, 'close')),
-                          ),
-                          drawer.content(h.div.class('time-sheet-body')).children(
-                            // A window of its own: what it is, and Zoom out from it. Back to 24
-                            // hours is the preset of that name, just below.
-                            absolute
-                              ? h.div.class('time-sheet-back').children(
-                                  h.p.class('tabular t-secondary min-w-0').children(described),
-                                  Button(h, { icon: 'zoom-out' })
-                                    .class('flex-none')
-                                    .on('click', TimePickerMessage.ClickedZoomOut({ now: time.to ?? 0 }))
-                                    .children('Zoom out'),
-                                )
-                              : null,
-                            presets(drawer.initialFocus),
-                            h.div.class('grid gap-3').children(range),
-                            utcToggle('py-1'),
-                          ),
-                          h.footer.class('time-sheet-footer').children(apply.class('w-full')),
-                        ),
-                    ),
-                  ),
-                ),
-              ),
-          })
-        : Popover(h, {
-            key: 'popover',
-            props: { open: model.open, align: 'end', side: 'bottom', sideOffset: 4 },
-            onEmit: {
-              RequestedOpen: () => TimePickerMessage.RequestedOpenPicker(),
-              RequestedClose: () => TimePickerMessage.RequestedClosePicker(),
-              Settled: () => undefined,
-            },
-            view: (popover) =>
-              h.div.class('contents').children(
-                popover
-                  .trigger({ element: h.button.class('btn time-trigger').attrs(triggerAttrs) })
-                  .children(triggerLabel),
-                popover.portal(h.div)?.children(
-                  popover.positioner(h.div).children(
-                    popover.popup(h.div.class('pop time-pop')).children(
+    },
+    PickedRefresh: ($, { refreshMs }) =>
+      $.send(ConsoleKey, ConsoleMessage.ChangedPrefs({ prefs: { ...$.reads.prefs, refreshMs } })),
+  },
+  view: (h, model) => {
+    const { utc, refreshMs } = h.reads.prefs;
+    const time = timeOf(h.props.route);
+    const current = currentPreset(time);
+    const described = describeTime(time, utc);
+    const changed = (current ?? 'custom') !== DEFAULT_RANGE;
+    const label = `Time range: ${described}`;
+    // The list's one tab stop: where the arrows left it, or the preset in use, or the first.
+    const presets = offeredPresets(current);
+    const stop =
+      presets.find((p) => p.value === model.cursor)?.value ??
+      presets.find((p) => p.value === current)?.value ??
+      presets[0]!.value;
+    const title = `Time range · ${utc ? 'UTC' : 'local time'}`;
+    const body = (initialFocus: View.Part<string, []>) => [
+      h.div.key('label').class('menu-label').attr('aria-hidden', 'true').children(title),
+      presetList(h, presets, current, stop, initialFocus),
+      h.div.key('sep').class('menu-sep'),
+      customRange(h, model, utc, current === null),
+      h.div.key('sep-2').class('menu-sep'),
+      h.div
+        .key('prefs')
+        .class('range-prefs')
+        .children(
+          h.label.class('range-pref').children(
+            h.span('Times in UTC'),
+            h.input
+              .class('toggle')
+              .attrs({ type: 'checkbox', role: 'switch' })
+              .checked(utc)
+              .on('change', ({ checked }) => TimePickerMessage.ToggledUtc({ utc: checked })),
+          ),
+          h.div.class('range-pref').children(
+            h.span('Refresh'),
+            Segments(h, {
+              label: 'Refresh every',
+              value: String(refreshMs),
+              choices: REFRESH_INTERVALS.map((r) => ({ value: String(r.value), label: r.label })),
+              onPick: (value) =>
+                TimePickerMessage.PickedRefresh({
+                  refreshMs: REFRESH_INTERVALS.find((r) => String(r.value) === value)?.value ?? 0,
+                }),
+            }),
+          ),
+        ),
+    ];
+    if (h.props.phone) {
+      return PhoneSheet(h, {
+        key: 'sheet',
+        open: model.open,
+        onOpen: TimePickerMessage.RequestedOpenPicker(),
+        onClose: TimePickerMessage.RequestedClosePicker(),
+        typing: true,
+        holds: (sheet) => [
+          sheet.title(h.h2.class('sr-only')).children('Time range'),
+          sheet.content(h.div.class('psheet-body range-body')).children(body(sheet.initialFocus)),
+        ],
+        view: (sheet, panel) =>
+          h.div.class('contents').children(
+            sheet
+              .trigger(
+                h.button.class('btn').attrs({
+                  type: 'button',
+                  'data-variant': 'icon',
+                  'aria-label': label,
+                  'data-changed': changed ? '' : undefined,
+                }),
+              )
+              .children(Icon(h, 'calendar')),
+            panel,
+          ),
+      });
+    }
+    return Popover(h, {
+      key: 'popover',
+      props: { open: model.open, align: 'end', side: 'bottom', sideOffset: 6, collisionPadding: 8 },
+      onEmit: {
+        RequestedOpen: () => TimePickerMessage.RequestedOpenPicker(),
+        RequestedClose: () => TimePickerMessage.RequestedClosePicker(),
+        Settled: () => undefined,
+      },
+      view: (popover) =>
+        h.div.class('contents').children(
+          popover
+            .trigger({
+              element: h.button.class('btn').attrs({
+                type: 'button',
+                'data-variant': 'link',
+                'data-size': 's',
+                'aria-label': label,
+                title: described,
+                'data-changed': changed ? '' : undefined,
+              }),
+            })
+            .children(
+              Icon(h, 'calendar'),
+              h.span.class('tb-label tabular').children(described),
+              Icon(h, 'chevron-down', 's'),
+            ),
+          popover
+            .portal(h.div)
+            ?.children(
+              popover
+                .positioner(h.div)
+                .children(
+                  popover
+                    .popup(h.div.class('pop range-pop range-body').onMount(HoldsKeys()))
+                    .children(
                       popover.title(h.h2.class('sr-only')).children('Time range'),
-                      // As the phone's sheet has it: the presets two by two, the range under
-                      // them at full width. Beside the presets' long column, the range left
-                      // half its own column empty.
-                      presets(popover.initialFocus),
-                      h.form
-                        .class('grid gap-3 border-t p-3')
-                        .on('submit', TimePickerMessage.SubmittedCustomRange())
-                        .children(range, apply),
-                      utcToggle('border-t px-3 py-2.5'),
+                      body(popover.initialFocus),
                     ),
-                  ),
                 ),
-              ),
-          }),
-    );
+            ),
+        ),
+    });
   },
 });
 
+/** The preset the window is, or `null` for a range of its own. */
+const currentPreset = (time: TimeSearch): string | null =>
+  time.range ?? (time.from !== undefined && time.to !== undefined ? null : DEFAULT_RANGE);
+
 /**
- * The presets two by two, the one in use checked: one tab stop (`stop`), which the picker focuses
- * as it opens; the arrow keys, Home and End move along the grid, and Enter or Space applies.
+ * The presets, the one in use checked: one tab stop (`stop`), which the picker focuses as it opens;
+ * the arrow keys, Home and End move along the list, and Enter or Space applies.
  */
 const presetList = (
   h: Html.H<Message>,
+  presets: typeof RANGE_PRESETS,
   current: string | null,
   stop: string,
   initialFocus: View.Part<string, []>,
 ) =>
   h.div
-    .class('time-presets')
+    .key('presets')
     .attrs({ role: 'listbox', 'aria-label': 'Time range' })
     .children(
-      RANGE_PRESETS.map((p) => {
+      presets.map((p) => {
         const button = h.button
           .key(p.value)
           .ref(PresetOption.at(p.value))
@@ -437,31 +394,57 @@ const presetList = (
           .on(
             'keydown',
             (key) =>
-              ListNavigation.isKey(key, 'vertical') || ListNavigation.isKey(key, 'horizontal')
+              ListNavigation.isKey(key, 'vertical')
                 ? TimePickerMessage.PressedPresetKey({ range: p.value, key: key.key })
                 : undefined,
             { preventDefault: true },
           )
           .children(
             h.span.class('flex-1 truncate').children(p.label),
-            // The label says it in words; read out, the short form would run into it ("hours24h").
-            h.span
-              .class('mono t-secondary text-[12px]')
-              .attr('aria-hidden', 'true')
-              .children(rangeShort(p.value)),
-            p.value === current ? Icon(h, 'check', 's') : h.span.class('w-3'),
+            p.value === current ? Icon(h, 'check') : null,
           );
         return p.value === stop ? initialFocus(button) : button;
       }),
     );
 
-/** The custom range's heading, its two ends and what's wrong with them. */
-const rangeFields = (h: Html.H<Message>, model: Model, utc: boolean, backwards: boolean) => [
-  h.p.class('t-small font-semibold t-secondary').children(`Custom range${utc ? ' (UTC)' : ''}`),
-  endFields(h, model, 'from', 'From'),
-  endFields(h, model, 'to', 'To'),
-  backwards ? h.p.class('field-error').attr('role', 'alert').children('The start is after the end.') : null,
-];
+/** The custom range: its two ends, what's wrong with them, and Apply. */
+const customRange = (
+  h: Html.H<Message>,
+  model: Model & { readonly edited: boolean },
+  utc: boolean,
+  /** The window shown is a range of its own. */
+  absolute: boolean,
+) => {
+  const from = endOf(model.fromDay, model.fromTime, utc);
+  const to = endOf(model.toDay, model.toTime, utc);
+  const backwards = from !== undefined && to !== undefined && from >= to;
+  return h.form
+    .key('custom')
+    .class('range-custom')
+    .on('submit', TimePickerMessage.SubmittedCustomRange())
+    .children(
+      h.div.class('menu-label').children('Custom'),
+      endFields(h, model, 'from', 'From'),
+      endFields(h, model, 'to', 'To'),
+      backwards
+        ? h.p.class('field-error').attr('role', 'alert').children('The start is after the end.')
+        : null,
+      h.div.class('range-apply').children(
+        absolute
+          ? Button(h, { variant: 'link', size: 's', icon: 'zoom-out' })
+              .on('click', TimePickerMessage.ClickedZoomOut())
+              .children('Zoom out')
+          : null,
+        // Quiet until the range is changed: with the window as it is, the presets are what's being picked.
+        Button(h, {
+          variant: model.edited ? 'primary' : undefined,
+          size: 's',
+          type: 'submit',
+          disabled: from === undefined || to === undefined || backwards,
+        }).children('Apply'),
+      ),
+    );
+};
 
 /**
  * One end of the custom range: its day and its time on a 24-hour clock, as text fields that keep
@@ -471,12 +454,13 @@ const rangeFields = (h: Html.H<Message>, model: Model, utc: boolean, backwards: 
 const endFields = (h: Html.H<Message>, model: Model, end: 'from' | 'to', label: string) => {
   const problem = problemOf(model, end);
   const errorId = `time-range-${end}-error`;
-  const field = (name: RangeField, part: string, valid: boolean, className: string, placeholder: string) =>
+  const field = (name: RangeField, part: string, valid: boolean, placeholder: string) =>
     h.input
       .key(name)
-      .class(`ctl tabular ${className}`)
+      .class('ctl tabular')
       .attrs({
         type: 'text',
+        'data-size': 's',
         'aria-label': `${label} ${part}`,
         placeholder,
         autocomplete: 'off',
@@ -491,16 +475,12 @@ const endFields = (h: Html.H<Message>, model: Model, end: 'from' | 'to', label: 
   const time = end === 'from' ? 'fromTime' : 'toTime';
   return h.div
     .key(end)
-    .class('field')
+    .class('range-row')
     .attrs({ role: 'group', 'aria-label': label })
     .children(
-      h.span.class('field-hint').attr('aria-hidden', 'true').children(label),
-      h.div
-        .class('flex gap-2')
-        .children(
-          field(day, 'day', dayOf(model[day]) !== undefined, 'min-w-0 flex-1', 'yyyy-mm-dd'),
-          field(time, 'time', clockOf(model[time]) !== undefined, 'w-[72px] flex-none', 'hh:mm'),
-        ),
-      problem === undefined ? null : h.p.id(errorId).class('field-error').children(problem),
+      h.span.attr('aria-hidden', 'true').children(label),
+      field(day, 'day', dayOf(model[day]) !== undefined, 'yyyy-mm-dd'),
+      field(time, 'time', clockOf(model[time]) !== undefined, 'hh:mm'),
+      problem === undefined ? null : h.p.id(errorId).class('field-error range-problem').children(problem),
     );
 };

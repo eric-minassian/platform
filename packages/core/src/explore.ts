@@ -407,7 +407,12 @@ export function describeQuery(q: SeriesQuery): string {
   const noun = METRIC_NOUN[q.metric];
   const scope = [
     f.routes?.length ? (f.routes.length === 1 ? f.routes[0] : `${f.routes.length} routes`) : undefined,
-    f.jobs?.length ? (f.jobs.length === 1 ? f.jobs[0] : `${f.jobs.length} jobs`) : undefined,
+    // A job by its name, as its list does: `refresh`, of `queue:refresh`.
+    f.jobs?.length
+      ? f.jobs.length === 1
+        ? f.jobs[0]!.slice(f.jobs[0]!.indexOf(':') + 1)
+        : `${f.jobs.length} jobs`
+      : undefined,
   ].filter(Boolean);
   const of = scope.length ? ` of ${scope.join(', ')}` : '';
   const by = q.groupBy ? ` by ${q.groupBy}` : '';
@@ -524,18 +529,28 @@ export const LogFilters = Schema.Struct({
   /** Deployment ids. */
   revs: optional(Schema.Array(nonEmpty)),
   trace: optional(nonEmpty),
+  /** An error's fingerprint: the lines that say it was thrown. */
+  error: optional(nonEmpty),
 });
 export type LogFilters = typeof LogFilters.Type;
 
 export const TraceFilters = Schema.Struct({
   /** The root's kind: a request, a job, or a page view (whose trace holds the calls it made). */
   kind: optional(Schema.Literals(['req', 'job', 'view'])),
-  /** `METHOD /pattern`. */
+  /** `METHOD /pattern`, or `/pattern` for it by any method (as `LogFilters` names a route). */
   routes: optional(Schema.Array(nonEmpty)),
   /** `kind:name`. */
   jobs: optional(Schema.Array(nonEmpty)),
+  /** Status classes, of requests. */
+  status: optional(Schema.Array(StatusClass)),
+  /** Deployment ids. */
+  revs: optional(Schema.Array(nonEmpty)),
+  /** One trace: a page view, the requests its page made and the jobs those queued. */
+  trace: optional(nonEmpty),
   /** `error`: 5xx requests and failed jobs; `ok`: the rest. */
   outcome: optional(Schema.Literals(['ok', 'error'])),
+  /** Failed jobs by what comes next for them: another attempt, or none left. */
+  next: optional(Schema.Literals(['retry', 'dead'])),
   minMs: optional(Schema.Finite),
   /** Only traces whose spans were written (failed, slow or sampled). */
   recorded: optional(Schema.Boolean),
@@ -558,6 +573,14 @@ export const ALERT_WINDOWS = [1, 5, 10, 15, 30, 60] as const;
  * window's last lines some 40 s to spare.
  */
 export const ALERT_LAG_MINUTES = 3;
+/**
+ * The window a rule checked at `now` reads: the `minutes` whole minutes that
+ * end `ALERT_LAG_MINUTES` before the current one, so their telemetry is in.
+ */
+export function alertWindow(now: number, minutes: number): { readonly from: number; readonly to: number } {
+  const to = (Math.floor(now / 60_000) - ALERT_LAG_MINUTES) * 60_000;
+  return { from: to - minutes * 60_000, to };
+}
 export const MAX_ALERT_RULES_PER_APP = 25;
 /** How long alert state changes are kept. */
 export const ALERT_HISTORY_DAYS = 90;

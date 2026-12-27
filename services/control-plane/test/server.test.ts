@@ -1,26 +1,21 @@
 import { assert, describe, it } from '@effect/vitest';
-import {
-  type AppRecord,
-  type AppSummary,
-  type LogLine,
-  MIN_SDK_VERSION,
-  type ResolvedManifest,
-} from '@ericminassian/platform-core';
+import { type AppRecord, type AppSummary, type LogLine, MIN_SDK_VERSION } from '@ericminassian/platform-core';
 import { captureTelemetry } from '@ericminassian/platform/testing';
 import { Effect, Stream } from 'effect';
 import { SignJWT } from 'jose';
 import { beforeEach } from 'vitest';
 import { AwsError } from '../src/aws/error.ts';
-import type { DeploymentItem, StageItem } from '../src/records.ts';
 import {
   api,
   ciToken,
   githubApp,
+  liveDeployment,
   memoryState,
   platform,
+  prodStage,
+  shop,
   type TestServices,
   testServices,
-  type SeedApp,
 } from './support.ts';
 
 // The API as Lambda runs it: the platform's server wrapper over `toFetchHandler`,
@@ -32,57 +27,6 @@ beforeEach(() => {
   telemetry = captureTelemetry({ bindings: { app: 'platform', stage: 'prod' } });
 });
 const errorEvents = () => telemetry.events.filter((e) => e.t === 'err');
-
-const shop: SeedApp = {
-  name: 'shop',
-  repo: 'bob/shop',
-  owners: ['bob'],
-  createdBy: 'bob',
-  createdAt: '2026-11-01T00:00:00.000Z',
-};
-
-const prodStage = (over: Partial<StageItem> = {}): StageItem => ({
-  app: 'shop',
-  stage: 'prod',
-  host: 'shop.example.com',
-  url: 'https://shop.example.com',
-  status: 'active',
-  preview: false,
-  currentDeployment: 'd1',
-  createdAt: '2026-11-01T00:00:00.000Z',
-  updatedAt: '2026-11-01T00:00:00.000Z',
-  route: { v: 1, app: 'shop', stage: 'prod', d: 'd1', o: 'internal.lambda-url.example' },
-  up: true,
-  ...over,
-});
-
-/** The deployment live on shop's prod, with `manifest` fields over an app that declares nothing. */
-const liveDeployment = (manifest: Partial<ResolvedManifest> = {}): DeploymentItem => ({
-  id: 'd1',
-  app: 'shop',
-  stage: 'prod',
-  status: 'succeeded',
-  actor: 'bob',
-  events: [],
-  createdAt: '2026-11-01T00:00:00.000Z',
-  manifest: {
-    name: 'shop',
-    listed: true,
-    auth: { enabled: false, required: false, account: false, native: [] },
-    flags: {},
-    db: false,
-    queues: {},
-    events: [],
-    eventOptions: {},
-    crons: {},
-    storage: [],
-    storageOptions: {},
-    secrets: [],
-    env: {},
-    e2ee: false,
-    ...manifest,
-  },
-});
 
 const json = (res: Response) => Effect.promise(() => res.json());
 const text = (res: Response) => Effect.promise(() => res.text());
@@ -370,9 +314,9 @@ describe('errors', () => {
           'limit: Expected a string representing a finite number',
         ],
         [
-          '/v1/apps/shop/errors/fp',
-          { method: 'PATCH', headers: bob, json: { status: 'gone' } },
-          'status: Expected "open" | "resolved" | "ignored"',
+          '/v1/orgs/bob/members/jo-marsh',
+          { method: 'PUT', headers: bob, json: { role: 'gone' } },
+          'role: Expected "owner" | "member"',
         ],
         [
           '/v1/apps',
@@ -582,7 +526,7 @@ describe('streams and records', () => {
     }),
   );
 
-  it.effect('logs who invoked a job: the platform’s record of it', () =>
+  it.effect('records who invoked a job, with the trace its run is found by', () =>
     Effect.gen(function* () {
       const worker = liveDeployment({
         worker: { entry: 'src/worker.ts', timeoutSeconds: 60, memoryMb: 512 },
@@ -591,22 +535,24 @@ describe('streams and records', () => {
         store: memoryState({ apps: [shop], stages: [prodStage()], deployments: [worker] }),
         queues: { invokeJob: () => Effect.void },
       });
+      const bob = yield* signIn('bob');
       const invoke = (headers: Record<string, string>) =>
         request('/v1/apps/shop/jobs/import/invoke', { method: 'POST', headers, json: { payload: { n: 1 } } });
-      const ran = yield* invoke(yield* signIn('bob'));
-      const body = (yield* json(ran)) as { trace: string; bytes: number };
+      const ran = (yield* json(yield* invoke(bob))) as { trace: string; bytes: number };
       yield* invoke(yield* signIn('ada'));
-      const records = telemetry.events
-        .filter((e) => e.t === 'log' && e.msg === 'invoked a job')
-        .map((e) => e as unknown as Record<string, unknown>);
-      assert.deepStrictEqual(
-        records.map((r) => [r.app, r.stage, r.job, r.actor]),
+      const page = (yield* json(yield* request('/v1/apps/shop/activity', { headers: bob }))) as {
+        events: Array<Record<string, unknown>>;
+      };
+      const invoked = page.events.filter((e) => e.kind === 'job.invoke');
+      assert.sameDeepMembers(
+        invoked.map((e) => [e.app, e.stage, e.target, e.actor]),
         [
           ['shop', 'prod', 'import', 'bob'],
           ['shop', 'prod', 'import', 'ada'],
         ],
       );
-      assert.deepStrictEqual([records[0]?.trace, records[0]?.bytes], [body.trace, body.bytes]);
+      assert.strictEqual(invoked.find((e) => e.actor === 'bob')?.trace, ran.trace);
+      assert.isAbove(ran.bytes, 0);
     }),
   );
 });

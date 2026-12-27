@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from '@effect/vitest';
-import { APP_CONFIG_FILE } from '@ericminassian/platform-core';
+import { APP_CONFIG_FILE, unloggedHandlers } from '@ericminassian/platform-core';
 import { initApp, replaceAppName, rewritePackageJson, TEMPLATE_APP_NAME, templateDir } from '../src/init.ts';
 import { cliVersion, loadProject } from '../src/project.ts';
 import { tempDir } from './helpers.ts';
@@ -22,6 +22,8 @@ describe('plat init', () => {
     const { manifest } = await loadProject(dir);
     expect(manifest.name).toBe('my-notes');
     expect(Object.keys(manifest.queues)).toEqual(['emails']);
+    // An app written after this one doesn't put who it mails, and what, in its logs.
+    expect(unloggedHandlers(manifest)).toEqual(['queue:emails']);
     expect(manifest.events).toEqual(['todo.created']);
 
     const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {

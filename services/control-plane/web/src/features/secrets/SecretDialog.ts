@@ -1,31 +1,26 @@
 /**
- * Sets a declared secret nobody has set, or replaces a value: the name (and
- * a replaced value's scope) come preset. It stays open while it saves and if
- * the save fails, saying why; saved, it reports to the page, which closes it.
+ * Sets a secret a stage is missing from a page that isn't about secrets (two stages compared): its
+ * value, typed in the review itself. Saved, it reports to the page, which closes it.
  */
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
 import { Option, Redacted, Schema } from 'effect';
 import { Command, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { failureMessage } from '#domain/errors';
-import { PutSecret, SecretScope } from '../../queries/secrets.ts';
-import { FormDialog } from '../../ui/FormDialog.ts';
-import { EMPTY_VALUE, ScopeChoice, SecretValue, SetSecretValidation, ValueField } from './fields.ts';
+import { PutSecret } from '../../queries/secrets.ts';
+import { ReviewDialog } from '../../ui/Review.ts';
+import { EMPTY_VALUE, SecretValue, SetSecretValidation, ValueField } from './fields.ts';
 
 const SecretDialogMessage = UiSchema.TaggedEnum({
   EditedValue: { value: SecretValue },
   ToggledShown: {},
-  PickedScope: { scope: SecretScope },
-  SubmittedForm: {},
-  ClosedDialog: {},
-  SavedSecret: { scope: SecretScope },
+  Confirmed: {},
+  Closed: {},
+  Saved: {},
   FailedSave: { reason: Schema.String },
 });
 
-export const SecretDialogEvents = UiSchema.TaggedEnum({
-  Saved: { name: Schema.String, scope: SecretScope },
-  Closed: {},
-});
+export const SecretDialogEvents = UiSchema.TaggedEnum({ Saved: {}, Closed: {} });
 
 export const SecretDialog = Html.component({
   name: 'SecretDialog',
@@ -35,43 +30,35 @@ export const SecretDialog = Html.component({
     app: AppName,
     stage: StageName,
     name: Schema.String,
-    scope: SecretScope,
-    /** Replacing a value that's set: its scope stays. */
-    replacing: Schema.Boolean,
-    /** The id of the menu button it was opened from, which gets focus back. */
+    /** The id of the button it was opened from, which gets focus back. */
     returnTo: Schema.optional(Schema.String),
   }),
   model: Schema.Struct({
     form: SetSecretValidation.State,
-    scope: SecretScope,
     shown: Schema.Boolean,
     error: Schema.NullOr(Schema.String),
   }),
   message: SecretDialogMessage,
   events: SecretDialogEvents,
+  // A value typed isn't kept past the page it was typed on.
+  restore: false,
 }).make({
-  init: ($) => ({
-    form: SetSecretValidation.init({ value: EMPTY_VALUE }),
-    scope: $.props.scope,
-    shown: false,
-    error: null,
-  }),
+  init: () => ({ form: SetSecretValidation.init({ value: EMPTY_VALUE }), shown: false, error: null }),
   update: {
-    EditedValue: ($, { value }) => $.evolve({ form: SetSecretValidation.change('value', value) }),
+    EditedValue: ($, { value }) =>
+      $.evolve({ form: SetSecretValidation.change('value', value), error: null }),
     ToggledShown: ($) => $.evolve({ shown: !$.model.shown }),
-    PickedScope: ($, { scope }) => $.evolve({ scope }),
-    SubmittedForm: ($) => {
+    Confirmed: ($) => {
       const { app, stage, name } = $.props;
-      const scope = $.props.replacing ? $.props.scope : $.model.scope;
       return Option.match(SetSecretValidation.validate($.model.form).value, {
         onNone: () => $.evolve({ form: () => SetSecretValidation.submit($.model.form) }),
         onSome: ({ value }) =>
           Redacted.value(value) === ''
             ? $.model
             : $.evolve({ error: null }).run(
-                PutSecret.make({ app, stage, name, scope, value }).pipe(
+                PutSecret.make({ app, stage, name, scope: 'stage', value }).pipe(
                   Command.match({
-                    onSuccess: () => SecretDialogMessage.SavedSecret({ scope }),
+                    onSuccess: () => SecretDialogMessage.Saved(),
                     onFailure: (failure) =>
                       SecretDialogMessage.FailedSave({ reason: failureMessage(failure) }),
                   }),
@@ -79,53 +66,46 @@ export const SecretDialog = Html.component({
               ),
       });
     },
-    ClosedDialog: ($) => $.emit(SecretDialogEvents.Closed()),
+    Closed: ($) => $.emit(SecretDialogEvents.Closed()),
     // The value clears, so nothing holds it while the dialog closes.
-    SavedSecret: ($, { scope }) =>
-      $.evolve({ form: SetSecretValidation.init({ value: EMPTY_VALUE }) }).emit(
-        SecretDialogEvents.Saved({ name: $.props.name, scope }),
-      ),
+    Saved: ($) =>
+      $.evolve({ form: SetSecretValidation.init({ value: EMPTY_VALUE }) }).emit(SecretDialogEvents.Saved()),
     FailedSave: ($, { reason }) => $.evolve({ error: reason }),
   },
   view: (h, model) => {
-    const { name, stage, replacing } = h.props;
-    const { fields } = SetSecretValidation.validate(model.form);
+    const { app, name, stage, open, returnTo } = h.props;
+    const { value } = SetSecretValidation.validate(model.form).fields;
     const running = h.isRunning(PutSecret);
-    const value = fields.value;
-    const scope = replacing ? h.props.scope : model.scope;
-    return FormDialog(h, {
+    const wrong = value._tag === 'Invalid' ? value.errors[0] : undefined;
+    return ReviewDialog(h, {
       key: 'dialog',
-      open: h.props.open,
-      title: `${replacing ? 'Replace' : 'Set'} ${name}`,
-      description: `${replacing ? `Applies to ${scope === 'shared' ? 'all stages' : `only ${stage}`}. ` : ''}The value can't be read back once it's saved.`,
-      submitLabel: 'Save',
-      runningLabel: 'Saving…',
-      running,
-      ready: value._tag !== 'Invalid' && Redacted.value(value.value) !== '',
-      error: model.error,
-      returnTo: h.props.returnTo,
-      onSubmit: SecretDialogMessage.SubmittedForm(),
-      onClose: SecretDialogMessage.ClosedDialog(),
-      body: [
+      open,
+      title: `Set ${name} on ${stage}`,
+      where: { app, stage },
+      target: ['secret ', h.span.class('mono').children(name)],
+      description:
+        'Write-only: the value is never shown again. Running code picks it up within about 5 minutes.',
+      body: (first) => [
         ValueField(h, {
           id: h.id('value'),
+          label: ['Value'],
+          placeholder: 'Paste the value',
           value: value.value,
           shown: model.shown,
-          error: value._tag === 'Invalid' ? value.errors[0] : undefined,
+          error: wrong,
           disabled: running,
+          first,
           onInput: (v) => SecretDialogMessage.EditedValue({ value: v }),
           onToggle: SecretDialogMessage.ToggledShown(),
         }),
-        replacing
-          ? null
-          : ScopeChoice(h, {
-              name: h.id('scope'),
-              stage,
-              value: model.scope,
-              disabled: running,
-              onPick: (s) => SecretDialogMessage.PickedScope({ scope: s }),
-            }),
       ],
+      notReady: Redacted.value(value.value) === '' ? 'Paste the value first' : wrong,
+      confirmLabel: 'Set secret',
+      running,
+      error: model.error,
+      returnTo,
+      onConfirm: SecretDialogMessage.Confirmed(),
+      onClose: SecretDialogMessage.Closed(),
     });
   },
 });

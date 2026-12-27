@@ -1,6 +1,7 @@
 /**
  * Telemetry processor core (pure). Turns a batch of platform telemetry lines
- * into DynamoDB `ADD` updates for the rollup series and error-group upserts.
+ * into DynamoDB `ADD` updates for the rollup series, error-group upserts and
+ * the collections' definitions.
  * Aggregating per batch first keeps writes proportional to series × buckets,
  * not to requests: a batch is a whole Firehose buffer, every log group's
  * lines of it added to one `Accumulator`.
@@ -9,23 +10,36 @@ import {
   BROWSER_DIMENSIONS,
   type BrowserDimension,
   bucketStart,
+  type CallTally,
   EdgeLogRecord,
+  FLAG_EVALUATION,
+  flagUseAttribute,
   HEALTH_PATH,
   isPageView,
   latencyBucket,
+  MAX_HOSTS_PER_CALLER,
+  nodeId,
   normalizePath,
+  parseNodeId,
   type PlatformConfig,
+  RESOURCE_KEY_PATTERN,
   resolveHost,
   RESOLUTION_TTL_DAYS,
   type Resolution,
+  STORAGE_PATH,
   SYSTEM_EVENTS,
   TelemetryEvent,
   telemetryKeys,
+  useAttribute,
+  type UseMode,
+  usesOf,
+  useStatusAttribute,
   type Vital,
   vitalAttr,
   vitalBucket,
 } from '@ericminassian/platform-core';
 import { Option, Predicate, Schema } from 'effect';
+import { type UsesDay, usesDay } from './uses.ts';
 
 /**
  * Every series at every resolution: the explorer charts and alert rules watch
@@ -96,6 +110,10 @@ export interface RollupUpdate {
   max?: Record<string, number>;
   /** Epoch seconds (DynamoDB TTL attribute `ttl`). */
   ttl: number;
+  /**
+   * Which of its row's updates this is, past the first: a batch adds more to an hour's calls than one takes.
+   */
+  part?: number;
 }
 
 export interface ErrorGroupUpdate {
@@ -125,9 +143,30 @@ export interface ErrorGroupUpdate {
   };
 }
 
+/**
+ * The latest definition of a collection a deployment said in a batch, and its `telemetryKeys.collections`
+ * row.
+ */
+export interface DefinitionUpdate {
+  pk: string;
+  /** The collection. */
+  sk: string;
+  app: string;
+  stage: string;
+  /** Its `CollectionDefinition`, as JSON. */
+  def: string;
+  /** The deployment that said so, and when (epoch ms). */
+  rev: string;
+  at: number;
+  ttl: number;
+}
+
 export interface Aggregation {
   rollups: RollupUpdate[];
   errors: ErrorGroupUpdate[];
+  definitions: DefinitionUpdate[];
+  /** The days its calls were in, by stage. */
+  days: UsesDay[];
   /** Platform events seen in the batch. */
   events: number;
 }
@@ -159,6 +198,108 @@ export function parseLogMessage(message: string): TelemetryEvent | null {
 const ttlFor = (bucket: number, res: Resolution) =>
   Math.floor(bucket / 1000) + RESOLUTION_TTL_DAYS[res] * 86_400;
 
+/** Calls from one node to another, and how they went. */
+interface Calls {
+  readonly from: string;
+  readonly to: string;
+  readonly mode: UseMode;
+  n: number;
+  err: number;
+  ms: number;
+  /** Answers of 400 and up, by status. */
+  readonly st: Map<string, number>;
+}
+
+/**
+ * What a stage's lines of one minute or hour say called what: its `telemetryKeys.usesMinute` or `uses` row, by
+ * caller and callee.
+ */
+interface CallsRow {
+  readonly pk: string;
+  readonly sk: string;
+  readonly ttl: number;
+  readonly calls: Map<string, Calls>;
+  /** Which flags were evaluated where, by `flagUseAttribute`. */
+  readonly flags: Map<string, number>;
+}
+
+/**
+ * Pairs one batch adds to a row, the most called first. A stage has as many as it has routes
+ * and jobs times the parts each uses; past this it's a scan of made-up paths that a catch-all handler
+ * answers, each its own caller, and the row they'd share holds 400 KB.
+ */
+export const MAX_PAIRS = 400;
+/** Flags by who evaluated them that one batch adds to a row, after its pairs. */
+export const MAX_FLAG_USES = 200;
+/**
+ * Attributes one update adds to: an update expression is at most 4 KB, and each takes ten bytes of it
+ * (`#a123 :a123, ` at most thirteen).
+ */
+export const MAX_ADDS = 250;
+
+/** The hosts a caller calls past `MAX_HOSTS_PER_CALLER`, as one: a line folds its own the same way. */
+const OTHER_HOSTS_NODE = nodeId('host', '*');
+
+const addCalls = (
+  into: Map<string, Calls>,
+  key: string,
+  c: Omit<Calls, 'st'> & { st: Iterable<[string, number]> },
+) => {
+  let sum = into.get(key);
+  if (!sum) {
+    sum = { from: c.from, to: c.to, mode: c.mode, n: 0, err: 0, ms: 0, st: new Map() };
+    into.set(key, sum);
+  }
+  sum.n += c.n;
+  sum.err += c.err;
+  sum.ms += c.ms;
+  for (const [status, n] of c.st) sum.st.set(status, (sum.st.get(status) ?? 0) + n);
+};
+
+const callsKey = (c: Pick<Calls, 'from' | 'mode' | 'to'>) => `${c.from}\u0000${c.mode}\u0000${c.to}`;
+
+/** The most called first; pairs called as often by name, so a batch read again is the same writes. */
+const mostCalled = (calls: Iterable<Calls>) =>
+  [...calls].toSorted((a, b) => b.n - a.n || (callsKey(a) < callsKey(b) ? -1 : 1));
+
+/**
+ * A row's calls and flags as updates of it (`usesOfRows`, `flagUsesOfRows` read it): one, unless it's more
+ * than one can add.
+ */
+function callRollups({ pk, sk, ttl, calls, flags }: CallsRow): RollupUpdate[] {
+  const hosts = new Map<string, number>();
+  const pairs = new Map<string, Calls>();
+  for (const c of mostCalled(calls.values())) {
+    const named = c.to !== OTHER_HOSTS_NODE && parseNodeId(c.to)?.kind === 'host';
+    const seen = hosts.get(c.from) ?? 0;
+    if (named) hosts.set(c.from, seen + 1);
+    const to = named && seen >= MAX_HOSTS_PER_CALLER ? OTHER_HOSTS_NODE : c.to;
+    addCalls(pairs, callsKey({ ...c, to }), { ...c, to });
+  }
+  const adds = [
+    ...mostCalled(pairs.values())
+      .slice(0, MAX_PAIRS)
+      .flatMap((c): Array<[string, number]> => [
+        [useAttribute('n', c), c.n],
+        ...(c.err ? [[useAttribute('e', c), c.err] as [string, number]] : []),
+        ...(c.ms ? [[useAttribute('m', c), c.ms] as [string, number]] : []),
+        ...[...c.st].map(([status, n]): [string, number] => [useStatusAttribute(c, status), n]),
+      ]),
+    ...[...flags].toSorted(([a, n], [b, m]) => m - n || (a < b ? -1 : 1)).slice(0, MAX_FLAG_USES),
+  ];
+  const updates: RollupUpdate[] = [];
+  for (let i = 0; i < adds.length; i += MAX_ADDS)
+    updates.push({
+      pk,
+      sk,
+      add: Object.fromEntries(adds.slice(i, i + MAX_ADDS)),
+      set: {},
+      ttl,
+      ...(i ? { part: i / MAX_ADDS } : {}),
+    });
+  return updates;
+}
+
 const statusClass = (status: number): string | null =>
   status >= 200 && status < 600 ? `s${Math.floor(status / 100)}xx` : null;
 
@@ -169,6 +310,11 @@ const statusClass = (status: number): string | null =>
 export interface Accumulator {
   readonly rollups: Map<string, RollupUpdate>;
   readonly errors: Map<string, ErrorGroupUpdate>;
+  /** Calls by stage and time, which `accumulated` turns into updates once they're all in. */
+  readonly calls: Map<string, CallsRow>;
+  /** The days they're in. */
+  readonly days: Map<string, UsesDay>;
+  readonly definitions: Map<string, DefinitionUpdate>;
   /** Platform events added so far. */
   events: number;
   readonly bump: (
@@ -211,17 +357,31 @@ export function accumulator(): Accumulator {
       else u.set[k] = v;
     }
   };
-  return { rollups, errors: new Map(), events: 0, bump };
+  return {
+    rollups,
+    errors: new Map(),
+    calls: new Map(),
+    days: new Map(),
+    definitions: new Map(),
+    events: 0,
+    bump,
+  };
 }
 
 /** What an accumulator's lines add up to. */
 export function accumulated(acc: Accumulator): Aggregation {
-  return { rollups: [...acc.rollups.values()], errors: [...acc.errors.values()], events: acc.events };
+  return {
+    rollups: [...acc.rollups.values(), ...[...acc.calls.values()].flatMap(callRollups)],
+    errors: [...acc.errors.values()],
+    definitions: [...acc.definitions.values()],
+    days: [...acc.days.values()],
+    events: acc.events,
+  };
 }
 
 type Line<T extends TelemetryEvent['t']> = Extract<TelemetryEvent, { t: T }>;
 
-/** A batch of lines as rollups and error groups (`addLines`). */
+/** A batch of lines as rollups, error groups and definitions (`addLines`). */
 export function aggregate(events: readonly TelemetryEvent[], analyticsOf: AnalyticsLookup): Aggregation {
   const acc = accumulator();
   addLines(acc, events, analyticsOf);
@@ -229,7 +389,7 @@ export function aggregate(events: readonly TelemetryEvent[], analyticsOf: Analyt
 }
 
 /**
- * Adds lines to a batch's rollups and error groups, whichever log group they're from (each line
+ * Adds lines to a batch's rollups, error groups and definitions, whichever log group they're from (each line
  * names its app and stage). `analyticsOf` answers what each stage's live deployment declares:
  * `track` lines of events it didn't declare (other than the platform's `$` ones) and exposures of
  * flags or variants it didn't declare are dropped, so a page can't add rows at will.
@@ -298,6 +458,55 @@ export function addLines(
     }
   };
 
+  /** The row `pk` keeps of the calls in `ts`'s bucket. */
+  const callsRow = (pk: string, ts: number, res: Resolution): CallsRow => {
+    const start = bucketStart(ts, res);
+    const sk = telemetryKeys.time(start);
+    const key = `${pk}\u0000${sk}`;
+    const kept = acc.calls.get(key);
+    if (kept) return kept;
+    const row = { pk, sk, ttl: ttlFor(start, res), calls: new Map(), flags: new Map() };
+    acc.calls.set(key, row);
+    return row;
+  };
+
+  /**
+   * The calls a request or job says it made and the flags it evaluated (none before SDK 0.15.0), from its
+   * node.
+   */
+  const uses = (
+    app: string,
+    stage: string,
+    ts: number,
+    from: string,
+    tallies: ReadonlyArray<CallTally> = [],
+  ) => {
+    if (tallies.length === 0) return;
+    const day = usesDay(app, stage, ts);
+    acc.days.set(`${day.pk}\u0000${day.sk}`, day);
+    const rows = [
+      callsRow(telemetryKeys.usesMinute(app, stage), ts, '1m'),
+      callsRow(telemetryKeys.uses(app, stage), ts, '1h'),
+    ];
+    for (const row of rows)
+      for (const tally of tallies) {
+        if (tally.op === FLAG_EVALUATION && tally.name) {
+          const flag = flagUseAttribute({ from, flag: tally.name });
+          row.flags.set(flag, (row.flags.get(flag) ?? 0) + tally.n);
+        }
+        for (const { to, mode } of usesOf(tally))
+          addCalls(row.calls, callsKey({ from, mode, to }), {
+            from,
+            to,
+            mode,
+            n: tally.n,
+            err: tally.err ?? 0,
+            ms: tally.ms,
+            st: Object.entries(tally.st ?? {}),
+          });
+      }
+  };
+
   for (const e of events) {
     const { app, stage, ts } = e;
     switch (e.t) {
@@ -329,6 +538,7 @@ export function addLines(
             { method: e.method, route: e.route },
           );
         }
+        uses(app, stage, ts, nodeId('route', `${e.method} ${e.route}`), e.uses);
         break;
       }
       case 'job': {
@@ -353,6 +563,7 @@ export function addLines(
             },
           );
         }
+        uses(app, stage, ts, nodeId(e.kind, e.name), e.uses);
         break;
       }
       case 'metric': {
@@ -539,6 +750,27 @@ export function addLines(
         }
         break;
       }
+      case 'coll': {
+        const { name } = e.def;
+        // It's its row's key, which can't be empty or over a kilobyte: such a line would fail its batch.
+        if (name === '' || name.length > MAX_LABEL) break;
+        const pk = telemetryKeys.collections(app, stage);
+        const key = `${pk}\u0000${name}\u0000${e.rev}`;
+        if ((acc.definitions.get(key)?.at ?? 0) > ts) break;
+        acc.definitions.set(key, {
+          pk,
+          sk: name,
+          app,
+          stage,
+          def: JSON.stringify(e.def),
+          rev: e.rev,
+          at: ts,
+          // Written again while the app runs (`TelemetryWriter.definition`), so what expires is of a
+          // collection, or a stage, that's long gone.
+          ttl: ttlFor(ts, '1d'),
+        });
+        break;
+      }
       // Logs and spans are read back from CloudWatch Logs (search, traces), not rolled up; replay
       // chunks are listed from their bucket (the subscription doesn't forward their lines).
       case 'log':
@@ -561,6 +793,20 @@ export function parseEdgeMessage(message: string): EdgeLogRecord | null {
   }
 }
 
+/** What `x-edge-result-type` says of a request the edge's cache answered, its origin asked again or not. */
+const EDGE_HITS: ReadonlySet<string | undefined> = new Set(['Hit', 'RefreshHit', 'OriginShieldHit']);
+
+/**
+ * The public store a request read a file of. Only one the edge answered with a file (or that the
+ * browser's copy is good) says which stores there are: a guess gets a 404, and its name would be
+ * an attribute of the stage's rows.
+ */
+function storeRead(uri: string, status: number): string | undefined {
+  if (!uri.startsWith(STORAGE_PATH) || !(status >= 200 && status < 400)) return undefined;
+  const store = uri.slice(STORAGE_PATH.length).split('/', 1)[0]!;
+  return RESOURCE_KEY_PATTERN.test(store) ? store : undefined;
+}
+
 /** The router's access log as edge rollups (`addEdgeLines`). */
 export function aggregateEdge(
   messages: readonly string[],
@@ -574,11 +820,11 @@ export function aggregateEdge(
 
 /**
  * Adds the router's access log (`platformNames.edgeLogGroup`) to a batch as edge rollups
- * (`telemetryKeys.edge`) of the stages its hosts name: each request, by status class, and whether it
- * loaded a page. Health checks aren't traffic (as in `addLines`). A host in platform.config.ts
- * `hosts` counts for the stage it serves or redirects to. Only stages the platform `serves` count:
- * a host that names none (a typo, a scan of made-up names, the edge host itself) gets a 404 and no
- * rows.
+ * (`telemetryKeys.edge`) of the stages its hosts name: each request, by status class, whether it loaded a
+ * page, whether the edge's cache answered it, and the public store it read. Health checks aren't traffic (as
+ * in `addLines`). A host in platform.config.ts `hosts` counts for the stage it serves or redirects to. Only
+ * stages the platform `serves` count: a host that names none (a typo, a scan of made-up names, the edge host
+ * itself) gets a 404 and no rows.
  */
 export function addEdgeLines(
   acc: Accumulator,
@@ -602,6 +848,13 @@ export function addEdgeLines(
     const cls = statusClass(status);
     if (cls) add[cls] = 1;
     if (isPageView(r['cs-method'], uri, status, r['sc-content-type'])) add.pages = 1;
+    const hit = EDGE_HITS.has(r['x-edge-result-type']);
+    if (hit) add.hits = 1;
+    const store = storeRead(uri, status);
+    if (store) {
+      add[`store:${store}`] = 1;
+      if (hit) add[`storehit:${store}`] = 1;
+    }
     for (const res of RESOLUTIONS) {
       const b = bucketStart(ts, res);
       bump(telemetryKeys.edge(target.app, target.stage, res), telemetryKeys.time(b), res, b, add);

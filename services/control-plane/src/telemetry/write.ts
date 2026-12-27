@@ -1,7 +1,8 @@
 /**
- * Telemetry processor I/O: a batch's rollup rows and error groups, one write
- * each (the processor decides which are due: `batch.ts`), alerts on new (or
- * regressed) error groups, and the trace list's rows.
+ * Telemetry processor I/O: a batch's rollup rows, error groups and collection
+ * definitions, one write each (the processor decides which are due:
+ * `batch.ts`), alerts on new (or regressed) error groups, and the trace list's
+ * rows.
  */
 import { Cause, Context, Effect, Layer, Option } from 'effect';
 import { AlertsTopic } from '../alerts/topic.ts';
@@ -9,8 +10,16 @@ import type { AwsError } from '../aws/error.ts';
 import { Settings } from '../config.ts';
 import { GitHub } from '../github.ts';
 import { Apps } from '../repos/apps.ts';
+import { Stages } from '../repos/stages.ts';
 import { TelemetryTable } from '../repos/telemetry.ts';
-import { type ErrorGroupUpdate, maxFollowUps, type RollupUpdate, rollupUpdateInput } from './aggregate.ts';
+import {
+  type DefinitionUpdate,
+  type ErrorGroupUpdate,
+  maxFollowUps,
+  type RollupUpdate,
+  rollupUpdateInput,
+} from './aggregate.ts';
+import { ReportedRow, withReport } from './definitions.ts';
 import {
   markTracesListed,
   type TraceListItem,
@@ -18,18 +27,31 @@ import {
   writeListGaps,
   writeTraceList,
 } from './lists.ts';
+import { lateMark, type UsesDay } from './uses.ts';
 
 /** Where the console shows an error group. */
 export function errorGroupUrl(consoleUrl: string, g: Pick<ErrorGroupUpdate, 'app' | 'stage' | 'sk'>): string {
   return `${consoleUrl}/apps/${g.app}/errors?stage=${encodeURIComponent(g.stage)}&fp=${g.sk}`;
 }
 
+/** How old an unchanged report gets before it's written again, so its row's `ttl` moves on. */
+const DEFINITION_FRESH_MS = 86_400_000;
+/** Times a definition is written while other batches write the same collection's. */
+const DEFINITION_TRIES = 5;
+
+/**
+ * DynamoDB's refusal to grow a row past 400 KB, which only an hour's calls could reach: a stage whose
+ * callers are made-up paths by the thousand (`MAX_PAIRS` a batch).
+ */
+const isFull = (e: AwsError) => e.code === 'ValidationException' && /item size/i.test(e.message);
+
 export class TelemetryWriter extends Context.Service<
   TelemetryWriter,
   {
     /**
      * Adds a rollup row's counters and labels, then raises its maxima. Fails only when the add does:
-     * once it's in, the row holds the batch's counts, and a maximum it couldn't raise is logged.
+     * once it's in, the row holds the batch's counts, and a maximum it couldn't raise is logged. So
+     * is an add to a row that's full, which no retry would fit, or it would hold up its whole batch.
      */
     rollup(update: RollupUpdate): Effect.Effect<void, AwsError>;
     /**
@@ -37,6 +59,14 @@ export class TelemetryWriter extends Context.Service<
      * that write fails, which is logged: the group's next occurrence reopens it).
      */
     group(group: ErrorGroupUpdate): Effect.Effect<boolean, AwsError>;
+    /**
+     * Keeps a deployment's definition of a collection beside the live deployment's (`withReport`).
+     * Every process start reports its own, so the row is read first, and written only when this
+     * deployment's report is new or a day old.
+     */
+    definition(definition: DefinitionUpdate): Effect.Effect<void, AwsError>;
+    /** Marks a day whose hours a batch added to after it ended (`uses.ts`), so it's added up again. */
+    late(day: UsesDay): Effect.Effect<void, AwsError>;
     /** Emails the alerts topic about a new or regressed group, and opens its issue; a failure is logged. */
     alert(group: ErrorGroupUpdate): Effect.Effect<void>;
     /**
@@ -50,7 +80,7 @@ export class TelemetryWriter extends Context.Service<
   static readonly layer: Layer.Layer<
     TelemetryWriter,
     never,
-    AlertsTopic | Apps | GitHub | Settings | TelemetryTable
+    AlertsTopic | Apps | GitHub | Settings | Stages | TelemetryTable
   > = Layer.effect(
     TelemetryWriter,
     Effect.gen(function* () {
@@ -59,6 +89,7 @@ export class TelemetryWriter extends Context.Service<
       const settings = yield* Settings;
       const appRepo = yield* Apps;
       const github = yield* GitHub;
+      const stages = yield* Stages;
 
       const group = Effect.fnUntraced(function* (g: ErrorGroupUpdate) {
         const old = yield* telemetry.update({
@@ -141,7 +172,18 @@ export class TelemetryWriter extends Context.Service<
       });
 
       const rollup = Effect.fnUntraced(function* (u: RollupUpdate) {
-        const row = yield* telemetry.update(rollupUpdateInput(u));
+        const row = yield* telemetry
+          .update(rollupUpdateInput(u))
+          .pipe(
+            Effect.catchIf(isFull, () =>
+              Effect.as(
+                Effect.logWarning('a rollup row is full: a batch’s counts of it are lost').pipe(
+                  Effect.annotateLogs({ row: `${u.pk} ${u.sk}` }),
+                ),
+                Option.none(),
+              ),
+            ),
+          );
         // A concurrent batch that raised it further already wrote the larger value.
         yield* Effect.forEach(
           maxFollowUps(u, Option.getOrUndefined(row)),
@@ -158,6 +200,46 @@ export class TelemetryWriter extends Context.Service<
           { discard: true },
         );
       });
+
+      const definition = Effect.fnUntraced(function* ({
+        pk,
+        sk,
+        app,
+        stage,
+        ttl,
+        ...report
+      }: DefinitionUpdate) {
+        for (let attempt = 0; attempt < DEFINITION_TRIES; attempt++) {
+          const row = yield* telemetry.get(ReportedRow, pk, sk, { consistent: attempt > 0 });
+          const { v, said, ttl: until } = Option.getOrElse(row, () => ({ v: 0, said: [], ttl: 0 }));
+          const known = said.find((r) => r.rev === report.rev);
+          if (
+            known &&
+            (known.at >= report.at ||
+              (known.def === report.def && report.at - known.at < DEFINITION_FRESH_MS))
+          )
+            return;
+          const live = Option.getOrUndefined(yield* stages.get(app, stage))?.currentDeployment;
+          const kept = withReport(said, report, live);
+          if (!kept.includes(report)) return;
+          const done = yield* telemetry
+            .put({
+              Item: { pk, sk, v: v + 1, said: kept, ttl: Math.max(until, ttl) },
+              ConditionExpression: 'attribute_not_exists(pk) OR v = :v',
+              ExpressionAttributeValues: { ':v': v },
+            })
+            .pipe(
+              Effect.as(true),
+              Effect.catchTag('ConditionFailed', () => Effect.succeed(false)),
+            );
+          if (done) return;
+        }
+        yield* Effect.logWarning(
+          'a collection’s definition was not kept: other batches kept writing it',
+        ).pipe(Effect.annotateLogs({ row: `${pk} ${sk}`, rev: report.rev }));
+      });
+
+      const late = (day: UsesDay) => telemetry.put({ Item: lateMark(day) });
 
       const alert = (g: ErrorGroupUpdate) =>
         notify(g).pipe(Effect.catchCause((cause) => Effect.logWarning('error alert failed', cause)));
@@ -201,7 +283,7 @@ export class TelemetryWriter extends Context.Service<
         Effect.catchCause((cause) => Effect.logError('trace list write failed', cause)),
       );
 
-      return TelemetryWriter.of({ rollup, group, alert, list });
+      return TelemetryWriter.of({ rollup, group, definition, late, alert, list });
     }),
   );
 }

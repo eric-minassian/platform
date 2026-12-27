@@ -1,10 +1,11 @@
 /**
- * Control plane worker: scheduled jobs, rollbacks, and the telemetry processor
- * (each buffer of the log subscriptions' Firehose stream). Deploys and destroys
- * are the `stages` queue's, which runs in a function of its own (plat.config.ts).
+ * Control plane worker: scheduled jobs, rollbacks, the telemetry processor (each
+ * buffer of the log subscriptions' Firehose stream) and SES's events about the
+ * messages apps sent. Deploys and destroys are the `stages` queue's, which runs
+ * in a function of its own (plat.config.ts).
  */
 import { defineWorker } from '@ericminassian/platform';
-import { EDGE_FLOOR_JOB, TELEMETRY_BATCH_JOB } from '@ericminassian/platform-core';
+import { EDGE_FLOOR_JOB, EMAIL_EVENT_JOB, TELEMETRY_BATCH_JOB } from '@ericminassian/platform-core';
 import { Effect, Exit, Schema } from 'effect';
 import controlPlane from '../plat.config.ts';
 import { StageAccess } from './access.ts';
@@ -23,6 +24,7 @@ import { Watchdog } from './jobs/watchdog.ts';
 import { WorkerServices } from './layers.ts';
 import { Deployments } from './repos/deployments.ts';
 import { TelemetryProcessor } from './telemetry/batch.ts';
+import { recordEmailEvent } from './telemetry/email-events.ts';
 
 /** What the telemetry bucket's rule sends for each buffer Firehose writes (foundation/src/stack.ts). */
 const TelemetryBatchJob = Schema.Struct({ bucket: Schema.String, key: Schema.String });
@@ -40,8 +42,9 @@ export default defineWorker({
   invoke: {
     // Called synchronously by the API (see jobs/call.ts for why it runs here).
     [Rollback.name]: (payload) =>
-      Effect.flatMap(Schema.decodeUnknownEffect(Rollback.payload)(payload), ({ app, stage, deploymentId }) =>
-        Deployer.use((d) => d.rollback(app, stage, deploymentId)),
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(Rollback.payload)(payload),
+        ({ app, stage, deploymentId, by }) => Deployer.use((d) => d.rollback(app, stage, deploymentId, by)),
       ),
     // The edge floor's alarm went off (an EventBridge rule in the foundation stack).
     [EDGE_FLOOR_JOB]: () => EdgeFloor.use((f) => f.reconcile({ alarming: true })),
@@ -51,6 +54,8 @@ export default defineWorker({
       Effect.flatMap(Schema.decodeUnknownEffect(TelemetryBatchJob)(payload), (ref) =>
         TelemetryProcessor.use((p) => p.buffer(ref, ctx)),
       ),
+    // SES says what became of a message an app sent (another rule there), retried the same way.
+    [EMAIL_EVENT_JOB]: (payload) => recordEmailEvent(payload),
   },
   crons: {
     pinger: () => Pinger.use((p) => p.run),

@@ -1,150 +1,221 @@
 /**
  * Toasts: brief notes about something done ("Rolled back to d-7f3a2c"),
  * posted from any component below with `$.send(ToastProvider, …)` and from
- * services through `Toaster`. They stack at the bottom right, over open
- * dialogs and drawers too, each with its type's icon.
+ * services through `Toaster`. They stack at the bottom right (above a phone's
+ * bar), over open dialogs too, each with its type's icon.
  *
- * A toast that can be undone ("Ignored FetchError · Undo"):
- *
- *   // In `update`, once the change is made:
- *   $.send(ToastProvider, undoToast(`error-status:${fp}`, `Ignored ${name}`))
- *   // In the `subscriptions` of the component that can undo it:
- *   onUndo('error-status:', (id) => Message.ClickedUndo({ fp: id.slice('error-status:'.length) }))
- *   // Once undone, replace the toast (same id) or close it:
- *   $.send(ToastProvider, { _tag: 'RequestedAdd', toast: { id: undoId(`error-status:${fp}`), … } })
- *
- * Undo goes to whoever listens when it's pressed, so listen from the page,
- * which outlives the dialog or inspector that posted the toast.
+ * One that can be undone ("Muted FetchError · Undo") is offered to `Work`, which posts it, undoes it
+ * from wherever it's pressed and says how that went: `WorkMessage.Offered` (`WorkKey.ts`). It goes as
+ * its Undo is pressed, so a second press can't undo the undoing.
  */
 import { Context, Effect, Layer, PubSub, Schema, Stream } from 'effect';
-import { Command, Subscription, type View } from 'effect/ui';
+import { Command, Component, Mount, Subscription, type View } from 'effect/ui';
 import type { Html } from 'effect/ui/html';
 import { ToasterRelay, ToastProvider } from 'effect/ui/kit';
 import { Icon, type IconName } from '../ui/Icon.ts';
-import { Button } from '../ui/parts.ts';
+import { Button, IconButton } from '../ui/parts.ts';
+import { withMod } from '../ui/shortcut.ts';
 
-/** The ids of toasts that carry an Undo start with this; `undoToast` and `onUndo` add and drop it. */
+/** The ids of toasts with an Undo start with this. */
 const UNDO = 'undo:';
 
-/** The id an undoable toast posted as `undoToast(id, …)` has, to update or close it. */
-export const undoId = (id: string) => `${UNDO}${id}`;
+/** The id of the toast that offers to undo `id`. */
+export const undoToastId = (id: string) => `${UNDO}${id}`;
 
-/** A success toast with an Undo button, kept a little longer than others so there's time to press it. */
-export const undoToast = (id: string, title: string, description?: string) => ({
+/**
+ * A toast with an Undo button, kept a little longer than others so there's time to press it: of what was
+ * done, or, with a `problem`, of an undoing that failed.
+ */
+export const undoToast = (id: string, title: string, problem?: string) => ({
   _tag: 'RequestedAdd' as const,
   toast: {
-    id: undoId(id),
+    id: undoToastId(id),
     title,
-    type: 'success',
-    timeout: 8000,
-    ...(description === undefined ? {} : { description }),
+    type: problem === undefined ? 'success' : 'error',
+    timeout: 6000,
+    ...(problem === undefined ? {} : { description: problem }),
   },
 });
 
-/** Where a toast's Undo is heard: the id of each toast whose Undo was pressed (without `undo:`). */
-export class ToastActions extends Context.Service<
-  ToastActions,
+/** What became of a toast with an Undo, by the id it was offered under. */
+const Heard = Schema.Struct({ what: Schema.Literals(['pressed', 'dismissed']), id: Schema.String });
+
+/**
+ * What the toasts, drawn at the root, tell `Work`, which is drawn inside them: a component's messages
+ * go up, not down.
+ */
+export class UndoToasts extends Context.Service<
+  UndoToasts,
   {
-    readonly press: (id: string) => Effect.Effect<void>;
-    readonly pressed: Stream.Stream<string>;
+    readonly tell: (heard: typeof Heard.Type) => Effect.Effect<void>;
+    readonly heard: Stream.Stream<typeof Heard.Type>;
   }
->()('console/ToastActions') {
+>()('console/UndoToasts') {
   static readonly layer = Layer.effect(
-    ToastActions,
-    Effect.map(PubSub.unbounded<string>(), (hub) =>
-      ToastActions.of({
-        press: (id) => Effect.asVoid(PubSub.publish(hub, id)),
-        pressed: Stream.fromPubSub(hub),
+    UndoToasts,
+    Effect.map(PubSub.unbounded<typeof Heard.Type>(), (hub) =>
+      UndoToasts.of({
+        tell: (heard) => Effect.asVoid(PubSub.publish(hub, heard)),
+        heard: Stream.fromPubSub(hub),
       }),
     ),
   );
 }
 
-/** Says a toast's Undo was pressed, to whoever listens with `onUndo`. */
-export class PressUndo extends Command.Service<PressUndo>()('console/PressUndo', {
-  args: { id: Schema.String },
-}) {
-  static readonly layer = this.toLayer(
-    Effect.map(
-      ToastActions,
-      (actions) =>
-        ({ id }: { readonly id: string }) =>
-          actions.press(id),
-    ),
-  );
+export class TellUndo extends Command.Service<TellUndo>()('console/TellUndo', { args: Heard.fields }) {
+  static readonly layer = this.toLayer(Effect.map(UndoToasts, (toasts) => (heard) => toasts.tell(heard)));
 }
 
-/** Undo pressed on a toast posted as `undoToast(id, …)` with an id starting `prefix`: `f` of that id. */
-export const onUndo = <M>(prefix: string, f: (id: string) => M) =>
-  Subscription.make(`undo:${prefix}`, prefix, (wanted) =>
-    Stream.unwrap(Effect.map(ToastActions, (actions) => actions.pressed)).pipe(
-      Stream.filter((id) => id.startsWith(wanted)),
-      Stream.map(f),
+/** An Undo pressed on a toast, or its toast gone, by the id it was offered under. */
+export const onUndoToast = <M>(on: Readonly<Record<(typeof Heard.Type)['what'], (id: string) => M>>) =>
+  Subscription.make(
+    'undo-toasts',
+    Stream.unwrap(Effect.map(UndoToasts, (toasts) => toasts.heard)).pipe(
+      Stream.map(({ what, id }) => on[what](id)),
     ),
   );
 
 const ICON: Readonly<Record<string, IconName>> = {
-  success: 'status-positive',
-  error: 'status-negative',
-  loading: 'status-in-progress',
+  success: 'circle-check',
+  error: 'circle-x',
+  loading: 'loader-circle',
 };
 
+/** Between a toast and what it was raised over. */
+const APART = 8;
+/** Toasts never go higher than this far from the window's top. */
+const HIGHEST = 64;
+
 /**
- * The toast stack around `content`. `undo` is the drawing component's message for an Undo
- * pressed (the kit sends an action's message to whoever draws the toasts), which runs `PressUndo`.
+ * Raises the toasts over a notice with something to press (`Flash`'s actions) that they'd cover where
+ * they are: "Resolved", with its Reopen, comes up just as the toast that says so does.
  */
-export const Toasts = <M, R, C extends View.Child<M, R>>(h: Html.H<M>, content: C, undo: (id: string) => M) =>
+const ClearOfNotices = Mount.make('ClearOfNotices', {}, (root: HTMLElement) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const toasts = root.querySelector<HTMLElement>(':scope > .toasts');
+      if (toasts === null) return () => {};
+      let frame = 0;
+      const place = () => {
+        frame = 0;
+        const box = toasts.getBoundingClientRect();
+        const bottom = window.innerHeight - (Number.parseFloat(getComputedStyle(toasts).bottom) || 0);
+        let lift = 0;
+        for (const actions of document.querySelectorAll('.flash > .flash-actions')) {
+          const notice = actions.parentElement!.getBoundingClientRect();
+          const top = bottom - lift - box.height;
+          const under =
+            notice.left < box.right &&
+            notice.right > box.left &&
+            notice.top < bottom - lift &&
+            notice.bottom > top;
+          const over = bottom - (notice.top - APART);
+          if (under && bottom - over - box.height >= HIGHEST) lift = over;
+        }
+        toasts.style.setProperty('--clear', `${Math.round(lift)}px`);
+      };
+      const soon = () => {
+        if (frame === 0) frame = requestAnimationFrame(place);
+      };
+      // The page is only watched while there's a toast over it.
+      const page = new MutationObserver(soon);
+      const watch = () => {
+        page.disconnect();
+        window.removeEventListener('scroll', soon, true);
+        if (toasts.childElementCount === 0) return;
+        page.observe(document.body, { childList: true, subtree: true });
+        window.addEventListener('scroll', soon, { capture: true, passive: true });
+        soon();
+      };
+      const list = new MutationObserver(watch);
+      list.observe(toasts, { childList: true });
+      window.addEventListener('resize', soon);
+      watch();
+      return () => {
+        cancelAnimationFrame(frame);
+        page.disconnect();
+        list.disconnect();
+        window.removeEventListener('scroll', soon, true);
+        window.removeEventListener('resize', soon);
+      };
+    }),
+    (stop) => Effect.sync(stop),
+  ).pipe(Effect.as(Component.noop)),
+);
+
+/**
+ * The toast stack around `content`. `on` makes the drawing component's messages for an Undo pressed and
+ * for its toast gone (the kit sends both to whoever draws the toasts), which run `TellUndo`.
+ */
+export const Toasts = <M, R, C extends View.Child<M, R>>(
+  h: Html.H<M>,
+  content: C,
+  on: Readonly<Record<(typeof Heard.Type)['what'], (id: string) => M>>,
+) =>
   ToastProvider(h, {
-    props: { limit: 3, swipeDirections: ['right', 'down'] },
+    props: { limit: 3, timeout: 4200, swipeDirections: ['right', 'down'] },
+    onEmit: {
+      Dismissed: ({ id }) => (id.startsWith(UNDO) ? on.dismissed(id.slice(UNDO.length)) : undefined),
+    },
     view: (toastProvider) =>
-      h.div.class('contents').children(
-        content,
-        ToasterRelay(h, {}),
-        toastProvider.viewport(h.div.class('toasts').attr('aria-label', 'Notifications')).children(
-          toastProvider.toasts.map((toast) => {
-            const icon = toast.type === undefined ? undefined : ICON[toast.type];
-            // A note, not a dialog: read out as one ("status", or "alert" for a failure), never
-            // announced as a dialog it isn't.
-            return toastProvider
-              .root({ element: h.div.class('toast'), toast })
-              .attrs({ role: toast.type === 'error' ? 'alert' : 'status', 'aria-modal': undefined })
-              .children(
-                icon === undefined
-                  ? null
-                  : h.span
-                      .class(toast.type === 'loading' ? 'toast-icon spin' : 'toast-icon')
-                      .children(Icon(h, icon)),
-                h.div.class('grid min-w-0 flex-1 gap-0.5').children(
-                  toast.title === undefined
+      h.div
+        .class('contents')
+        .onMount(ClearOfNotices({}))
+        .children(
+          content,
+          ToasterRelay(h, {}),
+          toastProvider.viewport(h.div.class('toasts').attr('aria-label', 'Notifications')).children(
+            toastProvider.toasts.map((toast) => {
+              const icon = toast.type === undefined ? undefined : ICON[toast.type];
+              const canUndo = toast.id.startsWith(UNDO);
+              // A note, not a dialog: read out as one ("status", or "alert" for a failure), never
+              // announced as a dialog it isn't.
+              return toastProvider
+                .root({ element: h.div.class('toast'), toast })
+                .attrs({
+                  role: toast.type === 'error' ? 'alert' : 'status',
+                  'aria-modal': undefined,
+                  'data-type': toast.type,
+                })
+                .children(
+                  icon === undefined
                     ? null
-                    : toastProvider
-                        .title({ element: h.p.class('font-medium text-[var(--heading)]'), toast })
-                        .children(toast.title),
-                  toast.description === undefined
-                    ? null
-                    : toastProvider
-                        .description({
-                          element: h.p.class('toast-description t-secondary break-words'),
+                    : h.span
+                        .class(toast.type === 'loading' ? 'toast-icon spin' : 'toast-icon')
+                        .children(Icon(h, icon)),
+                  h.div.class('toast-text').children(
+                    toast.title === undefined
+                      ? null
+                      : toastProvider.title({ element: h.p, toast }).children(toast.title),
+                    toast.description === undefined
+                      ? null
+                      : toastProvider
+                          .description({ element: h.p.class('toast-description'), toast })
+                          .children(toast.description),
+                    // The key works while the toast shows, which only its words can say.
+                    canUndo ? h.span.class('sr-only').children(`Press ${withMod('Z')} to undo.`) : null,
+                  ),
+                  canUndo
+                    ? toastProvider
+                        .action({
+                          element: Button(h, { size: 'xs', icon: 'undo-2' }).attr(
+                            'title',
+                            `Undo (${withMod('Z')})`,
+                          ),
                           toast,
                         })
-                        .children(toast.description),
-                ),
-                toast.id.startsWith(UNDO)
-                  ? toastProvider
-                      .action({ element: Button(h, { size: 's' }).class('toast-action'), toast })
-                      .on('click', undo(toast.id.slice(UNDO.length)))
-                      .children('Undo')
-                  : null,
-                toastProvider
-                  .close({
-                    element: h.button
-                      .class('btn')
-                      .attrs({ 'data-variant': 'icon', 'data-size': 's', 'aria-label': 'Dismiss' }),
-                    toast,
-                  })
-                  .children(Icon(h, 'close', 's')),
-              );
-          }),
+                        .on('click', on.pressed(toast.id.slice(UNDO.length)))
+                        .children('Undo')
+                    : null,
+                  // A failure may need longer than the others' few seconds: it's dismissed by hand.
+                  toast.type === 'error'
+                    ? toastProvider.close({
+                        element: IconButton(h, { icon: 'x', label: 'Dismiss', size: 'xs' }),
+                        toast,
+                      })
+                    : null,
+                );
+            }),
+          ),
         ),
-      ),
   });

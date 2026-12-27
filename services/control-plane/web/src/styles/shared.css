@@ -1,0 +1,896 @@
+/*
+ * Parts that pages of more than one area draw. They come with the shell; a part only a few pages draw
+ * has a stylesheet its own module loads.
+ */
+@layer components {
+  /* ── Lists, tables and charts ─────────────────────────────────────────── */
+  .app-id {
+    flex: 1;
+    min-width: 0;
+  }
+  /* The scale over a trace's bars (`Ruler`). A label goes, whole, on a track narrower than it has room
+     on (`--least`), and the gridlines under it stay: one at each round step (`--trace-step`, a share). */
+  .trace-ruler {
+    container-type: inline-size;
+    position: relative;
+    height: 100%;
+  }
+  .trace-tick {
+    position: absolute;
+    top: 50%;
+    max-width: clamp(0px, (100cqi - var(--least)) * 9999, 100px);
+    overflow: hidden;
+    translate: -50% -50%;
+    white-space: nowrap;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    font-weight: 400;
+  }
+  .trace-tick[data-edge='start'] {
+    translate: 0 -50%;
+  }
+  .trace-tick[data-edge='end'] {
+    translate: -100% -50%;
+  }
+  .trace-grid {
+    background-image: repeating-linear-gradient(
+      to right,
+      var(--chart-grid) 0 1px,
+      transparent 1px calc(100% * var(--trace-step))
+    );
+  }
+  /* A chart whose series are named where its last bar ends. */
+  .cost-ended {
+    display: flex;
+    gap: 8px;
+    min-width: 0;
+  }
+  .cost-ends {
+    position: relative;
+    flex: none;
+    width: 72px;
+  }
+  .cost-ends > span {
+    position: absolute;
+    left: 0;
+    max-width: 100%;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: 11px;
+    line-height: 14px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    translate: 0 -50%;
+  }
+  .cost-ends > span[data-on] {
+    color: var(--heading);
+    font-weight: 500;
+  }
+
+  .kv dd[data-tone='warn'] {
+    color: var(--warn);
+  }
+  /* A list's moment (`Moment`): its time, after an earlier day's date. */
+  .moment {
+    white-space: nowrap;
+  }
+  .index-lines b {
+    font-weight: 500;
+  }
+  /* Beside the section's title rather than over a plot, whose gap it carries as a style of its own. */
+  .section-end > .chart-legend {
+    margin: 0 !important;
+  }
+  @media (max-width: 767px) {
+    .section-head:has(> .section-end > .chart-legend) {
+      flex-wrap: wrap;
+    }
+    .section-head > .section-end:has(> .chart-legend) {
+      flex: 0 0 100%;
+      margin-top: 4px;
+    }
+    .section-end > .chart-legend {
+      flex: 1;
+    }
+  }
+  .cost-swatch {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    background: var(--swatch);
+  }
+  /*
+   * A row's words while it's read are shimmers (`SkeletonText`) in the elements the loaded row
+   * draws. Where one is cut short, the ellipsis is its element's, in that element's colour: hidden
+   * with the words.
+   */
+  .truncate:has(> .skeleton-text) {
+    color: transparent !important;
+  }
+  /* The last answer, while the next is read: a quick refresh is over before it dims. */
+  .kept {
+    transition: opacity var(--motion-slow) var(--ease-responsive);
+  }
+  .kept[data-dimmed] {
+    opacity: 0.55;
+    transition-delay: 150ms;
+  }
+  .live-count {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-2);
+    font-size: var(--fs-1);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .live-count > b {
+    color: var(--heading);
+    font-weight: 600;
+  }
+  .event-text {
+    font-size: 12px;
+  }
+  /* The light steps hold on the surface, and on a value's own bar. */
+  .legend-swatch[style*='--data-other'],
+  .legend-swatch[style*='--data-none'] {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 28%, transparent);
+  }
+
+  /* ── Fields and pickers ───────────────────────────────────────────────── */
+  .apps-tools {
+    margin-bottom: 8px;
+  }
+  .apps-tools > .filter-field {
+    flex: 1 1 200px;
+    max-width: 520px;
+  }
+  @media (max-width: 767px) {
+    .apps-tools > .filter-field {
+      flex-basis: 100%;
+      max-width: none;
+    }
+  }
+  .ctl-affix {
+    display: flex;
+    align-items: stretch;
+    min-width: 0;
+  }
+  .ctl-affix-text {
+    display: flex;
+    align-items: center;
+    padding: 0 8px;
+    border: 1px solid var(--input-border);
+    border-right: 0;
+    border-radius: var(--radius-control) 0 0 var(--radius-control);
+    background: var(--input-disabled);
+    color: var(--text-2);
+    font-size: 13px;
+  }
+  .ctl-affix > .ctl {
+    border-radius: 0 var(--radius-control) var(--radius-control) 0;
+  }
+  .picker.select-field[data-size='s'] {
+    height: var(--control-height-s);
+    padding: 0 6px 0 8px;
+  }
+  .select-field-icon {
+    display: inline-flex;
+    color: var(--interactive);
+    transition: rotate var(--motion-moderate) var(--ease-responsive);
+  }
+  .select-field-icon[data-popup-open] {
+    rotate: 180deg;
+  }
+  /* No narrower than its field. */
+  .select-pop {
+    min-width: max(var(--anchor-width, 0px), 180px);
+  }
+  .select-field-mono {
+    font-size: 12px;
+  }
+  .db-filter-remove {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    color: var(--text-2);
+  }
+  .db-filter-remove:hover {
+    background: var(--active);
+    color: var(--heading);
+  }
+  /* Something its schema doesn't name: allowed, and worth a look. */
+  .schema-mark {
+    color: var(--warn);
+    font: 400 var(--fs-2) / 16px var(--font-ui);
+    white-space: nowrap;
+  }
+  .ctl-wrap.secret-value > .ctl {
+    padding-left: 10px;
+    padding-right: 36px;
+  }
+
+  /* ── Beside a form and in a review: what it means, facts by name, a command ─── */
+  .new-app {
+    display: grid;
+    gap: 6px;
+    width: 380px;
+    max-width: calc(100vw - 16px);
+    padding: 14px;
+    /* It opens from inside the empty state too, which is centred. */
+    text-align: left;
+  }
+  .job-note,
+  .rt-note {
+    color: var(--text-2);
+    font-size: 13px;
+    line-height: 18px;
+    text-wrap: pretty;
+  }
+  .set-sub {
+    margin-top: 2px;
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 18px;
+  }
+  .set-sub .mono {
+    color: var(--text);
+    font-size: 12px;
+  }
+  .set-sub[data-tone='bad'] {
+    color: var(--bad);
+  }
+
+  /* What a review says beside its lines: facts by name, and a sentence. */
+  .set-note {
+    color: var(--text-2);
+    line-height: 20px;
+    text-wrap: pretty;
+  }
+  .set-facts {
+    display: grid;
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+  }
+  .set-facts[data-bare] {
+    padding: 0;
+    border: 0;
+  }
+  .set-facts > div {
+    display: grid;
+    grid-template-columns: 104px minmax(0, 1fr);
+    gap: 12px;
+    line-height: 20px;
+  }
+  .set-facts dt {
+    color: var(--text-2);
+  }
+  .set-facts dd {
+    min-width: 0;
+    color: var(--heading);
+    overflow-wrap: anywhere;
+  }
+  .set-facts .set-sub {
+    margin-top: 0;
+  }
+
+  /* ── A deployment: who and where it came from, what it changed, and going back to one ─── */
+  /* CI or the platform, where a member would have a face: a word or the mark in the face's box. */
+  .actor-mark {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+  }
+
+  /* Where a deployment came from: its branch or pull request, its icon quiet. */
+  .ref-mark {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .ref-mark > .icon {
+    flex: none;
+    width: 12px;
+    height: 12px;
+  }
+  .dep-commit,
+  .dep-took,
+  .actor-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  /* Whole: a long branch or name beside them gives way. */
+  .dep-commit,
+  .dep-took {
+    flex: none;
+  }
+  .actor-name > .member-avatar {
+    width: 18px;
+    height: 18px;
+    font-size: 9px;
+  }
+  .actor-name > .actor-mark {
+    width: auto;
+    height: 18px;
+  }
+  .dep-change {
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .dep-change[data-worse] {
+    color: var(--bad);
+  }
+  .dep-first {
+    padding-top: 64px;
+  }
+  .dep-command {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 240px;
+    height: 34px;
+    padding: 0 4px 0 12px;
+    border: 1px solid var(--code-border);
+    border-radius: var(--radius-control);
+    background: var(--code);
+    color: var(--heading);
+    font: 12px var(--font-code);
+  }
+  .dep-command > code {
+    flex: 1;
+    text-align: left;
+  }
+  .changed,
+  .steps,
+  .impact-rows {
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    font-size: 13px;
+  }
+  a.changed-row:focus-visible,
+  a.impact-row:focus-visible,
+  .steps:focus-visible {
+    outline-offset: -2px;
+    border-radius: var(--radius-control);
+  }
+  .impact {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .impact > b {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .impact-to {
+    color: var(--placeholder);
+  }
+  .impact > .dep-change {
+    margin-left: 2px;
+  }
+  .rollback-rows {
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    color: var(--heading);
+    font-size: 13px;
+  }
+  .rollback-row {
+    display: grid;
+    grid-template-columns: 56px auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 12px;
+    height: 40px;
+    padding: 0 12px;
+  }
+  .rollback-row + .rollback-row {
+    border-top: 1px solid var(--divider-2);
+  }
+  .rollback-row > .t-secondary,
+  .rollback-row > .mono,
+  .rollback-when {
+    font-size: 12px;
+  }
+  .rollback-row > .mono {
+    font-weight: 500;
+  }
+  .rollback-when {
+    color: var(--text-2);
+  }
+  .rollback-what {
+    display: grid;
+    gap: 8px;
+  }
+  .rollback-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .rollback-head > b {
+    color: var(--heading);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .rollback-note {
+    color: var(--text-2);
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .rollback-note > .mono {
+    font-size: 12px;
+  }
+
+  @media (max-width: 767px) {
+    .dep-first {
+      padding-top: 24px;
+    }
+    .rollback-when {
+      display: none;
+    }
+    .rollback-row {
+      grid-template-columns: 52px auto minmax(0, 1fr);
+      gap: 10px;
+    }
+  }
+
+  /* ── An item's page: its story on the left, its facts on the right ────── */
+  .item-cols {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 260px;
+    align-items: start;
+    gap: 48px;
+  }
+  .item-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 32px;
+    min-width: 0;
+    max-width: 880px;
+  }
+  .item-aside {
+    position: sticky;
+    top: 16px;
+    padding-left: 24px;
+    border-left: 1px solid var(--divider);
+  }
+  .item-aside > .kv {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .item-fact-loading {
+    display: flex;
+    align-items: center;
+    height: 18px;
+  }
+  /* A laptop with the sidebar open: the facts sit above the story, in rows. */
+  @container page (max-width: 1000px) {
+    .item-cols {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 28px;
+    }
+    .item-aside {
+      position: static;
+      order: -1;
+      padding: 14px 0 0;
+      border-top: 1px solid var(--divider);
+      border-left: 0;
+    }
+    .item-aside > .kv {
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      gap: 14px 24px;
+    }
+  }
+  .issue-stack {
+    overflow: hidden;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+  }
+  .issue-stack-head {
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--divider-2);
+    color: var(--heading);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .issue-frames {
+    margin: 0;
+    padding: 4px 0 5px;
+    list-style: none;
+  }
+  .issue-frame {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 3px 12px 3px 24px;
+    color: var(--text-2);
+  }
+  .issue-frame > .mono {
+    min-width: 0;
+    overflow: hidden;
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .issue-frame[data-own] {
+    color: var(--heading);
+  }
+  .issue-frame[data-first] {
+    box-shadow: inset 2px 0 0 var(--text-2);
+  }
+  .issue-frame-tag {
+    flex: none;
+    margin-left: auto;
+    color: var(--text-2);
+    font-size: 11px;
+  }
+  .issue-stack summary {
+    padding: 6px 12px 7px 24px;
+    border-top: 1px solid var(--divider-2);
+    color: var(--text-2);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .issue-stack summary:hover {
+    color: var(--heading);
+  }
+
+  @media (max-width: 767px) {
+    .issue-frame {
+      flex-wrap: wrap;
+      gap: 0 10px;
+    }
+    .issue-frame > .mono {
+      flex: 1 1 100%;
+      overflow-wrap: anywhere;
+      white-space: normal;
+    }
+    .issue-frame-tag {
+      margin-left: 0;
+    }
+    .item-aside > .kv {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px 16px;
+    }
+    .item-body {
+      gap: 28px;
+    }
+    .item-actions > [data-main] {
+      order: -1;
+    }
+    /* Three don't fit a line: the main one has the first, the others share the next. */
+    .item-actions:has(> [data-main]):has(> :nth-child(3)) {
+      flex: 1 1 100%;
+
+      & > * {
+        flex: 1 1 auto;
+      }
+      & > [data-main] {
+        flex-basis: 100%;
+      }
+      & .btn {
+        flex: 1;
+        justify-content: center;
+      }
+    }
+  }
+  /* A deployment's facts follow its story where they can't stand beside it. */
+  @container page (max-width: 1000px) {
+    .item-cols[data-after] > .item-aside {
+      order: 0;
+    }
+  }
+
+  /* ── A line for each change ───────────────────────────────────────────── */
+  .activity {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    transition: opacity var(--motion-slow) var(--ease-responsive);
+  }
+  .activity[data-dimmed] {
+    opacity: 0.55;
+  }
+  .activity-row {
+    border-radius: var(--radius-row);
+  }
+  .activity-row[data-open] {
+    background: var(--subtle);
+  }
+  .activity-main {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 40px;
+    padding: 8px 10px 8px 12px;
+    border: 0;
+    border-radius: var(--radius-row);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    text-decoration: none;
+  }
+  :is(a, button).activity-main:hover {
+    background: var(--hover);
+  }
+  .activity-main:focus-visible {
+    outline-offset: -2px;
+  }
+  .activity-main > .icon {
+    width: 14px;
+    height: 14px;
+    stroke-width: 2;
+    color: var(--text-2);
+  }
+  /* Facts in a line, a dot between them. It breaks between facts, a fact longer than the line inside
+     itself; the dot that would lead the next line is clipped, as the first line's is. */
+  .dotted {
+    display: flex;
+    flex-wrap: wrap;
+    margin-left: -1.1em;
+    clip-path: inset(-12px -12px -12px 1.1em);
+  }
+  .dotted > * {
+    position: relative;
+    min-width: 0;
+    padding-left: 1.1em;
+    overflow-wrap: anywhere;
+  }
+  .dotted > *::before {
+    position: absolute;
+    left: 0;
+    width: 1.1em;
+    content: '·' / '';
+    text-align: center;
+  }
+  /* A link among words takes a fingertip's room, and nothing beside it moves. */
+  @media (pointer: coarse) {
+    :is(
+      .app-org,
+      .flag-recent-what > a,
+      .org-github,
+      .ov-access,
+      .ov-domain,
+      .ov-out,
+      .ov-undeclared > a,
+      .set-config,
+      .set-host,
+      .set-value > .link,
+      .st-row .st-name,
+      .tr-errors,
+      .tr-page
+    ) {
+      margin-block: -8px;
+      padding-block: 8px;
+    }
+  }
+  .activity-text {
+    flex: 1;
+    min-width: 0;
+    line-height: 20px;
+    overflow-wrap: anywhere;
+  }
+  .activity-who {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .activity-line .mono {
+    color: var(--heading);
+  }
+  .activity-detail {
+    margin-left: 8px;
+    color: var(--text-2);
+  }
+  .activity-detail::before {
+    content: '·';
+    margin-right: 8px;
+    color: var(--placeholder);
+  }
+  .activity-ago {
+    flex: none;
+    color: var(--text-2);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .activity-main > .icon:last-child:not(:first-child) {
+    opacity: 0;
+    transition:
+      rotate var(--motion-fast) var(--ease-responsive),
+      opacity var(--motion-fast) var(--ease-responsive);
+  }
+  .activity-main:is(:hover, :focus-visible, [aria-expanded='true']) > .icon:last-child:not(:first-child) {
+    opacity: 1;
+  }
+  .activity-main[aria-expanded='true'] > .icon:last-child {
+    rotate: 180deg;
+  }
+  .activity-note {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-2);
+  }
+  /* The deployment it made: what it's called over where it came from and what it changed. */
+  .activity-deploy {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 10px 12px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+  }
+  .activity-deploy-name {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .activity-deploy-facts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 14px;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .activity-deploy-error {
+    color: var(--bad);
+    font-size: 12px;
+  }
+  @media (max-width: 767px) {
+    /* The words over the time, beside the icon. */
+    .activity-main {
+      display: grid;
+      grid-template-columns: 16px auto minmax(0, 1fr) auto;
+      gap: 4px 10px;
+      padding: 10px 8px;
+    }
+    .activity-main > .icon:not(:last-child),
+    .activity-main > .icon:first-child {
+      grid-row: 1 / span 2;
+      align-self: start;
+      margin-top: 3px;
+    }
+    .activity-main > .icon:last-child:not(:first-child) {
+      display: none;
+    }
+    .activity-text {
+      grid-row: 1;
+      grid-column: 2 / -1;
+    }
+    .activity-time,
+    .activity-ago {
+      grid-row: 2;
+      grid-column: 2;
+      width: auto;
+      font-size: 12px;
+    }
+    .activity-main > .badge {
+      grid-row: 2;
+      grid-column: 4;
+    }
+    .activity-detail {
+      display: block;
+      margin-left: 0;
+    }
+    .activity-detail::before {
+      display: none;
+    }
+  }
+
+  /* ── Speed and visits ─────────────────────────────────────────────────── */
+  /* A vital's p75 with its rating's dot: one line box tall, so it stands no taller than its neighbours. */
+  .vital-value {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 20px;
+    vertical-align: top;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  /* Good, needs improvement and poor, in the ratings' own colours. */
+  .split-bar {
+    display: flex;
+    gap: 2px;
+    height: 4px;
+  }
+  .split-bar > span {
+    border-radius: 2px;
+  }
+  .split-bar > [data-tone='ok'],
+  .tr-spread-bar[data-tone='ok'],
+  .tr-ratings-track > [data-tone='ok'] {
+    background: var(--ok-edge);
+  }
+  .split-bar > [data-tone='warn'],
+  .tr-spread-bar[data-tone='warn'],
+  .tr-ratings-track > [data-tone='warn'] {
+    background: var(--warn-edge);
+  }
+  .split-bar > [data-tone='bad'],
+  .tr-spread-bar[data-tone='bad'],
+  .tr-ratings-track > [data-tone='bad'] {
+    background: var(--bad-edge);
+  }
+  .tr-none {
+    color: var(--text-2);
+    font-size: var(--fs-1);
+    line-height: 20px;
+  }
+  /* Rows without a frame: the elements behind poor scores, the slowest visits. */
+  .tr-lines {
+    margin: 0;
+    padding: 0;
+    border-top: 1px solid var(--divider);
+    list-style: none;
+  }
+  .tr-line-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 40px;
+    border-bottom: 1px solid var(--divider-2);
+    font-size: var(--fs-1);
+    font-variant-numeric: tabular-nums;
+  }
+  .tr-visit {
+    color: var(--text);
+    transition: background var(--motion-fast) var(--ease-responsive);
+  }
+  .tr-visit:hover {
+    background: var(--hover);
+  }
+  .tr-visit > .icon {
+    color: var(--text-2);
+    opacity: 0;
+  }
+  .tr-visit:hover > .icon,
+  .tr-visit:focus-visible > .icon {
+    opacity: 1;
+  }
+  .tr-visit-who {
+    overflow: hidden;
+    color: var(--heading);
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  @media (max-width: 767px) {
+    .tr-visit-on,
+    .tr-visit > .icon {
+      display: none;
+    }
+  }
+}

@@ -80,48 +80,108 @@
     box-shadow: none !important;
   }
 
-  /* Deployments: a dashed hairline from a small mono label over the plot. */
   .chart-overlay {
     position: absolute;
     inset: 0;
-    overflow: hidden;
     pointer-events: none;
   }
+  /* Deployments: a dashed line down to a dot on the axis, which says how many it stands for. */
   .chart-marker-line {
     position: absolute;
     width: 1px;
-    border-left: 1px dashed color-mix(in srgb, var(--text-2) 45%, transparent);
+    border-left: 1px dashed color-mix(in srgb, var(--text-2) 55%, transparent);
   }
-  .chart-marker-label {
+  .chart-marker {
     position: absolute;
+    z-index: 1;
+    display: grid;
+    place-items: center;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-2);
+    box-shadow: 0 0 0 2px var(--surface);
+    color: var(--surface);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1;
+    pointer-events: auto;
+    translate: -50% -50%;
+  }
+  /* Its bottom is where one's own is, clear of the time labels under the axis. */
+  .chart-marker[data-count] {
+    width: 14px;
+    height: 14px;
+    translate: -50% calc(-50% - 3.5px);
+  }
+  /* Easier to hit than it's drawn. */
+  .chart-marker::after {
+    position: absolute;
+    inset: -7px;
+    content: '';
+  }
+  .chart-marker:is(:hover, :focus-visible) {
+    z-index: 2;
+    background: var(--heading);
+  }
+  .chart-marker:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  .chart-marker-tip {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 50%;
+    display: none;
+    gap: 2px;
+    padding: 6px 10px;
+    border: 1px solid var(--popover-border);
+    border-radius: 8px;
+    background: var(--popover);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    box-shadow: var(--shadow-popover);
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 16px;
+    pointer-events: none;
+    white-space: nowrap;
+  }
+  .chart-marker:is(:hover, :focus-visible) > .chart-marker-tip {
+    display: grid;
+  }
+  .chart-marker-row {
     display: flex;
-    align-items: center;
-    justify-content: center;
-    height: 18px;
-    padding: 0 5px;
-    border: 1px solid var(--divider);
-    border-radius: 5px;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .chart-marker-name {
+    color: var(--heading);
+    font-family: var(--font-code);
+  }
+  /* A day's name at the top of its line, over the bars; the top gridline stops for it. */
+  .chart-day {
+    position: absolute;
+    margin-inline: 1px;
+    padding-inline: 4px;
     background: var(--surface);
     color: var(--text-2);
-    font: 500 11px/1 var(--font-code);
-    letter-spacing: -0.01em;
-    white-space: nowrap;
-    pointer-events: auto;
-    cursor: default;
-    transition:
-      color var(--motion-fast) var(--ease-responsive),
-      border-color var(--motion-fast) var(--ease-responsive);
-  }
-  .chart-marker-label:hover {
-    border-color: var(--input-border);
-    color: var(--heading);
-  }
-  /* A y axis label's style, where `measureLabels` measures one. */
-  .chart-measure {
-    position: absolute;
     font-size: 11px;
-    line-height: 16px;
-    font-variant-numeric: tabular-nums;
+    line-height: 12px;
+    white-space: nowrap;
+  }
+  .chart-day[data-before] {
+    translate: calc(-100% - 2px) 0;
+  }
+  /* A reference line's name, at an end of it the data leaves free (`placeName`): a gridline or a
+     deployment's line behind it stops for it. */
+  .chart-reference {
+    position: absolute;
+    background: var(--surface);
+    color: var(--text-2);
+    font-size: 11px;
+    line-height: 14px;
     white-space: nowrap;
   }
   /* A span of the y axis in a tone, faint under the plot: where a vital needs improvement, or is poor. */
@@ -133,6 +193,31 @@
   }
   .chart-band[data-tone='bad'] {
     background: var(--bad-flash);
+  }
+  /* Whether a stage answered, a mark for each run of checks (`UptimeStrip`). */
+  .uptime-strip {
+    display: flex;
+    align-items: stretch;
+    gap: 2px;
+    height: 24px;
+  }
+  .uptime-strip > span {
+    flex: 1 1 0;
+    min-width: 1px;
+    border-radius: 1px;
+    background: var(--ok-edge);
+  }
+  .uptime-strip > span[data-state='down'] {
+    background: var(--bad-edge);
+  }
+  /* A stretch of time that went wrong (a rule firing), its edge where it began. */
+  .chart-span {
+    position: absolute;
+    border-left: 1px solid transparent;
+    background: var(--bad-flash);
+  }
+  .chart-span[data-began] {
+    border-left-color: color-mix(in srgb, var(--bad-edge) 45%, transparent);
   }
   /* A band's key in the legend: a square of its wash, edged. */
   .legend-swatch[data-mark='band'] {
@@ -147,6 +232,11 @@
     height: 1px;
     border-radius: 0;
     background: repeating-linear-gradient(to right, currentColor 0 4px, transparent 4px 7px);
+  }
+  /* Hollow dots' key. */
+  .legend-swatch[data-mark='ring'] {
+    border-radius: 50%;
+    box-shadow: inset 0 0 0 1.25px currentColor;
   }
   .chart-selection {
     position: absolute;

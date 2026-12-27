@@ -1,0 +1,410 @@
+/* Events: what the app reports, one event, funnels and retention. */
+@layer pages {
+  .ev-source,
+  .ev-note {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    white-space: nowrap;
+  }
+  .ev-source {
+    font-family: var(--font-sans);
+  }
+  /* One event: its figures at the title's end. */
+  .item-actions:has(.ev-figures-of) {
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 16px;
+    color: var(--text-2);
+    font-size: var(--fs-1);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .ev-figures-of {
+    padding-right: 16px;
+    border-right: 1px solid var(--divider);
+  }
+  .ev-figure b {
+    color: var(--heading);
+    font-size: var(--fs-section);
+    font-weight: 600;
+  }
+  .ev-card-head {
+    gap: 12px;
+  }
+  .ev-legend {
+    justify-content: flex-end;
+    margin-left: auto;
+    min-width: 0;
+  }
+  .ev-by {
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-1);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ev-where {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+  .ev-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: 32px;
+  }
+  /* When, who, what it carried, and on to the session. */
+  .ev-latest {
+    display: grid;
+    grid-template-columns: 64px 104px minmax(0, 1fr) 16px;
+    align-items: center;
+    gap: 12px;
+  }
+  .ev-latest > .tr-visit-who {
+    font-weight: 400;
+  }
+  .ev-pair .section-head {
+    min-height: 28px;
+  }
+  .ev-latest-props {
+    display: flex;
+    gap: 12px;
+    overflow: hidden;
+    min-width: 0;
+    color: var(--heading);
+    white-space: nowrap;
+  }
+
+  /* Funnels: the steps, what they're completed within, a column for each. */
+  .ev-funnel,
+  .ev-funnel-read,
+  .ev-retention {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+  }
+  .ev-build {
+    display: grid;
+    gap: 12px;
+  }
+  .ev-steps {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .ev-step-place {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--text-2);
+  }
+  .ev-step-held {
+    flex: 1 1 160px;
+    width: 160px;
+    min-width: 0;
+    height: var(--control-height-s);
+    border-radius: var(--radius-control);
+  }
+  .ev-step {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    height: var(--control-height-s);
+    padding: 0 3px 0 6px;
+    border: 1px solid var(--input-border);
+    border-radius: var(--radius-control);
+    background: var(--input);
+  }
+  /* The step's own menu, within its chip. */
+  .ev-step .picker.select-field[data-size] {
+    min-width: 0;
+    max-width: 240px;
+    height: 24px;
+    padding: 0 4px 0 8px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    box-shadow: none;
+  }
+  .ev-step .picker.select-field[data-size]:hover,
+  .ev-step .picker.select-field[data-size][data-popup-open] {
+    background: var(--hover);
+  }
+  .ev-step .btn {
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+  }
+  .ev-step-n {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    background: var(--neutral-chip);
+    color: var(--text-2);
+    font-size: var(--fs-micro);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .ev-within {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    font-size: var(--fs-1);
+  }
+  .ev-columns {
+    display: grid;
+    grid-template-columns: repeat(var(--steps), minmax(132px, 1fr));
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+  .ev-column {
+    display: grid;
+    grid-template-rows: 18px 26px 120px 18px;
+    gap: 8px;
+    min-width: 0;
+    padding: 16px;
+  }
+  .ev-column + .ev-column {
+    border-left: 1px solid var(--divider-2);
+  }
+  .ev-column-name {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    overflow: hidden;
+    min-width: 0;
+    color: var(--heading);
+    font-size: var(--fs-1);
+    white-space: nowrap;
+  }
+  .ev-column-count {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .ev-column-count > b {
+    color: var(--heading);
+    font-size: var(--fs-title);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .ev-column-bar {
+    position: relative;
+    border-bottom: 1px solid var(--chart-axis);
+  }
+  .ev-column-fill,
+  .ev-column-drop {
+    position: absolute;
+    inset-inline: 0;
+    border-radius: 2px 2px 0 0;
+    transition:
+      height var(--motion-slow) var(--ease-expand),
+      bottom var(--motion-slow) var(--ease-expand);
+  }
+  .ev-column-fill {
+    bottom: 0;
+    background: var(--data);
+  }
+  .skeleton.ev-column-fill {
+    background: var(--data-soft);
+  }
+  .ev-column-drop {
+    border: 1px dashed var(--input-border);
+    border-bottom: 0;
+  }
+  .ev-column-note {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    line-height: 18px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tbl.ev-steps-table th {
+    position: static;
+    height: 40px;
+  }
+  /* A long step's name is cut to its column. */
+  .ev-steps-table > tbody > tr > td:first-child {
+    width: 28%;
+    max-width: 0;
+  }
+
+  /* Retention: the first period is all of a cohort, so it's neutral and the shades start at the next. */
+  .ev-sentence {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--fs-1);
+  }
+  .ev-phrase {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+  }
+  .ev-period {
+    margin-left: auto;
+  }
+  .ev-retention .ov-card-head {
+    border-bottom: 0;
+  }
+  .ev-grid-box {
+    overflow-x: auto;
+    padding: 0 13px 13px;
+  }
+  .ev-grid {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 3px;
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .ev-period-short {
+    display: none;
+  }
+  .ev-grid thead th {
+    height: 28px;
+    min-width: 48px;
+    color: var(--text-2);
+    font-weight: 500;
+    text-align: center;
+    white-space: nowrap;
+  }
+  .ev-grid .ev-cohort {
+    width: 140px;
+    padding: 0 12px 0 2px;
+    text-align: left;
+    white-space: nowrap;
+  }
+  .ev-grid tbody .ev-cohort {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .ev-grid tbody .ev-cohort > span:last-child {
+    margin-left: 8px;
+    color: var(--text-2);
+    font-weight: 400;
+  }
+  /* The scale's top is as dark as a cell's number still reads on, in either theme. */
+  .ev-cell {
+    --top: light-dark(
+      color-mix(in srgb, var(--data-strong) 70%, transparent),
+      color-mix(in srgb, var(--data-strong) 62%, transparent)
+    );
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--top) calc(var(--shade, 0) * 100%), transparent);
+    color: var(--heading);
+    font-weight: 500;
+    text-align: center;
+  }
+  .ev-grid tbody td {
+    height: 32px;
+    padding: 0;
+  }
+  .ev-cell[data-first] {
+    background: none;
+    box-shadow: inset 0 0 0 1px var(--divider);
+    color: var(--text-2);
+  }
+  .ev-cell[data-open] {
+    outline: 1px dashed var(--input-border);
+    outline-offset: -1px;
+  }
+  .ev-grid-all .ev-cell:not([data-first]) {
+    font-weight: 600;
+  }
+  .ev-cell-held {
+    width: 100%;
+    height: 32px;
+    border-radius: 4px;
+  }
+
+  @container page (max-width: 1100px) {
+    .ev-pair {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  @media (max-width: 767px) {
+    .ev-note {
+      display: none;
+    }
+    .ev-card-head {
+      flex-wrap: wrap;
+    }
+    .ev-legend {
+      flex: 0 0 100%;
+      justify-content: flex-start;
+    }
+    .ev-latest {
+      grid-template-columns: 64px minmax(0, 1fr);
+    }
+    .ev-latest-props,
+    .ev-latest > .icon {
+      display: none;
+    }
+    .ev-columns {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .ev-column + .ev-column {
+      border-top: 1px solid var(--divider-2);
+      border-left: 0;
+    }
+    .ev-steps-table :is(th, td):nth-child(n + 3) {
+      display: none;
+    }
+    .ev-steps-table > tbody > tr > td:first-child {
+      width: 72%;
+    }
+    .ev-period {
+      margin-left: 0;
+    }
+    /* The triangle fits the width: its first period goes, the rest say their number alone, and a
+       cohort's size sits under its date. */
+    .ev-grid-box {
+      padding: 0 8px 8px;
+    }
+    .ev-grid {
+      table-layout: fixed;
+      border-spacing: 2px;
+    }
+    .ev-grid [data-first],
+    .ev-period-word,
+    .ev-grid thead .ev-cohort > span {
+      display: none;
+    }
+    .ev-period-short {
+      display: inline;
+    }
+    .ev-grid thead th {
+      min-width: 0;
+    }
+    .ev-grid .ev-cohort {
+      width: 54px;
+      padding: 0 2px;
+    }
+    .ev-grid tbody .ev-cohort > span:last-child {
+      display: block;
+      margin-left: 0;
+      font-size: var(--fs-micro);
+      line-height: 15px;
+    }
+    .ev-grid tbody td {
+      height: 34px;
+      font-size: var(--fs-micro);
+    }
+  }
+}

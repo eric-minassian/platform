@@ -46,7 +46,7 @@ import pc from 'picocolors';
 import { Api } from '../api.ts';
 import { formatDuration, formatEvent } from '../dev/pretty.ts';
 import { targetApp, targetStage } from '../runtime/project.ts';
-import { CliError, EXIT, Output, sparkline, table } from '../util/output.ts';
+import { CliError, EXIT, formatBytes, Output, sparkline, table } from '../util/output.ts';
 import { shortTime, sinceRange } from '../util/time.ts';
 import { formatBrowserEvent } from './analytics.ts';
 import { action, collect, type CommonOpts, oneOf, usage, wholeNumber, withTarget } from './common.ts';
@@ -837,13 +837,6 @@ export function formatInsights(r: InsightsResponse): string {
   if (r.rows.length === 0) return `${pc.dim('(no results)')}\n${stats}`;
   const rows = r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c, row[i] ?? ''])));
   return `${table(rows, [...r.columns])}\n${stats}`;
-}
-
-export function formatBytes(n: number): string {
-  if (n < 1_000) return `${n} B`;
-  if (n < 1_000_000) return `${(n / 1_000).toFixed(1)} kB`;
-  if (n < 1_000_000_000) return `${(n / 1_000_000).toFixed(1)} MB`;
-  return `${(n / 1_000_000_000).toFixed(2)} GB`;
 }
 
 /** The trace list: when each started, what it was, how it ended and whether its calls were recorded. */

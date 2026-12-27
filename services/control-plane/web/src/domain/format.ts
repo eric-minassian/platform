@@ -5,6 +5,17 @@ export const fmtNum = (n: number | null | undefined): string =>
     ? '—'
     : Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n);
 
+/** A count to the last one: `48,210`, where `fmtNum` would say 48.2K. */
+export const fmtCount = (n: number): string => n.toLocaleString('en-US');
+
+/** How many of something, as `fmtNum` has it: `1 run`, `48.2K runs`. */
+export const plural = (n: number, one: string, many = `${one}s`): string =>
+  `${fmtNum(n)} ${n === 1 ? one : many}`;
+
+/** The same to the last one, as `fmtCount` has it: `48,210 documents`. */
+export const counted = (n: number, one: string, many = `${one}s`): string =>
+  `${fmtCount(n)} ${n === 1 ? one : many}`;
+
 export const fmtMs = (n: number | null | undefined): string =>
   n === null || n === undefined
     ? '—'
@@ -16,8 +27,8 @@ export const fmtMs = (n: number | null | undefined): string =>
  * A share as a percentage, one rule everywhere: two significant figures under
  * 1% (0.57%, 0.04%), one decimal under 10% (2.9%, 4.0%), whole percents above
  * (30%). Zero is `0%`. `digits` fixes the decimals instead, for uptime, where
- * 99.95% and 99.5% differ, and for a column (`pctDigits`); a share too small
- * for them reads `<0.01%`, never a zero that isn't one.
+ * 99.95% and 99.5% differ; a share too small for them reads `<0.01%`, never a
+ * zero that isn't one.
  */
 export const fmtPct = (n: number | null | undefined, digits?: number): string => {
   if (n === null || n === undefined || Number.isNaN(n)) return '—';
@@ -32,23 +43,23 @@ export const fmtPct = (n: number | null | undefined, digits?: number): string =>
   return `${abs < 1 ? pct.toPrecision(2) : abs < 10 ? pct.toFixed(1) : pct.toFixed(0)}%`;
 };
 
-/**
- * The decimals for a column of shares, so its figures line up: those `fmtPct` gives its smallest
- * non-zero share (2 under 1%, 1 under 10%, else 0). Zero still reads `0%`.
- */
-export function pctDigits(shares: readonly number[]): number {
-  const smallest = Math.min(...shares.filter((n) => n > 0).map((n) => n * 100));
-  return smallest < 1 ? 2 : smallest < 10 ? 1 : 0;
-}
-
+/** Dollars, with their cents under $100, so the parts of a month's bill add up as they read. */
 export const fmtUsd = (n: number | null | undefined): string =>
-  n === null || n === undefined ? '—' : `$${n < 10 ? n.toFixed(2) : n.toFixed(0)}`;
+  n === null || n === undefined ? '—' : `$${n < 100 ? n.toFixed(2) : n.toFixed(0)}`;
 
 /** A monthly estimate, which for a quiet server can be a fraction of a cent. */
 export const fmtUsdEstimate = (n: number): string => (n > 0 && n < 0.01 ? '< $0.01' : fmtUsd(n));
 
-/** Always to the cent: for estimates shown as parts and their sum, which must visibly add up. */
-export const fmtUsdCents = (n: number): string => `$${n.toFixed(2)}`;
+/** A cost to the figure its column needs: a tenth of a cent where the whole of it is a few dollars. */
+export const costFormat = (total: number): ((usd: number) => string) => {
+  const digits = total < 10 ? 3 : 2;
+  const least = 10 ** -digits;
+  return (usd) => (usd > 0 && usd < least / 2 ? `<$${least.toFixed(digits)}` : `$${usd.toFixed(digits)}`);
+};
+
+/** The month a moment is in, as a bill's are: AWS's days are UTC's. */
+export const monthName = (ms: number, length: 'long' | 'short' = 'long'): string =>
+  new Intl.DateTimeFormat('en-US', { month: length, timeZone: 'UTC' }).format(ms);
 
 export const fmtBytes = (n: number): string => {
   if (n < 1024) return `${n} B`;
@@ -74,6 +85,12 @@ export function relTime(iso: string | undefined): string {
   const h = Math.round(m / 60);
   return `${s < 60 ? `${s}s` : m < 60 ? `${m}m` : h < 24 ? `${h}h` : `${Math.round(h / 24)}d`} ago`;
 }
+
+/** An age in a narrow column, without its "ago": `5m`, or "now". */
+export const relShort = (iso: string | undefined): string =>
+  relTime(iso)
+    .replace(/ ago$/, '')
+    .replace(/^just /, '');
 
 /**
  * How precisely a moment is told: `second` for a list's rows and a title ("Dec 3, 15:43:58"),
@@ -107,7 +124,7 @@ export const momentFormat = (
 
 /**
  * A moment in a list's column of them: today's by the time alone ("15:43:58"), an earlier day's
- * with its date first ("Dec 2 23:10:01"), so a day's list doesn't repeat its date down every row.
+ * with its date first ("Dec 2, 23:10:01"), so a day's list doesn't repeat its date down every row.
  * `full` is the moment with its date, for its title and a screen reader.
  */
 export interface ListMoment {
@@ -118,14 +135,13 @@ export interface ListMoment {
 
 /**
  * The console's one way to tell a list's moments (`ListMoment`), at a `precision` (`ms` for log
- * lines), in the reader's zone or UTC; "today" is `now`'s day there. Made once per view.
+ * lines), in the reader's zone or UTC. Made once per view.
  */
 export const listMomentFormat = (
   utc: boolean,
   precision: Precision = 'second',
-  now: number = Date.now(),
 ): ((value: string | number) => ListMoment) => {
-  const day = listDayFormat(utc, now);
+  const day = listDayFormat(utc);
   const time = timeFormat(utc, {
     hour: '2-digit',
     minute: '2-digit',
@@ -137,18 +153,40 @@ export const listMomentFormat = (
 };
 
 /**
- * A moment's day as a list heads it ("Dec 2"), or `undefined` for `now`'s day, in the reader's
- * zone or UTC. Made once per view.
+ * A moment's day as a list heads it ("Dec 2"), or `undefined` for today's, in the reader's zone or
+ * UTC. Made once per view.
  */
-export const listDayFormat = (
-  utc: boolean,
-  now: number = Date.now(),
-): ((value: string | number) => string | undefined) => {
+export const listDayFormat = (utc: boolean): ((value: string | number) => string | undefined) => {
   const day = timeFormat(utc, { month: 'short', day: 'numeric' });
-  const today = day(now);
+  const today = day(Date.now());
   return (value) => {
     const date = day(value);
     return date === today ? undefined : date;
+  };
+};
+
+/**
+ * A moment's day as a head over that day's rows: "Today", "Yesterday", "Tue, Dec 1", with its year when it's
+ * another.
+ */
+export const dayHeadFormat = (
+  utc: boolean,
+  now: number = Date.now(),
+): ((value: string | number) => string) => {
+  const day = timeFormat(utc, { weekday: 'short', month: 'short', day: 'numeric' });
+  const dated = timeFormat(utc, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+  const year = timeFormat(utc, { year: 'numeric' });
+  const today = dated(now);
+  const yesterday = dated(now - 86_400_000);
+  return (value) => {
+    const date = dated(value);
+    return date === today
+      ? 'Today'
+      : date === yesterday
+        ? 'Yesterday'
+        : year(value) === year(now)
+          ? day(value)
+          : date;
   };
 };
 
@@ -165,6 +203,10 @@ export const shortId = (id: string | undefined): string => (id ? id.slice(-8) : 
  */
 export const shortTraceId = (id: string): string => (/^[0-9a-f]{16,}$/i.test(id) ? id.slice(0, 8) : id);
 
+/** Whoever a session was: the app's hashed user id, or one browser, by its session. */
+export const visitorName = (sid: string, user?: string): string =>
+  user === undefined ? `Visitor ${sid.slice(0, 4)}` : `User ${user.slice(0, 8)}`;
+
 /** A span of time the way a person says it: 45s, 1m 20s, 2h 5m. */
 export function fmtSpan(ms: number): string {
   const s = Math.round(ms / 1000);
@@ -175,10 +217,27 @@ export function fmtSpan(ms: number): string {
   return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
 }
 
-export function duration(start?: string, end?: string): string {
-  if (!start || !end) return '—';
-  return fmtMs(Date.parse(end) - Date.parse(start));
+/** The same for a column of them, which reads down in line: 45s, 1m 05s, 2h 00m. */
+export function fmtSpanPadded(ms: number): string {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
 }
 
 /** What a figure, a chip or a badge says about its subject: good, worth a look, bad, news, or nothing. */
 export type Tone = 'ok' | 'warn' | 'bad' | 'info' | 'muted';
+
+/**
+ * A moment in a record of things done (a deployment, a flag's change, "set 6h ago by demo"): the
+ * last day's by how long ago, an earlier one by its date and minute. Made once per view.
+ */
+export const agoFormat = (utc: boolean): ((iso: string) => string) => {
+  const full = momentFormat(utc, 'minute');
+  return (iso) => (Date.now() - Date.parse(iso) < 86_400_000 ? relTime(iso) : full(iso));
+};
+
+/** Names in a sentence: "routes", "routes and jobs", "routes, jobs and events". */
+export const inSentence = (names: ReadonlyArray<string>): string =>
+  names.length <= 1 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;

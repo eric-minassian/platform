@@ -1,6 +1,6 @@
 /**
- * What every read shares: the invalidation tags, and the time window a read
- * over time takes as its args.
+ * What every read shares: the invalidation tags, the stage it's of, and the
+ * time window a read over time takes as its args.
  *
  * A window that moves with now (`range`) carries the viewer's auto-refresh
  * interval in its args (`live`), and those reads refetch on it while the
@@ -9,6 +9,7 @@
  * so it carries none. Changing the interval changes the args, so every live
  * read refreshes at once and keeps the new pace.
  */
+import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
 import { Duration, Schema } from 'effect';
 import { Query } from 'effect/ui';
 import { DEFAULT_RANGE, type TimeSearch } from '#domain/time';
@@ -19,8 +20,15 @@ export const ConsoleTag = Query.Tag('console');
 export const AppsTag = Query.Tag('apps');
 /** Reads of orgs and their members. */
 export const OrgsTag = Query.Tag('orgs');
-/** Reads over the page's time window: the toolbar's refresh button asks them again. */
-export const WindowTag = Query.Tag('window');
+/** Reads of what needs attention: a mute, a redrive or a secret set reads them again. */
+export const IssuesTag = Query.Tag('issues');
+/** Reads of what changed on an app: every write that's recorded adds to it. */
+export const ActivityTag = Query.Tag('activity');
+/** Reads of documents, and of how many there are: a save reads them again. */
+export const DataTag = Query.Tag('data');
+
+/** The args every read of a stage takes. */
+export const stageArgs = { app: AppName, stage: StageName };
 
 export const WindowArgs = Schema.Struct({
   range: Schema.optional(Schema.String),

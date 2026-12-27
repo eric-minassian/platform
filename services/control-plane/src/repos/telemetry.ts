@@ -17,7 +17,7 @@ import {
 } from '@ericminassian/platform-core';
 import { Context, Effect, Layer, Option, Schema, Stream, Struct } from 'effect';
 import { Aws } from '../aws/clients.ts';
-import type { BatchWrite, Conditioned, Item, Key, QueryInput, Table } from '../aws/dynamodb.ts';
+import type { BatchWrite, Conditioned, Item, Key, Page, QueryInput, Table } from '../aws/dynamodb.ts';
 import type { AwsError } from '../aws/error.ts';
 import { Settings } from '../config.ts';
 
@@ -102,7 +102,7 @@ export type LimitRow = typeof LimitRow.Type;
 /** `v#…`: the edge's page views and requests. */
 export const EdgeRow = Schema.Struct({
   ...skField,
-  ...counters(['pages', 'req', 's4xx', 's5xx']),
+  ...counters(['pages', 'req', 's4xx', 's5xx', 'hits']),
   s2xx: Schema.optional(Schema.Finite),
   s3xx: Schema.optional(Schema.Finite),
 });
@@ -186,7 +186,12 @@ export const UptimeRow = Schema.Struct({
 export type UptimeRow = typeof UptimeRow.Type;
 
 /** `cost#<app>`, sk the day. */
-export const CostRow = Schema.Struct({ ...skField, ...counters(['usd']) });
+export const CostRow = Schema.Struct({
+  ...skField,
+  ...counters(['usd']),
+  /** The day by AWS service; absent from days recorded before the job asked for it. */
+  services: Schema.optional(Schema.Record(Schema.String, Schema.Finite)),
+});
 export type CostRow = typeof CostRow.Type;
 
 /**
@@ -231,6 +236,8 @@ export interface RangeOptions {
   /** Rows read at most (default all). */
   readonly limit?: number;
   readonly newestFirst?: boolean;
+  /** Sees every write made before it, for twice the read units. */
+  readonly consistent?: boolean;
   /** Reads only these attributes (and the keys): a `ProjectionExpression`. */
   readonly attributes?: ReadonlyArray<string>;
   readonly filter?: Pick<
@@ -258,15 +265,28 @@ export class TelemetryTable extends Context.Service<
     ): Effect.Effect<ReadonlyArray<A>, AwsError>;
     /**
      * One page of `pk` between two sort keys, from `start` (a previous page's
-     * `next`), as stored: for the trace and session lists, which skip rows
-     * they can't read rather than fail on them.
+     * `next`), as stored: for the trace and session lists and the activity,
+     * which skip rows they can't read rather than fail on them. `limit` counts
+     * the rows read (`scanned`), whether or not the `filter` keeps them; a page
+     * of large rows ends before it.
      */
     page(
       pk: string,
       from: string,
       to: string,
-      options: { readonly limit?: number; readonly newestFirst: boolean; readonly start?: Key | undefined },
-    ): Effect.Effect<{ readonly items: ReadonlyArray<Item>; readonly next: Option.Option<Key> }, AwsError>;
+      options: {
+        readonly limit?: number;
+        readonly newestFirst: boolean;
+        readonly start?: Key | undefined;
+        readonly filter?: RangeOptions['filter'];
+      },
+    ): Effect.Effect<Page, AwsError>;
+    /** One row as stored. */
+    item(
+      pk: string,
+      sk: string,
+      options?: { readonly consistent?: boolean },
+    ): Effect.Effect<Option.Option<Item>, AwsError>;
     get<A>(
       row: RowSchema<A>,
       pk: string,
@@ -318,6 +338,7 @@ const make = (table: Table): TelemetryTable['Service'] => {
       ...projection(o.attributes, { ...o.filter?.ExpressionAttributeNames }),
       ExpressionAttributeValues: { ':pk': pk, ...values, ...o.filter?.ExpressionAttributeValues },
       ...(o.newestFirst ? { ScanIndexForward: false } : {}),
+      ...(o.consistent ? { ConsistentRead: true } : {}),
       ...(o.limit !== undefined && !o.filter ? { Limit: o.limit } : {}),
     });
 
@@ -340,12 +361,19 @@ const make = (table: Table): TelemetryTable['Service'] => {
       table.queryPage(
         {
           KeyConditionExpression: 'pk = :pk AND sk BETWEEN :a AND :b',
-          ExpressionAttributeValues: { ':pk': pk, ':a': from, ':b': to },
+          ...o.filter,
+          ExpressionAttributeValues: {
+            ':pk': pk,
+            ':a': from,
+            ':b': to,
+            ...o.filter?.ExpressionAttributeValues,
+          },
           ScanIndexForward: !o.newestFirst,
           ...(o.limit ? { Limit: o.limit } : {}),
         },
         o.start,
       ),
+    item: (pk, sk, options) => table.get({ pk, sk }, { consistent: options?.consistent ?? false }),
     get: (row, pk, sk, options) =>
       Effect.flatMap(table.get({ pk, sk }, { consistent: options?.consistent ?? false }), (item) =>
         Option.isNone(item)
@@ -359,6 +387,3 @@ const make = (table: Table): TelemetryTable['Service'] => {
     batchWrite: (writes) => table.batchWrite(writes),
   };
 };
-
-/** The telemetry table over a table given directly, for tests. */
-export const telemetryTableOf = (table: Table): TelemetryTable['Service'] => make(table);

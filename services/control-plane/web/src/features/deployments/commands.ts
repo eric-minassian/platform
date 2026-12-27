@@ -5,19 +5,20 @@
  */
 import { DestroyStageResponse, RollbackResponse } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { Command } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../../api/ConsoleClient.ts';
 import { GetAppSummary } from '../../queries/apps.ts';
 import { DeploymentsTag } from '../../queries/deployments.ts';
+import { ActivityTag, IssuesTag } from '../../queries/window.ts';
 
 /** Points a stage back at a deployment's build, without a new build. */
 export class RollbackStage extends Command.Service<RollbackStage>()('console/deployments/RollbackStage', {
   args: { app: AppName, stage: StageName, deploymentId: Schema.String },
   success: RollbackResponse,
   error: ApiFailure,
-  invalidates: ({ app }) => [DeploymentsTag, GetAppSummary.entry({ app })],
+  invalidates: ({ app }) => [DeploymentsTag, ActivityTag, IssuesTag, GetAppSummary.entry({ app })],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -34,7 +35,7 @@ export class DestroyStage extends Command.Service<DestroyStage>()('console/deplo
   args: { app: AppName, stage: StageName },
   success: DestroyStageResponse,
   error: ApiFailure,
-  invalidates: ({ app }) => [DeploymentsTag, GetAppSummary.entry({ app })],
+  invalidates: ({ app }) => [DeploymentsTag, ActivityTag, IssuesTag, GetAppSummary.entry({ app })],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -48,3 +49,5 @@ export class DestroyStage extends Command.Service<DestroyStage>()('console/deplo
     ),
   );
 }
+
+export const DeploymentCommandsLive = Layer.mergeAll(RollbackStage.layer, DestroyStage.layer);

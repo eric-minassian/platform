@@ -1,10 +1,22 @@
 import type { SNSClient } from '@aws-sdk/client-sns';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { assert, it as effect } from '@effect/vitest';
-import type { TelemetryEvent } from '@ericminassian/platform-core';
+import {
+  bucketStart,
+  type CallTally,
+  type CollectionDefinition,
+  flagUsesOfRows,
+  MAX_HOSTS_PER_CALLER,
+  OTHER_HOSTS,
+  type TelemetryEvent,
+  telemetryKeys,
+  usesOfRows,
+} from '@ericminassian/platform-core';
 import { Effect, Layer, Option } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { AlertsTopic } from '../src/alerts/topic.ts';
+import type { FakeSend } from '../src/aws/clients.ts';
+import { memoryDynamo } from '../src/aws/memory.ts';
 import { GitHub } from '../src/github.ts';
 import { toLogLine } from '../src/logs.ts';
 import {
@@ -19,11 +31,15 @@ import {
 import {
   aggregate,
   aggregateEdge,
+  MAX_ADDS,
+  MAX_FLAG_USES,
+  MAX_PAIRS,
   maxFollowUps,
   parseEdgeMessage,
   parseLogMessage,
   rollupUpdateInput,
 } from '../src/telemetry/aggregate.ts';
+import { type Report, reportedRow } from '../src/telemetry/definitions.ts';
 import {
   parseRange,
   summarizeHealth,
@@ -35,7 +51,16 @@ import {
   toUptimePoint,
 } from '../src/telemetry/query.ts';
 import { TelemetryWriter } from '../src/telemetry/write.ts';
-import { awsLayer, decodeRows, githubApp, memoryState, runtime, settingsLayer } from './support.ts';
+import {
+  awsLayer,
+  decodeRows,
+  githubApp,
+  memoryState,
+  prodStage,
+  runtime,
+  seedState,
+  settingsLayer,
+} from './support.ts';
 
 const T = Date.parse('2026-11-14T10:15:30.000Z');
 /** Stages that declare no events or flags. */
@@ -222,6 +247,182 @@ describe('aggregate', () => {
       ['c#todo#prod#1d', { count: 3, sum: 140 }, { max: 90 }],
     ]);
   });
+
+  it('adds up what called what by the hour: every caller’s pairs in the stage’s one row', () => {
+    const job: TelemetryEvent = {
+      ...base,
+      t: 'job',
+      ts: T,
+      kind: 'queue',
+      name: 'refresh',
+      status: 'ok',
+      dur: 90,
+      uses: [
+        { op: 'db.transact', name: 'items,sources', n: 1, ms: 9 },
+        { op: 'fetch', name: 'GET api.example.com', n: 3, ms: 60, err: 2, st: { 429: 1, 503: 1 } },
+        { op: 'fetch', name: 'POST api.example.com', n: 1, ms: 20, err: 1, st: { 503: 1 } },
+        { op: 'email.send', n: 1, ms: 30 },
+        { op: 'flags.evaluate', name: 'digest', n: 2, ms: 0 },
+        // An app's own span, which is a call to nothing.
+        { op: 'parse', name: 'feed', n: 4, ms: 4 },
+      ],
+    };
+    const agg = aggregate(
+      [
+        req({ uses: [{ op: 'db.query', name: 'items', n: 2, ms: 8 }] }),
+        req({
+          ts: T + 1000,
+          uses: [
+            { op: 'db.query', name: 'items', n: 1, ms: 5 },
+            { op: 'db.put', name: 'items', n: 1, ms: 4, err: 1 },
+            { op: 'flags.evaluate', name: 'digest', n: 1, ms: 0 },
+          ],
+        }),
+        job,
+        // The next hour's, and a line of an SDK that tallies nothing.
+        { ...job, ts: T + 3_600_000 },
+        req(),
+      ],
+      undeclared,
+    );
+    const rows = agg.rollups.filter((r) => r.pk.startsWith('x#'));
+    expect(rows.map((r) => [r.pk, r.sk])).toEqual([
+      ['x#todo#prod', '2026-11-14T10:00:00.000Z'],
+      ['x#todo#prod', '2026-11-14T11:00:00.000Z'],
+    ]);
+    expect(rows[0]!.ttl).toBe(Date.parse('2026-11-14T10:00:00Z') / 1000 + 35 * 86_400);
+    expect(rows[0]!.set).toEqual({});
+    // And by the minute, kept for a few days.
+    const minutes = agg.rollups.filter((r) => r.pk === 'xm#todo#prod');
+    expect(minutes.map((r) => r.sk)).toEqual(
+      [T, T + 3_600_000].map((t) => telemetryKeys.time(bucketStart(t, '1m'))),
+    );
+    expect(minutes[0]!.add).toEqual(rows[0]!.add);
+    expect(minutes[0]!.ttl).toBe(bucketStart(T, '1m') / 1000 + 3 * 86_400);
+    // As `GET …/uses` reads it back.
+    expect(usesOfRows([rows[0]!.add])).toEqual([
+      {
+        from: 'queue:refresh',
+        to: 'host:api.example.com',
+        mode: 'call',
+        calls: 4,
+        errors: 3,
+        ms: 80,
+        status: { 429: 1, 503: 2 },
+      },
+      { from: 'route:GET /api/todos', to: 'collection:items', mode: 'read', calls: 3, errors: 0, ms: 13 },
+      { from: 'queue:refresh', to: 'email', mode: 'send', calls: 1, errors: 0, ms: 30 },
+      { from: 'queue:refresh', to: 'collection:items', mode: 'write', calls: 1, errors: 0, ms: 9 },
+      { from: 'queue:refresh', to: 'collection:sources', mode: 'write', calls: 1, errors: 0, ms: 9 },
+      { from: 'route:GET /api/todos', to: 'collection:items', mode: 'write', calls: 1, errors: 1, ms: 4 },
+    ]);
+    expect(flagUsesOfRows([rows[0]!.add])).toEqual([
+      { flag: 'digest', from: 'queue:refresh', n: 2 },
+      { flag: 'digest', from: 'route:GET /api/todos', n: 1 },
+    ]);
+  });
+
+  it('keeps a caller’s most called hosts apart, and the rest as one', () => {
+    const host = (i: number): CallTally => ({ op: 'fetch', name: `GET h${i}.example.com`, n: 1, ms: 1 });
+    const hosts = MAX_HOSTS_PER_CALLER + 5;
+    const { rollups } = aggregate(
+      [
+        ...Array.from({ length: hosts }, (_, i) => req({ uses: [host(i)] })),
+        // Called again, so among those kept however late they come.
+        req({ uses: [host(hosts - 1), host(hosts - 2), { op: 'fetch', name: OTHER_HOSTS, n: 7, ms: 7 }] }),
+      ],
+      undeclared,
+    );
+    const uses = usesOfRows(rollups.filter((r) => r.pk.startsWith('x#')).map((r) => r.add));
+    expect(uses).toHaveLength(MAX_HOSTS_PER_CALLER + 1);
+    expect(uses[0]).toMatchObject({ to: 'host:*', calls: 5 + 7, ms: 5 + 7 });
+    expect(uses.slice(1, 3).map((u) => [u.to, u.calls])).toEqual([
+      [`host:h${hosts - 2}.example.com`, 2],
+      [`host:h${hosts - 1}.example.com`, 2],
+    ]);
+    expect(uses.reduce((n, u) => n + u.calls, 0)).toBe(hosts + 2 + 7);
+  });
+
+  it('adds more pairs than one update takes in several, and leaves out the least called past the most', () => {
+    const lines = Array.from({ length: MAX_PAIRS + 50 }, (_, i) =>
+      req({
+        route: `/${String(i).padStart(4, '0')}`,
+        uses: [{ op: 'db.get', name: 'items', n: i < 50 ? 1 : 2, ms: 3 }],
+      }),
+    );
+    const updates = (events: TelemetryEvent[]) =>
+      aggregate(events, undeclared).rollups.filter((r) => r.pk.startsWith('x#'));
+    const parts = updates(lines);
+    expect(parts.map((p) => p.part)).toEqual([undefined, 1, 2, 3]);
+    expect(new Set(parts.map((p) => `${p.pk} ${p.sk}`)).size).toBe(1);
+    for (const p of parts) {
+      expect(Object.keys(p.add).length).toBeLessThanOrEqual(MAX_ADDS);
+      // DynamoDB takes an expression of 4 KB.
+      expect(rollupUpdateInput(p).UpdateExpression.length).toBeLessThan(4096);
+    }
+    const uses = usesOfRows(parts.map((p) => p.add));
+    expect(uses).toHaveLength(MAX_PAIRS);
+    expect(uses.every((u) => u.calls === 2 && u.ms === 3)).toBe(true);
+    // The same updates from the same lines: what lets a batch's retry go on where it stopped.
+    expect(updates(lines)).toEqual(parts);
+  });
+
+  it('keeps the most evaluated flags of a batch, which take no pair’s place', () => {
+    const flag = (name: string, n: number) => ({ op: 'flags.evaluate', name, n, ms: 0 });
+    const lines = Array.from({ length: MAX_PAIRS }, (_, i) =>
+      req({ route: `/${i}`, uses: [{ op: 'db.get', name: 'items', n: 1, ms: 0 }, flag('layout', 1)] }),
+    );
+    const { rollups } = aggregate([...lines, req({ uses: [flag('beta', 5)] })], undeclared);
+    const rows = rollups.filter((r) => r.pk.startsWith('x#')).map((r) => r.add);
+    expect(usesOfRows(rows)).toHaveLength(MAX_PAIRS);
+    const flags = flagUsesOfRows(rows);
+    expect(flags).toHaveLength(MAX_FLAG_USES);
+    expect(flags[0]).toEqual({ flag: 'beta', from: 'route:GET /api/todos', n: 5 });
+  });
+
+  it('keeps the latest definition of each collection from each deployment a batch holds', () => {
+    const coll = (
+      ts: number,
+      name: string,
+      over: Partial<CollectionDefinition> = {},
+      rev = 'd2',
+    ): TelemetryEvent => ({
+      ...base,
+      rev,
+      t: 'coll',
+      ts,
+      def: { name, partition: ['owner'], sort: [], indexes: [], ...over },
+    });
+    const agg = aggregate(
+      [
+        coll(T + 5, 'items', { sort: ['id'] }),
+        coll(T + 1, 'items'),
+        // A process of the deployment before: which counts is for the row to say.
+        coll(T + 6, 'items', {}, 'd1'),
+        coll(T + 2, 'sources'),
+        // Neither can be a row's key.
+        coll(T + 2, ''),
+        coll(T + 2, 'x'.repeat(2_000)),
+      ],
+      undeclared,
+    );
+    expect(agg.rollups).toEqual([]);
+    expect(agg.definitions).toEqual([
+      {
+        pk: 'coll#todo#prod',
+        sk: 'items',
+        app: 'todo',
+        stage: 'prod',
+        def: JSON.stringify({ name: 'items', partition: ['owner'], sort: ['id'], indexes: [] }),
+        rev: 'd2',
+        at: T + 5,
+        ttl: Math.floor(T / 1000) + 400 * 86_400,
+      },
+      expect.objectContaining({ sk: 'items', rev: 'd1', at: T + 6 }),
+      expect.objectContaining({ sk: 'sources', rev: 'd2' }),
+    ]);
+  });
+
   it('groups errors by fingerprint and keeps the latest sample', () => {
     const err = (ts: number, message: string): TelemetryEvent => ({
       ...base,
@@ -329,6 +530,42 @@ describe('aggregateEdge', () => {
     expect(daily.ttl).toBe(Date.parse('2026-11-14T00:00:00Z') / 1000 + 400 * 86400);
   });
 
+  it('counts what the edge’s cache answered, and each public store’s files read', () => {
+    const file = (store: string, over: Record<string, string> = {}) =>
+      hit({ 'cs-uri-stem': `/__platform/storage/${store}/a/1.png`, 'sc-content-type': 'image/png', ...over });
+    const agg = aggregateEdge(
+      [
+        // Logs from before the field was delivered.
+        hit(),
+        hit({ 'x-edge-result-type': 'Miss' }),
+        hit({ 'x-edge-result-type': 'Hit' }),
+        file('covers', { 'x-edge-result-type': 'Miss' }),
+        file('covers', { 'x-edge-result-type': 'RefreshHit' }),
+        file('covers', { 'x-edge-result-type': 'Hit', 'sc-status': '304', 'sc-content-type': '-' }),
+        file('avatars', { 'x-edge-result-type': 'Hit' }),
+        // A guessed store and a missing file are requests alone: their names would grow the row.
+        file('wp-admin', { 'x-edge-result-type': 'Error', 'sc-status': '404' }),
+        file('Not_A_Store', { 'x-edge-result-type': 'Hit' }),
+      ],
+      { domain: 'example.com' },
+      served,
+    );
+    expect(agg.rollups.map((r) => r.add)).toEqual(
+      Array.from({ length: 3 }, () => ({
+        req: 9,
+        s2xx: 7,
+        s3xx: 1,
+        s4xx: 1,
+        pages: 3,
+        hits: 5,
+        'store:covers': 3,
+        'storehit:covers': 2,
+        'store:avatars': 1,
+        'storehit:avatars': 1,
+      })),
+    );
+  });
+
   it('leaves out health checks, hosts of no stage the platform serves, and what isn’t a record', () => {
     const agg = aggregateEdge(
       [
@@ -345,7 +582,7 @@ describe('aggregateEdge', () => {
       { domain: 'example.com' },
       served,
     );
-    expect(agg).toEqual({ rollups: [], errors: [], events: 0 });
+    expect(agg).toEqual({ rollups: [], errors: [], definitions: [], days: [], events: 0 });
     expect(parseEdgeMessage('[]')).toBeNull();
     expect(parseEdgeMessage(hit())).toMatchObject({ 'x-host-header': 'todo.example.com' });
   });
@@ -584,6 +821,132 @@ describe('telemetry processor', () => {
         ['c#todo#prod#1h', 'c#todo#prod#1d'],
       );
     }).pipe(Effect.provide(layer));
+  });
+
+  /** The writer over tables in memory. */
+  const inMemory = (db = memoryDynamo(), wrap?: (send: FakeSend) => FakeSend) => ({
+    db,
+    rows: () => db.items(runtime.telemetryTable),
+    layer: TelemetryWriter.layer.pipe(
+      Layer.provide([
+        memoryState({}, db, wrap),
+        settingsLayer(),
+        Layer.mock(AlertsTopic, {}),
+        Layer.mock(GitHub, {}),
+      ]),
+    ),
+  });
+
+  effect.effect('keeps the live deployment’s definition, and the newest other’s beside it', () => {
+    const { db, rows, layer } = inMemory();
+    const live = (currentDeployment: string) =>
+      seedState(db, { stages: [prodStage({ app: 'todo', currentDeployment })] });
+    const define = (at: number, def: string, rev: string) =>
+      TelemetryWriter.use((w) =>
+        w.definition({
+          pk: telemetryKeys.collections('todo', 'prod'),
+          sk: 'items',
+          app: 'todo',
+          stage: 'prod',
+          def,
+          rev,
+          at,
+          ttl: Math.floor(at / 1000) + 9,
+        }),
+      );
+    const row = () => rows()[0] as unknown as { v: number; said: ReadonlyArray<Report>; ttl: number };
+    const said = () => row().said.map((r) => [r.rev, r.def, r.at]);
+    const DAY = 86_400_000;
+    return Effect.gen(function* () {
+      live('d1');
+      yield* define(T, '{"v":1}', 'd1');
+      // Every process start reports it: only a changed one is written.
+      yield* define(T + 1000, '{"v":1}', 'd1');
+      assert.deepStrictEqual(said(), [['d1', '{"v":1}', T]]);
+      // One about to go live reports before it does, which takes nothing from the one that is.
+      yield* define(T + 2000, '{"v":2}', 'd2');
+      assert.deepStrictEqual(
+        said().map(([rev]) => rev),
+        ['d1', 'd2'],
+      );
+      live('d2');
+      // A process of the one before, started since.
+      yield* define(T + 3000, '{"v":0}', 'd1');
+      assert.deepStrictEqual(said(), [
+        ['d2', '{"v":2}', T + 2000],
+        ['d1', '{"v":0}', T + 3000],
+      ]);
+      // The next one stands beside the live one; what an older one says after that isn't kept.
+      yield* define(T + 4000, '{"v":3}', 'd3');
+      const { v } = row();
+      yield* define(T + 5000, '{"v":1}', 'd1');
+      assert.deepStrictEqual(
+        said().map(([rev]) => rev),
+        ['d2', 'd3'],
+      );
+      assert.strictEqual(row().v, v);
+      // A line that comes late, and one a day on: the row outlives its TTL for as long as the app runs.
+      yield* define(T + 1500, '{"v":9}', 'd2');
+      yield* define(T + 2000 + DAY, '{"v":2}', 'd2');
+      assert.deepStrictEqual(said()[0], ['d2', '{"v":2}', T + 2000 + DAY]);
+      assert.strictEqual(row().ttl, Math.floor((T + 2000 + DAY) / 1000) + 9);
+      assert.lengthOf(rows(), 1);
+    }).pipe(Effect.provide(layer));
+  });
+
+  effect.effect('keeps both of two deployments’ definitions written at once', () => {
+    const db = memoryDynamo();
+    let raced = false;
+    const { layer } = inMemory(db, (send) => (command, options) => {
+      if (command.constructor.name === 'PutCommand' && !raced) {
+        raced = true;
+        // Another batch's write, between this one's read and its own.
+        db.put(
+          runtime.telemetryTable,
+          reportedRow({ pk: 'coll#todo#prod', sk: 'items' }, { rev: 'd2', at: T, def: '2' }, 9),
+        );
+      }
+      return send(command, options);
+    });
+    return Effect.gen(function* () {
+      yield* TelemetryWriter.use((w) =>
+        w.definition({
+          pk: 'coll#todo#prod',
+          sk: 'items',
+          app: 'todo',
+          stage: 'prod',
+          def: '1',
+          rev: 'd1',
+          at: T,
+          ttl: 9,
+        }),
+      );
+      const [row] = db.items(runtime.telemetryTable) as unknown as Array<{ said: ReadonlyArray<Report> }>;
+      assert.deepStrictEqual(
+        row?.said.map((r) => r.rev),
+        ['d2', 'd1'],
+      );
+    }).pipe(Effect.provide(layer));
+  });
+
+  effect.effect('lets a batch go on when a row it adds to is full', () => {
+    const full = async () => {
+      throw Object.assign(new Error('Item size to update has exceeded the maximum allowed size'), {
+        name: 'ValidationException',
+      });
+    };
+    const layer = TelemetryWriter.layer.pipe(
+      Layer.provide([Layer.fresh(TelemetryTable.layer), Layer.mock(AlertsTopic, {})]),
+      Layer.provide([
+        awsLayer({ ddb: () => ({ send: full }) }),
+        settingsLayer(),
+        memoryState(),
+        Layer.mock(GitHub, {}),
+      ]),
+    );
+    const update = { pk: 'x#todo#prod', sk: 'h', add: { 'n|a|read|b': 1 }, set: {}, ttl: 1 };
+    // It fails for good, so failing would dead-letter every stage's lines with it.
+    return TelemetryWriter.use((w) => w.rollup(update)).pipe(Effect.provide(layer));
   });
 
   const err = (fingerprint: string, stage = 'prod'): TelemetryEvent => ({

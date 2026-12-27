@@ -12,11 +12,11 @@ import {
   VitalsResponse,
 } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { Query } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
-import { apiWindow, ConsoleTag, followLive, WindowArgs, WindowTag } from './window.ts';
+import { apiWindow, ConsoleTag, followLive, WindowArgs } from './window.ts';
 
 export const AnalyticsTag = Query.Tag('analytics');
 
@@ -41,7 +41,7 @@ export class GetAnalyticsSummary extends Query.Service<GetAnalyticsSummary>()(
     // The live count moves by the minute.
     staleTime: '30 seconds',
     refetchInterval: (result, args) => followLive(result, args) ?? '60 seconds',
-    tags: [ConsoleTag, WindowTag, AnalyticsTag],
+    tags: [ConsoleTag, AnalyticsTag],
   },
 ) {
   static readonly layer = this.toLayer(
@@ -66,7 +66,7 @@ export class GetVitals extends Query.Service<GetVitals>()('console/analytics/Get
   error: ApiFailure,
   staleTime: '30 seconds',
   refetchInterval: followLive,
-  tags: [ConsoleTag, WindowTag, AnalyticsTag],
+  tags: [ConsoleTag, AnalyticsTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -96,7 +96,7 @@ export class GetBreakdown extends Query.Service<GetBreakdown>()('console/analyti
   error: ApiFailure,
   staleTime: '1 minute',
   refetchInterval: followLive,
-  tags: [ConsoleTag, WindowTag, AnalyticsTag],
+  tags: [ConsoleTag, AnalyticsTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -112,3 +112,5 @@ export class GetBreakdown extends Query.Service<GetBreakdown>()('console/analyti
     ),
   );
 }
+
+export const AnalyticsLive = Layer.mergeAll(GetAnalyticsSummary.layer, GetVitals.layer, GetBreakdown.layer);

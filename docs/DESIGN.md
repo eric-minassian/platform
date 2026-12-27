@@ -139,7 +139,8 @@ declare module '@ericminassian/platform/config' {
     both where the server publishes and where the browser subscribes.
   - `defineWorker` must handle exactly the declared queues, events and crons.
 - **Payload schemas.** A queue's, event's or channel's schema stays in the
-  evaluated config, which the SDK reads through `app` (the default export,
+  evaluated config (`plat deploy` sends its JSON Schema with the manifest, for
+  the console to check what's sent by hand), which the SDK reads through `app` (the default export,
   given to `toFetchHandler` and `defineWorker`; their types require it once
   the config declares a schema). Sends encode with it (a value it refuses is a
   defect at the send), the worker decodes before a handler runs, and the
@@ -539,7 +540,7 @@ daily chooser   prod servers: simulateWebCompute(last days of minute rollups) �
     256 MB); vCPU for the share of the minute a request is in flight
     (1 − e^−concurrency); and requests.
 
-  The estimate stays on the stage (the console's Cost tab, `plat apps show`).
+  The estimate stays on the stage (the console's Cost page, `plat apps show`).
   On `auto`, once the other mode has been at least 25% cheaper three days
   running (the streak is kept on the stage), the chooser creates a deployment
   of the live deployment's build in that mode, actor `platform`, with the
@@ -726,8 +727,8 @@ console, plat jobs      list · redrive (from attempt 1, to the handler's functi
   whoever sends it: `Jobs.invoke` from app code, or the control plane for
   `plat jobs invoke` (`POST /v1/apps/:app/jobs/:name/invoke`; members who own
   the app, and admins; no CI tokens), with a trace of its own that it answers
-  and logs with the actor and size (operator actions have no store; that log
-  line is the record). Handler names are code, not config, so the control
+  and records in the app's activity. Never for the control plane's own jobs,
+  which act on any app. Handler names are code, not config, so the control
   plane can't check one: the worker fails a run for a name it lacks, like any
   failed run, which Lambda retries twice and then dead-letters. The payload is
   at most the 240 KB a job takes.
@@ -811,7 +812,8 @@ server, worker  Email.send({ to, subject, text, html?, replyTo? })
                 2. daily limit: conditional ADD on mail#<app>#<stage> / <UTC day> in platform-telemetry
                 3. SESv2 SendEmail from "Todo" <todo@mail.platform…>, tenant + configuration set <app>--<stage>
   plat dev/test 1–2 as above, then POST to the CLI's inbox → http://<app>.localhost:3000/__platform/mail
-SES             per-tenant suppression list, reputation pause, metrics
+SES             per-tenant suppression list, reputation pause, metrics;
+                each message's events → EventBridge rule → the worker's `email-event` job → em# rows, 30 days
 control plane   reads them on demand: console Email page, `plat email`; the pinger alerts on a pause
 ```
 
@@ -852,11 +854,16 @@ control plane   reads them on demand: console Email page, `plat email`; the ping
   send against the emulator's telemetry table, then posts it to the CLI, whose
   inbox page lists messages live and shows their HTML in a sandboxed frame.
   The emulator can't send as a tenant or show what it sent.
+- **What became of a message** comes from SES's events (sent, delivered,
+  bounced, complained and so on), which carry its recipient, subject and tag.
+  `email.keepBodies` also keeps its body for 30 days under `_email/` in the
+  storage bucket, which only the control plane reads; it's off by default,
+  since mail holds sign-in links. Opens aren't tracked.
 - **Control plane.** The Email page and `plat email` show the stage's sender,
   whether SES lets it send (paused by the policy, by hand, or by AWS), today's
-  recipients against the limit, the tenant's CloudWatch metrics, and its
-  suppression list. An owner can remove an address from the list and resume a
-  pause that isn't AWS's (`REINSTATED`, which the policy honors while its
+  recipients against the limit, the tenant's CloudWatch metrics, its messages
+  and its suppression list. An owner can add an address to the list or remove
+  one, pause sending, and resume a pause that isn't AWS's (`REINSTATED`, which the policy honors while its
   findings are still open). The 5-minute pinger alerts when a prod stage's
   sending is paused or resumes.
 - **The user pool** sends its own mail (sign-up and reset codes) through SES
@@ -1146,9 +1153,14 @@ writing any instrumentation:
 - **Lines.** JSON lines on stdout (`packages/core/src/telemetry.ts`):
   - `req`: every request, with route pattern, status, latency, country and cold start
   - `err`: errors, with a fingerprint
-  - `job`: every queue, event, cron or invoke run
+  - `job`: every queue, event, cron or invoke run, with the first 2,000
+    characters of its payload unless `logPayload: false` (a payload can hold
+    addresses or tokens, and everyone who manages the app reads its log)
   - `span`: SDK calls (including `realtime.publish` and `email.send`) and
     outgoing `fetch`, for the requests and jobs that keep them
+  - `coll`: how a collection's documents are keyed, indexed and shaped, once a
+    process, so the console can read and write them as the app does. Without
+    one it only reads them.
   - `log`, `metric` (from `metrics.count/value`) and `env` (cold start)
   - `limit`: every `RateLimits` check, with the limit's name and whether it fit
   - All carry `trace`. Traces propagate through job payloads (queue
@@ -1163,7 +1175,8 @@ writing any instrumentation:
     or an `err` line while it ran), took 1 s or longer, or its trace is one of
     1 in 20 (`TRACE_SAMPLE_RATE`, a hash of the trace id, so every hop of a
     trace agrees). Otherwise its line counts them (`calls`, `callMs`), and the
-    trace views show "12 calls, 34ms, not recorded". It holds at most 500 and
+    trace views show "12 calls, 34ms, not recorded". Every line tallies what it
+    called and which flags it read (`uses`), held spans or not. It holds at most 500 and
     counts the rest. An error writes the held spans at once; spans that end
     after their request follow its choice. Code that no request or job ends
     (the logs processor) writes spans as they end, and `plat dev` prints all.
@@ -1173,7 +1186,7 @@ writing any instrumentation:
     one line of 251 bytes instead of four of 1,060 (pinned in
     `packages/sdk/test/telemetry.test.ts`).
 - **Pipeline.** One account-level CloudWatch Logs subscription filter (one per
-  account and region) forwards `req|err|job|metric|limit|env` lines to an
+  account and region) forwards `req|err|job|metric|limit|env|coll` lines to an
   Amazon Data Firehose stream, which writes ~60 s buffers (or 4 MiB) to the
   telemetry bucket; each object's EventBridge event runs the worker's
   `telemetry-batch` job once, merging every log group's lines in it before
@@ -1259,82 +1272,33 @@ writing any instrumentation:
   `notify` rules email the alerts topic on entering and leaving Alarm with a
   link to the rule. Unchanged rules are written at most every 10 minutes.
   Up to 25 rules per app. A platform with no rules does one read a minute.
+- **What the lines add up to** beside the rollups:
+  - _Uses_ (`xm#` by the minute, `x#` by the hour, `xd#` by the day): which route, job or
+    page called which collection, store, queue, channel or host, how often and
+    how it went. The map, a collection's callers and a flag's readers come
+    from them.
+  - _Issues_ (`src/issues.ts`) are assembled as they're read: error groups,
+    firing rules, dead letters, unset secrets and failing health checks. Only
+    a mute is stored.
+  - _Activity_ (`ac#`, by app): each change someone made through the API, with
+    what puts it back where that's possible. Deploys come from their own rows.
 - **Console** (`platform.ericminassian.com`, `services/control-plane/web`):
-  Effect UI (`effect/ui`) on the platform's own typed API client, in Eric's
-  own design language after Vercel and Cloudflare: quiet zinc neutrals with
-  hairline borders, true black in the dark, one blue for the next action,
-  focus and selection, glass on what floats, Geist and Geist Mono, Lucide
-  icons; light, dark or the device's setting (saved per browser, applied
-  before the first paint). Reads are cached queries that refresh at the
-  viewer's pace while someone is looking; writes are commands that say which
-  reads they change. Charts are TanStack Charts' DOM entry.
-  - **Layout:** a workspace. The sidebar sits on the canvas: one scope
-    switcher for the app and its stage (apps by org beside the stages of the
-    app under the pointer, previews among them), search (⌘K jumps to an app,
-    a page, a time range, a trace or a session), then eight destinations over
-    the same routes: Overview, Deployments, Logs, Observability (Traces,
-    Metrics, Errors, Alerts), Analytics (Traffic, Speed, Events, Sessions),
-    Flags, Resources (Database, Storage, Jobs, Email, Realtime: only those
-    the stage declares) and Settings (General, Access, Secrets, Cost); at its
-    foot, every app, Orgs, Platform (admins) and the account. It resizes by
-    its edge, folds to a rail of icons whose sections open beside it (⌘B, and
-    by itself below 1200px wide unless someone chose), and is a sheet on
-    phones, where a bar at the bottom holds the main destinations. The page
-    sits on a panel inset beside it, under a top bar with where you are in
-    the app, the time range with auto-refresh only on pages that read one,
-    and the alerts and help drawers. A selected row's details open in an
-    inspector on the right, so the list stays in view: a log line, a span, a
-    deployment, an error group, a database item.
-  - **Agents:** every control has an accessible name, so a browser agent can
-    find and use it; anything destructive asks first, and its confirm button
-    is marked (`data-agent-confirm`) so it needs a person. The console
-    registers no WebMCP tools: the `plat` CLI is the agent's interface.
+  Effect UI (`effect/ui`) on the platform's own typed API client. Its routes
+  are in `web/src/routes.ts`. What holds for every page:
   - **Everything is in the URL:** the time window, stage, filters, queries and
-    chart choices are typed search params, so any view is a link and the
-    window follows you between pages. Dragging across a chart zooms every
-    chart on the page; charts on a page share a cursor and mark deployments.
-  - **Home:** every app by org with status, its prod traffic over 24 hours,
-    error rate, p95, firing alerts, cost and last deploy, trouble first.
-  - **Overview:** a cockpit read top to bottom: the stage's live deployment
-    (where it runs, its source, who deployed it, compute mode; its logs and a
-    rollback to the one before), health figures against the previous period
-    with their trend, one chart with a switch between requests, latency, 5xx,
-    page views and job runs, what needs attention (firing alerts, a failed
-    deploy, dead letters, failing jobs, open error groups, poor vitals), the
-    busiest routes, custom metrics and rate limits, the stage's previews, its
-    speed, its resources (and, for parts it hasn't declared, the
-    `plat.config.ts` change that adds them) and recent deployments.
-  - **Metrics:** the explorer. Up to 8 queries (metric, statistic, filters,
-    group by) over the rollups, expressions over them (`100 * b / a`), as a
-    line, area, bar or heatmap. Each unit gets its own chart,
-    never a second axis. The bucket size follows the window (about 150
-    points; minute rollups for the last 3 days, hourly after). Expressions
-    run in the browser on the series the API returns.
-  - **Logs:** search (text or a filter pattern) with facets for level,
-    stream, route, status class and deployment, a volume chart by level, and
-    a line's details in the inspector with its neighbours in its stream
-    (↑ and ↓ move through the lines); Live tail with pause; Logs Insights over
-    the stage's own log groups, charting `stats … by bin()` results.
-  - **Traces:** recent traces with filters and a duration scatter; a trace
-    as a waterfall with its logs. **Errors:** groups with occurrences by
-    deployment and the stack.
-  - Any chart's menu can open it in the explorer or start an alert rule from
-    it.
-  - **Run, Data, Ship, Configure:** jobs (each queue's scheduled retries and
-    delayed sends, the stage's dead letters with redrive and discard, cron
-    run-now); realtime (publishes, subscribes and errors from AppSync's
-    per-namespace metrics; deliveries and connections are only reported for
-    the whole API, so they aren't shown per app); email (sending status,
-    today's recipients against the limit, SES's per-tenant sends, deliveries,
-    bounces and complaints, and the suppression list); collections (an item
-    opens in the inspector with its JSON) and files; deployments, each in
-    the inspector and on its own page (event log, manifest) with a
-    rollback; secrets; cost; settings.
-  - **Platform:** members, platform cost, and the edge floor's state and
-    blocked requests.
-  - **Settings** also say whether the public directory lists the app.
+    what's open are typed search params, so any view is a link and Back works.
+  - **Changes on prod are reviewed** before they're made, showing what they
+    change; previews change at once, with Undo.
+  - **A write never overwrites what it didn't see:** a document's write names
+    the version it was read at, and a conflict shows both.
+  - **Agents:** every control has an accessible name, and a confirm button for
+    anything destructive is marked (`data-agent-confirm`) so it needs a
+    person. The console registers no WebMCP tools: the `plat` CLI is the
+    agent's interface.
   - **Demo:** `pnpm web:demo` in `services/control-plane` serves the API
-    from generated data (`src/demo`), for working on the console without AWS.
+    from generated data (`src/demo`), for working on the console without AWS;
+    `pnpm web:fit` opens every page of it at ten widths and fails on anything
+    cut off.
 - **Uptime.** Every 5 minutes the pinger
   (`services/control-plane/src/jobs/pinger.ts`) gives each prod stage a
   result without waking servers that have nothing to do:
@@ -1380,7 +1344,7 @@ router    route has a → platform-analytics' function URL + secret, app, stage 
 ingest    bots dropped · visitor hash · session row · user from the id cookie · flags · stacks source-mapped
           → PutLogEvents into the stage's browser log group → 200 { sid, n, flags, replay } for a view, else 204
 processor b#, bp#, bd#, be#, bx# rollups; browser errors join the e# groups
-console   Analytics, Vitals, Events, Sessions, Flags; Errors, Logs, Traces, Metrics and Alerts take browser data
+console   Traffic, Speed, Events, Sessions, Flags; Issues, Logs and Metrics take browser data
 ```
 
 - **Opt in.** `analytics: true`, or `{ events, replay }`: `events` declares

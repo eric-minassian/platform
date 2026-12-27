@@ -75,7 +75,7 @@ export const deploy = Effect.fn('deploy')(function* (opts: DeployOptions) {
   const stage = yield* attempt(() => deriveStage(opts.stage, env));
   const app = yield* appName(project.manifest.name);
 
-  const { files } = yield* attemptPromise(() => buildApp({ cwd: project.root, project }));
+  const { files, steps } = yield* attemptPromise(() => buildApp({ cwd: project.root, project }));
   // The API always issues an upload for manifest.json; `files` lists the optional bundles.
   const fileNames = (Object.keys(files) as ArtifactFile[]).filter((f) => f !== 'manifest.json');
   const git = gitInfo(project.root, env);
@@ -84,7 +84,15 @@ export const deploy = Effect.fn('deploy')(function* (opts: DeployOptions) {
   const sdk = appSdkVersion(project.root);
   const created = yield* api.deployments.create({
     params: { app },
-    payload: { stage, manifest: project.raw, files: fileNames, ...(sdk ? { sdk } : {}), ...git },
+    // An older control plane ignores what it doesn't know (`build`, the manifest's `schemas`).
+    payload: {
+      stage,
+      manifest: project.raw,
+      files: fileNames,
+      build: steps,
+      ...(sdk ? { sdk } : {}),
+      ...git,
+    },
   });
   const id = created.deployment.id;
   const edge = edgeChecksFor({

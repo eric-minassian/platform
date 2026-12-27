@@ -32,7 +32,6 @@ import {
   type HealthResponse,
   HOST_HEADER,
   headerNeeds,
-  normalizePath,
   PLATFORM_PATH_PREFIX,
   SESSION_HEADER,
   SESSION_ID_PATTERN,
@@ -49,7 +48,14 @@ import { observability } from '../observability.ts';
 import { infrastructure } from '../platform.ts';
 import { AuthSessions } from './auth/index.ts';
 import { Bindings, PlatformEnv } from './bindings.ts';
-import { parseTraceparent, RequestContext, type RootContext, runWithContext, startRoot } from './context.ts';
+import {
+  parseTraceparent,
+  RequestContext,
+  type RootContext,
+  routeOf,
+  runWithContext,
+  startRoot,
+} from './context.ts';
 import { createNodeServer, parseEndpoint } from './http.ts';
 import { withAgent } from './inject.ts';
 import {
@@ -202,6 +208,7 @@ export function makeEdge(
 
       const request = publicRequest(b, incoming);
       const url = new URL(request.url);
+      ctx.request = { method: request.method, path: url.pathname };
       let errorEmitted = false;
       let response = yield* Effect.gen(function* () {
         if (url.pathname.startsWith(PLATFORM_PATH_PREFIX)) return yield* platformRoute(b, request);
@@ -216,7 +223,7 @@ export function makeEdge(
         Effect.catchCause((cause) =>
           Effect.sync(() => {
             emitError(sink, ctx, Cause.squash(cause), 'http', {
-              route: ctx.route ?? normalizePath(url.pathname),
+              route: routeOf(ctx),
               ts: clock.currentTimeMillisUnsafe(),
             });
             errorEmitted = true;
@@ -234,7 +241,7 @@ export function makeEdge(
         ctx.cookies,
         responseHeaders(b, env.endpoint !== undefined, url.origin),
       );
-      const route = ctx.route ?? normalizePath(url.pathname);
+      const route = routeOf(ctx);
       const ts = clock.currentTimeMillisUnsafe();
       if (response.status >= 500 && !errorEmitted) {
         if (ctx.error !== undefined) emitError(sink, ctx, ctx.error, 'http', { route, ts });

@@ -1,6 +1,6 @@
 /** Reads of the platform as a whole, for admins: the overview, and the edge's request floor. */
 import { AdminOverview, EdgeFloorResponse } from '@ericminassian/platform-core';
-import { Effect } from 'effect';
+import { Effect, Layer } from 'effect';
 import { Query } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
@@ -40,3 +40,5 @@ export class GetEdgeFloor extends Query.Service<GetEdgeFloor>()('console/platfor
     ),
   );
 }
+
+export const PlatformLive = Layer.mergeAll(GetAdminOverview.layer, GetEdgeFloor.layer);

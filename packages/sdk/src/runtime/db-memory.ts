@@ -1,18 +1,20 @@
+import {
+  createKeyMapper,
+  type KeyMapperOptions,
+  keyPart,
+  type QueryAllOptions,
+  stripInternal,
+} from '@ericminassian/platform-core';
 import { Effect, Equal, Predicate } from 'effect';
 import { InvalidCursor } from '../api.ts';
 import {
   type Backend,
-  type CollectionOptions,
   ConditionFailed,
-  createKeyMapper,
   type Doc,
   DocumentExists,
   DocumentNotFound,
-  keyPart,
-  type QueryAllOptions,
   type Store,
   type StoreWrite,
-  stripInternal,
   TransactionCanceled,
 } from './db.ts';
 
@@ -34,7 +36,7 @@ interface MemoryWrite extends StoreWrite {
 export function memoryBackend(): Backend<MemoryWrite> {
   const table = new Map<string, Doc>();
 
-  const collection = (name: string, options: CollectionOptions<Doc>): Store<MemoryWrite> => {
+  const collection = (name: string, options: KeyMapperOptions<Doc>): Store<MemoryWrite> => {
     const m = createKeyMapper(name, options);
     const what = `collection "${name}"`;
     const at = m.itemId;

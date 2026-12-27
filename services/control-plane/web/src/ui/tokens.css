@@ -16,6 +16,21 @@
   --font-ui: 'Geist Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-code: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 
+  /*
+   * Type: six sizes in three weights (400, 500, 600). Mono is only for what you'd paste into code.
+   * The console reads at 13px (14px on a phone).
+   */
+  --fs-micro: 11px;
+  --fs-2: 12px;
+  --fs-1: 13px;
+  --fs-section: 14px;
+  --fs-title: 20px;
+  --fs-hero: 28px;
+
+  /* Space: every page's inset, which toolbars and full-bleed tables align to; the inspector's width. */
+  --gutter: 24px;
+  --inspector: 420px;
+
   /* Shape: 8px controls, 12px cards, 6px badges; 32px controls, 28px small ones. */
   --radius-control: 8px;
   --radius-container: 12px;
@@ -27,10 +42,9 @@
   /* Surfaces: the sidebar sits on the canvas; pages sit on a panel that barely lifts off it. */
   --canvas: light-dark(#f4f4f5, #000000);
   --surface: light-dark(#ffffff, #0a0a0b);
-  --surface-header: light-dark(#ffffff, #0a0a0b);
   --subtle: light-dark(#fafafa, #0e0e10);
-  /* Glass is mostly fill: what floats over the page lets it through as tone, never as shapes. */
-  --popover: light-dark(rgba(255, 255, 255, 0.9), rgba(22, 22, 24, 0.9));
+  /* Glass: what floats lets the page through as tone, blurred past any shape. */
+  --popover: light-dark(rgba(255, 255, 255, 0.82), rgba(22, 22, 24, 0.78));
   --input: light-dark(#ffffff, rgba(255, 255, 255, 0.03));
   --input-disabled: light-dark(#f4f4f5, rgba(255, 255, 255, 0.02));
   --cell-shaded: light-dark(#fafafa, #0e0e10);
@@ -40,39 +54,33 @@
   --nav-current: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.075));
   --overlay: rgba(0, 0, 0, 0.45);
   --code: light-dark(rgba(9, 9, 11, 0.04), rgba(255, 255, 255, 0.05));
-  --today: light-dark(rgba(9, 9, 11, 0.05), rgba(255, 255, 255, 0.08));
 
-  /* Text: heading > text > text-2 > placeholder. */
+  /* Text: heading > text > text-2 (5.2:1 on the canvas). `--placeholder` (4.5:1 in a field) is for
+     placeholders, icons and rules only. */
   --text: light-dark(#27272a, #d4d4d8);
-  --text-2: light-dark(#71717a, #a1a1aa);
+  --text-2: light-dark(#66666f, #a1a1aa);
   --heading: light-dark(#09090b, #fafafa);
   --label: light-dark(#71717a, #a1a1aa);
   --form-label: light-dark(#27272a, #e4e4e7);
-  --placeholder: light-dark(#a1a1aa, #71717a);
+  --placeholder: light-dark(#70707a, #84848e);
   --text-disabled: light-dark(#a1a1aa, #52525b);
   --interactive: light-dark(#3f3f46, #d4d4d8);
-  --interactive-hover: light-dark(#09090b, #fafafa);
   --accent: light-dark(#2563eb, #3b82f6);
   --accent-text: light-dark(#1d4ed8, #60a5fa);
   --accent-soft: light-dark(rgba(37, 99, 235, 0.09), rgba(59, 130, 246, 0.16));
   --link: light-dark(#09090b, #fafafa);
   --link-hover: light-dark(#09090b, #fafafa);
   --link-line: light-dark(rgba(9, 9, 11, 0.22), rgba(255, 255, 255, 0.24));
-  --filter-match: light-dark(#1d4ed8, #93c5fd);
-  --filter-match-bg: light-dark(rgba(37, 99, 235, 0.1), rgba(59, 130, 246, 0.18));
-  --nav-active: light-dark(#09090b, #fafafa);
 
   /* Borders and focus: hairlines, alpha so they sit on any surface. */
   --divider: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.08));
   --divider-2: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.055));
-  --layout-border: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.08));
   --input-border: light-dark(rgba(9, 9, 11, 0.14), rgba(255, 255, 255, 0.12));
   --input-border-disabled: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.06));
   --input-focus: light-dark(#2563eb, #3b82f6);
   --focus: light-dark(#2563eb, #3b82f6);
   --focus-ring: light-dark(rgba(37, 99, 235, 0.22), rgba(59, 130, 246, 0.3));
   --selected-border: light-dark(#2563eb, #3b82f6);
-  --dropdown-border: light-dark(rgba(9, 9, 11, 0.1), rgba(255, 255, 255, 0.1));
   --popover-border: light-dark(rgba(9, 9, 11, 0.1), rgba(255, 255, 255, 0.1));
   --code-border: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.08));
 
@@ -111,24 +119,21 @@
   --control-disabled: light-dark(#e4e4e7, #27272a);
   --toggle-track: light-dark(#d4d4d8, #3f3f46);
   --segment-wrapper: light-dark(rgba(9, 9, 11, 0.045), rgba(255, 255, 255, 0.05));
-  --segment-hover: transparent;
   --segment-active: light-dark(#ffffff, rgba(255, 255, 255, 0.1));
   --segment-shadow: light-dark(rgba(9, 9, 11, 0.1), rgba(0, 0, 0, 0.4));
-  --segment-border: transparent;
-  --segment-border-hover: transparent;
   --segment-border-active: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.06));
-  --segment-text: light-dark(#71717a, #a1a1aa);
+  --segment-text: light-dark(#5c5c65, #a1a1aa);
   --segment-text-hover: light-dark(#09090b, #fafafa);
   --segment-text-active: light-dark(#09090b, #fafafa);
   --tabs-divider: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.08));
   --tabs-underline: light-dark(#09090b, #fafafa);
   --progress-track: light-dark(rgba(9, 9, 11, 0.08), rgba(255, 255, 255, 0.08));
-  --progress-value: light-dark(#2563eb, #3b82f6);
+  --progress-value: var(--data-strong);
 
   /* Status: text, chips (tinted pills), edges and dots. */
   --ok: light-dark(#15803d, #4ade80);
-  --warn: light-dark(#b45309, #fbbf24);
-  --bad: light-dark(#dc2626, #f87171);
+  --warn: light-dark(#b45309, #f59e0b);
+  --bad: light-dark(#c81e1e, #f87171);
   --info: light-dark(#1d4ed8, #60a5fa);
   --inactive: light-dark(#71717a, #a1a1aa);
   --ok-chip: light-dark(rgba(22, 163, 74, 0.09), rgba(34, 197, 94, 0.13));
@@ -139,6 +144,8 @@
   --ok-edge: light-dark(#16a34a, #22c55e);
   --warn-edge: light-dark(#d97706, #f59e0b);
   --bad-edge: light-dark(#dc2626, #ef4444);
+  /* Under white words, in both themes. */
+  --bad-solid: #dc2626;
   --info-edge: light-dark(#2563eb, #3b82f6);
   --muted-edge: light-dark(#a1a1aa, #52525b);
 
@@ -153,69 +160,88 @@
   --badge-grey: var(--neutral-chip);
   --badge-grey-text: light-dark(#3f3f46, #d4d4d8);
 
-  /* Charts: a categorical palette that holds in both schemes, and status colours. */
-  --chart-1: light-dark(#3b82f6, #3b82f6);
-  --chart-2: light-dark(#db2777, #f472b6);
-  --chart-3: light-dark(#0d9488, #2dd4bf);
-  --chart-4: light-dark(#7c3aed, #a78bfa);
-  --chart-5: light-dark(#ea580c, #fb923c);
-  --chart-6: light-dark(#0284c7, #38bdf8);
-  --chart-7: light-dark(#be185d, #f9a8d4);
-  --chart-8: light-dark(#65a30d, #a3e635);
-  /* A hue none of the others is near: a trace's page view, over the requests (`--chart-1`) it made. */
-  --chart-9: light-dark(#ca8a04, #eab308);
+  /*
+   * Data is drawn in zinc: blue is spent on the next action, focus and selection, and red, amber
+   * and green on health. Categories take the teal accent and steps of zinc.
+   */
+  --data: light-dark(#a1a1aa, #52525b);
+  --data-strong: light-dark(#71717a, #a1a1aa);
+  --data-soft: light-dark(rgba(9, 9, 11, 0.07), rgba(255, 255, 255, 0.09));
+  /* What a breakdown doesn't name: the values past its largest, and none at all. */
+  --data-other: color-mix(in srgb, var(--data) 62%, var(--surface));
+  --data-none: color-mix(in srgb, var(--data) 32%, var(--surface));
+  --chart-1: var(--data-strong);
+  --chart-3: light-dark(oklch(0.56 0.075 185), oklch(0.72 0.06 185));
+  /* A stack of like parts (cost by service): greys, darkest first, each at least 1.4:1 from the next. */
+  --cost-z1: light-dark(#71717a, #b4b4bc);
+  --cost-z2: light-dark(#93939c, #8a8a93);
+  --cost-z3: light-dark(#b6b6bd, #62626b);
+  --cost-z4: light-dark(#d8d8dc, #45454d);
   --chart-grid: light-dark(rgba(9, 9, 11, 0.06), rgba(255, 255, 255, 0.06));
   --chart-axis: light-dark(rgba(9, 9, 11, 0.12), rgba(255, 255, 255, 0.12));
   --chart-neutral: light-dark(#a1a1aa, #52525b);
-  --chart-slate: light-dark(#94a3b8, #64748b);
   --chart-positive: light-dark(#16a34a, #22c55e);
   --chart-low: light-dark(#f59e0b, #f59e0b);
-  --chart-medium: light-dark(#f97316, #fb923c);
-  --chart-high: light-dark(#ef4444, #f43f5e);
-  --chart-critical: light-dark(#b91c1c, #dc2626);
+  --chart-high: var(--bad-edge);
   --chart-info: light-dark(#0ea5e9, #38bdf8);
+
+  /* An app's mark, picked by its name (`ui/AppMark.ts`): white text is at least 4.9:1 on each, in both
+     schemes. */
+  --mark-1: #6d28d9;
+  --mark-2: #0f766e;
+  --mark-3: #9a3412;
+  --mark-4: #4d7c0f;
+  --mark-5: #475569;
+  --mark-6: #be185d;
+  --mark-7: #0369a1;
+  --mark-8: #a21caf;
+
+  /* Code: a restrained syntax palette. */
+  --syn-key: light-dark(#7c3aed, #c4b5fd);
+  --syn-str: light-dark(#0f766e, #5eead4);
+  --syn-num: light-dark(#c2410c, #fdba74);
+  --syn-com: var(--text-2);
+  --syn-tag: var(--heading);
 
   /* Notification tints (flashes): a tinted wash with a border in the status colour. */
   --ok-flash: light-dark(rgba(22, 163, 74, 0.06), rgba(34, 197, 94, 0.08));
-  --info-flash: light-dark(rgba(37, 99, 235, 0.05), rgba(59, 130, 246, 0.08));
   --bad-flash: light-dark(rgba(220, 38, 38, 0.05), rgba(239, 68, 68, 0.08));
   --warn-flash: light-dark(rgba(217, 119, 6, 0.06), rgba(245, 158, 11, 0.08));
-  --ok-flash-border: light-dark(rgba(22, 163, 74, 0.22), rgba(34, 197, 94, 0.22));
-  --info-flash-border: light-dark(rgba(37, 99, 235, 0.2), rgba(59, 130, 246, 0.24));
   --bad-flash-border: light-dark(rgba(220, 38, 38, 0.2), rgba(239, 68, 68, 0.26));
   --warn-flash-border: light-dark(rgba(217, 119, 6, 0.24), rgba(245, 158, 11, 0.24));
   --flash-text: var(--text);
-  --flash-control: var(--btn-text);
-  --flash-control-hover: var(--btn-link-hover);
 
   /*
    * What the charts draw with: requests by status class, latency percentiles,
-   * series that are categories (events, jobs, variants), a share as one blue
+   * series that are categories (events, jobs, variants), each far from the
+   * next in lightness, so they part in any colour vision; a share as one ink
    * from none to all (retention, heatmaps), and how much of its colour a
    * series behind a highlighted one keeps.
    */
-  --s2xx: var(--chart-1);
-  --s3xx: var(--chart-slate);
+  --s2xx: var(--data);
+  --s3xx: var(--data-strong);
   --s4xx: var(--chart-low);
   --s5xx: var(--chart-high);
-  --p50: var(--chart-1);
-  --p75: var(--chart-3);
-  --p90: var(--chart-5);
-  --p95: var(--chart-4);
-  --p99: var(--chart-2);
-  --series-1: var(--chart-1);
-  --series-2: var(--chart-4);
-  --series-3: var(--chart-3);
-  --series-4: var(--chart-5);
-  --series-5: var(--chart-2);
-  --series-6: var(--chart-6);
+  --p50: var(--data);
+  --p75: var(--data);
+  --p90: var(--data-strong);
+  --p95: var(--data-strong);
+  --p99: var(--heading);
+  --series-1: var(--chart-3);
+  --series-2: light-dark(#3f3f46, #e4e4e7);
+  --series-3: light-dark(#a1a1aa, #71717a);
+  --series-4: light-dark(oklch(0.44 0.08 185), oklch(0.86 0.08 185));
+  --series-5: light-dark(oklch(0.77 0.08 185), oklch(0.5 0.07 185));
+  --series-6: light-dark(#71717a, #a1a1aa);
   --ok-mark: var(--chart-positive);
   --warn-mark: var(--chart-low);
   --bad-mark: var(--chart-high);
   --info-mark: var(--chart-info);
-  --share-0: light-dark(#f4f7ff, #0b0f1a);
-  --share-100: light-dark(#2563eb, #3b82f6);
+  --share-0: light-dark(#f4f4f5, #111113);
+  --share-100: light-dark(#52525b, #d4d4d8);
   --chart-faint: 40%;
+  /* A recorded page is as light as it was: on a dark ground it's dimmed a little, so it doesn't glare. */
+  --recording-light: 1;
 
   /* Motion: short and decelerating; the sheet's curve for things that slide. */
   --motion-fast: 100ms;
@@ -228,16 +254,12 @@
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
   /* Elevation: only what floats casts a shadow. */
-  --glass-blur: blur(32px) saturate(1.2);
+  --glass-blur: blur(16px) saturate(1.5);
   --shadow-container: 0 1px 2px rgba(9, 9, 11, 0.03);
   --shadow-control: 0 1px 1px rgba(9, 9, 11, 0.04);
-  --shadow-dropdown: 0 16px 40px -12px rgba(9, 9, 11, 0.22), 0 4px 10px -4px rgba(9, 9, 11, 0.08);
   --shadow-modal: 0 24px 64px -16px rgba(9, 9, 11, 0.3), 0 4px 12px -4px rgba(9, 9, 11, 0.08);
   --shadow-popover: 0 16px 40px -12px rgba(9, 9, 11, 0.22), 0 4px 10px -4px rgba(9, 9, 11, 0.08);
-  --shadow-sticky: 0 4px 8px -4px rgba(9, 9, 11, 0.1);
-  --shadow-panel: 0 0 0 1px rgba(9, 9, 11, 0.08);
   --shadow-inspector: -12px 0 32px -20px rgba(9, 9, 11, 0.2);
-  --shadow-sticky-column-first: 4px 0 8px -4px rgba(9, 9, 11, 0.1);
 }
 
 :root[data-color-scheme='light'] {
@@ -248,27 +270,28 @@
   color-scheme: dark;
   --shadow-container: none;
   --shadow-control: none;
-  --shadow-dropdown: 0 20px 48px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(0, 0, 0, 0.4);
   --shadow-modal: 0 28px 72px -16px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(0, 0, 0, 0.4);
   --shadow-popover: 0 20px 48px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(0, 0, 0, 0.4);
-  --shadow-sticky: 0 4px 8px -4px rgba(0, 0, 0, 0.6);
-  --shadow-panel: 0 0 0 1px rgba(255, 255, 255, 0.08);
   --shadow-inspector: -16px 0 40px -20px rgba(0, 0, 0, 0.9);
-  --shadow-sticky-column-first: 4px 0 8px -4px rgba(0, 0, 0, 0.6);
   --chart-faint: 55%;
+  --recording-light: 0.88;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-color-scheme='light']) {
     --shadow-container: none;
     --shadow-control: none;
-    --shadow-dropdown: 0 20px 48px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(0, 0, 0, 0.4);
     --shadow-modal: 0 28px 72px -16px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(0, 0, 0, 0.4);
     --shadow-popover: 0 20px 48px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(0, 0, 0, 0.4);
-    --shadow-sticky: 0 4px 8px -4px rgba(0, 0, 0, 0.6);
-    --shadow-panel: 0 0 0 1px rgba(255, 255, 255, 0.08);
     --shadow-inspector: -16px 0 40px -20px rgba(0, 0, 0, 0.9);
-    --shadow-sticky-column-first: 4px 0 8px -4px rgba(0, 0, 0, 0.6);
     --chart-faint: 55%;
+    --recording-light: 0.88;
+  }
+}
+
+/* A phone's gutter is narrower; everything that aligns to the gutter follows. */
+@media (max-width: 767px) {
+  :root {
+    --gutter: 16px;
   }
 }

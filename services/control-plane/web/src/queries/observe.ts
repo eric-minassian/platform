@@ -1,14 +1,13 @@
 /**
  * Reads of a stage's telemetry over a window: series, uptime, routes, custom
- * metrics, rate limits and errors. Each answer over a window keeps when it was
+ * metrics and rate limits. Each answer over a window keeps when it was
  * read (`now`) and the moment it runs to (`at`, `shownUntil`): now, or a fixed
  * window's end once that's past. The axis ends at `at`, and the bucket it falls
  * in is still counting when `at` is now, or cut short by a window that ended.
  */
 import {
+  AlertCondition,
   CustomMetricsResponse,
-  ErrorGroup,
-  ErrorStatus,
   LimitsResponse,
   QueryResolution,
   RouteStats,
@@ -17,11 +16,11 @@ import {
   UptimePoint,
 } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Clock, Effect, Schema } from 'effect';
+import { Clock, Effect, Layer, Schema } from 'effect';
 import { Query } from 'effect/ui';
 import { ApiFailure, toApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
-import { apiWindow, ConsoleTag, followLive, shownUntil, WindowArgs, WindowTag } from './window.ts';
+import { apiWindow, ConsoleTag, followLive, shownUntil, WindowArgs } from './window.ts';
 
 /** An answer, with when it was read and the moment it runs to (epoch ms). */
 const Read = <S extends Schema.Top & { readonly DecodingServices: never; readonly EncodingServices: never }>(
@@ -49,23 +48,35 @@ export const ErrorsTag = Query.Tag('errors');
  * sooner than the shortest auto-refresh, so a view refreshing on its interval always reads anew.
  */
 export class GetSeries extends Query.Service<GetSeries>()('console/observe/GetSeries', {
-  args: { ...stageWindow, res: Schema.optional(QueryResolution), query: SeriesQuery },
+  args: {
+    ...stageWindow,
+    res: Schema.optional(QueryResolution),
+    /** As a rule with a window of this many minutes checks it, each minute, rather than in buckets. */
+    over: Schema.optional(AlertCondition.fields.minutes),
+    query: SeriesQuery,
+  },
   success: SeriesRead,
   error: ApiFailure,
   staleTime: '5 seconds',
-  tags: [ConsoleTag, WindowTag],
+  tags: [ConsoleTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
       ConsoleClient,
       ({ api, call }) =>
-        ({ app, stage, window, res, query }) =>
+        ({ app, stage, window, res, over, query }) =>
           timed(
             window,
             call(
               api.observe.series({
                 params: { app },
-                query: { stage, ...apiWindow(window), ...(res === undefined ? {} : { res }), q: query },
+                query: {
+                  stage,
+                  ...apiWindow(window),
+                  ...(res === undefined ? {} : { res }),
+                  ...(over === undefined ? {} : { over }),
+                  q: query,
+                },
               }),
             ),
           ),
@@ -76,6 +87,8 @@ export class GetSeries extends Query.Service<GetSeries>()('console/observe/GetSe
 export const ViewRead = Schema.Struct({
   at: Schema.Finite,
   now: Schema.Finite,
+  /** What was asked, each answered by the response in its place: one is held while the next is read. */
+  queries: Schema.Array(SeriesQuery),
   responses: Schema.Array(SeriesResponse),
 });
 export type ViewRead = typeof ViewRead.Type;
@@ -90,7 +103,7 @@ export class GetView extends Query.Service<GetView>()('console/observe/GetView',
   error: ApiFailure,
   staleTime: '15 seconds',
   refetchInterval: followLive,
-  tags: [ConsoleTag, WindowTag],
+  tags: [ConsoleTag],
 }) {
   static readonly layer = this.toLayer(({ app, stage, window, res, queries }) =>
     Effect.map(
@@ -110,6 +123,7 @@ export class GetView extends Query.Service<GetView>()('console/observe/GetView',
       (reads) => ({
         at: Math.min(...reads.map((r) => r.at)),
         now: Math.min(...reads.map((r) => r.now)),
+        queries,
         responses: reads.map((r) => r.value),
       }),
     ),
@@ -123,7 +137,7 @@ export class GetUptime extends Query.Service<GetUptime>()('console/observe/GetUp
   error: ApiFailure,
   staleTime: '15 seconds',
   refetchInterval: followLive,
-  tags: [ConsoleTag, WindowTag],
+  tags: [ConsoleTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -142,7 +156,7 @@ export class GetRoutes extends Query.Service<GetRoutes>()('console/observe/GetRo
   error: ApiFailure,
   staleTime: '15 seconds',
   refetchInterval: followLive,
-  tags: [ConsoleTag, WindowTag],
+  tags: [ConsoleTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -164,7 +178,7 @@ export class GetCustomMetrics extends Query.Service<GetCustomMetrics>()('console
   error: ApiFailure,
   staleTime: '15 seconds',
   refetchInterval: followLive,
-  tags: [ConsoleTag, WindowTag],
+  tags: [ConsoleTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -186,7 +200,7 @@ export class GetLimits extends Query.Service<GetLimits>()('console/observe/GetLi
   error: ApiFailure,
   staleTime: '15 seconds',
   refetchInterval: followLive,
-  tags: [ConsoleTag, WindowTag],
+  tags: [ConsoleTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -201,26 +215,10 @@ export class GetLimits extends Query.Service<GetLimits>()('console/observe/GetLi
   );
 }
 
-/** The stage's error groups, by status. */
-export class ListErrors extends Query.Service<ListErrors>()('console/observe/ListErrors', {
-  args: { app: AppName, stage: StageName, status: Schema.optional(ErrorStatus) },
-  success: Schema.Array(ErrorGroup),
-  error: ApiFailure,
-  staleTime: '15 seconds',
-  refetchInterval: '60 seconds',
-  tags: [ConsoleTag, ErrorsTag],
-}) {
-  static readonly layer = this.toLayer(
-    Effect.map(
-      ConsoleClient,
-      ({ api, call }) =>
-        ({ app, stage, status }) =>
-          call(
-            api.observe.errors({
-              params: { app },
-              query: { stage, ...(status === undefined ? {} : { status }) },
-            }),
-          ),
-    ),
-  );
-}
+export const ObserveLive = Layer.mergeAll(
+  GetView.layer.pipe(Layer.provideMerge(GetSeries.layer)),
+  GetUptime.layer,
+  GetRoutes.layer,
+  GetCustomMetrics.layer,
+  GetLimits.layer,
+);

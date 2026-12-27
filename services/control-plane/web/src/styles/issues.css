@@ -1,0 +1,471 @@
+/* Issues: the list, and one with its chart, its stacks and what to do about it. */
+@reference 'tailwindcss';
+
+@layer pages {
+  /* ── Issues ─────────────────────────────────────────────────────────────── */
+  /* The columns stand on the words' baseline, and the words on the row's. */
+  .issue-count {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 10px;
+    color: var(--text-2);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .issue-count b {
+    color: var(--heading);
+    font-size: 13px;
+    font-weight: 500;
+  }
+  /* On a phone's card it reads on from the facts before it, so its words come first. */
+  .index-lines > * > .issue-count > svg {
+    order: 1;
+  }
+  .index-lines .issue-count b {
+    font-size: 12px;
+  }
+  .issue-seen {
+    display: grid;
+    justify-items: end;
+  }
+  .issue-how {
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 16px;
+  }
+
+  /* ── An issue: its story on the left, its facts on the right ───────────── */
+  .issue-lead {
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+  .issue-kind {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .issue-kind > .icon {
+    color: var(--text-2);
+  }
+
+  /* What: two charts side by side, the deployments under them, a job's attempts, a secret's stages. */
+  .issue-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px;
+  }
+  @container page (max-width: 760px) {
+    .issue-pair {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  .issue-chart-title {
+    margin-bottom: 8px;
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .issue-chart-title .mono {
+    color: var(--heading);
+  }
+  /* The legend is on the heading's line, so the room it keeps over a chart isn't counted. */
+  .issue-reference {
+    height: 16px;
+  }
+  .issue-revs {
+    min-height: 20px;
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 20px;
+  }
+  .issue-attempts {
+    display: grid;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .issue-attempts > li {
+    position: relative;
+    display: grid;
+    grid-template-columns: 16px 76px 100px minmax(120px, 180px) minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    min-height: 30px;
+    font-size: 13px;
+  }
+  .issue-attempts > li .mono {
+    font-size: 12px;
+  }
+  .issue-attempts > li .status {
+    color: var(--heading);
+  }
+  .issue-attempts > li:not(:last-child)::before {
+    content: '';
+    position: absolute;
+    top: 19px;
+    left: 7px;
+    width: 1px;
+    height: 22px;
+    background: var(--divider);
+  }
+  .issue-attempt-dot {
+    width: 7px;
+    height: 7px;
+    margin-left: 4px;
+    border-radius: 50%;
+    background: var(--bad-edge);
+  }
+  .issue-attempts > li[data-end] > .issue-attempt-dot {
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1.5px var(--text-2);
+  }
+  .issue-attempts > li[data-end] > span:nth-child(3) {
+    grid-column: span 2;
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .tbl.issue-secrets :is(th, td) {
+    height: 36px;
+  }
+  .tbl.issue-secrets th[scope='row'] {
+    color: var(--heading);
+    font-weight: 400;
+  }
+
+  /*
+   * Where: the slice of the map it's on. A node and the hop that leads to it wrap as one, so a line
+   * under another starts with the arrow on from it.
+   */
+  .issue-path {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 10px;
+    min-width: 0;
+    margin: 0;
+    padding: 2px 0;
+    list-style: none;
+  }
+  .issue-step {
+    display: flex;
+    align-items: center;
+    max-width: 100%;
+  }
+  .issue-node {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 300px;
+    padding: 7px 10px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+    color: var(--heading);
+    text-decoration: none;
+    transition:
+      background-color var(--motion-fast) var(--ease-responsive),
+      border-color var(--motion-fast) var(--ease-responsive);
+  }
+  a.issue-node:hover {
+    border-color: var(--btn-border-hover);
+    background: var(--hover);
+  }
+  .issue-node > .icon {
+    flex: none;
+    color: var(--text-2);
+  }
+  .issue-node[data-missing] {
+    border-style: dashed;
+  }
+  .issue-node-text {
+    display: grid;
+    min-width: 0;
+    line-height: 16px;
+  }
+  .issue-node-name {
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .issue-node-name.mono {
+    font-size: 12px;
+  }
+  .issue-node-sub {
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .issue-node-alert {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--bad);
+    font-size: 12px;
+  }
+  .issue-node-alert::before,
+  .issue-hop[data-tone='bad'] > .issue-hop-label::before {
+    content: '';
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .issue-hop {
+    display: flex;
+    flex: none;
+    flex-direction: column-reverse;
+    justify-content: center;
+    gap: 3px;
+    min-width: 48px;
+    padding: 0 2px;
+  }
+  /* The line runs level with the nodes' middle whether or not something is written over it. */
+  .issue-hop:not(:has(> .issue-hop-label)) {
+    padding-top: 17px;
+  }
+  .issue-hop-line {
+    position: relative;
+    height: 1px;
+    background: var(--chart-axis);
+  }
+  .issue-hop-line::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    right: 0;
+    width: 5px;
+    height: 5px;
+    border-top: 1px solid var(--chart-axis);
+    border-right: 1px solid var(--chart-axis);
+    translate: -1px -50%;
+    rotate: 45deg;
+  }
+  .issue-hop-label {
+    padding: 0 6px;
+    color: var(--text-2);
+    font-size: 11px;
+    line-height: 14px;
+    text-align: center;
+    white-space: nowrap;
+  }
+  .issue-hop[data-tone='bad'] > .issue-hop-label {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    color: var(--bad);
+  }
+
+  /* Why: what changed before it, the calls that fail, the stack. */
+  .issue-why {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .issue-suspects {
+    display: grid;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .issue-suspect {
+    display: grid;
+    grid-template-columns: 14px minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 0 10px;
+    font-size: 13px;
+    line-height: 20px;
+  }
+  .issue-suspect > .icon {
+    margin-top: 3px;
+    color: var(--text-2);
+  }
+  .issue-suspect b {
+    color: var(--heading);
+    font-weight: 600;
+  }
+  .kv.issue-facts-inline {
+    gap: 6px;
+    font-size: 12px;
+  }
+  .kv.issue-facts-inline > div {
+    grid-template-columns: 140px minmax(0, 1fr);
+    gap: 0;
+  }
+  .kv.issue-facts-inline .mono {
+    font-size: 12px;
+  }
+  .issue-call {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 8px;
+  }
+  .issue-ways {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+  }
+
+  /* Fix: what can be done from here, each with its button. */
+  .issue-fixes {
+    display: grid;
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    list-style: none;
+  }
+  .issue-fix {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 14px 16px;
+  }
+  .issue-fix + .issue-fix {
+    border-top: 1px solid var(--divider-2);
+  }
+  .issue-fix-text {
+    display: grid;
+    flex: 1;
+    gap: 2px;
+    min-width: 0;
+    max-width: 640px;
+    margin-right: auto;
+  }
+  .issue-fix-text > h3 {
+    color: var(--heading);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 20px;
+    overflow-wrap: anywhere;
+  }
+  .issue-fix-text > p {
+    color: var(--text-2);
+    font-size: 13px;
+    line-height: 18px;
+    overflow-wrap: anywhere;
+  }
+  .issue-fix-text .mono {
+    font-size: 12px;
+  }
+  .issue-secret {
+    display: grid;
+    gap: 14px;
+    padding: 16px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+  }
+  .issue-secret-go {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  @media (max-width: 767px) {
+    /* The path runs down the page, each node as wide as it. */
+    .issue-path {
+      flex-flow: column nowrap;
+      align-items: stretch;
+      row-gap: 0;
+    }
+    .issue-step {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .issue-node {
+      max-width: none;
+    }
+    .issue-hop,
+    .issue-hop:not(:has(> .issue-hop-label)) {
+      flex-direction: row;
+      justify-content: flex-start;
+      gap: 10px;
+      height: 28px;
+      margin-left: 18px;
+      padding: 0;
+    }
+    .issue-hop-line {
+      width: 1px;
+      height: auto;
+    }
+    .issue-hop-line::after {
+      top: auto;
+      right: auto;
+      bottom: 0;
+      left: 50%;
+      translate: -50% -1px;
+      rotate: 135deg;
+    }
+    .issue-hop-label {
+      align-self: center;
+      padding: 0;
+    }
+    .issue-fix {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+    }
+    .issue-fix > :is(.btn, .link-quiet) {
+      align-self: flex-start;
+    }
+    .issue-attempts > li {
+      grid-template-columns: 16px 64px minmax(0, 1fr) auto;
+    }
+    .issue-attempts > li > :last-child {
+      display: none;
+    }
+    .issue-suspect {
+      grid-template-columns: 14px minmax(0, 1fr);
+    }
+    .issue-suspect > .link-quiet {
+      grid-column: 2;
+      justify-self: start;
+    }
+    .kv.issue-facts-inline > div {
+      grid-template-columns: 110px minmax(0, 1fr);
+    }
+    /* A secret's stages as lines under its name. */
+    .tbl.issue-secrets,
+    .tbl.issue-secrets > tbody {
+      display: block;
+    }
+    .tbl.issue-secrets > thead {
+      @apply sr-only;
+    }
+    .tbl.issue-secrets > tbody > tr {
+      display: grid;
+      gap: 4px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--divider-2);
+    }
+    .tbl.issue-secrets > tbody > tr:last-child {
+      border-bottom: 0;
+    }
+    .tbl.issue-secrets > tbody > tr > :is(th, td) {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0 6px;
+      height: auto;
+      padding: 0;
+      border: 0;
+      line-height: 20px;
+    }
+    .tbl.issue-secrets td[data-stage] {
+      position: relative;
+      padding-left: 72px;
+    }
+    .tbl.issue-secrets td[data-stage]::before {
+      content: attr(data-stage);
+      position: absolute;
+      left: 0;
+      width: 64px;
+      color: var(--text-2);
+      font: 400 12px/20px var(--font-code);
+    }
+  }
+}

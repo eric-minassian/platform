@@ -1,167 +1,116 @@
 /**
- * An app's pages, gathered into nine destinations: Overview, Deployments, Logs,
- * Flags and Cost on their own, the rest as sections of a few pages each
- * (Observability, Analytics, Resources, Settings). A page about a part of the stage (jobs,
- * email, a database…) is listed only when the stage's live deployment declares
- * it (`stageFeatures`), so a small app gets a short navigation, and a stage
- * without it says how to add it.
+ * An app's destinations, as its sidebar, ⌘K, the `G` keys and Help list them:
+ * Overview, Issues, Deployments, Activity and Logs on their own, then what the
+ * stage has (Resources), what it does (Observe) and who uses it (Product), and
+ * at the foot its Settings. A page about a part of the stage (jobs, email, a
+ * database…) is listed only when the stage's live deployment declares it
+ * (`stageFeatures`), so a small app gets a short sidebar; opened without it, a
+ * page says how to add it.
  */
 import type { StageFeature } from '@ericminassian/platform-core';
 import type { IconName } from '../ui/icons.ts';
 
-/** The pages listed in the navigation (a detail page is listed as its list's). */
-export type AppNavTag =
-  | 'Overview'
-  | 'Deployments'
-  | 'Logs'
-  | 'Traces'
-  | 'Metrics'
-  | 'Errors'
-  | 'Vitals'
-  | 'Alerts'
-  | 'Analytics'
-  | 'Events'
-  | 'Sessions'
-  | 'Flags'
-  | 'Jobs'
-  | 'Email'
-  | 'Realtime'
-  | 'Database'
-  | 'Storage'
-  | 'Secrets'
-  | 'Cost'
-  | 'Settings';
+/** The pages the sidebar lists (an item's page is listed as its list's). */
+export const NAV_TAGS = [
+  'Overview',
+  'Issues',
+  'Deployments',
+  'Activity',
+  'Logs',
+  'Database',
+  'Storage',
+  'Jobs',
+  'Email',
+  'Realtime',
+  'Metrics',
+  'Map',
+  'Cost',
+  'Traffic',
+  'Events',
+  'Sessions',
+  'Flags',
+  'Settings',
+] as const;
+export type AppNavTag = (typeof NAV_TAGS)[number];
 
-/** A tab of the Settings page that the navigation lists as a page of its own. */
-export type SettingsTab = 'general' | 'access';
+/** The Settings page's tabs, each a page of the sidebar's Settings section. */
+export type SettingsTab = 'general' | 'domains' | 'access' | 'secrets';
+
+/** A page's tab that ⌘K opens on its own. */
+export interface NavView {
+  readonly tab: string;
+  readonly label: string;
+  readonly keywords?: readonly string[];
+}
 
 export interface NavItem {
   readonly tag: AppNavTag;
   readonly label: string;
   readonly icon: IconName;
+  /** The tab of the page this is, for the Settings section's items. */
+  readonly tab?: SettingsTab;
+  /** The letter that opens it after `G`. */
+  readonly key?: string;
   /** The part of the stage the page is about: listed only when the live deployment declares it. */
   readonly feature?: StageFeature;
   /** How to add the part when the live deployment has none; `code` in backticks. */
   readonly absent?: string;
-  /** What the page is, under its title when the stage has no such part; `code` in backticks. */
-  readonly about?: string;
-  /** More words ⌘K finds the page by (its views, what's on it). */
+  /** What the page has once the app is deployed, after "Deploy the app to see". */
+  readonly shows?: string;
+  /** More words ⌘K finds the page by (what's on it, what it used to be called). */
   readonly keywords?: readonly string[];
-  /** The page's views (its `tab`s) that ⌘K opens directly. */
-  readonly views?: readonly {
-    readonly tab: 'funnels' | 'retention';
-    readonly label: string;
-    readonly keywords?: readonly string[];
-  }[];
+  readonly views?: readonly NavView[];
 }
 
-/** A destination: one page, or a section of several. */
+/** A page of its own, or a section of several that opens in place. */
 export interface NavSection {
   readonly id: string;
   readonly label: string;
   readonly icon: IconName;
   readonly items: readonly NavItem[];
+  /** One page: its row is the link itself. */
+  readonly alone?: true;
+  /** Listed at the sidebar's foot, apart from the rest. */
+  readonly foot?: true;
 }
+
+const page = (item: NavItem): NavSection => ({
+  id: item.tag.toLowerCase(),
+  label: item.label,
+  icon: item.icon,
+  items: [item],
+  alone: true,
+});
 
 /** What a stage without analytics shows on its browser pages. */
 const ANALYTICS =
-  "Set `analytics: true` in `plat.config.ts` and deploy to measure the stage's pages in browsers.";
+  'Set `analytics: true` in `plat.config.ts` and deploy to measure the stage’s pages in browsers.';
 
 export const APP_NAV: readonly NavSection[] = [
-  {
-    id: 'overview',
-    label: 'Overview',
-    icon: 'grid-view',
-    items: [{ tag: 'Overview', label: 'Overview', icon: 'grid-view' }],
-  },
-  {
-    id: 'deployments',
-    label: 'Deployments',
-    icon: 'layers',
-    items: [{ tag: 'Deployments', label: 'Deployments', icon: 'layers' }],
-  },
-  {
-    id: 'logs',
+  page({ tag: 'Overview', label: 'Overview', icon: 'layout-dashboard', key: 'O' }),
+  page({
+    tag: 'Issues',
+    label: 'Issues',
+    icon: 'circle-dot',
+    key: 'I',
+    keywords: ['errors', 'exceptions', 'dead letters', 'alerts firing'],
+  }),
+  page({ tag: 'Deployments', label: 'Deployments', icon: 'layers', key: 'D' }),
+  page({
+    tag: 'Activity',
+    label: 'Activity',
+    icon: 'clock-arrow-up',
+    key: 'A',
+    keywords: ['audit', 'changes', 'history'],
+  }),
+  page({
+    tag: 'Logs',
     label: 'Logs',
     icon: 'logs',
-    items: [{ tag: 'Logs', label: 'Logs', icon: 'logs' }],
-  },
-  {
-    id: 'observability',
-    label: 'Observability',
-    icon: 'activity',
-    items: [
-      { tag: 'Traces', label: 'Traces', icon: 'waterfall' },
-      { tag: 'Metrics', label: 'Metrics', icon: 'line-chart' },
-      { tag: 'Errors', label: 'Errors', icon: 'bug' },
-      { tag: 'Alerts', label: 'Alerts', icon: 'notification' },
-    ],
-  },
-  {
-    id: 'analytics',
-    label: 'Analytics',
-    icon: 'bar-chart',
-    items: [
-      {
-        tag: 'Analytics',
-        label: 'Traffic',
-        keywords: ['analytics', 'visitors', 'page views'],
-        icon: 'bar-chart',
-        feature: 'analytics',
-        about: "Visitors and page views, measured in the browsers that load this stage's pages.",
-        absent: ANALYTICS,
-      },
-      {
-        tag: 'Vitals',
-        label: 'Speed',
-        keywords: ['vitals', 'web vitals', 'lcp', 'inp', 'cls'],
-        icon: 'gauge',
-        feature: 'analytics',
-        about: "Core Web Vitals at the 75th percentile of page loads, rated by Google's thresholds.",
-        absent: ANALYTICS,
-      },
-      {
-        tag: 'Events',
-        label: 'Events',
-        keywords: ['trends'],
-        views: [
-          { tab: 'funnels', label: 'Funnels', keywords: ['conversion'] },
-          { tab: 'retention', label: 'Retention', keywords: ['cohort', 'cohorts', 'returning'] },
-        ],
-        icon: 'pointer',
-        feature: 'analytics',
-        about: 'What people do in the app: the events it tracks, the funnels they make, and who comes back.',
-        absent: ANALYTICS,
-      },
-      {
-        tag: 'Sessions',
-        label: 'Sessions',
-        keywords: ['replay', 'recordings'],
-        icon: 'play',
-        feature: 'analytics',
-        about: "Visits to the stage's pages. Open one for its timeline and replay.",
-        absent: ANALYTICS,
-      },
-    ],
-  },
-  {
-    id: 'flags',
-    label: 'Flags',
-    icon: 'flag',
-    items: [
-      {
-        tag: 'Flags',
-        label: 'Flags',
-        keywords: ['feature flags', 'experiments'],
-        icon: 'flag',
-        feature: 'flags',
-        about:
-          "Declared in `plat.config.ts`. Changes here reach the stage's servers and browsers within 30 seconds, without a deploy.",
-        absent:
-          "Declare them in `plat.config.ts`, as `flags: { 'new-board': flag() }`, and deploy. Who gets what is then set here, without a deploy.",
-      },
-    ],
-  },
+    key: 'L',
+    keywords: ['requests', 'traces'],
+    shows: 'its requests and what it logs',
+  }),
   {
     id: 'resources',
     label: 'Resources',
@@ -171,68 +120,172 @@ export const APP_NAV: readonly NavSection[] = [
         tag: 'Database',
         label: 'Database',
         icon: 'database',
+        key: 'B',
+        keywords: ['collections', 'documents', 'dynamodb'],
         feature: 'db',
-        about: "Read-only view of the stage's table.",
         absent: 'Set `db: true` in `plat.config.ts` and deploy.',
+        shows: 'its collections and the documents in them',
       },
       {
         tag: 'Storage',
         label: 'Storage',
-        icon: 'folder',
+        icon: 'hard-drive',
+        key: 'S',
+        keywords: ['files', 'stores', 'buckets'],
         feature: 'storage',
-        about: "Read-only view of the stage's file stores.",
         absent: 'Declare `storage` in `plat.config.ts` and deploy.',
+        shows: 'its stores and the files in them',
       },
       {
         tag: 'Jobs',
         label: 'Jobs',
-        icon: 'checklist',
+        icon: 'list-checks',
+        key: 'J',
+        keywords: ['queues', 'crons', 'events'],
         feature: 'jobs',
-        about: 'Queue, event, cron and invoke runs.',
         absent: 'Declare `queues`, `events` or `crons` in `plat.config.ts` and deploy.',
+        shows: 'its queues, events and crons, and how they run',
       },
       {
         tag: 'Email',
         label: 'Email',
-        icon: 'envelope',
+        icon: 'mail',
         feature: 'email',
-        about: 'Mail the app sends, and what became of it.',
         absent: 'Set `email` in `plat.config.ts` and deploy.',
+        shows: 'the messages it sends',
       },
       {
         tag: 'Realtime',
         label: 'Realtime',
-        icon: 'broadcast',
+        icon: 'radio-tower',
+        keywords: ['channels'],
         feature: 'realtime',
-        about: "AppSync Events activity of the stage's channels.",
         absent: 'Declare `realtime` channels in `plat.config.ts` and deploy.',
+        shows: 'its channels and who is connected',
       },
     ],
   },
   {
-    id: 'cost',
-    label: 'Cost',
-    icon: 'coin',
-    items: [{ tag: 'Cost', label: 'Cost', keywords: ['billing', 'spend', 'aws bill'], icon: 'coin' }],
+    id: 'observe',
+    label: 'Observe',
+    icon: 'activity',
+    items: [
+      {
+        tag: 'Metrics',
+        label: 'Metrics',
+        icon: 'chart-line',
+        key: 'E',
+        views: [{ tab: 'rules', label: 'Alert rules', keywords: ['alerts', 'notifications'] }],
+        shows: 'its requests, latency and errors as charts',
+      },
+      {
+        tag: 'Map',
+        label: 'Map',
+        icon: 'waypoints',
+        key: 'M',
+        keywords: ['architecture', 'topology'],
+        shows: 'its parts and the calls between them',
+      },
+      {
+        tag: 'Cost',
+        label: 'Cost',
+        icon: 'coins',
+        key: 'C',
+        keywords: ['billing', 'spend', 'aws bill'],
+        shows: 'what it costs',
+      },
+    ],
+  },
+  {
+    id: 'product',
+    label: 'Product',
+    icon: 'chart-column',
+    items: [
+      {
+        tag: 'Traffic',
+        label: 'Traffic',
+        icon: 'chart-column',
+        key: 'T',
+        keywords: ['analytics', 'visitors', 'page views'],
+        views: [{ tab: 'speed', label: 'Speed', keywords: ['web vitals', 'lcp', 'inp', 'cls'] }],
+        feature: 'analytics',
+        absent: ANALYTICS,
+        shows: 'who visits it and how fast it loads',
+      },
+      {
+        tag: 'Events',
+        label: 'Events',
+        icon: 'mouse-pointer-click',
+        keywords: ['trends'],
+        views: [
+          { tab: 'funnels', label: 'Funnels', keywords: ['conversion'] },
+          { tab: 'retention', label: 'Retention', keywords: ['cohort', 'cohorts', 'returning'] },
+        ],
+        feature: 'analytics',
+        absent: ANALYTICS,
+        shows: 'what its visitors do',
+      },
+      {
+        tag: 'Sessions',
+        label: 'Sessions',
+        icon: 'circle-play',
+        keywords: ['replay', 'recordings'],
+        feature: 'analytics',
+        absent: ANALYTICS,
+        shows: 'its visits, page by page',
+      },
+      {
+        tag: 'Flags',
+        label: 'Flags',
+        icon: 'flag',
+        key: 'F',
+        keywords: ['feature flags', 'experiments'],
+        feature: 'flags',
+        absent:
+          "Declare them in `plat.config.ts`, as `flags: { 'new-board': flag() }`, and deploy. Who gets what is then set here, without a deploy.",
+        shows: 'its flags and who gets them',
+      },
+    ],
   },
   {
     id: 'settings',
     label: 'Settings',
     icon: 'settings',
+    foot: true,
     items: [
-      { tag: 'Settings', label: 'General', keywords: ['settings', 'repo', 'delete'], icon: 'settings' },
+      {
+        tag: 'Settings',
+        tab: 'general',
+        label: 'General',
+        icon: 'settings',
+        key: ',',
+        keywords: ['settings', 'repo', 'delete'],
+      },
+      {
+        tag: 'Settings',
+        tab: 'domains',
+        label: 'Domains',
+        icon: 'globe',
+        keywords: ['dns', 'hosts', 'certificate'],
+      },
+      {
+        tag: 'Settings',
+        tab: 'access',
+        label: 'Access',
+        icon: 'lock',
+        keywords: ['protect', 'private', 'password', 'sign-in'],
+      },
       // Short words: ⌘K matches letters in order, and a long phrase would catch others ("events").
-      { tag: 'Secrets', label: 'Secrets', keywords: ['env', 'env vars', 'api key', 'keys'], icon: 'key' },
+      {
+        tag: 'Settings',
+        tab: 'secrets',
+        label: 'Secrets',
+        icon: 'key-round',
+        keywords: ['env', 'env vars', 'api key', 'keys'],
+      },
     ],
   },
 ];
-
-/** The Settings page's Access tab, listed in the Settings section after General. */
-export const ACCESS_ITEM = {
-  label: 'Access',
-  icon: 'lock-private',
-  keywords: ['protect', 'private', 'password', 'sign-in'],
-} as const;
 
 export const NAV_ITEMS: readonly NavItem[] = APP_NAV.flatMap((section) => section.items);
 
@@ -247,24 +300,30 @@ export const FEATURE_NOUN: Readonly<Record<StageFeature, string>> = {
   storage: 'file stores',
 };
 
-/** The page a route tag is listed as: a detail page belongs to its list. */
-export const navTagOf = (tag: string): AppNavTag | undefined => {
-  const listed = (
-    { Deployment: 'Deployments', Trace: 'Traces', Session: 'Sessions', Flag: 'Flags' } as const
-  )[tag as 'Deployment'];
-  if (listed !== undefined) return listed;
-  return NAV_ITEMS.some((item) => item.tag === tag) ? (tag as AppNavTag) : undefined;
+/** An item's page, and the page that lists it. */
+const LISTED_AS: Readonly<Record<string, AppNavTag>> = {
+  Issue: 'Issues',
+  Deployment: 'Deployments',
+  Compare: 'Deployments',
+  Trace: 'Logs',
+  Collection: 'Database',
+  Store: 'Storage',
+  Job: 'Jobs',
+  Channel: 'Realtime',
+  Session: 'Sessions',
+  Flag: 'Flags',
 };
 
-export const navItemOf = (tag: string): NavItem | undefined => {
-  const listed = navTagOf(tag);
-  return listed === undefined ? undefined : NAV_ITEMS.find((item) => item.tag === listed);
-};
+/** The page a route is listed as: an item's page belongs to its list. */
+export const navTagOf = (tag: string): AppNavTag | undefined =>
+  LISTED_AS[tag] ?? NAV_ITEMS.find((item) => item.tag === tag)?.tag;
 
-/** The section a page is in. */
-export const sectionOf = (tag: string): NavSection | undefined => {
+/** The item a route is listed as; `tab` tells Settings' pages apart. */
+export const navItemOf = (tag: string, tab?: string): NavItem | undefined => {
   const listed = navTagOf(tag);
-  return listed === undefined ? undefined : APP_NAV.find((s) => s.items.some((item) => item.tag === listed));
+  return NAV_ITEMS.find(
+    (item) => item.tag === listed && (item.tab === undefined || item.tab === (tab ?? 'general')),
+  );
 };
 
 /** The pages of the parts a stage has. */
@@ -273,16 +332,16 @@ export const pagesOf = (features: readonly StageFeature[]): readonly AppNavTag[]
     (item) => item.tag,
   );
 
-/** A destination as the navigation lists it; `pending`: it depends on the stage's parts, not known yet. */
+/** A destination as the sidebar lists it; `pending`: it depends on the stage's parts, not known yet. */
 export interface ListedSection extends NavSection {
   readonly pending?: boolean;
 }
 
 /**
- * The sections a stage's navigation lists, given what's known of its parts (`undefined`: not yet).
+ * The sections a stage's sidebar lists, given what's known of its parts (`undefined`: not yet).
  * Until they're known, a section that depends on them is `pending`, drawn as a placeholder row of
  * its size, so the rows after it never move when its parts arrive. The section of the page on
- * screen lists the pages of that page's part with it from the start (Speed beside Sessions): a
+ * screen lists the pages of that page's part with it from the start (Events beside Sessions): a
  * stage that has the part has them all, so the page's row stays where it is when the parts land.
  */
 export function listedPages(
@@ -295,7 +354,7 @@ export function listedPages(
       (item) =>
         item.feature === undefined ||
         shown?.includes(item.tag) === true ||
-        // The page on screen is listed even when its part is missing, so the navigation shows where you are.
+        // The page on screen is listed even when its part is missing, so the sidebar shows where you are.
         item.tag === current ||
         (part !== undefined && item.feature === part),
     );

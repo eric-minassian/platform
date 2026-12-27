@@ -7,7 +7,7 @@ import { RetryReads } from '../queries/refresh.ts';
 import { ErrorState, ReloadConsole } from './ErrorState.ts';
 
 const shown = (failure: ApiFailure, inline = false) =>
-  HtmlPlay.make(ErrorState, { title: "Couldn't load errors", failure, inline }).pipe(
+  HtmlPlay.make(ErrorState, { title: 'Couldn’t load errors', failure, inline }).pipe(
     Effect.provide(Layer.merge(TestHost.layer(), RetryReads.layer)),
   );
 
@@ -48,9 +48,9 @@ describe('ErrorState', () => {
 
   it.live('a row whose card asks its read again itself hands Retry to the card, and reads nothing else', () =>
     Effect.gen(function* () {
-      const failed = new ApiFailure({ kind: 'unreachable', message: "Couldn't reach the platform." });
+      const failed = new ApiFailure({ kind: 'unreachable', message: 'Couldn’t reach the platform.' });
       const play = yield* HtmlPlay.make(ErrorState, {
-        title: "Couldn't load older lines",
+        title: 'Couldn’t load older lines',
         failure: failed,
         inline: true,
         own: true,
@@ -72,7 +72,7 @@ describe('ErrorState', () => {
         message: 'The platform ran into a problem.',
       });
       const play = yield* HtmlPlay.make(ErrorState, {
-        title: "Couldn't load the pages",
+        title: 'Couldn’t load the pages',
         failure: failed,
         inline: true,
         height: 240,

@@ -4,45 +4,47 @@
  * logs (search, stats, context, tail, Logs Insights), traces.
  */
 import {
+  type Board,
   checkSeriesQuery,
-  type ErrorGroup,
+  isSubscription,
+  declaredChannel,
   type JobStats,
   REALTIME_MEASURES,
   type StageCompute,
+  storedHorizonMs,
+  wentLiveAt,
 } from '@ericminassian/platform-core';
-import { BadRequest, NotFound, PlatformApi } from '@ericminassian/platform-core/platform-api';
-import { Cause, Clock, Effect, Option, Stream } from 'effect';
+import { BadRequest, Conflict, NotFound, PlatformApi } from '@ericminassian/platform-core/platform-api';
+import { Cause, Clock, DateTime, Effect, Option, Stream } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
+import { defaultBoard } from '../board.ts';
+import { AppChannels } from '../channels.ts';
+import { EmailDomain } from '../email-domain.ts';
 import { AppEmail } from '../email.ts';
 import { checkLogFilters } from '../insights.ts';
 import { AppQueues } from '../jobs/queues.ts';
 import { AppRealtime } from '../jobs/realtime.ts';
-import { Logs, logGroupOf, STREAM_MESSAGE, type Seen } from '../logs.ts';
+import { Logs, logGroupOf, seenOf, STREAM_MESSAGE } from '../logs.ts';
 import { type DeploymentWithManifest, type StageItem, stageCompute } from '../records.ts';
+import { Activity } from '../repos/activity.ts';
+import { Boards } from '../repos/boards.ts';
 import { Deployments } from '../repos/deployments.ts';
 import { Stages } from '../repos/stages.ts';
-import { parseRange, parseSeriesRange, storedHorizonMs, TelemetryQuery } from '../telemetry/query.ts';
+import {
+  countsUses,
+  countsUsesSince,
+  parseRange,
+  parseSeriesRange,
+  type RangeQuery,
+  TelemetryQuery,
+} from '../telemetry/query.ts';
 import { Access, stageIn, stageOf } from './access.ts';
-
-interface RangeQuery {
-  readonly from?: string | undefined;
-  readonly to?: string | undefined;
-  readonly range?: string | undefined;
-  readonly res?: string | undefined;
-}
 
 /** `?range=`/`?from=&to=` and `?res=`, relative to now. */
 const rangeOf = (query: RangeQuery, defaultRange?: string) =>
   Effect.map(Clock.currentTimeMillis, (now) =>
-    parseRange({ from: query.from, to: query.to, range: query.range ?? defaultRange, res: query.res }, now),
+    parseRange({ ...query, range: query.range ?? defaultRange }, now),
   );
-
-/** When an error group was first and last seen (epoch ms), unless its row's times don't read as times. */
-const seenOf = (g: ErrorGroup): Seen | undefined => {
-  const first = Date.parse(g.firstSeen);
-  const last = Date.parse(g.lastSeen);
-  return Number.isFinite(first) && Number.isFinite(last) ? { first, last } : undefined;
-};
 
 const isRealtimeMeasure = (m: string | undefined): m is (typeof REALTIME_MEASURES)[number] =>
   REALTIME_MEASURES.some((x) => x === m);
@@ -88,7 +90,11 @@ export const ObserveLive = HttpApiBuilder.group(
   'observe',
   Effect.fn(function* (handlers) {
     const access = yield* Access;
+    const activity = yield* Activity;
+    const boards = yield* Boards;
+    const channels = yield* AppChannels;
     const email = yield* AppEmail;
+    const emailDomain = yield* EmailDomain;
     const logs = yield* Logs;
     const queues = yield* AppQueues;
     const realtime = yield* AppRealtime;
@@ -99,7 +105,7 @@ export const ObserveLive = HttpApiBuilder.group(
     /** The app and validated stage an endpoint reads. */
     const scope = Effect.fnUntraced(function* (app: string, stage: string | undefined) {
       const found = yield* access.memberApp(app);
-      return { app: found.app.name, stage: stageOf(stage) };
+      return { app: found.app.name, stage: stageOf(stage), actor: found.member.github };
     });
 
     /**
@@ -146,6 +152,12 @@ export const ObserveLive = HttpApiBuilder.group(
           q.metric === 'realtime' ? 15 * 86_400_000 : storedHorizonMs('1m'),
         );
         const measure = q.filter?.measure;
+        if (query.over !== undefined) {
+          if (q.metric === 'realtime') return yield* BadRequest.of('an alert rule can’t read realtime');
+          if (range.to - range.from > 86_400_000)
+            return yield* BadRequest.of('with over, the range is 24 hours or less');
+          return yield* telemetry.ruleChecks(app, stage, q, { ...range, minutes: query.over });
+        }
         if (q.metric === 'realtime' && isRealtimeMeasure(measure))
           return yield* realtime.series(app, stage, measure, range);
         return yield* telemetry.series(app, stage, q, range);
@@ -195,6 +207,15 @@ export const ObserveLive = HttpApiBuilder.group(
         return yield* realtime.stats(app, stage, manifest?.realtime, yield* rangeOf(query));
       }),
 
+      emailDomain: Effect.fn('observe.emailDomain')(function* ({ params, query }) {
+        const { app } = yield* access.memberApp(params.app);
+        const manifest = yield* access.liveManifest(app.name, stageOf(query.stage));
+        const checked =
+          Option.isSome(manifest) && manifest.value.email ? yield* emailDomain.check : Option.none();
+        if (Option.isNone(checked)) return yield* NotFound.of(`email on ${stageOf(query.stage)}`);
+        return checked.value;
+      }),
+
       email: Effect.fn('observe.email')(function* ({ params, query }) {
         const { app, stage } = yield* scope(params.app, query.stage);
         const manifest = Option.getOrUndefined(yield* access.liveManifest(app, stage));
@@ -217,11 +238,88 @@ export const ObserveLive = HttpApiBuilder.group(
         return query.status ? groups.filter((g) => g.status === query.status) : groups;
       }),
 
-      updateError: Effect.fn('observe.updateError')(function* ({ params, query, payload }) {
+      uses: Effect.fn('observe.uses')(function* ({ params, query }) {
         const { app, stage } = yield* scope(params.app, query.stage);
-        const updated = yield* telemetry.setErrorStatus(app, stage, params.fingerprint, payload.status);
-        if (!updated) return yield* NotFound.of(`error group ${params.fingerprint}`);
-        return { status: payload.status };
+        const record = yield* stageRepo.get(app, stage);
+        const live = Option.isSome(record) ? record.value.currentDeployment : undefined;
+        const found = live === undefined ? Option.none() : yield* deploymentRepo.getWithManifest(app, live);
+        const deployment = Option.getOrUndefined(found);
+        const range = yield* rangeOf(query, '24h');
+        // What came before the live deployment matters only where the range reaches back past it.
+        const at = deployment && countsUses(deployment.sdk) ? wentLiveAt(deployment) : undefined;
+        return yield* telemetry.uses(app, stage, range, deployment?.sdk, {
+          node: query.node,
+          caller: query.caller,
+          since:
+            at !== undefined && at > range.from
+              ? countsUsesSince(yield* deploymentRepo.list(app, undefined, stage))
+              : undefined,
+        });
+      }),
+
+      board: Effect.fn('observe.board')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const saved = yield* boards.get(app);
+        if (Option.isSome(saved)) return { ...saved.value, saved: true } satisfies Board;
+        const manifest = Option.getOrUndefined(yield* access.liveManifest(app, stage));
+        return { charts: defaultBoard(manifest), saved: false } satisfies Board;
+      }),
+
+      saveBoard: Effect.fn('observe.saveBoard')(function* ({ params, payload }) {
+        const { app, member } = yield* access.memberApp(params.app);
+        const ids = payload.charts.map((c) => c.id);
+        const twice = ids.find((id, i) => ids.indexOf(id) !== i);
+        if (twice) return yield* BadRequest.of(`two charts have the id ${twice}`);
+        for (const { title, view } of payload.charts)
+          for (const { id, ...q } of view.queries) {
+            const problem = checkSeriesQuery(q);
+            if (problem) return yield* BadRequest.of(`${title}, query ${id}: ${problem}`);
+          }
+        const board = {
+          charts: payload.charts,
+          updatedAt: DateTime.formatIso(yield* DateTime.now),
+          updatedBy: member.github,
+        };
+        if (!(yield* boards.put(app.name, board, payload.base)))
+          return yield* new Conflict({
+            code: 'changed',
+            message:
+              'Someone else saved the board since you opened it: read it again and make the change to theirs',
+          });
+        yield* activity.record(app.name, {
+          actor: member.github,
+          kind: 'app.update',
+          target: 'metrics board',
+          note: `${board.charts.length} chart${board.charts.length === 1 ? '' : 's'}`,
+        });
+        return { ...board, saved: true } satisfies Board;
+      }),
+
+      realtimeTail: Effect.fn('observe.realtimeTail')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const { channel } = query;
+        const patterns =
+          Option.getOrUndefined(yield* access.liveManifest(app, stage))?.realtime?.channels ?? [];
+        // A declared pattern (`items/*`) listens to every channel it covers.
+        if (!isSubscription(channel) || !(patterns.includes(channel) || declaredChannel(patterns, channel)))
+          return yield* new NotFound({
+            code: 'not_found',
+            message: patterns.length
+              ? `${app}/${stage} declares no channel ${channel}: it has ${patterns.join(', ')}`
+              : `${app}/${stage} declares no realtime channels in plat.config.ts`,
+          });
+        return channels.listen(app, stage, channel).pipe(
+          Stream.map((told) =>
+            told === 'listening'
+              ? { event: 'listening' as const, data: channel }
+              : { event: 'message' as const, data: told },
+          ),
+          Stream.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Stream.empty
+              : Stream.make({ event: 'error' as const, data: tailError(cause) }),
+          ),
+        );
       }),
 
       uptime: Effect.fn('observe.uptime')(function* ({ params, query }) {
@@ -297,6 +395,7 @@ export const ObserveLive = HttpApiBuilder.group(
           stage,
           from: range.from,
           to: range.to,
+          q: query.q,
           filters: query.f,
           limit: query.limit,
         });
@@ -360,21 +459,6 @@ export const ObserveLive = HttpApiBuilder.group(
           to: range.to,
           res: query.res,
           ...(seen ? { seen } : {}),
-        });
-      }),
-
-      errorsOccurrences: Effect.fn('observe.errorsOccurrences')(function* ({ params, query }) {
-        const { app, stage } = yield* scope(params.app, query.stage);
-        const range = yield* rangeOf(query, '7d');
-        // The groups' first and last occurrences bound the read, and how many rows it can have.
-        const groups = yield* telemetry.errors(app, stage);
-        return yield* logs.errorsOccurrences({
-          app,
-          stage,
-          from: range.from,
-          to: range.to,
-          res: query.res,
-          seen: groups.map(seenOf),
         });
       }),
     });

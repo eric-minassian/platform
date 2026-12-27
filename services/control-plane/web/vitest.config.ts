@@ -11,6 +11,7 @@ export const consoleProject = defineProject({
   test: {
     name: 'console',
     include: ['src/**/*.test.ts'],
+    setupFiles: ['src/testing/storage.ts'],
     environment: 'node',
     testTimeout: 20_000,
   },

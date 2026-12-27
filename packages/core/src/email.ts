@@ -51,6 +51,19 @@ export function emailMailFromDomain(domain: string): string {
   return `bounce.${domain}`;
 }
 
+/** Where bounces for the MAIL FROM domain go: SES, which reports them. */
+export function emailFeedbackHost(region: string): string {
+  return `feedback-smtp.${region}.amazonses.com`;
+}
+
+/** Lets SES send for the MAIL FROM domain. */
+export const EMAIL_SPF_RECORD = 'v=spf1 include:amazonses.com ~all';
+/**
+ * Receivers quarantine mail that claims the domain without aligned DKIM or SPF. No `rua`: there is
+ * no mailbox to receive aggregate reports.
+ */
+export const EMAIL_DMARC_RECORD = 'v=DMARC1; p=quarantine; adkim=r; aspf=r';
+
 /** A stage's sender: `todo@<domain>` in prod, `todo--pr-12@<domain>` elsewhere. */
 export function emailFromAddress(app: string, stage: string, domain: string): string {
   return stage === PROD_STAGE ? `${app}@${domain}` : `${app}--${stage}@${domain}`;
@@ -114,6 +127,8 @@ export interface EmailMessage {
   readonly html?: string;
   /** Where replies go; the sending address takes no mail. */
   readonly replyTo?: string | readonly string[];
+  /** What kind of message it is (`digest`), which the console lists messages by. At most 64 characters. */
+  readonly tag?: string;
 }
 
 /** Why a message wasn't sent. */
@@ -145,8 +160,125 @@ export function checkEmailMessage(
   if (!m.subject.trim()) return { ok: false, message: 'email.send needs a subject' };
   if (/[\r\n]/.test(m.subject)) return { ok: false, message: 'email.send: the subject must be one line' };
   if (!m.text && !m.html) return { ok: false, message: 'email.send needs a `text` body' };
+  if (m.tag !== undefined && !EMAIL_TAG_PATTERN.test(m.tag))
+    return { ok: false, message: 'email.send: `tag` must be one line of 1-64 characters' };
   return { ok: true, to, replyTo };
 }
+
+// ---------------------------------------------------------------- message tags
+
+/** `EmailMessage.tag`. */
+const EMAIL_TAG_PATTERN = /^[^\r\n]{1,64}$/u;
+
+/**
+ * What the SDK says about a message in its SES message tags, which come back on every event SES
+ * publishes about it: how the platform knows what sent it, and as what.
+ */
+export interface EmailTags {
+  readonly app: string;
+  readonly stage: string;
+  readonly tag?: string;
+  /** What sent it: a map node's id (`uses.ts`). */
+  readonly by?: string;
+  readonly trace?: string;
+  /** Its subject and bodies, in bytes. */
+  readonly bytes?: number;
+  /** The SDK keeps its body (`email.keepBodies`). */
+  readonly kept?: boolean;
+}
+
+/** Each tag's name at SES. `trace` is the name SDKs before 0.15.0 used, which set no other. */
+const EMAIL_TAG_NAMES = {
+  app: 'plat-app',
+  stage: 'plat-stage',
+  tag: 'plat-tag',
+  by: 'plat-by',
+  trace: 'trace',
+  bytes: 'plat-bytes',
+  kept: 'plat-kept',
+} as const satisfies Record<keyof EmailTags, string>;
+
+/** SES's limit on a tag's value. */
+const EMAIL_TAG_VALUE_MAX = 256;
+
+/**
+ * A tag's value holds only ASCII letters, digits, `_` and `-`, so every other byte of its UTF-8, and
+ * `_` itself, is written `_` and two hex digits. A value too long for SES loses its end, by whole
+ * characters.
+ */
+function encodeTagValue(value: string): string {
+  const encoder = new TextEncoder();
+  let encoded = '';
+  for (const character of value) {
+    let next = '';
+    for (const byte of encoder.encode(character)) {
+      const c = String.fromCharCode(byte);
+      next += /[A-Za-z0-9-]/.test(c) ? c : `_${byte.toString(16).padStart(2, '0').toUpperCase()}`;
+    }
+    if (encoded.length + next.length > EMAIL_TAG_VALUE_MAX) break;
+    encoded += next;
+  }
+  return encoded;
+}
+
+function decodeTagValue(value: string): string {
+  // Encoded values have no `%`: only hex digits follow a `_`.
+  try {
+    return decodeURIComponent(value.replace(/_([0-9A-F]{2})/g, '%$1'));
+  } catch {
+    return value;
+  }
+}
+
+/** `tags` as SES takes them (`SendEmail`'s `EmailTags`); an empty one is left out, as SES refuses it. */
+export function encodeEmailTags(tags: EmailTags): Array<{ Name: string; Value: string }> {
+  return (Object.keys(EMAIL_TAG_NAMES) as Array<keyof EmailTags>).flatMap((key) => {
+    const Value = encodeTagValue(key === 'kept' ? (tags.kept ? '1' : '') : String(tags[key] ?? ''));
+    return Value ? [{ Name: EMAIL_TAG_NAMES[key], Value }] : [];
+  });
+}
+
+/**
+ * What a message's tags say as an SES event has them (`mail.tags`: each name's values). Only what the
+ * app's SDK said: whose message it is, the event's own `ses:configuration-set` tag says, which no
+ * app can set. SDKs before 0.15.0 tagged a message with its trace alone.
+ */
+export function decodeEmailTags(tags: Readonly<Record<string, readonly string[]>>): Partial<EmailTags> {
+  const value = (key: keyof EmailTags) => {
+    const raw = tags[EMAIL_TAG_NAMES[key]]?.[0];
+    return raw ? decodeTagValue(raw) : undefined;
+  };
+  const [app, stage, tag, by, trace] = [
+    value('app'),
+    value('stage'),
+    value('tag'),
+    value('by'),
+    value('trace'),
+  ];
+  const bytes = Number(value('bytes'));
+  return {
+    ...(app ? { app } : {}),
+    ...(stage ? { stage } : {}),
+    ...(tag ? { tag } : {}),
+    ...(by ? { by } : {}),
+    ...(trace ? { trace } : {}),
+    ...(Number.isSafeInteger(bytes) && bytes > 0 ? { bytes } : {}),
+    ...(value('kept') === '1' ? { kept: true } : {}),
+  };
+}
+
+/** What the SDK keeps of a message at `names.emailBodyKey` when `email.keepBodies` is on. */
+export interface KeptEmailBody {
+  readonly text?: string;
+  readonly html?: string;
+}
+
+/**
+ * The control plane worker's invoke job for each event SES publishes about a stage's messages (sent,
+ * delivered, bounced, …), handed over by an EventBridge rule in the foundation stack: its payload is
+ * the event's `detail`.
+ */
+export const EMAIL_EVENT_JOB = 'email-event';
 
 // ---------------------------------------------------------------- plat dev / plat test
 
@@ -165,4 +297,5 @@ export interface CapturedEmail {
   subject: string;
   text: string;
   html?: string;
+  tag?: string;
 }

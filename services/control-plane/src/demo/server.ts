@@ -8,9 +8,21 @@
  * they call over the repositories (`ApiDomainNoDeps`), over the demo's tables
  * in memory (`state.ts`), telemetry generated from `data.ts`'s functions of
  * time (`telemetry.ts`) and the demo's own logs, analytics, queues and the
- * rest (`services.ts`). Orgs, access, flags, experiments, alert rules and
- * triage change in memory, by the API's own rules; what would deploy, destroy
- * or sign in the CLI is refused.
+ * rest (`services.ts`). Orgs, access, flags, experiments, alert rules,
+ * triage, documents, files, secrets, boards and messages change in memory, by
+ * the API's own rules, as do rollbacks and destroys, which the real deployer
+ * runs over an engine that has nothing to change; what would deploy or sign in
+ * the CLI is refused.
+ *
+ * Where to find what:
+ *   atlas/prod     a firing rule and issues, a dead letter, failing runs, documents with schemas
+ *                  (`users` without one), files in two stores, a saved board, weeks of activity
+ *   atlas/pr-41    a preview: a failed first deployment, RANKING_KEY not set
+ *   notes/prod     sealed documents, realtime channels with events arriving, access limits
+ *   inbox/prod     sent mail with bounces and a complaint, a store too large to count whole
+ *   shortlinks     an SDK from before calls and collections were reported, a host that isn't
+ *                  pointed at the platform yet
+ *   moodboard      registered and never deployed
  */
 import { toFetchHandler } from '@ericminassian/platform';
 import {
@@ -22,7 +34,7 @@ import {
 } from '@ericminassian/platform-core';
 import { Authenticated, CurrentPrincipal, PlatformApi } from '@ericminassian/platform-core/platform-api';
 import { startServer } from '@ericminassian/platform/server';
-import { Clock, Effect, Layer, Redacted, Ref } from 'effect';
+import { Clock, Deferred, Effect, Layer, Redacted, Ref } from 'effect';
 import { FetchHttpClient, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http';
 import controlPlane from '../../plat.config.ts';
 import { AlertEvaluator } from '../alerts/evaluator.ts';
@@ -31,15 +43,21 @@ import { Aws } from '../aws/clients.ts';
 import { memoryDynamo } from '../aws/memory.ts';
 import { Settings } from '../config.ts';
 import { Dns } from '../dns.ts';
+import { attachment } from '../files.ts';
 import { ApiDomainNoDeps, RepositoriesNoDeps } from '../layers.ts';
+import { Stages } from '../repos/stages.ts';
 import { StateTable } from '../repos/state.ts';
 import { TelemetryTable } from '../repos/telemetry.ts';
 import { replayChunk } from './analytics.ts';
+import { DemoChannels } from './channels.ts';
 import { findApp, T0 } from './data.ts';
+import { DemoDomains, DemoEmailDomain } from './domains.ts';
+import { contentOf, DemoFiles, putFile } from './files.ts';
 import { currentCaller, DEMO_PLATFORM } from './orgs.ts';
 import {
   DemoAnalytics,
   DemoData,
+  DemoDeployer,
   DemoEdgeFloor,
   DemoEmail,
   DemoEndUsers,
@@ -49,9 +67,10 @@ import {
   DemoRealtime,
   DemoSecrets,
   DemoStageEngine,
+  DemoWorker,
   DemoWorkerJobs,
 } from './services.ts';
-import { DEMO_TABLES, seedDemo } from './state.ts';
+import { DEMO_SESSION_KEY, DEMO_TABLES, seedDemo } from './state.ts';
 import { DemoTelemetryTable } from './telemetry.ts';
 
 const MIN = 60_000;
@@ -82,10 +101,7 @@ const DemoSettings = Layer.succeed(
     platform: DEMO_PLATFORM,
     consoleUrl: `https://${DEMO_PLATFORM.consoleHost}`,
     runtime: Effect.succeed(DEMO_RUNTIME),
-    // Keys the demo's own sessions and stages' access keys; nothing it signs leaves the demo.
-    sessionKey: Effect.succeed(
-      Redacted.make(new TextEncoder().encode('the demo signs with this key, only itself')),
-    ),
+    sessionKey: Effect.succeed(Redacted.make(DEMO_SESSION_KEY)),
     githubApp: Effect.succeedNone,
   }),
 );
@@ -125,6 +141,10 @@ const DemoAdapters = Layer.mergeAll(
   DemoWorkerJobs,
   DemoAnalytics,
   DemoQueues,
+  DemoChannels,
+  DemoFiles,
+  DemoDomains,
+  DemoEmailDomain,
   // Nothing is ever looked up: only a new app's hosts are, and the demo makes none.
   Dns.layerWith({
     resolveNs: () => Promise.resolve([]),
@@ -145,9 +165,6 @@ const DemoAuthenticated = Layer.succeed(
 const REFUSED: ReadonlyArray<readonly [group: string, endpoint: string, what: string]> = [
   ['session', 'cliLogin', 'sign in the CLI'],
   ['apps', 'create', 'create apps'],
-  ['apps', 'remove', 'remove apps'],
-  ['stages', 'destroy', 'destroy stages'],
-  ['stages', 'rollback', 'roll back stages'],
   ['deployments', 'create', 'deploy'],
   ['deployments', 'start', 'deploy'],
 ];
@@ -161,14 +178,20 @@ const refusals = REFUSED.map(([group, endpoint, what]) => {
   return { method: e.method, pattern, message: `The demo API doesn't ${what}.` };
 });
 
+/** How long a destroy takes here: long enough to see that it's under way. */
+const DESTROY_MS = 8_000;
+
 /**
  * Before every request: refuses what the demo doesn't do, as the API's
- * conflicts read, and checks the alert rules once a minute, as the worker's
- * evaluator would every minute (`seedDemo` checked them up to its start).
+ * conflicts read, and does what the worker would have by now. That's checking
+ * the alert rules once a minute (`seedDemo` checked them up to its start), and
+ * destroying the stages it was asked to.
  */
 const DemoRequests = HttpRouter.middleware(
   Effect.gen(function* () {
     const evaluator = yield* AlertEvaluator;
+    const stages = yield* Stages;
+    const worker = yield* DemoWorker;
     const checked = yield* Ref.make(Math.floor(Date.now() / MIN) * MIN);
     const checkRules = Effect.gen(function* () {
       const minute = Math.floor((yield* Clock.currentTimeMillis) / MIN) * MIN;
@@ -177,6 +200,13 @@ const DemoRequests = HttpRouter.middleware(
         yield* evaluator.run.pipe(
           Effect.catchCause((cause) => Effect.logWarning('the demo could not check its rules', cause)),
         );
+    });
+    const finishDestroys = Effect.gen(function* () {
+      const by = (yield* Clock.currentTimeMillis) - DESTROY_MS;
+      const deployer = yield* Deferred.await(worker);
+      for (const { app, stage, status, updatedAt } of yield* stages.listAll)
+        if (status === 'destroying' && Date.parse(updatedAt) <= by)
+          yield* Effect.orDie(deployer.destroy(app, stage));
     });
     return (httpEffect) =>
       Effect.gen(function* () {
@@ -189,6 +219,7 @@ const DemoRequests = HttpRouter.middleware(
             { status: 409 },
           );
         yield* checkRules;
+        yield* finishDestroys;
         return yield* httpEffect;
       });
   }),
@@ -211,14 +242,50 @@ const ReplayChunks = HttpRouter.add(
   }),
 );
 
+/** The file a store's URL names. */
+const storeFile = Effect.map(HttpRouter.params, (p) => ({
+  store: { app: p.app ?? '', stage: p.stage ?? '', store: p.store ?? '' },
+  key: decodeURIComponent(p['*'] ?? ''),
+}));
+
+/** A demo store's files, in place of S3's presigned URLs: read, and uploaded to (`DemoFiles`). */
+const StoreFiles = Layer.mergeAll(
+  HttpRouter.add(
+    'GET',
+    '/v1/demo/storage/:app/:stage/:store/*',
+    Effect.gen(function* () {
+      const { store, key } = yield* storeFile;
+      const file = contentOf(store, key);
+      if (!file) return HttpServerResponse.text('no such file', { status: 404 });
+      const { url } = yield* HttpServerRequest.HttpServerRequest;
+      return HttpServerResponse.uint8Array(file.bytes, {
+        contentType: file.type,
+        ...(url.endsWith('?download=1') ? { headers: { 'content-disposition': attachment(key) } } : {}),
+      });
+    }),
+  ),
+  HttpRouter.add(
+    'PUT',
+    '/v1/demo/storage/:app/:stage/:store/*',
+    Effect.gen(function* () {
+      const { store, key } = yield* storeFile;
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const bytes = new Uint8Array(yield* Effect.orDie(request.arrayBuffer));
+      return HttpServerResponse.empty({ status: putFile(store, key, bytes, request.headers) });
+    }),
+  ),
+);
+
 /** The API's domain services over the demo's adapters, storage and settings. */
-const DemoServices = ApiDomainNoDeps.pipe(
+const DemoServices = DemoDeployer.pipe(
+  Layer.provideMerge(ApiDomainNoDeps),
   Layer.provideMerge(DemoAdapters),
+  Layer.provideMerge(DemoWorker.layer),
   Layer.provideMerge(DemoStorage),
   Layer.provideMerge(Layer.mergeAll(DemoSettings, DemoAws, FetchHttpClient.layer)),
 );
 
-export const DemoLive = Layer.mergeAll(HttpRoutes, ReplayChunks, DemoRequests).pipe(
+export const DemoLive = Layer.mergeAll(HttpRoutes, ReplayChunks, StoreFiles, DemoRequests).pipe(
   Layer.provide(DemoAuthenticated),
   Layer.provide(AlertEvaluator.layer),
   Layer.provideMerge(DemoServices),

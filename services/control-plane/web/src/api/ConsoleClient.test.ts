@@ -20,18 +20,17 @@ const failure = <A, E>(call: (client: ConsoleClient['Service']) => Effect.Effect
 describe('console API client', () => {
   it.live("a declared error decodes with its code and the server's words", () =>
     Effect.gen(function* () {
-      // The demo answers a destroy with its 409 `demo`, which the contract declares.
       const refused = yield* failure(({ api }) =>
-        api.stages.destroy({
+        api.stages.rollback({
           params: { app: AppName.make('atlas'), stage: StageName.make('pr-41') },
-          query: {},
+          payload: { deploymentId: 'd01m7ras0r0wrn4mh56zspn24ag' },
         }),
       );
       expect(refused).toMatchObject({
         kind: 'refused',
-        code: 'demo',
+        code: 'rollback_failed',
         status: 409,
-        message: "The demo API doesn't destroy stages.",
+        message: 'deployment d01m7ras0r0wrn4mh56zspn24ag has no recorded route (it never went live)',
       });
       const missing = yield* failure(({ api }) => api.apps.get({ params: { app: AppName.make('nope') } }));
       expect(missing).toMatchObject({ kind: 'not_found', code: 'not_found', status: 404 });

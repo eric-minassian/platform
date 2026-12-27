@@ -1,8 +1,9 @@
 /**
- * What frames a chart: its legend and notes, kept to one line so charts side
- * by side start their plots level, and what stands in its place before data:
- * a skeleton of its size while it loads.
+ * What frames a chart: its legend and notes, on one line, so charts side by
+ * side start their plots level, or two where that names every series; and
+ * what stands in its place before data: a skeleton of its size while it loads.
  */
+import './charts.css';
 import { Effect } from 'effect';
 import { Mount, type View } from 'effect/ui';
 import type { Html } from 'effect/ui/html';
@@ -18,12 +19,13 @@ export interface LegendItem {
   readonly label: string;
   readonly color: string;
   /**
-   * `dot` for a series drawn as dots alone (a daily cron's runs), not the chart's usual mark; `band`
-   * for a span of the y axis shaded under the plot (a vital's needs-improvement), its wash in `color`;
-   * `reference` for a line across the plot (a threshold, a vital's bound), its dashes in `color`:
-   * named here once with its value, so nothing is written over the plot's data.
+   * `dot` for a series drawn as dots alone (a daily cron's runs), not the chart's usual mark, and
+   * `ring` where they're hollow (the same measure at another time, behind the one it's compared with);
+   * `band` for a span of the y axis shaded under the plot (a vital's needs-improvement), its wash in `color`;
+   * `reference` for a line across the plot (a threshold, a vital's bound), its dashes in `color`,
+   * named here when the data leaves it no room for its name (`referenceItems`).
    */
-  readonly mark?: 'dot' | 'band' | 'reference' | undefined;
+  readonly mark?: 'dot' | 'ring' | 'band' | 'reference' | undefined;
   /** A band's border, round its swatch: its wash alone is too faint at the size of one. */
   readonly edge?: string | undefined;
 }
@@ -36,7 +38,7 @@ const capitalized = (note: string): string =>
 export const sentence = (note: string): string => `${capitalized(note)}${/[.?!]$/.test(note) ? '' : '.'}`;
 
 /**
- * Items that don't fit the line fold into "+N", which names them. Lines keep their place before
+ * Items that don't fit in two lines fold into "+N", which names them. Lines keep their place before
  * series drawn as dots (they're listed first), and reference lines fold last: a series folded is
  * still told by its colour, a dashed line unnamed reads as data. Refits when its items change (a
  * vital switched for another: same entries, other words), when the line's width does, and once the
@@ -51,7 +53,9 @@ const FitLegend = Mount.make('FitLegend', { args: {} }, (list: HTMLElement) =>
       if (more === null) return;
       for (const item of items) item.hidden = false;
       more.hidden = true;
-      if (list.scrollWidth > list.clientWidth) {
+      // Two lines is as tall as it gets (`.chart-legend-items`).
+      const over = () => list.scrollHeight > list.clientHeight + 1;
+      if (over()) {
         more.hidden = false;
         const reference = (item: HTMLElement) => item.querySelector('[data-mark=reference]') !== null;
         const folding = [
@@ -59,7 +63,7 @@ const FitLegend = Mount.make('FitLegend', { args: {} }, (list: HTMLElement) =>
           ...items.filter(reference).toReversed(),
         ];
         for (const item of folding) {
-          if (list.scrollWidth <= list.clientWidth) break;
+          if (!over()) break;
           item.hidden = true;
         }
       }
@@ -101,7 +105,7 @@ const FitLegend = Mount.make('FitLegend', { args: {} }, (list: HTMLElement) =>
 );
 
 /**
- * A chart's legend on one line of its own (no entry for one series: the title names it, unless it's
+ * A chart's legend, on a line of its own or two (no entry for one series: the title names it, unless it's
  * the one of several drawn, or a split's), and at its end the chart's notes. Reference lines follow
  * the series, whatever their count, then bands.
  */
@@ -113,8 +117,6 @@ export const ChartLegend = <M>(
     /** How many series the chart has, drawn or not. */
     readonly of?: number | undefined;
     readonly notes?: readonly string[] | undefined;
-    /** The series brought forward: the others' entries fade with their lines. */
-    readonly highlight?: string | undefined;
     /** The series split a query by something (failed runs by job): named even alone, as no title can. */
     readonly split?: boolean | undefined;
   },
@@ -129,7 +131,7 @@ export const ChartLegend = <M>(
     ...references,
   ];
   const notes = options.notes ?? [];
-  const RANK = { dot: 1, reference: 2, band: 3 } as const;
+  const RANK = { dot: 1, ring: 1, reference: 2, band: 3 } as const;
   const rank = (item: LegendItem) => (item.mark === undefined ? 0 : RANK[item.mark]);
   const ordered = shown.toSorted((a, b) => rank(a) - rank(b));
   return h.div
@@ -140,7 +142,7 @@ export const ChartLegend = <M>(
         .class('legend chart-legend-items')
         .attrs({
           'aria-label': shown.length > 0 ? 'Legend' : undefined,
-          'aria-hidden': shown.length === 0 ? 'true' : undefined,
+          'aria-hidden': shown.length === 0 && notes.length === 0 ? 'true' : undefined,
         })
         .onMount(FitLegend({}))
         .children(
@@ -148,17 +150,14 @@ export const ChartLegend = <M>(
             h.li
               .key(item.id)
               .class('legend-item')
-              .attrs({
-                'data-item': '',
-                'data-dim': options.highlight !== undefined && item.id !== options.highlight ? '' : undefined,
-              })
+              .attr('data-item', '')
               .children(
                 h.span
                   .class('legend-swatch')
                   .attr('data-mark', item.mark ?? (options.line ? 'line' : undefined))
                   .style(
-                    item.mark === 'reference'
-                      ? // Its dashes are drawn in its colour (`charts.css`).
+                    item.mark === 'reference' || item.mark === 'ring'
+                      ? // Its dashes, or its outline, are drawn in its colour (`charts.css`).
                         { color: item.color }
                       : {
                           background: item.color,
@@ -169,13 +168,15 @@ export const ChartLegend = <M>(
               ),
           ),
           h.li.class('legend-more tabular').attrs({ 'data-more': '', hidden: '' }),
+          // On the entries' own lines, at the end of the last: beside them it would push one off.
+          notes.length === 0
+            ? null
+            : h.li
+                .key('notes')
+                .class('chart-notes truncate')
+                .attrs({ title: notes.map(sentence).join(' '), 'aria-label': notes.map(sentence).join(' ') })
+                .children(capitalized(notes[0]!)),
         ),
-      notes.length === 0
-        ? null
-        : h.span
-            .class('chart-notes truncate')
-            .attrs({ title: notes.map(sentence).join(' '), 'aria-label': notes.map(sentence).join(' ') })
-            .children(capitalized(notes[0]!)),
     );
 };
 
@@ -192,13 +193,10 @@ export const ChartEmpty = <M>(
     // from the list (`any`), not the message, and erase the page's requirements.
     readonly message: View.Input<M>;
     readonly key?: string | undefined;
-    /** `alert` for a failure, which a screen reader says at once. */
-    readonly role?: 'alert' | undefined;
   },
 ) => {
   const frame = h.div
     .class('chart-empty')
-    .attr('role', options.role)
     .style({ height: `${options.height}px` })
     .children(h.div.class('chart-empty-message').children(options.message));
   return options.key === undefined ? frame : frame.key(options.key);

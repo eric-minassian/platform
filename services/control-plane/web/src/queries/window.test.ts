@@ -1,5 +1,8 @@
 import { describe, expect, it } from '@effect/vitest';
+import type { UsesResponse } from '@ericminassian/platform-core';
 import { Duration } from 'effect';
+import { AsyncResult } from 'effect/reactivity';
+import { usesPace } from './uses.ts';
 import { followLive, shownUntil, windowArgs } from './window.ts';
 
 describe('the time window a read takes', () => {
@@ -16,6 +19,17 @@ describe('the time window a read takes', () => {
     expect(fixed).toEqual({ from: '1700000000000', to: '1700003600000', live: 0 });
     expect(followLive(undefined, { window: fixed })).toBeUndefined();
     expect(followLive(undefined, { window: windowArgs({ range: '1h' }, 0) })).toBeUndefined();
+  });
+
+  it('calls told by the day are asked for less often, and never when nothing else is', () => {
+    const by = (res: UsesResponse['res']) => AsyncResult.success({ res } as UsesResponse);
+    const live = { window: windowArgs({ range: '7d' }, 30_000) };
+    expect(usesPace(by('1h'), live)).toEqual(Duration.seconds(30));
+    expect(usesPace(by('1d'), live)).toEqual(Duration.minutes(5));
+    expect(usesPace(by('1d'), { window: windowArgs({ range: '7d' }, 900_000) })).toEqual(
+      Duration.minutes(15),
+    );
+    expect(usesPace(by('1d'), { window: windowArgs({ range: '7d' }, 0) })).toBeUndefined();
   });
 
   it("an answer runs to now, or to a fixed window's end once that has passed", () => {

@@ -1,354 +1,444 @@
-import { afterEach, describe, expect, it } from '@effect/vitest';
-import { Effect, Schema } from 'effect';
+import { describe, expect, it } from '@effect/vitest';
+import { Effect } from 'effect';
+import { Router } from 'effect/ui';
 import { HtmlLocator } from 'effect/ui/html/testing';
-import { Locator } from 'effect/ui/testing';
-import { stageMemory } from '../../../queries/remembered.ts';
+import { Locator, TestHost } from 'effect/ui/testing';
 import {
+  answerHeld,
   confirmButton,
   currentRoute,
+  emptyFirstPage,
+  linksToNowhere,
   requested,
   unnamedControls,
   withConsole,
 } from '../../../testing/console.ts';
 
-/** What a flag's page remembers of it, read back as its next load does. */
-const seen = stageMemory(
-  'flag',
-  Schema.Struct({
-    flag: Schema.Struct({ name: Schema.String, variants: Schema.optional(Schema.Array(Schema.String)) }),
-    running: Schema.NullOr(Schema.Struct({ id: Schema.String })),
-    past: Schema.Finite,
-  }),
-);
+const { role } = HtmlLocator;
+const inside = Locator.inside;
 
-/** The stage's flags as a flag's page or the Flags list last read them, by name. */
-const listed = stageMemory('flags', Schema.Array(Schema.Struct({ name: Schema.String })));
-
-/** A browser's storage, for the page to remember flags in. */
-const storage = () => {
-  const items: Record<string, string> = {};
-  Object.defineProperty(globalThis, 'localStorage', {
-    value: {
-      getItem: (key: string) => items[key] ?? null,
-      setItem: (key: string, value: string) => {
-        items[key] = value;
-      },
-    },
-    configurable: true,
-    writable: true,
-  });
-};
-
-afterEach(() => {
-  Reflect.deleteProperty(globalThis, 'localStorage');
-});
-
-const row = (name: string) => HtmlLocator.role('row', { name });
-const inRow = (name: string, locator: Locator.Locator) => locator.pipe(Locator.inside(row(name)));
+const bar = role('region', { name: 'Changes to review' });
+const button = (name: string | RegExp) => role('button', { name });
+const review = (name: string) => role('alertdialog', { name });
+/** What `locator` finds that has `inner` in it. */
+const having = (locator: Locator.Locator, inner: Locator.Locator) =>
+  Locator.make(`${locator.description} with ${inner.description}`, (root) =>
+    Locator.all(root, locator).filter((node) => Locator.all(node, inner).length > 0),
+  );
+const first = (locator: Locator.Locator) =>
+  Locator.make(`the first ${locator.description}`, (root) => Locator.all(root, locator).slice(0, 1));
+const rowOf = (name: string) => having(role('row'), role('link', { name }));
 
 describe('flags', () => {
-  it.live('every flag with its switch, rules, exposures and experiment; a dropped one can be deleted', () =>
+  it.live('each flag is worked from its row, on production and on the preview beside it', () =>
     withConsole('/apps/atlas/flags', (play) =>
       Effect.gen(function* () {
-        for (const name of ['new-ranking', 'source-health', 'search-layout', 'digest-preview'])
-          yield* play.expect(HtmlLocator.role('link', { name })).toExist();
-        yield* play.expect(inRow('digest-preview', Locator.text('Not declared'))).toExist();
-        // A switch that can't be used says why, beside it.
-        const held = inRow('digest-preview', HtmlLocator.role('switch', { name: 'digest-preview on' }));
-        yield* play.expect(held).toHaveAttribute('data-disabled');
-        yield* play.expect(held).toHaveAttribute('aria-describedby');
-        yield* play.expect(inRow('digest-preview', Locator.text('Not served'))).toExist();
-        yield* play.expect(inRow('search-layout', Locator.text('Held on by its experiment'))).toExist();
-        yield* play.expect(HtmlLocator.role('link', { name: 'Experiment running' })).toExist();
-        for (const [role, name] of [
-          ['switch', 'new-ranking on'],
-          ['switch', 'search-layout on'],
-          ['button', 'Actions for digest-preview'],
-        ] as const)
-          yield* play.expect(HtmlLocator.role(role, { name })).toExist();
-        expect(unnamedControls(play.root.container)).toEqual([]);
-        // Delete waits in the dropped flag's menu, not as a button at rest in its row.
+        for (const header of ['Flag', 'prod', 'pr-41', 'Exposures on prod, last 24 hours', 'Changed'])
+          yield* play.expect(role('columnheader', { name: header })).toExist();
+        const ranking = rowOf('new-ranking');
         yield* play
-          .expect(HtmlLocator.role('button', { name: 'Delete rules for digest-preview' }))
-          .toBeAbsent();
-        const menu = HtmlLocator.role('button', { name: 'Actions for digest-preview' });
-        yield* play.click(menu);
-        yield* play.click(HtmlLocator.role('menuitem', { name: 'Delete rules…' }));
-        const dialog = HtmlLocator.role('alertdialog', {
-          name: 'Delete the rules for digest-preview on prod?',
-        });
-        yield* play.expect(dialog).toExist();
-        yield* play.expect(confirmButton('Delete rules').pipe(Locator.inside(dialog))).toExist();
-        yield* play.click(HtmlLocator.role('button', { name: 'Cancel' }).pipe(Locator.inside(dialog)));
-        yield* play.expect(dialog).toBeAbsent();
-        // A declared flag has no menu: it would only repeat the row's links.
-        yield* play.expect(HtmlLocator.role('button', { name: 'Actions for new-ranking' })).toBeAbsent();
-        // Each link carries what shapes its flag's page, so the page is drawn in it from the first frame.
-        yield* play
-          .expect(HtmlLocator.role('link', { name: 'search-layout' }))
-          .toHaveAttribute('href', /[?&]variants=list%2Ccards&held=x_layout(&|$)/);
-        yield* play
-          .expect(HtmlLocator.role('link', { name: 'digest-preview' }))
-          .toHaveAttribute('href', /[?&]declared=false(&|$)/);
-        yield* play
-          .expect(HtmlLocator.role('link', { name: 'new-ranking' }))
-          .toHaveAttribute('href', /flags\/new-ranking(\?stage=prod)?$/);
-      }),
-    ),
-  );
-
-  it.live("a switch's words open its row; the switch keeps its own click", () =>
-    withConsole('/apps/atlas/flags', (play) =>
-      Effect.gen(function* () {
-        yield* play.click(inRow('new-ranking', HtmlLocator.role('switch', { name: 'new-ranking on' })));
-        const dialog = HtmlLocator.role('alertdialog', { name: 'Turn new-ranking off on prod?' });
-        yield* play.expect(dialog).toExist();
-        expect((yield* currentRoute)._tag).toBe('Flags');
-        yield* play.click(HtmlLocator.role('button', { name: 'Cancel' }).pipe(Locator.inside(dialog)));
-        yield* play.expect(dialog).toBeAbsent();
-        yield* play.click(inRow('search-layout', Locator.text('Held on by its experiment')));
-        const route = yield* currentRoute;
-        expect(route._tag).toBe('Flag');
-        expect(route.params).toMatchObject({ flag: 'search-layout' });
-      }),
-    ),
-  );
-
-  it.live("deleting a dropped flag's rules takes its row, and the menu column with the last one", () =>
-    withConsole('/apps/atlas/flags', (play) =>
-      Effect.gen(function* () {
-        yield* play.click(HtmlLocator.role('button', { name: 'Actions for digest-preview' }));
-        yield* play.click(HtmlLocator.role('menuitem', { name: 'Delete rules…' }));
-        yield* play.click(confirmButton('Delete rules'));
-        yield* play.expect(Locator.text('Deleted the rules for digest-preview')).toExist();
-        yield* play.expect(HtmlLocator.role('link', { name: 'digest-preview' })).toBeAbsent();
-        yield* play.expect(HtmlLocator.role('columnheader', { name: 'Actions' })).toBeAbsent();
-      }),
-    ),
-  );
-
-  it.live('turning a flag off asks first, saying what it does, and an agent finds the confirm marked', () =>
-    withConsole('/apps/atlas/flags', (play) =>
-      Effect.gen(function* () {
-        const toggle = HtmlLocator.role('switch', { name: 'new-ranking on' });
-        yield* play.expect(toggle).toBeChecked();
-        yield* play.click(toggle);
-        const dialog = HtmlLocator.role('alertdialog', { name: 'Turn new-ranking off on prod?' });
-        yield* play
-          .expect(Locator.text('Its rollout and overrides are kept').pipe(Locator.inside(dialog)))
+          .expect(Locator.text('Ranks results with api.example.net instead of by date').pipe(inside(ranking)))
           .toExist();
-        // Asking changes nothing yet.
+        yield* play.expect(role('switch', { name: 'new-ranking on prod' })).toBeChecked();
+        yield* play.expect(role('combobox', { name: 'Rollout of new-ranking on prod' })).toHaveText(/50%/);
+        yield* play
+          .expect(role('combobox', { name: 'Rollout of new-ranking on pr-41' }))
+          .toHaveText(/Everyone/);
+        // One with named variants has one control: which of them everyone gets.
+        yield* play.expect(role('combobox', { name: 'search-layout on pr-41' })).toHaveText(/cards/);
+        yield* play.expect(role('switch', { name: 'search-layout on pr-41' })).toBeAbsent();
+        // Its experiment sets who gets what on production: there's nothing to work there.
+        const layout = rowOf('search-layout');
+        yield* play.expect(Locator.text('In an experiment').pipe(inside(layout))).toExist();
+        yield* play.expect(Locator.text('50/50 list and cards').pipe(inside(layout))).toExist();
+        yield* play.expect(role('combobox', { name: 'search-layout on prod' })).toBeAbsent();
+        // Nothing reads the one that was dropped from the config.
+        const dropped = rowOf('digest-preview');
+        yield* play.expect(Locator.text('Not declared').pipe(inside(dropped))).toExist();
+        expect(Locator.all(play.root.container, role('switch').pipe(inside(dropped)))).toEqual([]);
+        yield* play.expect(bar).toBeAbsent();
+        expect(unnamedControls(play.root.container)).toEqual([]);
+        expect(linksToNowhere(play.root.container)).toEqual([]);
+      }),
+    ),
+  );
+
+  it.live('each flag says which routes and jobs evaluate it, the most first', () =>
+    withConsole('/apps/atlas/flags', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(role('columnheader', { name: 'Evaluated in' })).toExist();
+        yield* play.expect(rowOf('new-ranking')).toHaveText(/GET \/api\/search/);
+        // More than one is counted, and named under the pointer.
+        yield* play.expect(rowOf('source-health')).toHaveText(/GET \/api\/sourcesand 1 more/);
+        yield* play
+          .expect(Locator.text('and 1 more').pipe(inside(rowOf('source-health'))))
+          .toHaveAttribute('title', 'refresh queue');
+        // Its page asks the browser's SDK, which no route or job does.
+        yield* play.expect(rowOf('search-layout')).toHaveText(/Not on the server/);
+      }),
+    ),
+  );
+
+  it.live('the filter reads names, descriptions and variants, and clears', () =>
+    withConsole('/apps/atlas/flags', (play) =>
+      Effect.gen(function* () {
+        const filter = role('searchbox', { name: 'Filter flags' });
+        yield* play.type(filter, 'cards');
+        yield* play.expect(rowOf('search-layout')).toExist();
+        yield* play.expect(rowOf('new-ranking')).toBeAbsent();
+        expect((yield* currentRoute).search).toMatchObject({ q: 'cards' });
+        yield* play.type(filter, 'checkout');
+        yield* play.expect(Locator.text('No flags match “checkout”')).toExist();
+        yield* play.click(button('Clear filters'));
+        yield* play.expect(rowOf('new-ranking')).toExist();
+      }),
+    ),
+  );
+
+  it.live("production's changes wait together for one review, which says what each does", () =>
+    withConsole('/apps/atlas/flags', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(role('combobox', { name: 'Rollout of new-ranking on prod' }));
+        yield* play.click(role('option', { name: '25%' }));
+        yield* play.click(role('switch', { name: 'source-health on prod' }));
+        // Shown as asked, with what's served until it's applied; nothing was sent.
+        yield* play.expect(role('combobox', { name: 'Rollout of new-ranking on prod' })).toHaveText(/25%/);
+        yield* play.expect(Locator.text('was on for 50%').pipe(inside(rowOf('new-ranking')))).toExist();
+        yield* play.expect(role('switch', { name: 'source-health on prod' })).toBeChecked(false);
+        yield* play.expect(bar).toHaveText(/2 changes on/);
+        yield* play.click(button('Review').pipe(inside(bar)));
+        const dialog = review('Change 2 flags');
+        yield* play.expect(dialog).toHaveText(/rollout50%.*rollout25%/);
+        yield* play.expect(dialog).toHaveText(/rollout100%.*rolloutoff/);
+        yield* play.click(confirmButton('Apply 2 changes on prod').pipe(inside(dialog)));
+        yield* play.expect(Locator.text('Changed 2 flags on prod')).toExist();
+        yield* play.expect(dialog).toBeAbsent();
+        yield* play.expect(bar).toBeAbsent();
+        yield* play.expect(role('combobox', { name: 'Rollout of new-ranking on prod' })).toHaveText(/25%/);
+        yield* play.expect(role('switch', { name: 'source-health on prod' })).toBeChecked(false);
+        yield* play.expect(Locator.text('was on for 50%')).toBeAbsent();
+      }),
+    ),
+  );
+
+  it.live('putting a control back as it is served leaves nothing to review', () =>
+    withConsole('/apps/atlas/flags', (play) =>
+      Effect.gen(function* () {
+        const toggle = role('switch', { name: 'source-health on prod' });
+        yield* play.click(toggle);
+        yield* play.expect(bar).toHaveText(/1 change on/);
+        yield* play.click(toggle);
+        yield* play.expect(bar).toBeAbsent();
+        // Discard does the same for all of them.
+        yield* play.click(toggle);
+        yield* play.click(button('Discard').pipe(inside(bar)));
+        yield* play.expect(bar).toBeAbsent();
         yield* play.expect(toggle).toBeChecked();
-        yield* play.click(confirmButton('Turn new-ranking off').pipe(Locator.inside(dialog)));
-        yield* play.expect(Locator.text('new-ranking is off on prod')).toExist();
+      }),
+    ),
+  );
+
+  it.live("a preview's flag changes at once, with Undo", () =>
+    withConsole('/apps/atlas/flags', (play) =>
+      Effect.gen(function* () {
+        const toggle = role('switch', { name: 'source-health on pr-41' });
+        yield* play.click(toggle);
+        yield* play.expect(Locator.text('source-health is off on pr-41')).toExist();
         yield* play.expect(toggle).toBeChecked(false);
-        // The toast's Undo puts it back without asking again.
-        yield* play.click(HtmlLocator.role('button', { name: 'Undo' }));
-        yield* play.expect(Locator.text('Turned new-ranking back on')).toExist();
+        yield* play.expect(bar).toBeAbsent();
+        yield* play.click(button('Undo'));
+        yield* play.expect(Locator.text('source-health is on for everyone again on pr-41')).toExist();
         yield* play.expect(toggle).toBeChecked();
+      }),
+    ),
+  );
+
+  it.live('what was queued goes along to the flag’s own page', () =>
+    withConsole('/apps/atlas/flags', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(role('switch', { name: 'source-health on prod' }));
+        yield* (yield* Router.Router).navigate('/apps/atlas/flags/source-health');
+        yield* TestHost.settle;
+        yield* play.expect(role('heading', { name: 'source-health' })).toExist();
+        yield* play.expect(role('switch', { name: 'source-health on prod' })).toBeChecked(false);
+        yield* play.expect(Locator.text('Not applied yet')).toExist();
+        yield* play.expect(bar).toHaveText(/1 change on/);
+        yield* play.click(button('Discard').pipe(inside(bar)));
+        yield* play.expect(Locator.text('Not applied yet')).toBeAbsent();
+        yield* play.expect(role('switch', { name: 'source-health on prod' })).toBeChecked();
+      }),
+    ),
+  );
+
+  it.live('flags that could not be read are one row, with Retry', () =>
+    withConsole(
+      '/apps/atlas/flags',
+      (play) =>
+        Effect.gen(function* () {
+          yield* TestHost.settle;
+          yield* play.expect(Locator.text('Couldn’t load the flags')).toExist();
+          yield* play.expect(button('Retry')).toExist();
+          yield* play.expect(Locator.text('No flags declared')).toBeAbsent();
+        }),
+      { failing: /\/flags\?stage=prod/ },
+    ),
+  );
+
+  it.live('an app without flags is told where they are declared', () =>
+    withConsole('/apps/shortlinks/flags', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(Locator.text('shortlinks has no flags on prod')).toExist();
+        yield* play.expect(role('searchbox', { name: 'Filter flags' })).toBeAbsent();
       }),
     ),
   );
 });
 
 describe('flag', () => {
-  it.live('rules change after a confirmation that says what changes', () =>
+  it.live('on production, its rules are changed by one review of what is different', () =>
     withConsole('/apps/atlas/flags/new-ranking', (play) =>
       Effect.gen(function* () {
-        const who = HtmlLocator.role('textbox', { name: 'Email or user hash' });
-        yield* play.type(who, 'Ada@Example.com');
+        const who = role('textbox', { name: 'Pin a user' });
+        // Neither an address nor a hash.
+        yield* play.type(who, 'jo marsh');
         yield* play.submit(who);
-        yield* play.expect(Locator.text('ada@example.com')).toExist();
+        yield* play.expect(role('alert')).toExist();
+        yield* play.type(who, 'Sam-Ferris@Example.com');
+        yield* play.submit(who);
+        yield* play.expect(button('Unpin sam-ferris@example.com')).toExist();
+        yield* play.change(role('slider', { name: 'Rollout on prod' }), '75');
+        yield* play.expect(bar).toHaveText(/1 change on/);
+        yield* play.expect(Locator.text('Not applied yet')).toExist();
         expect(unnamedControls(play.root.container)).toEqual([]);
-        yield* play.click(HtmlLocator.role('button', { name: 'Save rules' }));
-        const dialog = HtmlLocator.role('alertdialog', { name: 'Change the rules for new-ranking on prod?' });
-        yield* play.expect(Locator.text('1 user pinned').pipe(Locator.inside(dialog))).toExist();
-        yield* play.click(confirmButton('Save rules').pipe(Locator.inside(dialog)));
-        yield* play.expect(Locator.text('Rules saved')).toExist();
-        yield* play.expect(HtmlLocator.role('button', { name: 'Unpin ada@example.com' })).toExist();
-        // Unpinning takes the button pressed with its row: focus goes back to the field.
-        yield* play.click(HtmlLocator.role('button', { name: 'Unpin ada@example.com' }));
+        yield* play.click(button('Review').pipe(inside(bar)));
+        const dialog = review('Roll new-ranking out to 75%');
+        yield* play.expect(dialog).toHaveText(/sam-ferris@example\.com/);
+        yield* play.click(confirmButton('Apply on prod').pipe(inside(dialog)));
+        yield* play.expect(Locator.text('new-ranking is on for 75% on prod')).toExist();
+        yield* play.expect(bar).toBeAbsent();
+        yield* play.expect(button('Unpin sam-ferris@example.com')).toExist();
+        // Unpinning takes the button pressed with it: focus goes to the field.
+        yield* play.click(button('Unpin sam-ferris@example.com'));
         yield* play.expect(who).toBeFocused();
       }),
     ),
   );
 
-  it.live(
-    'a running experiment shows each variant against the control, and stopping it asks what ships',
-    () =>
-      withConsole('/apps/atlas/flags/search-layout', (play) =>
-        Effect.gen(function* () {
-          // The experiment sets who gets what: its split in place of the rollout's controls, said
-          // by its shares and variants (an experiment's id is a ULID when it was started here).
-          const rules = HtmlLocator.role('region', { name: 'Rules' });
-          yield* play
-            .expect(Locator.text('Split 50/50').pipe(Locator.inside(rules)))
-            .toHaveText('Split 50/50 between list and cards');
-          yield* play.expect(Locator.text('Set by its running experiment')).toExist();
-          yield* play.expect(HtmlLocator.role('spinbutton', { name: 'Rollout' })).toBeAbsent();
-          const experiments = HtmlLocator.role('region', { name: 'Experiments' });
-          const table = HtmlLocator.role('table').pipe(Locator.inside(experiments));
-          yield* play.expect(table).toExist();
-          for (const header of [
-            'Exposed',
-            'Converted',
-            'Rate',
-            'Lift',
-            '95% interval, pts',
-            'Chance to beat control',
-          ])
-            yield* play
-              .expect(HtmlLocator.role('columnheader', { name: header }).pipe(Locator.inside(table)))
-              .toExist();
-          yield* play.expect(Locator.text('Control', { exact: true }).pipe(Locator.inside(table))).toExist();
-          // Its results came with the list: none of their own.
-          expect(requested.filter((u) => u.includes('/experiments/x_layout'))).toEqual([]);
-          // One runs at a time: no starting another.
-          yield* play.expect(HtmlLocator.role('button', { name: 'Start experiment' })).toBeAbsent();
-          yield* play.click(HtmlLocator.role('button', { name: 'Stop experiment' }));
-          const dialog = HtmlLocator.role('alertdialog', { name: 'Stop the experiment on search-layout?' });
-          yield* play
-            .expect(Locator.text('Results stay on this page.').pipe(Locator.inside(dialog)))
-            .toHaveText('Results stay on this page. After stopping, search-layout:');
-          yield* play.expect(HtmlLocator.role('radio').pipe(Locator.inside(dialog))).toHaveCount(3);
-          // Decided: stopping ships the winner unless told otherwise.
-          yield* play.expect(HtmlLocator.role('radio', { name: /Ships cards/ })).toBeChecked();
-          yield* play.expect(confirmButton('Stop and ship cards').pipe(Locator.inside(dialog))).toExist();
-          yield* play.click(HtmlLocator.role('radio', { name: /^Turns off/ }));
-          yield* play.expect(confirmButton('Stop and turn off').pipe(Locator.inside(dialog))).toExist();
-        }),
-      ),
+  it.live('on a preview they change at once', () =>
+    withConsole('/apps/atlas/flags/new-ranking?stage=pr-41', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(button('Unpin demo@example.com'));
+        yield* play.expect(Locator.text('Changed who is pinned to new-ranking on pr-41')).toExist();
+        yield* play.expect(button('Unpin demo@example.com')).toBeAbsent();
+        yield* play.click(button('Undo'));
+        yield* play.expect(button('Unpin demo@example.com')).toExist();
+        yield* play.expect(bar).toBeAbsent();
+      }),
+    ),
   );
 
-  it.live(
-    "one the live deployment dropped shows its kept rules in controls that can't change them, and can be deleted",
-    () =>
-      withConsole('/apps/atlas/flags/digest-preview', (play) =>
-        Effect.gen(function* () {
-          yield* play.expect(Locator.text('Not declared')).toExist();
-          const rules = HtmlLocator.role('region', { name: 'Rules' });
-          yield* play
-            .expect(Locator.text('Not served: everyone gets false.').pipe(Locator.inside(rules)))
-            .toExist();
-          yield* play.expect(Locator.text('ada@example.com').pipe(Locator.inside(rules))).toExist();
-          yield* play
-            .expect(Locator.text('Kept until you delete them.').pipe(Locator.inside(rules)))
-            .toExist();
-          // The same controls as a declared flag's, holding its kept rules, off.
-          yield* play
-            .expect(HtmlLocator.role('spinbutton', { name: 'Rollout' }).pipe(Locator.inside(rules)))
-            .toHaveAttribute('disabled', '');
-          yield* play
-            .expect(HtmlLocator.role('textbox', { name: 'Email or user hash' }).pipe(Locator.inside(rules)))
-            .toHaveAttribute('disabled', '');
-          yield* play
-            .expect(HtmlLocator.role('button', { name: 'Save rules' }).pipe(Locator.inside(rules)))
-            .toHaveAttribute('aria-disabled', 'true');
-          yield* play
-            .expect(HtmlLocator.role('button', { name: 'Delete rules for digest-preview' }))
-            .toExist();
-          // Nothing can run on it: Start is off, and the empty card says why.
-          yield* play.expect(HtmlLocator.role('heading', { name: 'Experiments' })).toExist();
-          yield* play.expect(Locator.text('Only a declared flag can run one.')).toExist();
-          yield* play
-            .expect(HtmlLocator.role('button', { name: 'Start experiment' }))
-            .toHaveAttribute('aria-disabled', 'true');
-        }),
-      ),
+  it.live('its stages are a press apart', () =>
+    withConsole('/apps/atlas/flags/new-ranking', (play) =>
+      Effect.gen(function* () {
+        const stages = role('group', { name: 'Stage' });
+        yield* play.click(button('pr-41').pipe(inside(stages)));
+        expect((yield* currentRoute).search).toMatchObject({ stage: 'pr-41' });
+        yield* play.expect(role('heading', { name: 'Who gets it on pr-41' })).toExist();
+      }),
+    ),
   );
 
-  it.live('starting an experiment takes a goal, a split and a rollout, and a person', () =>
+  it.live('another stage’s rules are waited for, not set from this one’s', () =>
+    withConsole(
+      '/apps/atlas/flags/new-ranking',
+      (play) =>
+        Effect.gen(function* () {
+          yield* play.expect(role('slider', { name: 'Rollout on prod' })).toExist();
+          yield* play.click(button('pr-41').pipe(inside(role('group', { name: 'Stage' }))));
+          yield* play.expect(role('slider')).toBeAbsent();
+          yield* play.expect(button(/^Unpin /)).toBeAbsent();
+          answerHeld();
+          yield* play.expect(button('Unpin demo@example.com')).toExist();
+        }),
+      { held: /\/flags\?stage=pr-41/ },
+    ),
+  );
+
+  it.live('its header names what evaluates it, each a way there', () =>
     withConsole('/apps/atlas/flags/source-health', (play) =>
       Effect.gen(function* () {
-        // Its stopped experiment stays listed.
-        yield* play.expect(HtmlLocator.role('heading', { name: 'Past experiments' })).toExist();
-        yield* play.click(HtmlLocator.role('button', { name: 'Start experiment' }));
-        const dialog = HtmlLocator.role('dialog');
-        for (const [role, name] of [
-          ['combobox', 'Goal'],
-          ['spinbutton', 'Weight of false'],
-          ['spinbutton', 'Weight of true'],
-          ['spinbutton', 'In the experiment'],
-        ] as const)
-          yield* play.expect(HtmlLocator.role(role, { name }).pipe(Locator.inside(dialog))).toExist();
-        expect(unnamedControls(play.root.container)).toEqual([]);
-        const start = HtmlLocator.role('button', { name: 'Start experiment' }).pipe(Locator.inside(dialog));
-        // Enter before it's ready says what's missing and goes to it.
-        yield* play.expect(start).toHaveAttribute('aria-describedby');
-        yield* play.expect(Locator.text('Needs a goal.').pipe(Locator.inside(dialog))).toExist();
-        yield* play.submit(Locator.tag('form').pipe(Locator.inside(dialog)));
-        yield* play.expect(HtmlLocator.role('combobox', { name: 'Goal' })).toBeFocused();
-        yield* play.click(HtmlLocator.role('combobox', { name: 'Goal' }));
-        yield* play.click(HtmlLocator.role('option', { name: 'item.saved' }));
-        yield* play.expect(Locator.text('Needs a goal.').pipe(Locator.inside(dialog))).toBeAbsent();
-        yield* play.expect(start).toHaveAttribute('data-agent-confirm', 'Start experiment');
-        yield* play.click(start);
-        // Named by its flag, not by its id.
-        yield* play.expect(Locator.text('Started an experiment on source-health')).toExist();
-        expect((yield* currentRoute).search).toHaveProperty('experiment');
-        yield* play.expect(HtmlLocator.role('button', { name: 'Stop experiment' })).toExist();
+        yield* play
+          .expect(role('link', { name: 'GET /api/sources' }))
+          .toHaveAttribute('href', /^\/apps\/atlas\/logs\?.*%2Fapi%2Fsources/);
+        yield* play
+          .expect(role('link', { name: 'refresh' }))
+          .toHaveAttribute('href', '/apps/atlas/jobs/queue/refresh');
       }),
     ),
   );
 
-  it.live('a running experiment holds the rollout: its split, and a way to it that marks its arrival', () =>
+  it.live('a running experiment sets who gets what, and shows how sure its difference is', () =>
     withConsole('/apps/atlas/flags/search-layout', (play) =>
       Effect.gen(function* () {
-        const rollout = HtmlLocator.role('region', { name: 'Rollout' });
-        yield* play.expect(rollout).toHaveText(/Split 50\/50 between list and cards/);
-        // Its goal, who started it and its share are the Experiments card's subtitle, said once.
-        yield* play.expect(Locator.text('Goal item.saved').pipe(Locator.inside(rollout))).toBeAbsent();
-        yield* play.expect(Locator.text('of users and sessions').pipe(Locator.inside(rollout))).toBeAbsent();
-        const card = HtmlLocator.role('region', { name: /^Experiments/ });
-        yield* play.expect(card).toHaveText(/Goal item\.saved · started .+ ago by demo/);
-        yield* play.click(
-          HtmlLocator.role('button', { name: 'View experiment' }).pipe(Locator.inside(rollout)),
-        );
-        yield* play.expect(card).toBeFocused();
-        yield* play.expect(card).toHaveAttribute('data-landing');
+        const rules = role('region', { name: 'Who gets it on prod' });
+        yield* play.expect(Locator.text('On for its experiment').pipe(inside(rules))).toExist();
+        yield* play.expect(Locator.text('split 50/50 list and cards').pipe(inside(rules))).toExist();
+        yield* play.expect(role('slider')).toBeAbsent();
+        yield* play.expect(role('switch', { name: 'search-layout on prod' })).toBeAbsent();
+        const table = role('table').pipe(inside(role('region', { name: 'Experiment' })));
+        for (const header of ['Variant', 'Exposed', 'Conversion', 'Difference, 95% interval'])
+          yield* play.expect(role('columnheader', { name: header }).pipe(inside(table))).toExist();
+        yield* play
+          .expect(having(role('row').pipe(inside(table)), Locator.text('cards')))
+          .toHaveText(/\+\d\.\d pts.*\+\d\.\d to \+\d\.\d/);
+        // Its results came with the list.
+        expect(requested.filter((url) => url.includes('/experiments/x_layout'))).toEqual([]);
+        yield* play.expect(button('Start experiment')).toBeAbsent();
       }),
     ),
   );
 
-  it.live(
-    "a flag's page remembers its variants and experiment, so its next load is drawn in that shape",
-    () => {
-      storage();
-      return withConsole('/apps/atlas/flags/search-layout', (play) =>
-        Effect.gen(function* () {
-          yield* play.expect(HtmlLocator.role('button', { name: 'Stop experiment' })).toExist();
-          const flag = seen.read('atlas/prod/search-layout');
-          expect(flag?.flag).toMatchObject({ name: 'search-layout', variants: ['list', 'cards'] });
-          expect(flag?.running?.id).toBe('x_layout');
-          expect(flag?.past).toBe(0);
-          // Another flag is its own.
-          expect(seen.read('atlas/prod/new-ranking')).toBeNull();
-        }),
-      );
-    },
+  it.live('stopping an experiment asks what the flag serves after, choosing nothing itself', () =>
+    withConsole('/apps/atlas/flags/search-layout', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(button('Stop experiment'));
+        const dialog = review('Stop the experiment on search-layout');
+        const stop = confirmButton('Stop experiment on prod').pipe(inside(dialog));
+        yield* play.expect(role('radio').pipe(inside(dialog))).toHaveCount(3);
+        yield* play.expect(role('radio', { name: /^Everyone gets cards/ })).toBeChecked(false);
+        yield* play.expect(stop).toHaveAttribute('aria-disabled', 'true');
+        // Seen, not only read out with the button.
+        const why = Locator.text('Choose what the flag serves after.').pipe(inside(dialog));
+        yield* play.expect(why).toExist();
+        yield* play.click(role('radio', { name: /^Everyone gets cards/ }));
+        yield* play.click(stop);
+        yield* play.expect(Locator.text('Stopped the experiment: everyone on prod gets cards')).toExist();
+        yield* play.expect(button('Start experiment')).toExist();
+        yield* play.expect(role('combobox', { name: 'Variant on prod' })).toHaveText(/cards/);
+        yield* play.expect(role('heading', { name: 'Past experiments' })).toExist();
+      }),
+    ),
   );
 
-  it.live(
-    "a flag's page remembers the stage's flags, so a link to one it doesn't have loads as a header only",
-    () => {
-      storage();
-      return withConsole('/apps/atlas/flags/checkout-v2', (play) =>
+  it.live('starting one takes a goal, and says so until it has one', () =>
+    withConsole('/apps/atlas/flags/source-health', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(button('Start experiment'));
+        const dialog = review('Start an experiment on source-health');
+        for (const [kind, name] of [
+          ['combobox', 'Goal'],
+          ['spinbutton', 'Weight of off'],
+          ['spinbutton', 'Weight of on'],
+          ['spinbutton', 'Users and sessions in it, in percent'],
+        ] as const)
+          yield* play.expect(role(kind, { name }).pipe(inside(dialog))).toExist();
+        const start = confirmButton('Start experiment on prod').pipe(inside(dialog));
+        yield* play.expect(start).toHaveAttribute('aria-disabled', 'true');
+        yield* play.expect(role('status').pipe(inside(dialog))).toHaveText(/goal/);
+        expect(unnamedControls(play.root.container)).toEqual([]);
+        yield* play.click(role('combobox', { name: 'Goal' }));
+        yield* play.click(role('option', { name: 'item.saved' }));
+        yield* play.click(start);
+        yield* play.expect(Locator.text('Started an experiment on source-health on prod')).toExist();
+        yield* play.expect(button('Stop experiment')).toExist();
+      }),
+    ),
+  );
+
+  it.live('a past experiment opens in place, at an address of its own', () =>
+    withConsole('/apps/atlas/flags/source-health', (play) =>
+      Effect.gen(function* () {
+        const row = role('button', { name: /Goal a view of \/sources\/:id/ });
+        yield* play.expect(row).toHaveAttribute('aria-expanded', 'false');
+        yield* play.click(row);
+        yield* play.expect(row).toHaveAttribute('aria-expanded', 'true');
+        expect((yield* currentRoute).search).toMatchObject({ experiment: 'x_health' });
+        yield* play.expect(role('table').pipe(inside(role('region', { name: 'Experiment' })))).toExist();
+        yield* play.click(row);
+        expect((yield* currentRoute).search).not.toHaveProperty('experiment', 'x_health');
+      }),
+    ),
+  );
+
+  it.live("one that's no longer declared shows the rules kept of it, which can only be deleted", () =>
+    withConsole('/apps/atlas/flags/digest-preview', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(Locator.text('Not declared')).toExist();
+        yield* play.expect(role('switch')).toBeAbsent();
+        yield* play.expect(role('textbox', { name: 'Pin a user' })).toBeAbsent();
+        yield* play.expect(button('Start experiment')).toBeAbsent();
+        yield* play.click(button('Delete rules…'));
+        const dialog = review('Delete the rules of digest-preview');
+        yield* play.expect(dialog).toHaveText(/pinned/);
+        yield* play.click(confirmButton('Delete rules on prod').pipe(inside(dialog)));
+        yield* play.expect(Locator.text('Deleted the rules of digest-preview on prod')).toExist();
+        expect((yield* currentRoute)._tag).toBe('Flags');
+        yield* play.expect(rowOf('new-ranking')).toExist();
+        yield* play.expect(rowOf('digest-preview')).toBeAbsent();
+      }),
+    ),
+  );
+
+  it.live('a history none of the newest changes are in says so, and looks further back', () =>
+    withConsole(
+      '/apps/atlas/flags/new-ranking',
+      (play) =>
         Effect.gen(function* () {
-          yield* play.expect(Locator.text('No flag checkout-v2 on prod')).toExist();
-          const names = listed.read('atlas/prod')?.map((flag) => flag.name);
-          expect(names).toContain('new-ranking');
-          expect(names).not.toContain('checkout-v2');
+          const history = role('region', { name: 'History' });
+          yield* play.expect(Locator.text('No recent changes.').pipe(inside(history))).toExist();
+          yield* play.click(button('Look further back'));
+          yield* play.expect(role('listitem').pipe(inside(history), first)).toExist();
+          yield* play.expect(Locator.text('No recent changes.')).toBeAbsent();
         }),
-      );
-    },
+      { amended: emptyFirstPage('flags') },
+    ),
+  );
+
+  it.live("its history puts production's change back after a review, and a preview's at once", () =>
+    withConsole('/apps/atlas/flags/new-ranking', (play) =>
+      Effect.gen(function* () {
+        const history = role('region', { name: 'History' });
+        const changes = role('listitem').pipe(inside(history));
+        const revert = button(/^Revert the change/);
+        yield* play.expect(first(changes)).toHaveText(/prod.*25% → 50%/);
+        yield* play.click(revert.pipe(inside(first(changes))));
+        const dialog = review('Revert new-ranking');
+        yield* play.click(confirmButton('Revert on prod').pipe(inside(dialog)));
+        yield* play.expect(Locator.text('Reverted new-ranking on prod')).toExist();
+        yield* play
+          .expect(role('slider', { name: 'Rollout on prod' }))
+          .toHaveAttribute('aria-valuetext', '25%');
+        yield* play.expect(first(changes)).toHaveText(/50% → 25%/);
+        // The preview's own.
+        const preview = first(having(changes, Locator.text('pr-41')));
+        yield* play.click(revert.pipe(inside(preview)));
+        yield* play.expect(Locator.text('Reverted new-ranking on pr-41')).toExist();
+        yield* play.expect(button('Undo')).toExist();
+      }),
+    ),
   );
 
   it.live("a flag the stage doesn't have says so, in the tab's title too", () =>
     withConsole('/apps/atlas/flags/nope', (play) =>
       Effect.gen(function* () {
-        yield* play.expect(Locator.text('No flag nope on prod')).toExist();
-        expect(play.root.head().title).toBe('Not found · atlas · Platform');
+        yield* play.expect(role('heading', { name: 'No flag nope on prod' })).toExist();
+        yield* play.expect(role('link', { name: 'All flags' })).toExist();
+        expect(play.root.head().title).toMatch(/^Not found/);
       }),
+    ),
+  );
+
+  it.live('one that could not be read keeps its name, and offers Retry', () =>
+    withConsole(
+      '/apps/atlas/flags/new-ranking',
+      (play) =>
+        Effect.gen(function* () {
+          yield* TestHost.settle;
+          yield* play.expect(role('heading', { name: 'new-ranking' })).toExist();
+          yield* play.expect(Locator.text('Couldn’t load new-ranking')).toExist();
+          yield* play.expect(button('Retry')).toExist();
+        }),
+      { failing: /\/flags\?stage=prod/ },
     ),
   );
 });

@@ -1,658 +1,430 @@
 /**
- * A flag's rules, as a draft: how much of the stage is rolled out, the
- * variant the rollout gets, and the users it pins whatever the rollout. Saving
- * asks first, saying what changes. While a running experiment sets the
- * rollout and split, only the pinned users change; a flag the live deployment
- * dropped shows its kept rules in the same controls, off, and says why.
- *
- * The owner keys it by the flag's state, so a saved change (or anyone else's)
- * starts the draft again from what the stage now serves.
+ * Who gets a flag on a stage: its switch, the users pinned to a value of their own, and how much of
+ * everyone else is rolled out to, in the order they're decided. A running experiment sets the rollout
+ * itself, so only the pins can be changed until it's stopped. On production a change waits for its
+ * review, and each part that would change says what it was.
  */
-import { type FlagState, FlagSummary, type UpdateFlagRequest } from '@ericminassian/platform-core';
+import {
+  FlagSummary,
+  flagVariants,
+  isFlagUser,
+  MAX_FLAG_USERS,
+  PROD_STAGE,
+  UpdateFlagRequest,
+} from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Schema, Stream } from 'effect';
-import { Command, Subscription, UiSchema, type View } from 'effect/ui';
+import { absurd, Schema } from 'effect';
+import { Command, UiSchema, type View } from 'effect/ui';
 import { Html, HtmlCommand } from 'effect/ui/html';
 import { ToastProvider } from 'effect/ui/kit';
-import { failureMessage } from '#domain/errors';
-import { fmtNum } from '#domain/format';
-import { ConfirmDialog } from '../../ui/Confirm.ts';
+import { WorkKey } from '../../shell/WorkKey.ts';
+import { HoldsHeights } from '../../ui/held.ts';
+import { HelpTip } from '../../ui/HelpTip.ts';
 import { Icon } from '../../ui/Icon.ts';
-import { Button, Ghost, IconButton, Skeleton, SkeletonText } from '../../ui/parts.ts';
+import { Button, Section } from '../../ui/parts.ts';
 import { SelectField } from '../../ui/SelectField.ts';
-import { UpdateFlag } from './commands.ts';
-import { rulesText, servedOf, splitOf, variantsOf } from './parts.ts';
+import { askFor, changedOffer, controlId, flagAnswers, flagNow, refusedToast } from './changes.ts';
+import {
+  defaultOf,
+  differences,
+  isOn,
+  servedOf,
+  share,
+  splitText,
+  switched,
+  variantLabel,
+} from './settings.ts';
 
-const Draft = Schema.Struct({
-  rollout: Schema.Finite,
-  serve: Schema.String,
-  users: Schema.Record(Schema.String, Schema.String),
-});
-type Draft = typeof Draft.Type;
+/** The slider's marks, each a press away. */
+const MARKS = [0, 25, 50, 75, 100];
 
-const draftOf = (s: FlagState): Draft => ({ rollout: s.rollout, serve: servedOf(s), users: s.users ?? {} });
-
-/**
- * How a flag's rules can change: by hand; only the pinned users while a running experiment sets the
- * rollout and split; not at all while the live deployment doesn't declare the flag.
- */
-const modeOf = (flag: FlagSummary) =>
-  !flag.declared ? 'kept' : flag.state.experiment !== undefined ? 'experiment' : 'edit';
-
-/**
- * The footer's words in each mode. A kept flag's are short enough to share a phone's line with
- * Save, as an editable one's do: the card is as tall either way, so a flag read on a first visit
- * (drawn editable) lands without moving what's under it.
- */
-const FOOTER = {
-  experiment: 'Until it stops, only pinned users change.',
-  edit: 'Changes apply without a deploy.',
-  kept: 'Kept until you delete them.',
-} as const;
-
-/**
- * The line under Rules: who gets what, which for a kept flag is everyone its default; while an
- * experiment holds it, that it does (its split is the first thing under it).
- */
-const summaryOf = (flag: FlagSummary) => {
-  const mode = modeOf(flag);
-  return mode === 'kept'
-    ? `Not served: everyone gets ${variantsOf(flag)[0] ?? 'false'}.`
-    : mode === 'experiment'
-      ? 'Set by its running experiment'
-      : rulesText(flag.state);
-};
-
-/**
- * "Split 50/50 between `list` and `cards`", each variant in code, as `words` and `mono` draw them
- * (the words themselves, or their shimmers while the flag is read).
- */
-const splitLine = <W, C>(
-  split: Readonly<Record<string, number>>,
-  words: (text: string) => W,
-  mono: (text: string) => C,
-): Array<W | C | null> => {
-  const { shares, variants } = splitOf(split);
-  return [
-    words(`Split ${shares} between `),
-    ...variants.flatMap((v, i) => [
-      i === 0 ? null : words(i === variants.length - 1 ? ' and ' : ', '),
-      mono(v),
-    ]),
-  ];
-};
-
-/**
- * The on-or-off flag's Rollout field a page draws while it doesn't know the flag (a link with
- * nothing to go on), as its loading card has it. A running experiment's lines lie on its room
- * (`experimentRollout`), however the page got there.
- */
-const rolloutRoom = <M>(h: Html.H<M>, fallback: string) =>
-  h.div
-    .class('field')
-    .children(
-      h.span.class('field-label').children('Rollout'),
-      h.span
-        .class('flex items-center gap-2')
-        .children(
-          Skeleton(h, 'h-(--control-height) w-28 rounded-(--radius-control)'),
-          h.span.class('t-secondary').children('%'),
-        ),
-      h.span
-        .class('field-hint')
-        .children(
-          SkeletonText(h, 'Share of users and sessions in the rollout; the rest get '),
-          h.code.class('mono').children(SkeletonText(h, fallback)),
-          SkeletonText(h, '.'),
-        ),
-    );
-
-/**
- * A running experiment's rollout, in lines where the controls go: how it splits the stage, and who
- * gets the fallback when it doesn't hold everyone, with View experiment beside the heading. Its goal,
- * who started it and how many it holds are the Experiments card's subtitle, just under: not said
- * twice. Laid on `rolloutRoom`'s room: a page that drew that field before it knew the flag, and one
- * that came from the list knowing, are as tall, with the pinned users under them (on a phone) at one
- * place. `words` and `mono` draw the words, or their shimmers while the flag is read.
- */
-const experimentRollout = <
-  M,
-  W extends View.Content<M> | string,
-  C extends View.Content<M> | string,
-  V extends View.Input<M>,
->(
-  h: Html.H<M>,
-  options: {
-    readonly state: FlagState;
-    readonly fallback: string;
-    readonly words: (text: string) => W;
-    readonly mono: (text: string) => C;
-    readonly view: V;
-  },
-) => {
-  const { state: s, fallback, words, mono } = options;
-  return h.div.class('grid content-start *:col-start-1 *:row-start-1').children(
-    h.div.class('held invisible').attr('aria-hidden', 'true').children(rolloutRoom(h, fallback)),
-    h.section
-      .class('flex min-w-0 flex-col gap-1')
-      .attr('aria-label', 'Rollout')
-      .children(
-        h.div
-          .class('flex min-w-0 items-baseline justify-between gap-3')
-          .children(h.h3.class('t-heading-xs').children('Rollout'), options.view),
-        h.p
-          .key('split')
-          .children(s.split === undefined ? words(rulesText(s)) : splitLine(s.split, words, mono)),
-        s.rollout >= 100
-          ? null
-          : h.p
-              .key('rest')
-              .class('t-small t-secondary')
-              .children(words(`The other ${fmtNum(100 - s.rollout)}% get `), mono(fallback)),
-      ),
-  );
-};
-
-/** Why a kept flag's rules can't change, on Save. */
-const KEPT_WHY = "The live deployment doesn't declare this flag, so its rules can't change.";
-
-/** What the stage serves of a flag, as a key: the draft starts again from it when it changes. */
-const servedKey = (flag: FlagSummary) => `${flag.updatedAt ?? ''}:${JSON.stringify(flag.state)}`;
-
-/** The fields of a draft that differ from the rules, as the API's change. */
-export const changesOf = (s: FlagState, d: Draft): UpdateFlagRequest => {
-  const was = draftOf(s);
-  return {
-    ...(d.rollout !== was.rollout ? { rollout: d.rollout } : {}),
-    ...(d.serve !== was.serve ? { serve: d.serve } : {}),
-    ...(JSON.stringify(d.users) !== JSON.stringify(was.users) ? { users: { ...d.users } } : {}),
-  };
-};
-
-/** The change in words, for the confirmation. */
-export const describeChanges = (s: FlagState, c: UpdateFlagRequest): string => {
-  const parts: string[] = [];
-  if (c.rollout !== undefined) parts.push(`rollout ${fmtNum(s.rollout)}% → ${fmtNum(c.rollout)}%`);
-  if (c.serve !== undefined) parts.push(`the rollout gets ${c.serve}`);
-  if (c.users !== undefined) {
-    const n = Object.keys(c.users).length;
-    parts.push(n ? `${n} ${n === 1 ? 'user' : 'users'} pinned` : 'no users pinned');
-  }
-  const text = parts.join(', ');
-  return `${text[0]?.toUpperCase() ?? ''}${text.slice(1)}. It applies within 30 seconds${s.enabled ? '' : ', once the flag is on'}.`;
-};
-
-/** An email is matched lowercased; a user hash as it is. */
-const pinKey = (who: string) => (who.trim().includes('@') ? who.trim().toLowerCase() : who.trim());
-
-const PinInput = Html.ref('FlagPin', 'input');
-/** Each pin's Unpin, by user: focus goes to the one beside a pin taken off. */
-const UnpinButton = Html.ref('FlagUnpin', 'button');
+const PinInput = Html.ref('FlagPinInput', 'input');
 
 const RulesMessage = UiSchema.TaggedEnum({
-  ChangedServed: { served: Schema.String },
-  EditedRollout: { value: Schema.String },
-  PickedServe: { variant: Schema.String },
-  EditedWho: { value: Schema.String },
-  PickedPinVariant: { variant: Schema.String },
+  Switched: {},
+  /** The slider moved, before it's let go. */
+  Dragged: { rollout: Schema.String },
+  SetRollout: { rollout: Schema.String },
+  PickedServed: { variant: Schema.String },
+  TypedPin: { value: Schema.String },
+  PickedPinned: { variant: Schema.String },
   SubmittedPin: {},
-  PickedUserVariant: { user: Schema.String, variant: Schema.String },
-  ClickedUnpin: { user: Schema.String },
-  ClickedViewExperiment: {},
-  ClickedDiscard: {},
-  ClickedSave: {},
-  ClickedConfirm: {},
-  RequestedClose: {},
-  Succeeded: {},
-  Failed: { reason: Schema.String },
+  Unpinned: { who: Schema.String },
+  ...flagAnswers,
 });
 type RulesMessage = typeof RulesMessage.Type;
 
-export const RulesEvents = UiSchema.TaggedEnum({
-  /** View experiment, on a running experiment's rollout: its card is the page's to show. */
-  ViewedExperiment: {},
-});
+/** What someone's pinned to unless said otherwise: what the flag is for. */
+const pinnedTo = (flag: FlagSummary) => servedOf({ ...flag.state, serve: undefined });
 
-export const Rules = Html.component({
+/** Whose rules' heights are kept, for the page to hold their room while the flag is read. */
+export const rulesHeld = (app: string, stage: string, flag: string): string =>
+  `flag-rules:${app}/${stage}/${flag}`;
+
+export const FlagRules = Html.component({
   name: 'FlagRules',
-  props: Schema.Struct({
-    app: AppName,
-    stage: StageName,
-    flag: FlagSummary,
-  }),
+  props: Schema.Struct({ app: AppName, stage: StageName, flag: FlagSummary }),
   model: Schema.Struct({
-    draft: Draft,
-    /** The pin field's email or user hash, and the variant it pins. */
-    who: Schema.String,
-    pinVariant: Schema.String,
-    /** `servedKey` of the flag the draft started from. */
-    served: Schema.String,
-    confirming: Schema.Boolean,
-    /** The changes the confirmation names, as they were asked: its words while it fades out. */
-    asked: Schema.String,
-    saving: Schema.Boolean,
-    error: Schema.NullOr(Schema.String),
+    /** A preview's change on its way: the controls show it at once. */
+    asked: Schema.NullOr(UpdateFlagRequest),
+    /** Where the slider is while it's dragged. */
+    dragged: Schema.NullOr(Schema.Finite),
+    pin: Schema.String,
+    /** The variant to pin them to; null for the usual one. */
+    to: Schema.NullOr(Schema.String),
+    problem: Schema.NullOr(Schema.String),
   }),
   message: RulesMessage,
-  events: RulesEvents,
-  restore: (model) => ({ ...model, confirming: false, saving: false, error: null }),
+  reads: { work: { owner: WorkKey, optional: true } },
+  restore: (model) => ({ ...model, asked: null, dragged: null }),
 }).make({
-  init: ($) => {
-    const variants = variantsOf($.props.flag);
-    return {
-      draft: draftOf($.props.flag.state),
-      who: '',
-      pinVariant: variants[1] ?? variants[0]!,
-      served: servedKey($.props.flag),
-      confirming: false,
-      asked: '',
-      saving: false,
-      error: null,
-    };
-  },
-  // A saved change (or anyone else's) starts the draft again from what the stage now serves. The
-  // card stays, so a confirmation that saved it fades out in place and gives focus back to Save.
-  subscriptions: ({ props }) => [
-    Subscription.make('served', servedKey(props.flag), (served) =>
-      Stream.succeed(RulesMessage.ChangedServed({ served })),
-    ),
-  ],
+  init: () => ({ asked: null, dragged: null, pin: '', to: null, problem: null }),
   update: ($, message) => {
-    const { app, stage, flag } = $.props;
-    const m = $.model;
-    const changes = changesOf(flag.state, m.draft);
-    // A kept flag's controls are off; its buttons still take a press, to explain themselves.
-    if (modeOf(flag) === 'kept' && message._tag !== 'ChangedServed') return $.model;
-    return RulesMessage.match(message, {
-      // A change from elsewhere while one is asked about ends the question: it was about the old rules.
-      ChangedServed: ({ served }) =>
-        served === m.served
-          ? $.model
-          : $.evolve({
-              served,
-              draft: draftOf(flag.state),
-              confirming: m.saving && m.confirming,
-            }),
-      EditedRollout: (msg) => {
-        const n = Number(msg.value);
-        // A field emptied while typing keeps the last good number.
-        return msg.value.trim() === '' || !Number.isFinite(n)
-          ? $.model
-          : $.evolve({ draft: (d) => ({ ...d, rollout: Math.max(0, Math.min(100, n)) }) });
-      },
-      PickedServe: (msg) => $.evolve({ draft: (d) => ({ ...d, serve: msg.variant }) }),
-      EditedWho: (msg) => $.evolve({ who: msg.value }),
-      PickedPinVariant: (msg) => $.evolve({ pinVariant: msg.variant }),
-      SubmittedPin: () => {
-        const key = pinKey(m.who);
-        if (key === '') return $.model;
-        // Emptied, the field disables Pin: focus goes back to it for the next one, not to the page.
-        return $.evolve({
-          who: '',
-          draft: (d) => ({ ...d, users: { ...d.users, [key]: m.pinVariant } }),
+    const { model } = $;
+    const places = $.reads.work?.places;
+    const { state: now } = flagNow($.props, places, model.asked);
+    const pins = now.users ?? {};
+    const ask = (change: UpdateFlagRequest) => {
+      const still = $.evolve({ dragged: null });
+      const { queued, sent } = askFor($.props, places, model.asked, change);
+      if (queued !== undefined) return still.send(WorkKey, queued);
+      return sent === undefined ? still : still.evolve({ asked: sent.asked }).run(sent.update);
+    };
+    switch (message._tag) {
+      case 'Switched':
+        return ask(switched(now, !isOn(now)));
+      case 'Dragged':
+        return $.evolve({ dragged: Number(message.rollout) });
+      case 'SetRollout':
+        return ask({ rollout: Number(message.rollout) });
+      case 'PickedServed':
+        return ask({ serve: message.variant });
+      case 'TypedPin':
+        return $.evolve({ pin: message.value, problem: null });
+      case 'PickedPinned':
+        return $.evolve({ to: message.variant });
+      case 'SubmittedPin': {
+        const who = model.pin.trim().toLowerCase();
+        const problem =
+          who === ''
+            ? 'Type an email or a user hash'
+            : !isFlagUser(who)
+              ? 'That’s neither an email nor a user hash'
+              : pins[who] === undefined && Object.keys(pins).length >= MAX_FLAG_USERS
+                ? `A flag pins at most ${MAX_FLAG_USERS} users`
+                : null;
+        const field = HtmlCommand.Focus.make({ ref: PinInput }).pipe(Command.asNoop);
+        return problem !== null
+          ? $.evolve({ problem }).run(field)
+          : ask({ users: { ...pins, [who]: model.to ?? pinnedTo($.props.flag) } })
+              .evolve({ pin: '', to: null, problem: null })
+              .run(field);
+      }
+      case 'Unpinned':
+        return ask({
+          users: Object.fromEntries(Object.entries(pins).filter(([who]) => who !== message.who)),
         }).run(HtmlCommand.Focus.make({ ref: PinInput }).pipe(Command.asNoop));
-      },
-      PickedUserVariant: (msg) =>
-        $.evolve({ draft: (d) => ({ ...d, users: { ...d.users, [msg.user]: msg.variant } }) }),
-      ClickedUnpin: (msg) => {
-        // The Unpin pressed goes with its row: focus goes on to the pin beside it, or the field.
-        const pinned = Object.keys(m.draft.users);
-        const at = pinned.indexOf(msg.user);
-        const beside = pinned[at + 1] ?? pinned[at - 1];
-        return $.evolve({
-          draft: (d) => ({
-            ...d,
-            users: Object.fromEntries(Object.entries(d.users).filter(([u]) => u !== msg.user)),
-          }),
-        }).run(
-          HtmlCommand.Focus.make({
-            ref: at === -1 || beside === undefined ? PinInput : UnpinButton.at(beside),
-          }).pipe(Command.asNoop),
-        );
-      },
-      ClickedViewExperiment: () => $.emit(RulesEvents.ViewedExperiment()),
-      ClickedDiscard: () => $.evolve({ draft: draftOf(flag.state) }),
-      ClickedSave: () =>
-        Object.keys(changes).length === 0 || m.saving
-          ? $.model
-          : $.evolve({ confirming: true, asked: describeChanges(flag.state, changes), error: null }),
-      RequestedClose: () => (m.saving ? $.model : $.evolve({ confirming: false, error: null })),
-      ClickedConfirm: () => {
-        if (m.saving || Object.keys(changes).length === 0) return $.model;
-        return $.evolve({ saving: true, error: null }).run(
-          UpdateFlag.make({ app, stage, flag: flag.name, change: changes }).pipe(
-            Command.match({
-              onSuccess: () => RulesMessage.Succeeded(),
-              onFailure: (failure) => RulesMessage.Failed({ reason: failureMessage(failure) }),
-            }),
-          ),
-        );
-      },
-      Succeeded: () =>
-        $.evolve({ confirming: false, saving: false }).send(ToastProvider, {
-          _tag: 'RequestedAdd',
-          toast: { id: `rules:${flag.name}`, title: 'Rules saved', type: 'success' },
-        }),
-      Failed: (msg) => $.evolve({ saving: false, error: msg.reason }),
-    });
+      case 'Changed':
+        return $.evolve({ asked: null }).send(WorkKey, changedOffer($.props, message));
+      case 'Refused':
+        return $.evolve({ asked: null }).send(ToastProvider, refusedToast($.props, message));
+      default:
+        return absurd<never>(message);
+    }
   },
   view: (h, model) => {
-    const { flag, stage } = h.props;
-    const s = flag.state;
-    const variants = variantsOf(flag);
-    const changes = changesOf(s, model.draft);
-    const changed = Object.keys(changes).length > 0;
-    const mode = modeOf(flag);
-    const kept = mode === 'kept';
-    const variantOptions = variants.map((v) => ({ value: v, label: v, mono: true }));
-    return h.section
-      .class('panel')
-      .attr('aria-labelledby', h.id('title'))
-      .children(
-        h.header
-          .class('panel-header')
-          .children(
-            h.div
-              .class('panel-heading')
-              .children(
-                h.h2.id(h.id('title')).class('panel-title').children('Rules'),
-                h.p.class('panel-description').children(summaryOf(flag)),
-              ),
-          ),
-        h.div.class('panel-body').children(
-          // Who's rolled out beside who's pinned, once the page has room for both.
-          h.div.class('flag-rules').children(
-            mode !== 'experiment'
-              ? h.div.class('flex flex-col gap-5').children(
-                  h.label.class('field').children(
-                    h.span.class('field-label').children('Rollout'),
-                    h.span.class('flex items-center gap-2').children(
-                      h.input
-                        .class('ctl w-28')
-                        .attrs({
-                          type: 'number',
-                          min: '0',
-                          max: '100',
-                          step: '5',
-                          'aria-label': 'Rollout',
-                          disabled: kept ? '' : undefined,
-                        })
-                        .value(String(model.draft.rollout))
-                        .on('input', ({ value }) => RulesMessage.EditedRollout({ value })),
-                      h.span.class('t-secondary').children('%'),
-                    ),
-                    h.span
-                      .class('field-hint')
-                      .children(
-                        'Share of users and sessions in the rollout; the rest get ',
-                        h.code.class('mono').children(variants[0] ?? 'false'),
-                        '.',
-                      ),
-                  ),
-                  flag.variants === undefined
-                    ? null
-                    : h.div.class('field').children(
-                        h.span.class('field-label').attr('aria-hidden', 'true').children('The rollout gets'),
-                        SelectField(h, {
-                          key: 'serve',
-                          props: {
-                            label: 'The rollout gets',
-                            options: variantOptions,
-                            value: model.draft.serve,
-                            disabled: kept,
-                          },
-                          onEmit: { Picked: ({ value }) => RulesMessage.PickedServe({ variant: value }) },
-                        }),
-                      ),
-                )
-              : experimentRollout(h, {
-                  state: s,
-                  fallback: variants[0] ?? 'false',
-                  words: (text) => text,
-                  mono: (v) => h.code.class('mono').children(v),
-                  view: h.button
-                    .class('link t-small shrink-0')
-                    .attr('type', 'button')
-                    .on('click', RulesMessage.ClickedViewExperiment())
-                    .children('View experiment'),
-                }),
-            overrides(h, {
-              variants,
-              users: model.draft.users,
-              locked: kept,
-              who: model.who,
-              pinVariant: model.pinVariant,
-            }),
-          ),
-        ),
-        h.footer.class('panel-footer flex flex-wrap items-center gap-2').children(
-          h.span.key('note').class('t-small t-secondary mr-auto').children(FOOTER[mode]),
-          // Keyed, so Save stays the same button (and keeps focus) as Discard comes and goes.
-          changed
-            ? Button(h, { size: 's', variant: 'link' })
-                .key('discard')
-                .on('click', RulesMessage.ClickedDiscard())
-                .children('Discard')
-            : null,
-          Button(h, { size: 's', variant: 'primary', disabled: kept || !changed || model.saving })
-            .key('save')
-            .attr('title', kept ? KEPT_WHY : undefined)
-            .on('click', RulesMessage.ClickedSave())
-            .children(model.saving ? 'Saving…' : 'Save rules'),
-        ),
-        ConfirmDialog(h, {
-          key: 'confirm',
-          open: model.confirming,
-          title: `Change the rules for ${flag.name} on ${stage}?`,
-          description: model.asked,
-          confirmLabel: 'Save rules',
-          running: model.saving,
-          error: model.error,
-          onConfirm: RulesMessage.ClickedConfirm(),
-          onClose: RulesMessage.RequestedClose(),
+    const { app, stage, flag } = h.props;
+    const { queued, state: now } = flagNow(h.props, h.reads.work?.places, model.asked);
+    const held = flag.state.experiment !== undefined;
+    // Rules nothing reads any more aren't changed, only deleted.
+    const fixed = !flag.declared;
+    const on = isOn(now);
+    const said = (variant: string) => variantLabel(now, variant);
+    const usual = pinnedTo(flag);
+    const pins = Object.entries(now.users ?? {});
+    const same = pins.every(([, variant]) => variant === usual);
+    const rollout = model.dragged ?? now.rollout;
+    const waiting = queued === undefined ? [] : differences(flag.state, queued);
+    return Section(h, {
+      title: `Who gets it on ${stage}`,
+      beside: [
+        HelpTip(h, {
+          key: 'help',
+          props: {
+            label: 'How a flag decides',
+            text: `The first rule that matches decides. ${stage === PROD_STAGE ? 'Changes on prod are reviewed before they apply.' : `Changes on ${stage} apply at once.`} Either way a server or a browser has them within 30 seconds.`,
+          },
         }),
-      );
+      ],
+      end: held
+        ? [h.span.class('flag-master').children('On for its experiment')]
+        : fixed
+          ? [h.span.class('flag-master').children('Not read')]
+          : [
+              h.span
+                .class('flag-master')
+                .id(controlId(stage, flag.name))
+                .children(
+                  h.span.attr('aria-hidden', 'true').children(on ? 'On' : 'Off'),
+                  h.button
+                    .class('toggle')
+                    .attrs({
+                      type: 'button',
+                      role: 'switch',
+                      'aria-checked': on ? 'true' : 'false',
+                      'aria-label': `${flag.name} on ${stage}`,
+                      'aria-busy': model.asked === null ? undefined : 'true',
+                    })
+                    .on('click', RulesMessage.Switched()),
+                ),
+            ],
+      children: [
+        h.ol
+          .class('flag-rules')
+          .onMount(HoldsHeights({ key: rulesHeld(app, stage, flag.name), parts: ':scope > li' }))
+          // With no switch over them, its controls are the pins'.
+          .attr('id', held || fixed ? controlId(stage, flag.name) : undefined)
+          .children(
+            rule(h, 1, [
+              h.div
+                .class('flag-rule-head')
+                .children(
+                  h.b.children('Pinned users'),
+                  h.span
+                    .class('t-secondary')
+                    .children(
+                      !on && !held
+                        ? 'get theirs only while the flag is on'
+                        : same
+                          ? now.variants === undefined
+                            ? 'always get it on'
+                            : `always get ${said(usual)}`
+                          : 'always get what they’re pinned to',
+                    ),
+                ),
+              h.div.class('flag-pins').children(
+                pins.length === 0 && fixed ? h.span.class('t-secondary').children('Nobody pinned') : null,
+                ...pins.map(([who, variant]) =>
+                  h.span
+                    .key(`pin:${who}`)
+                    .class('flag-pin')
+                    .children(
+                      h.span.class('mono truncate').attr('title', who).children(who),
+                      variant === usual ? null : h.span.class('flag-pin-to').children(said(variant)),
+                      fixed
+                        ? null
+                        : h.button
+                            .attrs({
+                              type: 'button',
+                              'aria-label': `Unpin ${who}`,
+                              title: `Unpin ${who}`,
+                              'data-hit': '',
+                            })
+                            .on('click', RulesMessage.Unpinned({ who }))
+                            .children(Icon(h, 'x', 's')),
+                    ),
+                ),
+                fixed ? null : pinForm(h, { model, variants: flagVariants(now), usual, said }),
+              ),
+              model.problem === null
+                ? null
+                : h.p.class('flag-pin-problem').attr('role', 'alert').children(model.problem),
+            ]),
+            rule(h, 2, [
+              h.div.class('flag-rule-head').children(
+                h.b.children(on || held ? 'Everyone else' : 'Everyone'),
+                ...(held
+                  ? [
+                      h.span
+                        .class('t-secondary')
+                        .children(
+                          `split ${splitText(flag.state)}${now.rollout >= 100 ? '' : `, ${share(now.rollout)} of them; the rest get ${said(defaultOf(now))}`}`,
+                        ),
+                    ]
+                  : !on
+                    ? [
+                        h.span
+                          .class('t-secondary')
+                          .children(
+                            now.variants === undefined
+                              ? `gets it off: the flag is off on ${stage}`
+                              : `gets ${defaultOf(now)}: the flag is off on ${stage}`,
+                          ),
+                      ]
+                    : now.variants === undefined
+                      ? [h.span.class('t-secondary').children('gets it on at')]
+                      : [
+                          h.span.class('t-secondary').children('gets'),
+                          fixed
+                            ? h.span.class('mono').children(servedOf(now))
+                            : SelectField(h, {
+                                key: 'served',
+                                props: {
+                                  label: `Variant on ${stage}`,
+                                  size: 's',
+                                  value: servedOf(now),
+                                  options: flagVariants(now).map((variant) => ({
+                                    value: variant,
+                                    label: variant,
+                                  })),
+                                },
+                                onEmit: {
+                                  Picked: ({ value }) => RulesMessage.PickedServed({ variant: value }),
+                                },
+                              }),
+                          h.span
+                            .class('t-secondary')
+                            .children(servedOf(now) === defaultOf(now) ? 'whatever the rollout' : 'at'),
+                        ]),
+                held
+                  ? null
+                  : HelpTip(h, {
+                      key: 'buckets',
+                      props: {
+                        label: 'How the rollout picks people',
+                        text: `Each user keeps their place, so the ones who have it still do as it grows. Visitors who aren’t signed in are picked by session.${now.variants === undefined ? '' : ` Whoever isn’t in it gets ${defaultOf(now)}.`}`,
+                      },
+                    }),
+                on && !held
+                  ? h.span
+                      .class('flag-share-big tabular')
+                      .attr('aria-hidden', 'true')
+                      .children(share(rollout))
+                  : null,
+              ),
+              held ? null : slider(h, { flag, stage, rollout, off: !on || fixed }),
+            ]),
+          ),
+        waiting.length === 0
+          ? null
+          : h.div
+              .key('waiting')
+              .class('flag-waiting')
+              .children(
+                waiting.map(({ field, was, now: next }) =>
+                  h.span
+                    .key(`${field}:${next ?? was}`)
+                    .children(
+                      h.span.class('t-secondary').children(next === undefined ? 'unpinned' : field),
+                      next === undefined
+                        ? h.b.children(was)
+                        : h.span.children(was === undefined ? null : `${was} → `, h.b.children(next)),
+                    ),
+                ),
+                h.span.class('t-secondary t-small').children('Not applied yet'),
+              ),
+      ],
+    });
   },
 });
 
-/** The users it pins: an email or user hash and its variant, added above the list so nothing under the pointer moves. */
-const overrides = (
+const rule = <C extends View.Children<RulesMessage>>(h: Html.H<RulesMessage>, n: number, children: C) =>
+  h.li
+    .key(String(n))
+    .class('flag-rule')
+    .children(
+      h.span.class('flag-rule-n').attr('aria-hidden', 'true').children(String(n)),
+      h.div.class('flag-rule-body').children(children),
+    );
+
+/** Who to pin and, once there's someone, to which variant. */
+const pinForm = (
   h: Html.H<RulesMessage>,
   options: {
+    readonly model: { readonly pin: string; readonly to: string | null; readonly problem: string | null };
     readonly variants: ReadonlyArray<string>;
-    readonly users: Readonly<Record<string, string>>;
-    /** Kept rules: in the same controls, off. */
-    readonly locked: boolean;
-    readonly who: string;
-    readonly pinVariant: string;
+    readonly usual: string;
+    readonly said: (variant: string) => string;
   },
 ) => {
-  const { variants, users, locked } = options;
-  const entries = Object.entries(users);
-  const variantOptions = variants.map((v) => ({ value: v, label: v, mono: true }));
-  const pinnable = pinKey(options.who) !== '';
-  const list = entries.map(([u, v]) =>
-    h.li
-      .key(u)
-      .class('pin-row')
-      .children(
-        h.span.class('mono min-w-0 flex-1 truncate').attr('title', u).children(u),
-        SelectField(h, {
-          key: `variant:${u}`,
-          props: {
-            label: `Variant for ${u}`,
-            options: variantOptions,
-            value: v,
-            size: 's',
-            disabled: locked,
-          },
-          onEmit: {
-            Picked: ({ value }) => RulesMessage.PickedUserVariant({ user: u, variant: value }),
-          },
-        }),
-        IconButton(h, { icon: 'close', label: `Unpin ${u}`, size: 's', disabled: locked })
-          .ref(UnpinButton.at(u))
-          .on('click', RulesMessage.ClickedUnpin({ user: u })),
-      ),
-  );
-  return h.section
-    .class('flex min-w-0 flex-col gap-2')
-    .attr('aria-label', 'Pinned users')
+  const { model, variants, usual, said } = options;
+  return h.form
+    .key('pin')
+    .class('flag-pin-form')
+    .attr('novalidate', '')
+    .on('submit', RulesMessage.SubmittedPin())
     .children(
-      h.div.children(
-        h.h3.class('t-heading-xs').children('Pinned users'),
-        h.p
-          .class('t-small t-secondary')
-          .children('They get their variant whatever the rollout, by email or by user hash.'),
+      h.label.class('flag-pin-field').children(
+        Icon(h, 'plus', 's'),
+        h.input
+          .ref(PinInput)
+          .attrs({
+            type: 'text',
+            placeholder: 'Email or user hash',
+            'aria-label': 'Pin a user',
+            'aria-invalid': model.problem === null ? undefined : 'true',
+            autocomplete: 'off',
+            autocapitalize: 'off',
+            spellcheck: 'false',
+          })
+          .value(model.pin)
+          .on('input', ({ value }) => RulesMessage.TypedPin({ value })),
       ),
-      h.form
-        .class('flex flex-wrap items-center gap-2')
-        .on('submit', RulesMessage.SubmittedPin())
-        .children(
-          h.input
-            .ref(PinInput)
-            .class('ctl mono pin-who')
-            .attrs({
-              type: 'text',
-              'aria-label': 'Email or user hash',
-              placeholder: 'Email or user hash',
-              autocomplete: 'off',
-              spellcheck: 'false',
-              disabled: locked ? '' : undefined,
-            })
-            .value(options.who)
-            .on('input', ({ value }) => RulesMessage.EditedWho({ value })),
-          SelectField(h, {
-            key: 'pin-variant',
-            props: {
-              label: 'Variant to pin',
-              options: variantOptions,
-              value: options.pinVariant,
-              size: 's',
-              disabled: locked,
-            },
-            onEmit: { Picked: ({ value }) => RulesMessage.PickedPinVariant({ variant: value }) },
-          }),
-          Button(h, { size: 's', icon: 'add-plus', type: 'submit', disabled: locked || !pinnable }).children(
-            'Pin',
+      model.pin.trim() === ''
+        ? null
+        : h.span.class('flag-pin-add').children(
+            h.span.class('t-secondary').children('gets'),
+            SelectField(h, {
+              key: 'pinned-to',
+              props: {
+                label: 'What they get',
+                size: 's',
+                value: model.to ?? usual,
+                options: variants.map((variant) => ({ value: variant, label: said(variant) })),
+              },
+              onEmit: { Picked: ({ value }) => RulesMessage.PickedPinned({ variant: value }) },
+            }),
+            Button(h, { size: 's' }).attr('type', 'submit').children('Pin'),
           ),
-        ),
-      // None pinned keeps a row's room in the list's frame: the likeliest flags have none or one, so
-      // a first visit drawn without knowing which is right for both.
-      entries.length === 0
-        ? h.p.key('no-pins').class('pin-list pin-none').children('No users pinned')
-        : h.ul.key('pins').class('pin-list').children(list),
     );
 };
 
-/** A select's trigger, unseen under a shimmer of its size: its value sets its width. */
-const pickerGhost = <M>(h: Html.H<M>, value: string, size?: 's') =>
-  Ghost(h, 'rounded-(--radius-control)', [
-    h.span
-      .class('picker select-field')
-      .attr('data-size', size)
-      .children(
-        h.span.class('picker-value').children(h.span.class('mono select-field-mono').children(value)),
-        h.span.class('select-field-icon').children(Icon(h, 'angle-down', 's')),
-      ),
-  ]);
-
-/**
- * The rules' card while the flag is read, in the shape this browser last saw it in (`flag`): its
- * mode's controls or lines, the words they held and each pinned user's row, so it lands without
- * moving what's under it. Without one seen, an on-or-off flag's (the likeliest kind): the rollout's
- * field beside the pinned users' (under it on a phone).
- */
-export const RulesLoading = <M>(h: Html.H<M>, flag?: FlagSummary) => {
-  const s = flag?.state;
-  const variants = variantsOf(flag ?? {});
-  const mode = flag === undefined ? 'edit' : modeOf(flag);
-  const users = Object.entries(s?.users ?? {});
-  const words = (text: string) => SkeletonText(h, text);
-  const mono = (text: string) => h.code.class('mono').children(SkeletonText(h, text));
-  return h.section
-    .class('panel')
-    .attrs({ 'aria-label': 'Rules', 'aria-busy': 'true' })
+/** The share of everyone else, dragged or typed with the arrow keys, its marks a press away. */
+const slider = (
+  h: Html.H<RulesMessage>,
+  options: {
+    readonly flag: FlagSummary;
+    readonly stage: string;
+    readonly rollout: number;
+    readonly off: boolean;
+  },
+) => {
+  const { flag, stage, rollout, off } = options;
+  const at = off ? 0 : rollout;
+  return h.div
+    .key('slider')
+    .class('flag-slider')
+    .attr('data-off', off ? '' : undefined)
+    .style({ '--at': `${at}%` })
     .children(
-      h.header
-        .class('panel-header')
-        .children(
-          h.div
-            .class('panel-heading')
-            .children(
-              h.h2.class('panel-title').children('Rules'),
-              h.p
-                .class('panel-description')
-                .children(words(flag === undefined ? '50% get true' : summaryOf(flag))),
-            ),
+      h.input
+        .class('flag-range')
+        .attrs({
+          type: 'range',
+          min: '0',
+          max: '100',
+          // In fives, unless it's somewhere between already.
+          step: flag.state.rollout % 5 === 0 ? '5' : flag.state.rollout % 1 === 0 ? '1' : '0.1',
+          'aria-label': `Rollout on ${stage}`,
+          'aria-valuetext': share(at),
+        })
+        .disabled(off)
+        .value(String(at))
+        .on('input', ({ value }) => RulesMessage.Dragged({ rollout: value }))
+        .on('change', ({ value }) => RulesMessage.SetRollout({ rollout: value })),
+      h.div.class('flag-marks').children(
+        MARKS.map((mark) =>
+          h.button
+            .key(String(mark))
+            .attrs({
+              type: 'button',
+              'aria-label': `Set the rollout to ${mark}%`,
+              'aria-disabled': off ? 'true' : undefined,
+            })
+            .style({ left: `${mark}%` })
+            .on('click', () => (off ? undefined : RulesMessage.SetRollout({ rollout: String(mark) })))
+            .children(`${mark}%`),
         ),
-      h.div.class('panel-body').children(
-        h.div
-          .class('flag-rules')
-          .attr('aria-hidden', 'true')
-          .children(
-            mode !== 'experiment' || s === undefined
-              ? h.div
-                  .class('flex flex-col gap-5')
-                  .children(
-                    rolloutRoom(h, variants[0] ?? 'false'),
-                    flag?.variants === undefined || s === undefined
-                      ? null
-                      : h.div
-                          .class('field')
-                          .children(
-                            h.span.class('field-label').children('The rollout gets'),
-                            pickerGhost(h, servedOf(s)),
-                          ),
-                  )
-              : experimentRollout(h, {
-                  state: s,
-                  fallback: variants[0] ?? 'false',
-                  words,
-                  mono,
-                  view: h.span.class('t-small shrink-0').children(words('View experiment')),
-                }),
-            h.div.class('flex min-w-0 flex-col gap-2').children(
-              h.div.children(
-                h.h3.class('t-heading-xs').children('Pinned users'),
-                h.p
-                  .class('t-small t-secondary')
-                  .children('They get their variant whatever the rollout, by email or by user hash.'),
-              ),
-              // The pin's field, its variant and Pin: they wrap on a phone as the form's controls do.
-              h.div
-                .class('flex flex-wrap items-center gap-2')
-                .children(
-                  Skeleton(h, 'h-(--control-height-s) min-w-48 flex-1 rounded-(--radius-control)'),
-                  pickerGhost(h, variants[1] ?? variants[0] ?? 'true', 's'),
-                  Ghost(h, 'rounded-(--radius-control)', [
-                    Button(h, { size: 's', icon: 'add-plus' }).attr('tabindex', '-1').children('Pin'),
-                  ]),
-                ),
-              users.length === 0
-                ? h.p.class('pin-list pin-none').children(words('No users pinned'))
-                : h.ul.class('pin-list').children(
-                    users.map(([u, v]) =>
-                      h.li
-                        .key(u)
-                        .class('pin-row')
-                        .children(
-                          h.span.class('mono min-w-0 flex-1 truncate').children(words(u)),
-                          pickerGhost(h, v, 's'),
-                          Ghost(h, 'rounded-(--radius-control)', [
-                            IconButton(h, { icon: 'close', label: '', size: 's' }).attr('tabindex', '-1'),
-                          ]),
-                        ),
-                    ),
-                  ),
-            ),
-          ),
       ),
-      h.footer
-        .class('panel-footer flex flex-wrap items-center gap-2')
-        .children(
-          h.span.class('t-small t-secondary mr-auto').children(FOOTER[mode]),
-          Button(h, { size: 's', variant: 'primary', disabled: true }).children('Save rules'),
-        ),
     );
 };

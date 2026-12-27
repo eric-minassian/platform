@@ -1,6 +1,6 @@
-import { AppSummary, PublicAppsResponse } from '@ericminassian/platform-core';
+import { AppSummary } from '@ericminassian/platform-core';
 import { AppName } from '@ericminassian/platform-core/platform-api';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { Query } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
@@ -43,19 +43,4 @@ export class GetAppSummary extends Query.Service<GetAppSummary>()('console/apps/
   );
 }
 
-/** The public directory: what ericminassian.com lists. */
-export class ListPublicApps extends Query.Service<ListPublicApps>()('console/apps/ListPublicApps', {
-  success: PublicAppsResponse,
-  error: ApiFailure,
-  staleTime: '1 minute',
-  tags: [ConsoleTag, AppsTag],
-}) {
-  static readonly layer = this.toLayer(
-    Effect.map(
-      ConsoleClient,
-      ({ api, call }) =>
-        () =>
-          call(api.public.apps()),
-    ),
-  );
-}
+export const AppsLive = Layer.mergeAll(ListApps.layer, GetAppSummary.layer);

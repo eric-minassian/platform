@@ -5,19 +5,23 @@
  */
 import { Effect, Option, Schema } from 'effect';
 
-/** The most entries one memory keeps: the oldest written go first. */
+/** The most entries one memory keeps, unless it says otherwise: the oldest written go first. */
 const KEPT = 100;
 
 /**
  * A memory under `platform-console:<name>`, by key (`app/stage`, and what else tells one card's
  * shape from another's).
  */
-export const stageMemory = <S extends Schema.Codec<unknown>>(name: string, value: S) => {
+export const stageMemory = <S extends Schema.Codec<unknown>>(name: string, value: S, keeps = KEPT) => {
   const storageKey = `platform-console:${name}`;
   const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, value)));
+  // A page reads its shapes many times a frame: what storage holds is decoded once until it changes.
+  let last: { readonly text: string; readonly entries: Readonly<Record<string, S['Type']>> } | undefined;
   const all = (): Readonly<Record<string, S['Type']>> => {
     try {
-      return Option.getOrElse(decode(globalThis.localStorage?.getItem(storageKey) ?? '{}'), () => ({}));
+      const text = globalThis.localStorage?.getItem(storageKey) ?? '{}';
+      if (last?.text !== text) last = { text, entries: Option.getOrElse(decode(text), () => ({})) };
+      return last.entries;
     } catch {
       return {};
     }
@@ -35,7 +39,7 @@ export const stageMemory = <S extends Schema.Codec<unknown>>(name: string, value
         const written = entries.map((e) => [e.key, e.shown(was[e.key] ?? null)] as const);
         globalThis.localStorage?.setItem(
           storageKey,
-          JSON.stringify(Object.fromEntries([...kept, ...written].slice(-KEPT))),
+          JSON.stringify(Object.fromEntries([...kept, ...written].slice(-keeps))),
         );
       } catch {
         // Storage refused (full, or off): the next load holds what a first visit does.

@@ -4,24 +4,18 @@ import {
   type AlertRuleInput,
   checkAlertThreshold,
   checkSeriesQuery,
-  MAX_ALERT_RULES_PER_APP,
   newId,
 } from '@ericminassian/platform-core';
-import { BadRequest, LimitReached, NotFound, PlatformApi } from '@ericminassian/platform-core/platform-api';
+import { BadRequest, NotFound, PlatformApi } from '@ericminassian/platform-core/platform-api';
 import { Clock, DateTime, Effect, Option } from 'effect';
 import { HttpApiBuilder } from 'effect/http-api';
+import { canonical } from '../diff.ts';
+import { Activity } from '../repos/activity.ts';
 import { AlertRules } from '../repos/alert-rules.ts';
 import { Stages } from '../repos/stages.ts';
 import { parseRange } from '../telemetry/query.ts';
 import { Access, stageIn, stageOf } from './access.ts';
-
-/** JSON with object keys sorted, so two queries compare by what they ask. */
-const canonical = (v: unknown): string =>
-  JSON.stringify(v, (_key, value: unknown) =>
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? Object.fromEntries(Object.entries(value).toSorted(([a], [b]) => a.localeCompare(b)))
-      : value,
-  );
+import { alertEvent, roomForRule } from './changes.ts';
 
 /**
  * Whether new settings make a rule's state meaningless: another stage, query
@@ -40,6 +34,7 @@ export const AlertsLive = HttpApiBuilder.group(
   'alerts',
   Effect.fn(function* (handlers) {
     const access = yield* Access;
+    const activity = yield* Activity;
     const rules = yield* AlertRules;
     const stageRepo = yield* Stages;
 
@@ -73,8 +68,7 @@ export const AlertsLive = HttpApiBuilder.group(
       create: Effect.fn('alerts.create')(function* ({ params, payload }) {
         const { app, member } = yield* access.memberApp(params.app);
         const input = yield* checked(payload);
-        if ((yield* rules.list(app.name)).length >= MAX_ALERT_RULES_PER_APP)
-          return yield* LimitReached.of(`an app has at most ${MAX_ALERT_RULES_PER_APP} alert rules`);
+        yield* roomForRule(rules, app.name);
         const now = DateTime.formatIso(yield* DateTime.now);
         const rule: AlertRule = {
           id: newId('a'),
@@ -87,11 +81,12 @@ export const AlertsLive = HttpApiBuilder.group(
           updatedAt: now,
         };
         yield* rules.create(rule);
+        yield* activity.record(app.name, { actor: member.github, ...alertEvent(undefined, rule) });
         return rule;
       }),
 
       update: Effect.fn('alerts.update')(function* ({ params, payload }) {
-        const { app } = yield* access.memberApp(params.app);
+        const { app, member } = yield* access.memberApp(params.app);
         const input = yield* checked(payload);
         const current = yield* found(app.name, params.id);
         const now = DateTime.formatIso(yield* DateTime.now);
@@ -102,17 +97,20 @@ export const AlertsLive = HttpApiBuilder.group(
           ...(reset ? { state: 'no_data', stateSince: now, value: undefined, evaluatedAt: undefined } : {}),
         });
         if (Option.isNone(updated)) return yield* NotFound.of(`alert rule ${params.id}`);
+        yield* activity.record(app.name, { actor: member.github, ...alertEvent(current, updated.value) });
         return updated.value;
       }),
 
       remove: Effect.fn('alerts.remove')(function* ({ params }) {
-        const { app } = yield* access.memberApp(params.app);
+        const { app, member } = yield* access.memberApp(params.app);
+        const rule = yield* found(app.name, params.id);
         yield* rules.remove(app.name, params.id).pipe(
           Effect.filterOrFail(
             (removed) => removed,
             () => NotFound.of(`alert rule ${params.id}`),
           ),
         );
+        yield* activity.record(app.name, { actor: member.github, ...alertEvent(rule, undefined) });
       }),
 
       history: Effect.fn('alerts.history')(function* ({ params, query }) {

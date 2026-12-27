@@ -1,6 +1,6 @@
-import { DeploymentRecord } from '@ericminassian/platform-core';
+import { DeploymentImpact, DeploymentRecord } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Query } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
@@ -52,3 +52,26 @@ export class GetDeployment extends Query.Service<GetDeployment>()('console/deplo
     ),
   );
 }
+
+/**
+ * What a deployment did to its stage's 5xx and p95, and the errors it brought. The hour after it is
+ * still filling at first, so a recent one is read again as others are.
+ */
+export class GetImpact extends Query.Service<GetImpact>()('console/deployments/GetImpact', {
+  args: { id: Schema.String },
+  success: DeploymentImpact,
+  error: ApiFailure,
+  staleTime: '5 minutes',
+  tags: [ConsoleTag, DeploymentsTag],
+}) {
+  static readonly layer = this.toLayer(
+    Effect.map(
+      ConsoleClient,
+      ({ api, call }) =>
+        ({ id }) =>
+          call(api.deployments.impact({ params: { id } })),
+    ),
+  );
+}
+
+export const DeploymentsLive = Layer.mergeAll(ListDeployments.layer, GetDeployment.layer, GetImpact.layer);

@@ -58,7 +58,9 @@ export type PublicStoreName = Registered extends true
   : string;
 export type SecretName = Registered extends true
   ? App extends { secrets: infer S }
-    ? Items<S>
+    ? S extends readonly string[]
+      ? Items<S>
+      : Keys<S>
     : never
   : string;
 

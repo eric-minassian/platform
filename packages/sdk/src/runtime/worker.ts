@@ -60,8 +60,11 @@ import {
   emitError,
   endRoot,
   installConsoleCapture,
+  jobPayload,
+  jobSaid,
   TelemetryLive,
   TelemetrySink,
+  toError,
 } from './telemetry.ts';
 import { installFetchInstrumentation, rootSpan } from './tracer.ts';
 
@@ -246,11 +249,11 @@ const withDeadline = <A, E, R>(run: Effect.Effect<A, E, R>, remainingMs: () => n
 };
 
 /** The failure behind a failed run, for its `err` line and dead letter. */
-function failureOf(cause: Cause.Cause<unknown>): { error: unknown; permanent: boolean } {
+function failureOf(cause: Cause.Cause<unknown>): { error: Error; permanent: boolean } {
   const permanent = cause.reasons.some(
     (r) => Cause.isFailReason(r) && Predicate.isTagged(r.error, 'PermanentFailure'),
   );
-  return { error: Cause.prettyErrors(cause)[0] ?? Cause.squash(cause), permanent };
+  return { error: Cause.prettyErrors(cause)[0] ?? toError(Cause.squash(cause)), permanent };
 }
 
 const ms = (start: bigint, end: bigint) => Math.round(Number(end - start) / 100_000) / 10;
@@ -262,6 +265,24 @@ export type JobRun =
   | { readonly status: 'ok'; readonly value: unknown }
   | { readonly status: 'error'; readonly error: unknown; readonly next?: Next };
 
+/** One run of a handler. */
+interface Run<R> {
+  readonly kind: Kind;
+  readonly name: string;
+  readonly trace: string | undefined;
+  readonly attempt: number;
+  /** What it was given, for its `job` line (`givenTo`). */
+  readonly given: ReturnType<typeof jobPayload>;
+  readonly run: (ctx: JobContext) => Job<R>;
+}
+
+/**
+ * What a handler's run is given, as its `job` line says it, unless its config keeps payloads out of
+ * the log. Read before it runs: without a schema a handler gets this very value, and may change it.
+ */
+const givenTo = (kind: Kind, name: string, payload: unknown) =>
+  Effect.map(JobDelivery, (delivery) => (delivery.logsPayload(kind, name) ? jobPayload(payload) : {}));
+
 /**
  * Runs one job as the root of its trace, with its telemetry. `onFailure`
  * decides what happens after a failed run (`next` on the `job` line); when it
@@ -269,13 +290,9 @@ export type JobRun =
  * invocation's, so Lambda retries it.
  */
 const runRoot = <R, R2 = never>(
-  kind: Kind,
-  name: string,
-  trace: string | undefined,
-  attempt: number,
+  { kind, name, trace, attempt, given, run }: Run<R>,
   remainingMs: () => number,
-  run: (ctx: JobContext) => Job<R>,
-  onFailure?: (error: unknown, permanent: boolean) => Effect.Effect<Next, never, R2>,
+  onFailure?: (error: Error, permanent: boolean) => Effect.Effect<Next, never, R2>,
 ): Effect.Effect<JobRun, never, R | R2> =>
   Effect.gen(function* () {
     const sink = yield* TelemetrySink;
@@ -293,25 +310,26 @@ const runRoot = <R, R2 = never>(
       const now = clock.currentTimeNanosUnsafe();
       return { ts: Number(now / 1_000_000n), dur: ms(t0, now) };
     };
+    const line = { kind, name, attempt, ...given };
     if (Exit.isSuccess(exit)) {
-      endRoot(ctx, 'job', { kind, name, status: 'ok', attempt, ...ended() });
+      endRoot(ctx, 'job', { ...line, status: 'ok', ...ended(), ...jobSaid(ctx) });
       return { status: 'ok', value: exit.value } as const;
     }
     const { error, permanent } = failureOf(exit.cause);
     emitError(sink, ctx, error, 'job', { job: ctx.job, ts: clock.currentTimeMillisUnsafe() });
-    const line = { kind, name, status: 'error' as const, attempt };
+    const failed = { ...line, status: 'error' as const, ...jobSaid(ctx, error) };
     if (!onFailure) {
-      endRoot(ctx, 'job', { ...line, ...ended() });
+      endRoot(ctx, 'job', { ...failed, ...ended() });
       return { status: 'error', error } as const;
     }
     const next = yield* Effect.exit(
       onFailure(error, permanent).pipe(Effect.provideService(RequestContext, ctx)),
     );
     if (Exit.isFailure(next)) {
-      endRoot(ctx, 'job', { ...line, ...ended() });
+      endRoot(ctx, 'job', { ...failed, ...ended() });
       return yield* Effect.failCause(next.cause).pipe(Effect.orDie);
     }
-    endRoot(ctx, 'job', { ...line, ...ended(), next: next.value });
+    endRoot(ctx, 'job', { ...failed, ...ended(), next: next.value });
     return { status: 'error', error, next: next.value } as const;
   });
 
@@ -413,7 +431,9 @@ export const runJobPayload = <R>(
       yield* (yield* JobDelivery).deadLetter(job, error);
       return { status: 'error', error, next: 'dead' } as const;
     }
-    return yield* runRoot(job.kind, job.name, job.trace, job.attempt, remainingMs, run, (error, permanent) =>
+    const { kind, name, trace, attempt } = job;
+    const given = yield* givenTo(kind, name, kind === 'queue' ? job.body : job.detail);
+    return yield* runRoot({ kind, name, trace, attempt, given, run }, remainingMs, (error, permanent) =>
       afterFailure(app, job, error, permanent),
     );
   }).pipe(withPayloads(app));
@@ -421,13 +441,15 @@ export const runJobPayload = <R>(
 /** Runs an `invoke` handler: its result, or its failure. */
 export const runInvoke = <R>(
   handlers: EffectHandlers<R>,
-  payload: InvokePayload,
+  { name, payload, trace }: InvokePayload,
+  given: ReturnType<typeof jobPayload> = jobPayload(payload),
   remainingMs: () => number = () => Number.POSITIVE_INFINITY,
 ): Effect.Effect<JobRun, never, R> => {
-  const handler = handlers.invoke?.[payload.name];
-  if (!handler) return Effect.die(new Error(`no invoke handler "${payload.name}"`));
-  return runRoot('invoke', payload.name, payload.trace, 1, remainingMs, (ctx) =>
-    handler(payload.payload, ctx),
+  const handler = handlers.invoke?.[name];
+  if (!handler) return Effect.die(new Error(`no invoke handler "${name}"`));
+  return runRoot(
+    { kind: 'invoke', name, trace, attempt: 1, given, run: (ctx) => handler(payload, ctx) },
+    remainingMs,
   );
 };
 
@@ -447,7 +469,8 @@ export const dispatch = <R>(
       if ('Records' in event) return yield* drainLegacySqs(handlers, event.Records, remainingMs);
       if ('awslogs' in event) return yield* deliverLogs(handlers, event.awslogs.data, remainingMs);
       if ('__platform' in event && event.__platform === 'invoke') {
-        const r = yield* runInvoke(handlers, event, remainingMs);
+        const given = yield* givenTo('invoke', event.name, event.payload);
+        const r = yield* runInvoke(handlers, event, given, remainingMs);
         // A direct invoke's caller gets the error, and an async one's goes to Lambda's retries and
         // then the dead-letter queue (the on-failure destination).
         if (r.status === 'error') return yield* Effect.fail(r.error);
@@ -514,7 +537,7 @@ const drainLegacySqs = <R>(
         Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(record.body),
         () => record.body,
       );
-      const r = yield* runRoot('queue', name, trace, attempt, remainingMs, (ctx) =>
+      const run = (ctx: JobContext) =>
         Effect.flatMap(Payloads, (payloads) =>
           decodePayload(payloads.queue(name), body).pipe(
             Effect.mapError(
@@ -527,8 +550,9 @@ const drainLegacySqs = <R>(
               handler({ id: record.messageId, body: decoded, attempt, sentAt }, ctx),
             ),
           ),
-        ),
-      );
+        );
+      const given = yield* givenTo('queue', name, body);
+      const r = yield* runRoot({ kind: 'queue', name, trace, attempt, given, run }, remainingMs);
       if (r.status === 'error') failures.push({ itemIdentifier: record.messageId });
     }
     return { batchItemFailures: failures };

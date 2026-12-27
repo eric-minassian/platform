@@ -421,6 +421,7 @@ export function formatBrowserEvent(e: TelemetryEvent): string | undefined {
     case 'metric':
     case 'limit':
     case 'env':
+    case 'coll':
       return undefined;
     default:
       // A kind from a newer control plane prints as its kind.

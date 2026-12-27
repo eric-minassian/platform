@@ -21,3 +21,5 @@ export class GetMe extends Query.Service<GetMe>()('console/session/GetMe', {
     ),
   );
 }
+
+export const SessionLive = GetMe.layer;

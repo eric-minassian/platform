@@ -1,0 +1,273 @@
+/* Cost: what the app spends by day, and on what. */
+@layer pages {
+  /* ── Cost ─────────────────────────────────────────────────────────────── */
+  .cost-page {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 36px;
+    align-content: start;
+    container: cost / inline-size;
+  }
+  .cost-page > .section {
+    gap: 8px;
+  }
+  .cost-chart {
+    padding: 14px 16px 16px;
+  }
+  .cost-empty {
+    display: grid;
+    place-items: center;
+    color: var(--text-2);
+  }
+  /* What each part of the stack came to; a press leaves it out of the chart. Starts on the figures' edge. */
+  .cost-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 4px;
+    margin: 8px 0 0 -6px;
+  }
+  .cost-key {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 24px;
+    padding: 0 8px 0 6px;
+    border: 0;
+    border-radius: var(--radius-badge);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-2);
+    transition:
+      background var(--motion-fast) var(--ease-responsive),
+      opacity var(--motion-fast) var(--ease-responsive);
+  }
+  .cost-key:hover {
+    background: var(--hover);
+  }
+  .cost-key[aria-pressed='false'] {
+    color: var(--text-2);
+    text-decoration: line-through;
+    text-decoration-color: var(--placeholder);
+  }
+  .cost-key[aria-pressed='false'] > .cost-swatch {
+    background: none;
+    box-shadow: inset 0 0 0 1px var(--data);
+  }
+  .cost-change {
+    max-width: 760px;
+    margin-top: 10px;
+    color: var(--text);
+    line-height: 20px;
+    text-wrap: pretty;
+  }
+  .tbl.cost-table {
+    table-layout: fixed;
+  }
+  .cost-table th {
+    position: static;
+  }
+  .cost-table td {
+    height: 40px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .cost-table .cost-name {
+    width: 34%;
+  }
+  .cost-table .cost-usd {
+    width: 104px;
+  }
+  .cost-table td.cost-detail {
+    color: var(--text-2);
+  }
+  .cost-table .cost-share {
+    width: 168px;
+    white-space: nowrap;
+  }
+  .cost-bar {
+    display: inline-block;
+    width: 80px;
+    height: 4px;
+    overflow: hidden;
+    border-radius: 2px;
+    background: var(--progress-track);
+    vertical-align: middle;
+  }
+  .cost-bar > span {
+    display: block;
+    height: 100%;
+    background: var(--data-strong);
+  }
+  .cost-percent {
+    display: inline-block;
+    width: 40px;
+    margin-left: 8px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    text-align: right;
+    vertical-align: middle;
+  }
+  .cost-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    color: var(--heading);
+  }
+  .cost-label .icon {
+    width: 14px;
+    height: 14px;
+    color: var(--text-2);
+  }
+  .cost-label > .t-secondary {
+    font-size: var(--fs-2);
+  }
+  .cost-label .row-name {
+    font-weight: 400;
+  }
+  .cost-label .link {
+    color: var(--text);
+  }
+  .cost-group-name {
+    font-weight: 500;
+  }
+  .cost-table tr[data-group] td {
+    background: var(--subtle);
+  }
+  .cost-table tr[data-group] td[data-numeric] {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .cost-table tr[data-sub] .cost-label {
+    color: var(--text);
+  }
+  .cost-table tr[data-sub] td:first-child {
+    padding-left: 32px;
+  }
+  .cost-table tr[data-node] td:first-child {
+    padding-left: 40px;
+  }
+  .cost-compute td {
+    height: 44px;
+  }
+  /* Beside an open sidebar on a small laptop the share keeps its percent and drops the bar, and a
+     node's kind goes under a name it doesn't fit beside. */
+  @container cost (max-width: 959px) {
+    .cost-table .cost-name {
+      width: 42%;
+    }
+    .cost-table .cost-usd {
+      width: 88px;
+    }
+    .cost-table .cost-share {
+      width: 72px;
+      text-align: right;
+    }
+    .cost-bar {
+      display: none;
+    }
+    .cost-percent {
+      margin-left: 0;
+    }
+    .cost-label {
+      flex-wrap: wrap;
+      row-gap: 0;
+    }
+  }
+  /* A phone keeps the name whole and what it cost: its share is what the chart shows. */
+  @container cost (max-width: 640px) {
+    .cost-table :is(.cost-detail, .cost-share) {
+      display: none;
+    }
+    .cost-table .cost-name {
+      width: auto;
+    }
+  }
+  @container cost (max-width: 719px) {
+    /* A stage is a card: its name and mode on a line, then each figure beside its words. */
+    .cost-compute > .tbl,
+    .cost-compute tbody {
+      display: block;
+    }
+    .cost-compute thead {
+      display: none;
+    }
+    .cost-compute tr {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      align-items: center;
+      padding: 8px 16px;
+    }
+    .cost-compute tr + tr {
+      border-top: 1px solid var(--divider-2);
+    }
+    .cost-compute td {
+      height: auto;
+      padding: 6px 0;
+      border: 0;
+    }
+    .cost-compute td[data-label] {
+      display: flex;
+      grid-column: 1 / -1;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      text-align: right;
+    }
+    .cost-compute td[data-label]::before {
+      color: var(--text-2);
+      font-family: var(--font-ui);
+      font-size: var(--fs-2);
+      content: attr(data-label);
+    }
+  }
+  @media (max-width: 767px) {
+    .cost-page {
+      gap: 28px;
+    }
+    .cost-page > .section > .section-head {
+      flex-wrap: wrap;
+      row-gap: 2px;
+    }
+    .cost-page > .section > .section-head > .section-note {
+      order: 9;
+      flex-basis: 100%;
+      margin-left: 0;
+      white-space: normal;
+    }
+    /* Its question mark's room for a fingertip is outside the line it starts. */
+    @media (pointer: coarse) {
+      .cost-page > .section > .section-head > .section-note:has(.help-tip) {
+        margin-left: -8px;
+      }
+    }
+    .cost-chart {
+      padding: 12px 12px 14px;
+    }
+    /* Keys 24px tall with room between their rows for a finger's 40px. */
+    .cost-legend {
+      row-gap: 16px;
+    }
+    .cost-key {
+      position: relative;
+    }
+    .cost-key::after {
+      position: absolute;
+      inset: -8px 0;
+      content: '';
+    }
+    .cost-table tr[data-node] td:first-child {
+      padding-left: 38px;
+    }
+    .cost-table .row-name {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    /* The foot stays in the frame, which these tables keep on a phone. */
+    .cost-foot {
+      padding: 10px 16px;
+      border-top: 1px solid var(--divider-2);
+    }
+  }
+}

@@ -2,52 +2,109 @@ import { describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 import { HtmlLocator } from 'effect/ui/html/testing';
 import { Locator, TestHost } from 'effect/ui/testing';
-import { unnamedControls, withConsole } from '../testing/console.ts';
+import { linksToNowhere, unnamedControls, withConsole } from '../testing/console.ts';
+
+const { role } = HtmlLocator;
 
 describe('platform', () => {
-  it.live('the platform page shows the account, the edge floor, members and limits', () =>
+  it.live('says whether every app is up, and how many there are', () =>
     withConsole('/platform', (play) =>
       Effect.gen(function* () {
-        for (const name of ['Account cost per day', 'Edge floor', 'Members', 'Limits']) {
-          yield* play.expect(HtmlLocator.role('heading', { name })).toExist();
-        }
-        yield* play.expect(HtmlLocator.role('link', { name: 'demo' })).toExist();
+        yield* play.expect(Locator.text('Every app is up', { exact: true })).toExist();
+        yield* play.expect(Locator.text('5 apps · 5 stages, 1 of them a preview')).toExist();
+        for (const name of ['Cost by app', 'Limits', 'Members'])
+          yield* play.expect(role('heading', { name: new RegExp(`^${name}`) })).toExist();
         expect(unnamedControls(play.root.container)).toEqual([]);
+        expect(linksToNowhere(play.root.container)).toEqual([]);
       }),
     ),
   );
 
-  it.live(
-    'the overview failing: one message, in the cost chart; figures, limits and members keep quiet frames',
-    () =>
-      withConsole(
-        '/platform',
-        (play) =>
-          Effect.gen(function* () {
-            // Past the read's one retry, half a second on.
-            yield* Effect.sleep('700 millis');
-            yield* TestHost.settle;
-            // The chart says it, with the one Retry; each figure and each limit keeps its place, a
-            // "—" that names the read for a screen reader; the members' card stays an empty frame.
-            const title = Locator.text("Couldn't load the platform overview", { exact: true });
-            expect(
-              Locator.all(play.root.container, title.pipe(Locator.inside(HtmlLocator.role('alert')))),
-            ).toHaveLength(1);
-            expect(
-              Locator.all(play.root.container, title.pipe(Locator.and(Locator.className('sr-only')))),
-            ).toHaveLength(5 + 3);
-            expect(
-              Locator.all(play.root.container, HtmlLocator.role('button', { name: 'Retry' })),
-            ).toHaveLength(1);
-            yield* play.expect(Locator.text("Couldn't load the members")).toBeAbsent();
-            yield* play.expect(Locator.text("Couldn't load the cost")).toBeAbsent();
-            // The cost card's description in its plain words: no first day is coming to name.
-            yield* play.expect(Locator.text('Per day, UTC', { exact: true })).toExist();
-            // The edge floor reads on its own, and still shows.
-            yield* play.expect(HtmlLocator.role('heading', { name: 'Edge floor' })).toExist();
-            yield* play.expect(Locator.text("Couldn't load the edge floor")).toBeAbsent();
-          }),
-        { failing: /\/admin\/overview/ },
-      ),
+  it.live('an app picked in the key is brought forward, says its month, and is where the link leads', () =>
+    withConsole('/platform', (play) =>
+      Effect.gen(function* () {
+        const picked = role('button', { name: 'inbox' }).pipe(
+          Locator.inside(role('group', { name: 'Apps' })),
+        );
+        yield* play.expect(role('link', { name: /^atlas’s cost/ })).toExist();
+        yield* play.expect(picked).toHaveAttribute('aria-pressed', 'false');
+        yield* play.click(picked);
+        yield* play.expect(picked).toHaveAttribute('aria-pressed', 'true');
+        yield* play.expect(role('link', { name: /^inbox’s cost/ })).toExist();
+        yield* play.expect(Locator.text('inbox $')).toExist();
+        yield* play.click(picked);
+        yield* play.expect(role('link', { name: /^atlas’s cost/ })).toExist();
+      }),
+    ),
+  );
+
+  it.live('the edge floor is one line that opens onto its limits and the last day', () =>
+    withConsole('/platform', (play) =>
+      Effect.gen(function* () {
+        const row = role('button', { name: 'Edge floor' });
+        yield* play.expect(row).toHaveAttribute('aria-expanded', 'false');
+        yield* play.expect(Locator.text('Turns on at', { exact: true })).toBeAbsent();
+        yield* play.click(row);
+        yield* play.expect(row).toHaveAttribute('aria-expanded', 'true');
+        for (const figure of ['Turns on at', 'Limit', 'Allowed · 24h', 'Blocked · 24h'])
+          yield* play.expect(Locator.text(figure, { exact: true })).toExist();
+        yield* play
+          .expect(role('img', { name: /^Requests a minute the edge floor allowed and blocked/ }))
+          .toExist();
+      }),
+    ),
+  );
+
+  it.live('says who is nearest each limit, and marks you among the members', () =>
+    withConsole('/platform', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(Locator.text('demo has created 3 apps')).toExist();
+        yield* play.expect(Locator.text('atlas: prod, pr-41')).toExist();
+        const rows = Locator.all(
+          play.root.container,
+          role('row').pipe(Locator.inside(role('table', { name: 'Members' }))),
+        ).map((row) => Locator.textOf(row));
+        expect(rows).toHaveLength(5);
+        expect(rows[1]).toMatch(/demo.*you.*Admin/);
+        expect(rows[2]).toMatch(/jo-marsh.*Member/);
+      }),
+    ),
+  );
+
+  it.live('one app’s cost failing leaves the others’, and says whose is missing', () =>
+    withConsole(
+      '/platform',
+      (play) =>
+        Effect.gen(function* () {
+          yield* TestHost.settle;
+          yield* play.expect(Locator.text('Without atlas, whose cost couldn’t be read.')).toExist();
+          yield* play
+            .expect(role('button', { name: 'atlas' }).pipe(Locator.inside(role('group', { name: 'Apps' }))))
+            .toBeAbsent();
+          yield* play.expect(role('link', { name: /^inbox’s cost/ })).toExist();
+        }),
+      { failing: /\/apps\/atlas\/cost/ },
+    ),
+  );
+
+  it.live('the overview failing: one row says so, the cost and the edge floor still show', () =>
+    withConsole(
+      '/platform',
+      (play) =>
+        Effect.gen(function* () {
+          yield* TestHost.settle;
+          expect(
+            Locator.all(
+              play.root.container,
+              role('button', { name: 'Retry' }).pipe(Locator.inside(role('main'))),
+            ),
+          ).toHaveLength(1);
+          yield* play.expect(Locator.text('Couldn’t load the platform’s members and limits')).toExist();
+          yield* play.expect(role('heading', { name: /^Limits/ })).toBeAbsent();
+          yield* play.expect(role('link', { name: /^atlas’s cost/ })).toExist();
+          yield* play.expect(role('button', { name: 'Edge floor' })).toExist();
+        }),
+      { failing: /\/admin\/overview/ },
+    ),
   );
 });

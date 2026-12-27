@@ -1,26 +1,27 @@
 /**
  * A stage's background work beside its runs (`ListJobStats`, in traces.ts): its queues' waiting
- * and given-up jobs, the dead letters themselves, and the writes on them: running a cron by hand,
- * and redriving or discarding dead letters.
+ * and given-up jobs, the dead letters themselves, and the writes on them: sending a message,
+ * publishing an event, calling a handler or running a cron by hand, and redriving or discarding dead
+ * letters.
  */
 import {
   CronRunResponse,
   DeadLetterActionResponse,
   DeadLettersResponse,
+  JobKind,
   QueueStats,
+  SendJobResponse,
 } from '@ericminassian/platform-core';
-import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { Command, Query } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
+import { TracesTag } from './trace.ts';
 import { ListJobStats } from './traces.ts';
-import { ConsoleTag } from './window.ts';
+import { ActivityTag, ConsoleTag, IssuesTag, stageArgs } from './window.ts';
 
 /** A stage's queues and dead letters: a redrive or a discard reads both again. */
 export const QueuesTag = Query.Tag('queues');
-
-const stageArgs = { app: AppName, stage: StageName };
 
 /** Each queue's retries waiting for their time and its jobs given up on. They move on their own, so they're polled. */
 export class ListQueues extends Query.Service<ListQueues>()('console/jobs/ListQueues', {
@@ -65,7 +66,7 @@ export class RunCron extends Command.Service<RunCron>()('console/jobs/RunCron', 
   args: { ...stageArgs, name: Schema.String },
   success: CronRunResponse,
   error: ApiFailure,
-  invalidates: () => [ListJobStats],
+  invalidates: () => [ActivityTag, ListJobStats],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -77,9 +78,47 @@ export class RunCron extends Command.Service<RunCron>()('console/jobs/RunCron', 
   );
 }
 
-/** Reads the stage's runs again: while a cron started here hasn't shown up in them. */
+/**
+ * Starts a job by hand: a queue's message, an event or an `invoke` handler's call, as the app's own
+ * code would send it. The control plane checks the payload against the schema its config declares.
+ * `rerunOf` is the trace of the run it repeats. Its run shows in the runs read once it's reported.
+ */
+export class SendJob extends Command.Service<SendJob>()('console/jobs/SendJob', {
+  args: {
+    ...stageArgs,
+    kind: JobKind,
+    name: Schema.String,
+    payload: Schema.Unknown,
+    delaySeconds: Schema.optional(Schema.Finite),
+    rerunOf: Schema.optional(Schema.String),
+  },
+  success: SendJobResponse,
+  error: ApiFailure,
+  invalidates: () => [ActivityTag, QueuesTag, ListJobStats],
+}) {
+  static readonly layer = this.toLayer(
+    Effect.map(
+      ConsoleClient,
+      ({ api, call }) =>
+        ({ app, stage, kind, name, payload, delaySeconds, rerunOf }) => {
+          const to = { params: { app, name }, query: { stage } };
+          if (kind === 'invoke') return call(api.manage.invokeJob({ ...to, payload: { payload } }));
+          const job = {
+            payload,
+            ...(rerunOf === undefined ? {} : { rerunOf }),
+            ...(delaySeconds === undefined || kind !== 'queue' ? {} : { delaySeconds }),
+          };
+          return kind === 'queue'
+            ? call(api.manage.sendMessage({ ...to, payload: job }))
+            : call(api.manage.publishEvent({ ...to, payload: job }));
+        },
+    ),
+  );
+}
+
+/** Reads the stage's runs again: while one started here hasn't shown up in them. */
 export class RefreshJobs extends Command.Service<RefreshJobs>()('console/jobs/RefreshJobs', {
-  invalidates: () => [ListJobStats],
+  invalidates: () => [ListJobStats, TracesTag],
 }) {
   static readonly layer = this.toLayer(() => Effect.void);
 }
@@ -92,7 +131,7 @@ export class Redrive extends Command.Service<Redrive>()('console/jobs/Redrive', 
   args: action,
   success: DeadLetterActionResponse,
   error: ApiFailure,
-  invalidates: () => [QueuesTag, ListJobStats],
+  invalidates: () => [QueuesTag, IssuesTag, ActivityTag, ListJobStats],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -115,7 +154,7 @@ export class Discard extends Command.Service<Discard>()('console/jobs/Discard', 
   args: action,
   success: DeadLetterActionResponse,
   error: ApiFailure,
-  invalidates: () => [QueuesTag],
+  invalidates: () => [QueuesTag, IssuesTag, ActivityTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -132,3 +171,13 @@ export class Discard extends Command.Service<Discard>()('console/jobs/Discard', 
     ),
   );
 }
+
+export const JobsLive = Layer.mergeAll(
+  ListQueues.layer,
+  ListDeadLetters.layer,
+  RunCron.layer,
+  SendJob.layer,
+  RefreshJobs.layer,
+  Redrive.layer,
+  Discard.layer,
+);

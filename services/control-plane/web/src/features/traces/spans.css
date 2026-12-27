@@ -1,0 +1,146 @@
+/* What a log line or a span says about itself (`LogDetail`, `SpanDetail`). */
+@layer components {
+  /* ── An inspector's parts: the log line, the span, the error group ──── */
+  .detail {
+    display: grid;
+    gap: 18px;
+  }
+  .detail-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    margin-bottom: -6px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .detail-section {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+  .detail-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 500;
+    color: var(--text-2);
+  }
+  /* Facts as rows: a quiet label column, the value beside it, a hairline between. */
+  .kv.detail-facts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .kv.detail-facts > div {
+    grid-template-columns: 112px minmax(0, 1fr);
+    align-items: baseline;
+    column-gap: 12px;
+    min-height: 34px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .kv.detail-facts dt {
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .kv.detail-facts dd {
+    font-size: 13px;
+  }
+  .wf-row[data-failed] .wf-bar::after,
+  .span-timeline-bar[data-failed]::after {
+    content: '';
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: 3px;
+    background: var(--bad-edge);
+  }
+
+  /* The selected span: where it sits in the trace, on the trace's own axis. */
+  .span-timeline {
+    display: grid;
+    gap: 4px;
+  }
+  .span-timeline-track {
+    position: relative;
+    height: 20px;
+    border-radius: var(--radius-row);
+    background: var(--subtle);
+    box-shadow: inset 0 0 0 1px var(--divider-2);
+  }
+  .span-timeline-bar {
+    position: absolute;
+    top: 6px;
+    bottom: 6px;
+    min-width: 2px;
+    overflow: hidden;
+    border-radius: 2px;
+    background: var(--data-strong);
+  }
+  .span-timeline-ends {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* The selected span's attributes and errors. */
+  .span-attrs {
+    display: grid;
+    grid-template-columns: minmax(64px, 112px) minmax(0, 1fr);
+    margin: 0;
+    font: 400 12px/18px var(--font-code);
+  }
+  .span-attrs > div {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+    column-gap: 12px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .span-attrs dt {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .span-attrs dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+    color: var(--heading);
+  }
+  .span-error {
+    overflow: hidden;
+    border: 1px solid var(--bad-flash-border);
+    border-radius: var(--radius-control);
+  }
+  .span-error-message {
+    margin: 0;
+    padding: 10px 12px;
+    background: var(--bad-flash);
+    color: var(--flash-text);
+    font: 400 12px/1.6 var(--font-code);
+    overflow-wrap: anywhere;
+  }
+  .span-error-stack {
+    margin: 0;
+    padding: 10px 12px;
+    border-top: 1px solid var(--bad-flash-border);
+    background: var(--code);
+    font: 400 12px/18px var(--font-code);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text-2);
+  }
+  .span-error-stack > span {
+    display: block;
+  }
+  .span-error-stack > span[data-own] {
+    color: var(--text);
+  }
+}

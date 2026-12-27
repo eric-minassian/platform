@@ -122,6 +122,12 @@ describe('dev helpers', () => {
     expect(prettyLine(lambdaPrefixed)).toContain('hi');
   });
 
+  it('says nothing of the collections a process describes to the console', () => {
+    const def = { name: 'todos', partition: ['userId'], sort: ['id'], indexes: [] };
+    const coll = { _p: 1, t: 'coll', ts: 1, app: 'a', stage: 'local', rev: 'd', def };
+    expect(prettyLine(JSON.stringify(coll))).toBeNull();
+  });
+
   it('prints rate limit refusals only', () => {
     const limit = (ok: boolean) =>
       JSON.stringify({ _p: 1, t: 'limit', ts: 1, app: 'a', stage: 'local', rev: 'd', name: 'signups', ok });

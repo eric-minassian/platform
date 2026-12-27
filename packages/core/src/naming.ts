@@ -1,6 +1,6 @@
 import { PROD_STAGE } from './constants.ts';
 import { fingerprint } from './fingerprint.ts';
-import { PUBLIC_STORAGE_ROOT } from './storage.ts';
+import { EMAIL_BODY_ROOT, PUBLIC_STORAGE_ROOT } from './storage.ts';
 
 /**
  * App names: 3-30 chars, lowercase letters/digits/single hyphens, starting with
@@ -201,6 +201,13 @@ export const names = {
   replayKey: (app: string, stage: string, day: string, sid: string, seq: number) =>
     `${app}/${stage}/${day}/${sid}/${String(seq).padStart(8, '0')}`,
   replayPrefix: (app: string, stage: string) => `${app}/${stage}/`,
+  /**
+   * A sent email's body (JSON: `html`, `text`) in the storage bucket, kept `EMAIL_MESSAGE_DAYS` when
+   * the app sets `email.keepBodies`. `_` can't start an app name, so no store's prefix collides.
+   */
+  emailBodyKey: (app: string, stage: string, messageId: string) =>
+    `${EMAIL_BODY_ROOT}${app}/${stage}/${messageId}.json`,
+  emailBodyPrefix: (app: string, stage: string) => `${EMAIL_BODY_ROOT}${app}/${stage}/`,
 } as const;
 
 /** All per-stage IAM roles live under this path so policies can scope to it. */
@@ -288,6 +295,8 @@ export const platformNames = {
   telemetryStream: 'platform-telemetry',
   telemetryBucket: (accountId: string, region: string) => `platform-${accountId}-${region}-telemetry`,
   telemetryLogsRole: 'platform-telemetry-logs',
+  /** The EventBridge rule that hands SES's events about messages to the control plane (`EMAIL_EVENT_JOB`). */
+  emailEventsRule: 'platform-email-events',
   runtimeConfigParameter: '/platform/config/runtime',
   sessionKeyParameter: '/platform/config/session-key',
   githubAppParameterPrefix: '/platform/config/github-app/',

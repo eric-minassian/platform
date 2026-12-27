@@ -95,6 +95,9 @@ export function formatEvent(e: TelemetryEvent, opts: { spans?: boolean } = {}): 
       return pc.dim(`flag ${e.flag} = ${e.variant}`);
     case 'replay':
       return null;
+    // What a collection is, for the console: the code that declares it is open beside this terminal.
+    case 'coll':
+      return null;
     default:
       // Every type this CLI knows is handled above; one from a newer SDK prints nothing.
       e satisfies never;

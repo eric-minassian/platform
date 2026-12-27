@@ -1,9 +1,10 @@
 /**
  * A recorded session, played with rrweb's own replayer (loaded only when a
  * session has a recording), scaled to the panel or at its recorded size
- * (scrolling), in place, in a sheet or full screen, with the session's
- * moments marked on its scrubber. A moment picked outside (`seek`) plays from there; as it
- * plays, it reports the moment on screen (`Time`), so a timeline follows it.
+ * (scrolling), in place, in a sheet or full screen, over a track of the session's
+ * pages with its clicks, calls and errors marked. A moment picked outside (`seek`) plays from there;
+ * as it plays, it reports the moment on screen (`Time`), so a timeline follows it. Space plays and
+ * pauses it and the arrows step five seconds, from anywhere on the page that has no use for them.
  *
  * Chunks are JSON arrays of rrweb events. The replay bucket stores them with
  * `Content-Encoding: gzip`, so the browser hands them over decoded; a body
@@ -24,12 +25,14 @@ import { Mount, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { fmtOffset } from '#domain/analytics';
 import { ApiFailure } from '#domain/errors';
+import { timeFormat } from '#domain/time';
 import { ErrorState } from '../../ui/ErrorState.ts';
+import { Segments } from '../../ui/Filters.ts';
 import { Icon } from '../../ui/Icon.ts';
 import { MenuButton } from '../../ui/MenuButton.ts';
-import { IconButton } from '../../ui/parts.ts';
-import { SelectField } from '../../ui/SelectField.ts';
-import { Segmented } from '../analytics/parts.ts';
+import { Button, IconButton } from '../../ui/parts.ts';
+import { scrollerOf } from '../../ui/scroll.ts';
+import { readRecording, Recording } from './recording.ts';
 
 type RecordedEvent = Exclude<ConstructorParameters<typeof Replayer>[0][number], string>;
 
@@ -46,14 +49,18 @@ const isSize = Schema.is(Schema.Struct({ width: Schema.Finite, height: Schema.Fi
 export const ReplayChunk = Schema.Struct({ seq: Schema.Finite, bytes: Schema.Finite, url: Schema.String });
 export type ReplayChunk = typeof ReplayChunk.Type;
 
-const Tone = Schema.Literals(['ok', 'warn', 'bad', 'info', 'muted']);
-export const ReplayMarker = Schema.Struct({
+/** What's marked on the track: a click above it, a call below it, an error across it. */
+export const ReplayMark = Schema.Struct({
   /** Epoch ms. */
   ts: Schema.Finite,
-  tone: Tone,
+  kind: Schema.Literals(['click', 'network', 'error']),
   label: Schema.String,
 });
-export type ReplayMarker = typeof ReplayMarker.Type;
+export type ReplayMark = typeof ReplayMark.Type;
+
+/** A page of the session, from when it was opened until the next. */
+export const ReplayPage = Schema.Struct({ ts: Schema.Finite, path: Schema.String });
+export type ReplayPage = typeof ReplayPage.Type;
 
 /** A moment to jump to and play from; a new `nonce` jumps again to the same moment. */
 export const ReplaySeek = Schema.Struct({ ts: Schema.Finite, nonce: Schema.Finite });
@@ -68,8 +75,12 @@ const Zoom = Schema.Literals(['fit', 'actual']);
 type Zoom = typeof Zoom.Type;
 const ZOOMS: ReadonlyArray<{ readonly value: Zoom; readonly label: string }> = [
   { value: 'fit', label: 'Fit' },
-  { value: 'actual', label: '100%' },
+  { value: 'actual', label: 'Actual size' },
 ];
+
+/** What the buttons beside Play step by, and the arrow keys, ms. */
+const JUMP_MS = 10_000;
+export const STEP_MS = 5_000;
 
 /** Full screen, a recording may scale up to fill it, this far. */
 const MAX_FULL_SCALE = 2;
@@ -86,7 +97,13 @@ const Control = Schema.Struct({ play: Schema.Boolean, at: Schema.Finite, nonce: 
 
 export const Report = UiSchema.TaggedEnum({
   Loaded: { loaded: Schema.Finite },
-  Ready: { start: Schema.Finite, total: Schema.Finite, width: Schema.Finite, height: Schema.Finite },
+  Ready: {
+    start: Schema.Finite,
+    total: Schema.Finite,
+    width: Schema.Finite,
+    height: Schema.Finite,
+    recording: Recording,
+  },
   /** `failure`: a part that couldn't be fetched, worth asking again; else what's wrong with the recording. */
   Failed: { reason: Schema.String, failure: Schema.optional(ApiFailure) },
   /** Its clock, as it plays: ms into the recording. */
@@ -111,7 +128,7 @@ const chunkEvents = (http: HttpClient.HttpClient, chunk: ReplayChunk) =>
       return status === undefined || status < 400
         ? new ApiFailure({
             kind: 'unreachable',
-            message: `Couldn't load part ${chunk.seq} of the recording`,
+            message: `Couldn’t load part ${chunk.seq} of the recording`,
           })
         : new ApiFailure({
             kind: status >= 500 ? 'server' : 'refused',
@@ -126,19 +143,19 @@ const chunkEvents = (http: HttpClient.HttpClient, chunk: ReplayChunk) =>
         ? Effect.tryPromise({
             try: () =>
               new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text(),
-            catch: () => `Part ${chunk.seq} of the recording couldn't be unpacked.`,
+            catch: () => `Part ${chunk.seq} of the recording couldn’t be unpacked.`,
           })
         : Effect.succeed(new TextDecoder().decode(bytes));
     }),
     Effect.flatMap((text) =>
       Effect.try({
         try: (): unknown => JSON.parse(text),
-        catch: () => `Part ${chunk.seq} of the recording isn't JSON.`,
+        catch: () => `Part ${chunk.seq} of the recording isn’t JSON.`,
       }),
     ),
     Effect.flatMap((json) =>
       decodeChunk(json).pipe(
-        Effect.mapError(() => `Part ${chunk.seq} of the recording isn't a list of events.`),
+        Effect.mapError(() => `Part ${chunk.seq} of the recording isn’t a list of events.`),
       ),
     ),
   );
@@ -270,7 +287,11 @@ export const PlayRecording = Mount.makeStream(
                     });
                     // The first event with a size is the recording's meta event: the page's size as recorded.
                     const recorded = events.map((e) => e.data).find(isSize);
-                    return { r, size: recorded ?? { width: 1280, height: 800 } };
+                    return {
+                      r,
+                      size: recorded ?? { width: 1280, height: 800 },
+                      recording: readRecording(events),
+                    };
                   }),
                   ({ r }) => Effect.sync(() => r.destroy()),
                 );
@@ -286,7 +307,7 @@ export const PlayRecording = Mount.makeStream(
               ),
             );
             if (built === null) return yield* Effect.never;
-            const { r, size } = built;
+            const { r, size, recording } = built;
             r.on('resize', (d) => {
               if (isSize(d)) report(Report.Resized({ width: d.width, height: d.height }));
             });
@@ -301,7 +322,13 @@ export const PlayRecording = Mount.makeStream(
             r.pause(0);
             replayer = r;
             report(
-              Report.Ready({ start: meta.start, total: meta.total, width: size.width, height: size.height }),
+              Report.Ready({
+                start: meta.start,
+                total: meta.total,
+                width: size.width,
+                height: size.height,
+                recording,
+              }),
             );
             apply();
             return yield* Effect.never;
@@ -311,17 +338,22 @@ export const PlayRecording = Mount.makeStream(
     ),
 );
 
+/** The phone's bar of destinations (`.bottom-bar` in shell.css). */
+const PHONE_BAR = 64;
+
 /**
  * The room the recording may be drawn in, in place: below the frame's top in the page's scroller,
  * less the controls under it, so a session opens with the whole player in view, Play included; at
  * least 240px, where little fits (a phone), and the page scrolls.
  */
 const roomOf = (frame: HTMLElement) => {
-  const scroller = frame.closest<HTMLElement>('.frame-body');
-  const view = scroller?.clientHeight ?? window.innerHeight;
-  const top = layoutTop(frame) - (scroller === null ? 0 : layoutTop(scroller));
-  const player = frame.parentElement;
-  const controls = player === null ? 56 : player.offsetHeight - frame.offsetHeight;
+  const scroller = scrollerOf(frame);
+  const own = scroller instanceof HTMLElement && scroller !== frame.ownerDocument.scrollingElement;
+  // The document scrolls on a phone, under the bar at its foot.
+  const view = own ? scroller.clientHeight : window.innerHeight - PHONE_BAR;
+  const top = layoutTop(frame) - (own ? layoutTop(scroller) : 0);
+  const player = frame.closest<HTMLElement>('.replay');
+  const controls = player === null ? 120 : player.offsetHeight - frame.offsetHeight;
   return Math.max(240, view - top - controls - 24);
 };
 
@@ -400,6 +432,45 @@ const TrackPointer = Mount.makeStream('TrackPointer', { args: {} }, (scrubber: H
   ),
 );
 
+/** What has its own use for Space and the arrows. */
+const TAKES_KEYS =
+  'input, textarea, select, button, a[href], summary, video, [contenteditable], [role="tab"], [role="menu"], [role="listbox"]';
+
+/**
+ * Space and the arrows, from anywhere on the page but a control with its own use for them, or
+ * anything open over the player.
+ */
+export const PlayerKeys = Mount.makeStream('PlayerKeys', { args: {} }, (player: HTMLElement) =>
+  Stream.callback<'toggle' | 'back' | 'forward'>((queue) =>
+    Effect.gen(function* () {
+      const document = player.ownerDocument;
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey)
+          return;
+        const { target } = event;
+        if (target instanceof Element && target.closest(TAKES_KEYS) !== null) return;
+        // What's open over the page takes its own keys. A closed menu stays in the page, undrawn.
+        const over = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="menu"]')];
+        if (over.some((each) => each.getClientRects().length > 0 && !each.contains(player))) return;
+        const asked =
+          event.key === ' '
+            ? 'toggle'
+            : event.key === 'ArrowLeft'
+              ? 'back'
+              : event.key === 'ArrowRight'
+                ? 'forward'
+                : undefined;
+        if (asked === undefined) return;
+        // Space would scroll the page.
+        event.preventDefault();
+        Queue.offerUnsafe(queue, asked);
+      };
+      document.addEventListener('keydown', onKeyDown);
+      yield* Effect.addFinalizer(() => Effect.sync(() => document.removeEventListener('keydown', onKeyDown)));
+    }),
+  ),
+);
+
 /**
  * Full screen for the player: offered where the browser has element full screen (not an iPhone's
  * Safari), entered and left on each new `request`, and followed when the browser leaves it (Escape).
@@ -445,10 +516,11 @@ const ReplayPlayerMessage = UiSchema.TaggedEnum({
   Reported: { report: Report },
   ClickedRetry: {},
   ClickedPlay: {},
+  Jumped: { by: Schema.Finite },
   ScrubbedTo: { at: Schema.Finite },
-  PickedSpeed: { speed: Schema.String },
+  PickedSpeed: { speed: Speed },
+  ClickedNextSpeed: {},
   ToggledSkipIdle: { on: Schema.Boolean },
-  PickedZoom: { zoom: Zoom },
   PickedOption: { value: Schema.String },
   ClickedFullScreen: {},
   MeasuredFrame: { width: Schema.Finite, height: Schema.Finite, room: Schema.Finite },
@@ -460,8 +532,11 @@ type ReplayPlayerMessage = typeof ReplayPlayerMessage.Type;
 export const ReplayPlayerEvents = UiSchema.TaggedEnum({
   /** The moment on screen (epoch ms), as it plays or after a jump. */
   Time: { ts: Schema.Finite },
-  /** The recorded page's size, once the recording is read: what its place is drawn at next time. */
-  Recorded: { width: Schema.Finite, height: Schema.Finite },
+  /**
+   * The recorded page's size, once the recording is read (what its place is drawn at next time), and what
+   * else it says.
+   */
+  Recorded: { width: Schema.Finite, height: Schema.Finite, recording: Recording },
 });
 
 /** A recorded page's size. */
@@ -514,7 +589,8 @@ export const ReplayPlayer = Html.component({
   name: 'ReplayPlayer',
   props: Schema.Struct({
     chunks: Schema.Array(ReplayChunk),
-    markers: Schema.Array(ReplayMarker),
+    pages: Schema.Array(ReplayPage),
+    marks: Schema.Array(ReplayMark),
     /** The session's first and last moments (epoch ms): the clock's start and end. */
     span: Schema.Struct({ start: Schema.Finite, end: Schema.Finite }),
     seek: Schema.NullOr(ReplaySeek),
@@ -524,11 +600,14 @@ export const ReplayPlayer = Html.component({
     fill: Schema.optional(Schema.Boolean),
     /** Off while it's out of sight, kept for later (a sheet that closed): it pauses. */
     shown: Schema.optional(Schema.Boolean),
+    /** The clock of the day reads in UTC. */
+    utc: Schema.Boolean,
   }),
   model: Schema.Struct({
     status: Status,
     meta: Schema.Struct({ start: Schema.Finite, total: Schema.Finite }),
     size: Schema.Struct({ width: Schema.Finite, height: Schema.Finite }),
+    recording: Schema.NullOr(Recording),
     frame: Schema.Struct({ width: Schema.Finite, height: Schema.Finite, room: Schema.Finite }),
     playing: Schema.Boolean,
     /** Ms into the recording. */
@@ -553,6 +632,7 @@ export const ReplayPlayer = Html.component({
     status: Status.Loading({ loaded: 0 }),
     meta: { start: 0, total: 0 },
     size: sizeOf(props.recorded),
+    recording: null,
     frame: { width: 0, height: 0, room: 240 },
     playing: false,
     current: 0,
@@ -570,6 +650,14 @@ export const ReplayPlayer = Html.component({
     const m = $.model;
     const ask = (play: boolean, at: number) =>
       $.evolve({ control: { play, at, nonce: (m.control?.nonce ?? 0) + 1 } });
+    const jump = (by: number) =>
+      m.status._tag === 'Ready'
+        ? ask(m.playing, Math.max(0, Math.min(m.meta.total, m.current + by)))
+        : $.model;
+    const toggle = () => {
+      if (m.status._tag !== 'Ready') return $.model;
+      return m.playing ? ask(false, m.current) : ask(true, m.current >= m.meta.total ? 0 : m.current);
+    };
     return ReplayPlayerMessage.match(message, {
       Reported: ({ report }) =>
         Report.match(report, {
@@ -579,7 +667,10 @@ export const ReplayPlayer = Html.component({
               status: Status.Ready(),
               meta: { start: r.start, total: r.total },
               size: { width: r.width, height: r.height },
-            }).emit(ReplayPlayerEvents.Recorded({ width: r.width, height: r.height })),
+              recording: r.recording,
+            }).emit(
+              ReplayPlayerEvents.Recorded({ width: r.width, height: r.height, recording: r.recording }),
+            ),
           Failed: ({ reason, failure }) =>
             $.evolve({ status: Status.Failed({ reason, ...(failure === undefined ? {} : { failure }) }) }),
           Ticked: ({ at }) =>
@@ -593,28 +684,19 @@ export const ReplayPlayer = Html.component({
         m.status._tag === 'Failed'
           ? $.evolve({ status: Status.Loading({ loaded: 0 }), attempt: (n) => n + 1 })
           : $.model,
-      ClickedPlay: () => {
-        if (m.status._tag !== 'Ready') return $.model;
-        return m.playing ? ask(false, m.current) : ask(true, m.current >= m.meta.total ? 0 : m.current);
-      },
+      ClickedPlay: toggle,
+      Jumped: ({ by }) => jump(by),
       ScrubbedTo: (msg) => {
         if (m.status._tag !== 'Ready') return $.model;
         // The scrubber reads on the session's clock, which may start before the recording.
         const lead = m.meta.start - Math.min($.props.span.start, m.meta.start);
         return ask(m.playing, msg.at - lead);
       },
-      PickedSpeed: (msg) => {
-        const speed = SPEEDS.find((s) => String(s) === msg.speed);
-        return speed === undefined ? $.model : $.evolve({ speed });
-      },
+      PickedSpeed: ({ speed }) => $.evolve({ speed }),
+      ClickedNextSpeed: () => $.evolve({ speed: SPEEDS[(SPEEDS.indexOf(m.speed) + 1) % SPEEDS.length] ?? 1 }),
       ToggledSkipIdle: (msg) => $.evolve({ skipIdle: msg.on }),
-      PickedZoom: (msg) => $.evolve({ zoom: msg.zoom }),
       PickedOption: (msg) => {
         const [kind, value] = msg.value.split(':');
-        if (kind === 'speed') {
-          const speed = SPEEDS.find((s) => String(s) === value);
-          return speed === undefined ? $.model : $.evolve({ speed });
-        }
         if (kind === 'skip') return $.evolve({ skipIdle: (on) => !on });
         if (kind === 'zoom' && (value === 'fit' || value === 'actual')) return $.evolve({ zoom: value });
         return $.model;
@@ -626,8 +708,8 @@ export const ReplayPlayer = Html.component({
     });
   },
   view: (h, model) => {
-    const { chunks, markers, span } = h.props;
-    const { meta, size, frame, status } = model;
+    const { chunks, pages, marks, span, utc } = h.props;
+    const { meta, size, frame, status, recording } = model;
     // Full screen, the frame takes the height the controls leave; in a sheet, the recording's
     // proportions up to the sheet's room: the page fits the frame's height as well as its width.
     const filled = model.full || h.props.fill === true;
@@ -657,6 +739,7 @@ export const ReplayPlayer = Html.component({
     const height = filled || fitScale === 0 ? undefined : Math.min(size.height * scale, frame.room);
     const share = length > 0 ? Math.min(1, clock / length) : 0;
     const playLabel = model.playing ? 'Pause' : ended ? 'Replay from the start' : 'Play';
+    const page = pages.findLast((each) => each.ts <= origin + clock) ?? pages[0];
     return h.section
       .class('replay')
       .attrs({
@@ -671,109 +754,133 @@ export const ReplayPlayer = Html.component({
         ),
       )
       .children(
+        h.div.class('replay-window').children(
+          ReplayChrome(h, `${recording?.host ?? ''}${page?.path ?? ''}`),
+          h.div
+            .class('replay-frame')
+            .attr('data-zoom', model.zoom)
+            .style(
+              model.full
+                ? {}
+                : h.props.fill === true
+                  ? fillStyle(size)
+                  : fitScale === 0
+                    ? frameStyle(size)
+                    : { height: height === undefined ? undefined : `${height}px` },
+            )
+            .onMount(
+              FitFrame({}).pipe(
+                Mount.map(({ width, height: h2, room }) =>
+                  ReplayPlayerMessage.MeasuredFrame({ width, height: h2, room }),
+                ),
+              ),
+            )
+            .children(
+              // The page at its scale takes this much room, centred while it's smaller than the frame.
+              h.div
+                .class('replay-stage')
+                .style({ width: `${size.width * drawn}px`, height: `${size.height * drawn}px` })
+                .children(
+                  // Inert: the recorded page is a picture to watch, so its frame (and any link in it) takes
+                  // no focus, which would land on nothing the keyboard can see or use.
+                  h.div
+                    // Keyed by the attempt: Retry mounts a new player, which loads the parts again.
+                    .key(`root:${model.attempt}`)
+                    .class('replay-root')
+                    .attrs({ 'aria-hidden': 'true', inert: '' })
+                    .style({
+                      width: `${size.width}px`,
+                      height: `${size.height}px`,
+                      transform: `scale(${drawn})`,
+                    })
+                    .onMount(
+                      PlayRecording({
+                        chunks,
+                        speed: model.speed,
+                        skipIdle: model.skipIdle,
+                        control: model.control,
+                        seek: h.props.seek,
+                        shown: h.props.shown ?? true,
+                      }).pipe(Mount.map((report: Report) => ReplayPlayerMessage.Reported({ report }))),
+                    ),
+                ),
+              status._tag === 'Loading'
+                ? h.div.class('replay-cover').children(
+                    h.div
+                      .class('flex items-center gap-2.5 t-small t-secondary')
+                      .attr('aria-live', 'polite')
+                      .children(
+                        h.span.class('spin inline-flex').children(Icon(h, 'loader-circle')),
+                        `Loading the recording · ${status.loaded} of ${chunks.length}`,
+                      ),
+                  )
+                : status._tag === 'Failed'
+                  ? // A recording that can't be read is a failed read, not a failed action: quiet, in its place.
+                    h.div.class('replay-cover').children(
+                      status.failure === undefined
+                        ? h.p.class('t-secondary').attr('role', 'alert').children(status.reason)
+                        : ErrorState(h, {
+                            key: 'error',
+                            props: {
+                              title: 'Couldn’t load the recording',
+                              inline: true,
+                              own: true,
+                              failure: status.failure,
+                            },
+                            onEmit: { Retried: () => ReplayPlayerMessage.ClickedRetry() },
+                          }),
+                    )
+                  : null,
+            ),
+        ),
+        track(h, {
+          clock,
+          length,
+          origin,
+          share,
+          pages,
+          marks,
+          idle: recording?.idle ?? [],
+          ready,
+          pointed: model.pointed,
+        }),
         h.div
-          .class('replay-frame')
-          .attr('data-zoom', model.zoom)
-          .style(
-            model.full
-              ? {}
-              : h.props.fill === true
-                ? fillStyle(size)
-                : fitScale === 0
-                  ? frameStyle(size)
-                  : { height: height === undefined ? undefined : `${height}px` },
-          )
+          .class('replay-controls')
           .onMount(
-            FitFrame({}).pipe(
-              Mount.map(({ width, height: h2, room }) =>
-                ReplayPlayerMessage.MeasuredFrame({ width, height: h2, room }),
+            PlayerKeys().pipe(
+              Mount.map((asked: 'toggle' | 'back' | 'forward') =>
+                asked === 'toggle'
+                  ? ReplayPlayerMessage.ClickedPlay()
+                  : ReplayPlayerMessage.Jumped({ by: asked === 'back' ? -STEP_MS : STEP_MS }),
               ),
             ),
           )
           .children(
-            // The page at its scale takes this much room, centred while it's smaller than the frame.
-            h.div
-              .class('replay-stage')
-              .style({ width: `${size.width * drawn}px`, height: `${size.height * drawn}px` })
-              .children(
-                // Inert: the recorded page is a picture to watch, so its frame (and any link in it) takes
-                // no focus, which would land on nothing the keyboard can see or use.
-                h.div
-                  // Keyed by the attempt: Retry mounts a new player, which loads the parts again.
-                  .key(`root:${model.attempt}`)
-                  .class('replay-root')
-                  .attrs({ 'aria-hidden': 'true', inert: '' })
-                  .style({
-                    width: `${size.width}px`,
-                    height: `${size.height}px`,
-                    transform: `scale(${drawn})`,
-                  })
-                  .onMount(
-                    PlayRecording({
-                      chunks,
-                      speed: model.speed,
-                      skipIdle: model.skipIdle,
-                      control: model.control,
-                      seek: h.props.seek,
-                      shown: h.props.shown ?? true,
-                    }).pipe(Mount.map((report: Report) => ReplayPlayerMessage.Reported({ report }))),
-                  ),
-              ),
-            status._tag === 'Loading'
-              ? h.div.class('replay-cover').children(
-                  h.div
-                    .class('flex items-center gap-2.5 t-small t-secondary')
-                    .attr('aria-live', 'polite')
-                    .children(
-                      h.span.class('spin inline-flex').children(Icon(h, 'status-in-progress')),
-                      `Loading the recording · ${status.loaded} of ${chunks.length}`,
-                    ),
-                )
-              : status._tag === 'Failed'
-                ? // A recording that can't be read is a failed read, not a failed action: quiet, in its place.
-                  h.div.class('replay-cover').children(
-                    status.failure === undefined
-                      ? h.p.class('t-secondary').attr('role', 'alert').children(status.reason)
-                      : ErrorState(h, {
-                          key: 'error',
-                          props: {
-                            title: "Couldn't load the recording",
-                            inline: true,
-                            own: true,
-                            failure: status.failure,
-                          },
-                          onEmit: { Retried: () => ReplayPlayerMessage.ClickedRetry() },
-                        }),
-                  )
-                : null,
-          ),
-        h.div.class('replay-controls').children(
-          IconButton(h, {
-            icon: model.playing ? 'pause' : ended ? 'undo' : 'play',
-            label: playLabel,
-            size: 's',
-            disabled: !ready,
-          }).on('click', ReplayPlayerMessage.ClickedPlay()),
-          h.span
-            .class('replay-clock mono t-small t-secondary tabular')
-            .children(`${fmtOffset(ended ? lengthShown : clock)} / ${fmtOffset(lengthShown)}`),
-          scrubber(h, { clock, length, origin, share, markers, ready, pointed: model.pointed }),
-          // Speed, Skip idle and Zoom sit in the bar where it has room for them; in the "…" menu where
-          // they'd wrap it to a second row (the player beside the timeline, a phone).
-          h.div.class('replay-wide-controls').children(
-            SelectField(h, {
-              key: 'speed',
-              props: {
-                label: 'Speed',
-                size: 's',
-                value: String(model.speed),
-                options: SPEEDS.map((s) => ({ value: String(s), label: `${s}×` })),
-                disabled: !ready,
-              },
-              onEmit: { Picked: ({ value }) => ReplayPlayerMessage.PickedSpeed({ speed: value }) },
-            }),
+            IconButton(h, { icon: 'skip-back', label: 'Back 10 seconds', size: 's', disabled: !ready }).on(
+              'click',
+              ReplayPlayerMessage.Jumped({ by: -JUMP_MS }),
+            ),
+            Button(h, {
+              size: 's',
+              icon: model.playing ? 'pause' : ended ? 'rotate-ccw' : 'play',
+              disabled: !ready,
+            })
+              .class('replay-play')
+              .attrs({ 'aria-label': playLabel, title: `${playLabel} (Space)` })
+              .on('click', ReplayPlayerMessage.ClickedPlay()),
+            IconButton(h, {
+              icon: 'skip-forward',
+              label: 'Forward 10 seconds',
+              size: 's',
+              disabled: !ready,
+            }).on('click', ReplayPlayerMessage.Jumped({ by: JUMP_MS })),
+            h.span
+              .class('replay-clock')
+              .children(h.b.children(fmtOffset(ended ? lengthShown : clock)), ` / ${fmtOffset(lengthShown)}`),
+            h.span.class('replay-at').children(`${timeOfDay(utc)(origin + clock)}${utc ? ' UTC' : ''}`),
+            h.span.class('grow'),
             // The label wraps the switch: it names it, and a press on its words toggles it.
-            h.label.class('choice t-secondary items-center whitespace-nowrap').children(
+            h.label.class('replay-skip').children(
               h.input
                 .class('toggle')
                 .attrs({ type: 'checkbox', role: 'switch', disabled: ready ? undefined : '' })
@@ -781,85 +888,100 @@ export const ReplayPlayer = Html.component({
                 .on('change', ({ checked }) => ReplayPlayerMessage.ToggledSkipIdle({ on: checked })),
               'Skip idle',
             ),
-          ),
-          h.div.class('ml-auto flex items-center gap-1.5').children(
-            h.span.class('replay-narrow-controls').children(
-              MenuButton(h, {
-                key: 'options',
-                props: {
-                  look: 'icon',
-                  icon: 'ellipsis',
-                  label: 'Playback options',
-                  align: 'end',
-                  disabled: !ready,
-                  entries: [
-                    ...SPEEDS.map((s) => ({
-                      value: `speed:${s}`,
-                      label: `${s}×`,
-                      group: 'Speed',
-                      ...(model.speed === s ? { selected: true } : {}),
-                    })),
-                    {
-                      value: 'skip:',
-                      label: 'Skip idle',
-                      separated: true,
-                      ...(model.skipIdle ? { selected: true } : {}),
-                    },
-                    ...ZOOMS.map((z) => ({
-                      value: `zoom:${z.value}`,
-                      label: z.label,
-                      group: 'Zoom',
-                      ...(model.zoom === z.value ? { selected: true } : {}),
-                    })),
-                  ],
-                },
-                onEmit: { Picked: ({ value }) => ReplayPlayerMessage.PickedOption({ value }) },
+            h.span.class('replay-speeds').children(
+              Segments(h, {
+                label: 'Speed',
+                value: String(model.speed),
+                choices: SPEEDS.map((speed) => ({ value: String(speed), label: `${speed}×` })),
+                onPick: (picked) =>
+                  ReplayPlayerMessage.PickedSpeed({
+                    speed: SPEEDS.find((speed) => String(speed) === picked) ?? 1,
+                  }),
               }),
             ),
-            h.span.class('replay-wide-controls').children(
-              Segmented(h, {
-                label: 'Zoom',
-                value: model.zoom,
-                options: ZOOMS,
-                onPick: (zoom) => ReplayPlayerMessage.PickedZoom({ zoom }),
-              }),
-            ),
+            // Where the player is narrow the speeds are one button that steps through them.
+            Button(h, { size: 's', variant: 'link' })
+              .class('replay-speed')
+              .attrs({ 'aria-label': `Speed ${model.speed}×, change`, title: 'Playback speed' })
+              .on('click', ReplayPlayerMessage.ClickedNextSpeed())
+              .children(`${model.speed}×`),
+            MenuButton(h, {
+              key: 'options',
+              props: {
+                look: 'icon',
+                icon: 'ellipsis',
+                label: 'Playback options',
+                align: 'end',
+                size: 's',
+                disabled: !ready,
+                entries: [
+                  ...ZOOMS.map((z) => ({
+                    value: `zoom:${z.value}`,
+                    label: z.label,
+                    group: 'Page size',
+                    ...(model.zoom === z.value ? { selected: true } : {}),
+                  })),
+                  {
+                    value: 'skip:',
+                    label: 'Skip idle',
+                    separated: true,
+                    ...(model.skipIdle ? { selected: true } : {}),
+                  },
+                ],
+              },
+              onEmit: { Picked: ({ value }) => ReplayPlayerMessage.PickedOption({ value }) },
+            }),
             model.canFull
               ? IconButton(h, {
-                  icon: model.full ? 'exit-full-screen' : 'full-screen',
+                  icon: model.full ? 'minimize-2' : 'maximize-2',
                   label: model.full ? 'Exit full screen' : 'Full screen',
                   size: 's',
                 }).on('click', ReplayPlayerMessage.ClickedFullScreen())
               : null,
           ),
-        ),
       );
   },
 });
 
+const timeOfDay = (utc: boolean) =>
+  timeFormat(utc, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+
+/** The recorded browser's bar, with the page the replay is on. */
+export const ReplayChrome = <M>(h: Html.H<M>, url: string) =>
+  h.div.class('replay-chrome').children(
+    h.span.class('replay-dots').attr('aria-hidden', 'true').children(h.i(), h.i(), h.i()),
+    h.span
+      .class('replay-url')
+      .attr('title', url)
+      .children(Icon(h, 'lock', 's'), h.span.children(url)),
+  );
+
 /**
- * The playhead over the recording, with the session's moments marked. A range input underneath
- * takes the pointer and the keyboard (arrows step a second, Page Up and Down ten); the track and
- * marks above it are drawn. The input covers the marks, so a tip over the pointer says when it
- * points at, and which moment, when one is that close.
+ * The session from end to end: a stretch for each page, thin where the visitor sat idle, with clicks
+ * above, calls below and errors across it. A range input over it takes the pointer and the keyboard
+ * (arrows step a second, Page Up and Down ten). The input covers the marks, so a tip over the pointer
+ * says when it points at, and which moment, when one is that close.
  */
-const scrubber = (
+const track = (
   h: Html.H<ReplayPlayerMessage>,
   options: {
     readonly clock: number;
     readonly length: number;
     readonly origin: number;
     readonly share: number;
-    readonly markers: ReadonlyArray<ReplayMarker>;
+    readonly pages: ReadonlyArray<ReplayPage>;
+    readonly marks: ReadonlyArray<ReplayMark>;
+    readonly idle: Recording['idle'];
     readonly ready: boolean;
     readonly pointed: number | null;
   },
 ) => {
-  const { clock, length, origin, share, ready, pointed } = options;
+  const { clock, length, origin, share, pages, marks, idle, ready, pointed } = options;
+  const at = (ts: number) => Math.min(1, Math.max(0, length > 0 ? (ts - origin) / length : 0));
   const near =
     pointed === null || length <= 0
       ? undefined
-      : options.markers
+      : [...marks, ...pages.map(({ ts, path }) => ({ ts, label: path }))]
           .map((m) => ({ m, d: Math.abs((m.ts - origin) / length - pointed) }))
           // Within a hundredth of the track: a few pixels at any width the player has.
           .filter((c) => c.d <= 0.01)
@@ -868,9 +990,7 @@ const scrubber = (
     pointed === null || !ready || length <= 0
       ? null
       : h.span
-          .class(
-            'tip pointer-events-none absolute bottom-[calc(100%+6px)] -translate-x-1/2 whitespace-nowrap tabular',
-          )
+          .class('tip replay-tip tabular')
           .attr('aria-hidden', 'true')
           // Kept inside the track's ends, so a tip at either one isn't cut off by the player's edge.
           .style({ left: `clamp(48px, ${pointed * 100}%, calc(100% - 48px))` })
@@ -879,37 +999,55 @@ const scrubber = (
               ? fmtOffset(pointed * length)
               : `${fmtOffset(near.ts - origin)} · ${near.label}`,
           );
+  // Before the first page's line, the track is its page's too.
+  const stretches = pages.length === 0 ? [{ ts: origin, path: '' }] : pages;
   return h.div
-    .class('scrubber')
+    .class('replay-track')
     .attr('data-disabled', ready ? undefined : '')
     .onMount(
       TrackPointer().pipe(
-        Mount.map((at: number) => ReplayPlayerMessage.PointedScrubber({ share: at < 0 ? null : at })),
+        Mount.map((x: number) => ReplayPlayerMessage.PointedScrubber({ share: x < 0 ? null : x })),
       ),
     )
     .children(
       tip,
       h.div
-        .class('scrubber-track')
+        .class('replay-track-drawn')
         .attr('aria-hidden', 'true')
         .children(
-          h.div.class('scrubber-fill').style({ width: `${share * 100}%` }),
-          length > 0
-            ? options.markers.map((m, i) => {
-                const x = (m.ts - origin) / length;
-                return x < 0 || x > 1
-                  ? null
-                  : h.span
-                      .key(`${m.ts}:${i}`)
-                      .class('scrubber-mark')
-                      .attrs({ 'data-tone': m.tone, title: m.label })
-                      .style({ left: `${x * 100}%` });
-              })
-            : null,
-          h.span.class('scrubber-head').style({ left: `${share * 100}%` }),
+          stretches.map(({ ts }, i) => {
+            const from = i === 0 ? 0 : at(ts);
+            const next = stretches[i + 1];
+            const to = next === undefined ? 1 : at(next.ts);
+            return h.span
+              .key(`page:${i}`)
+              .class('replay-stretch')
+              .style({ left: `${from * 100}%`, width: `calc(${(to - from) * 100}% - 2px)` });
+          }),
+          idle.map(({ from, to }, i) =>
+            h.span
+              .key(`idle:${i}`)
+              .class('replay-idle')
+              .style({ left: `${at(from) * 100}%`, width: `${(at(to) - at(from)) * 100}%` }),
+          ),
+          h.span
+            .key('done')
+            .class('replay-done')
+            .style({ width: `${share * 100}%` }),
+          marks.map(({ ts, kind }, i) =>
+            h.span
+              .key(`${kind}:${ts}:${i}`)
+              .class('replay-mark')
+              .attr('data-kind', kind)
+              .style({ left: `${at(ts) * 100}%` }),
+          ),
+          h.span
+            .key('head')
+            .class('replay-head')
+            .style({ left: `${share * 100}%` }),
         ),
       h.input
-        .class('scrubber-input')
+        .class('replay-range')
         .attrs({
           type: 'range',
           'aria-label': 'Position',

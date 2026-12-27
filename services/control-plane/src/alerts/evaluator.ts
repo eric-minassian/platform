@@ -3,24 +3,26 @@
  * enabled rule on a live stage reads its window from minute rollups
  * (`TelemetryQuery.seriesWindow`), moves its state with `nextAlertState`,
  * keeps a history row of every change, and emails the alerts topic when a
- * `notify` rule fires or recovers. A platform without rules does one read.
+ * `notify` rule that nobody muted fires or recovers. A platform without rules
+ * does one read.
  *
  * Writes follow change: a rule whose value and state stay the same is
  * recorded again only every `RECORD_EVERY_MS`, so a quiet app's rules cost
  * reads, not writes.
  */
 import {
-  ALERT_LAG_MINUTES,
   type AlertEvent,
   type AlertRule,
   type AlertState,
+  alertWindow,
   describeQuery,
   nextAlertState,
   seriesUnit,
 } from '@ericminassian/platform-core';
-import { Clock, Context, Effect, Exit, Layer } from 'effect';
+import { Clock, Context, Effect, Exit, Layer, Option } from 'effect';
 import { Settings } from '../config.ts';
 import { AlertRules } from '../repos/alert-rules.ts';
+import { Mutes } from '../repos/mutes.ts';
 import { Stages } from '../repos/stages.ts';
 import type { Patch } from '../repos/state.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
@@ -31,15 +33,6 @@ export const RECORD_EVERY_MS = 10 * 60_000;
 
 /** Rules evaluated at once. */
 const CONCURRENCY = 8;
-
-/**
- * The window an evaluation at `now` reads: the `minutes` whole minutes that
- * end `ALERT_LAG_MINUTES` before the current one, so their telemetry is in.
- */
-export function alertWindow(now: number, minutes: number): { readonly from: number; readonly to: number } {
-  const to = (Math.floor(now / 60_000) - ALERT_LAG_MINUTES) * 60_000;
-  return { from: to - minutes * 60_000, to };
-}
 
 export interface AlertNotification {
   readonly subject: string;
@@ -58,7 +51,7 @@ export interface AlertDecision {
 
 const STATE_LABEL: Record<AlertState, string> = { alarm: 'ALARM', ok: 'OK', no_data: 'NO DATA' };
 
-const UNIT_SUFFIX: Record<string, string> = { percent: '%', ms: ' ms', per_second: '/s' };
+export const UNIT_SUFFIX: Record<string, string> = { percent: '%', ms: 'ms', per_second: '/s' };
 
 /** A value as an alert shows it: whole numbers as they are, others to two decimals. */
 export const formatAlertValue = (v: number): string =>
@@ -167,17 +160,27 @@ export class AlertEvaluator extends Context.Service<
   static readonly layer: Layer.Layer<
     AlertEvaluator,
     never,
-    AlertRules | AlertsTopic | Settings | Stages | TelemetryQuery
+    AlertRules | AlertsTopic | Mutes | Settings | Stages | TelemetryQuery
   > = Layer.effect(
     AlertEvaluator,
     Effect.gen(function* () {
       const alerts = yield* AlertsTopic;
+      const mutes = yield* Mutes;
       const rules = yield* AlertRules;
       const settings = yield* Settings;
       const stageRepo = yield* Stages;
       const telemetry = yield* TelemetryQuery;
 
-      const publish = (n: AlertNotification) => Effect.orDie(alerts.publish(n.subject, n.message));
+      /** Emails the topic, unless someone muted the rule: it's still evaluated, and notifies no one. */
+      const notify = Effect.fnUntraced(function* (rule: AlertRule, n: AlertNotification) {
+        const mute = yield* mutes.get(rule.app, rule.stage, `alert:${rule.id}`).pipe(
+          // Better one email too many than an alert nobody hears of.
+          Effect.catchCause((cause) =>
+            Effect.as(Effect.logWarning('could not read whether a rule is muted', cause), Option.none()),
+          ),
+        );
+        if (Option.isNone(mute)) yield* Effect.orDie(alerts.publish(n.subject, n.message));
+      });
 
       /** Evaluates one rule; answers whether its state changed. */
       const evaluate = Effect.fnUntraced(function* (rule: AlertRule, now: number) {
@@ -193,7 +196,7 @@ export class AlertEvaluator extends Context.Service<
         const done = yield* Effect.all(
           [
             Effect.exit(rules.addEvent(rule.app, event)),
-            Effect.exit(notification ? publish(notification) : Effect.void),
+            Effect.exit(notification ? notify(rule, notification) : Effect.void),
           ],
           { concurrency: 2 },
         );

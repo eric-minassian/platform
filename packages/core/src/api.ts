@@ -9,8 +9,9 @@
  */
 import { Schema, SchemaGetter } from 'effect';
 import { ACCESS_EMAIL_PATTERN, ACCESS_PROTECT, ACCESS_TOKEN_MAX_SECONDS } from './access.ts';
+import { CollectionDefinition } from './collections.ts';
 import { MemberRole } from './config.ts';
-import { QueryResolution } from './explore.ts';
+import { MetricsView, QueryResolution } from './explore.ts';
 import { ResolvedManifest, STAGE_FEATURES } from './manifest.ts';
 import { Resolution, TelemetryEvent } from './telemetry.ts';
 import { WEB_COMPUTE, WEB_COMPUTE_SETTINGS } from './web-compute.ts';
@@ -75,6 +76,11 @@ export const AppRecord = Schema.Struct({
   adopted: optional(Schema.Boolean),
   /** Who may open its stages; absent: `OPEN_ACCESS`. */
   access: optional(AppAccess),
+  /**
+   * It was asked to be deleted, and goes once its last stage has. Nothing deploys to it meanwhile. A
+   * stage that couldn't be destroyed (`destroyError`) keeps it, until it's asked again.
+   */
+  deleting: optional(Schema.Struct({ at: Schema.String, by: Schema.String })),
 });
 export type AppRecord = typeof AppRecord.Type;
 
@@ -170,6 +176,8 @@ export const StageRecord = Schema.Struct({
    * points at the edge, when the next check clears it.
    */
   servedElsewhere: optional(Schema.String),
+  /** Why it couldn't be destroyed (`failed`), until it's destroyed again or deployed to. */
+  destroyError: optional(Schema.String),
   createdAt: Schema.String,
   updatedAt: Schema.String,
 });
@@ -193,6 +201,45 @@ export const DeploymentEventEntry = Schema.Struct({
   resource: optional(Schema.String),
 });
 export type DeploymentEventEntry = typeof DeploymentEventEntry.Type;
+
+/**
+ * A part of a build as the CLI timed it: `server`, `worker` or `static`. They run at once, so their
+ * times overlap.
+ */
+export const BuildStep = Schema.Struct({
+  name: Schema.String.check(Schema.isMaxLength(40)),
+  ms: Schema.Finite,
+  /** What it made: `1.2 MB of code, 340.5 kB zipped`, `38 files, 1.1 MB zipped`. */
+  note: optional(Schema.String.check(Schema.isMaxLength(200))),
+});
+export type BuildStep = typeof BuildStep.Type;
+
+/** One difference between two manifests: a queue added, a flag gone, a setting's new value. */
+export const ManifestChange = Schema.Struct({
+  change: Schema.Literals(['added', 'removed', 'changed']),
+  /** `queue`, `event`, `cron`, `store`, `channel`, `flag`, `secret`, `env`, or `setting`. */
+  what: Schema.Literals(['queue', 'event', 'cron', 'store', 'channel', 'flag', 'secret', 'env', 'setting']),
+  /** Its name; a setting's path (`web.compute`, `auth.required`). */
+  name: Schema.String,
+  /** For a change (and a setting): its value before and after, as short text. Never an `env` value. */
+  before: optional(Schema.String),
+  after: optional(Schema.String),
+});
+export type ManifestChange = typeof ManifestChange.Type;
+
+/** One time a stage was pointed back at an earlier deployment, or forward again at one rolled back before. */
+export const StageSwitch = Schema.Struct({
+  /** ISO 8601. */
+  at: Schema.String,
+  /** The member who asked. */
+  by: optional(Schema.String),
+  /** The deployment that was live until then. */
+  from: Schema.String,
+});
+export type StageSwitch = typeof StageSwitch.Type;
+
+/** A deployment keeps its latest switches, up to this many. */
+export const STAGE_SWITCHES_KEPT = 10;
 
 export const DeploymentRecord = Schema.Struct({
   id: Schema.String,
@@ -233,11 +280,27 @@ export const DeploymentRecord = Schema.Struct({
   servedElsewhere: optional(Schema.String),
   error: optional(Schema.String),
   events: Schema.Array(DeploymentEventEntry),
+  /** What the CLI did before it uploaded, with how long each part took. */
+  build: optional(Schema.Array(BuildStep)),
+  /**
+   * How its config differs from the deployment it replaced (`manifestChanges`); absent before it was live.
+   */
+  changes: optional(Schema.Array(ManifestChange)),
+  /** Each time after its own deploy that its stage was switched to it, the latest last. */
+  switchedTo: optional(Schema.Array(StageSwitch)),
   createdAt: Schema.String,
   startedAt: optional(Schema.String),
   finishedAt: optional(Schema.String),
 });
 export type DeploymentRecord = typeof DeploymentRecord.Type;
+
+/** Whether its stage ever served it: one a rollback replaced was live until then. */
+export const wentLive = (d: Pick<DeploymentRecord, 'status'>): boolean =>
+  d.status === 'succeeded' || d.status === 'rolled_back';
+
+/** When its stage first served it (epoch ms); undefined for one it never did. */
+export const wentLiveAt = (d: Pick<DeploymentRecord, 'status' | 'finishedAt'>): number | undefined =>
+  wentLive(d) && d.finishedAt !== undefined ? Date.parse(d.finishedAt) : undefined;
 
 // ---------------------------------------------------------------------------
 // Session
@@ -390,10 +453,29 @@ export const AppSummary = Schema.Struct({
   health: Schema.NullOr(AppHealth),
   costMonthToDateUsd: optional(Schema.Finite),
   lastDeployment: optional(DeploymentRecord),
+  /**
+   * What prod serves now, without its events or manifest: `lastDeployment` may be a preview's, or have
+   * failed.
+   */
+  liveDeployment: optional(DeploymentRecord),
   /** Prod's requests in each of the last 24 hours, oldest first (absent without a prod stage). */
   traffic: optional(Schema.Array(Schema.Finite)),
   /** The app's alert rules on every stage: how many there are and how many are firing. */
   alerts: optional(Schema.Struct({ total: Schema.Finite, alarm: Schema.Finite })),
+  /**
+   * What needs attention on every stage (`issues.ts`), muted ones aside: how many, how many are
+   * firing, and how many are a declared secret a stage has no value for; then each stage's own.
+   */
+  issues: optional(
+    Schema.Struct({
+      open: Schema.Finite,
+      firing: Schema.Finite,
+      secrets: optional(Schema.Finite),
+      stages: optional(
+        Schema.Record(Schema.String, Schema.Struct({ open: Schema.Finite, firing: Schema.Finite })),
+      ),
+    }),
+  ),
   /** Whether the public directory lists prod: its live deployment's `listed` (absent without one). */
   listed: optional(Schema.Boolean),
   /**
@@ -404,6 +486,8 @@ export const AppSummary = Schema.Struct({
   features: optional(Schema.Record(Schema.String, Schema.Array(Schema.Literals(STAGE_FEATURES)))),
   /** Hosts in platform.config.ts `hosts` that serve prod; the first is the app's public URL's. */
   hosts: optional(Schema.Array(Schema.String)),
+  /** The host prod has under the platform's domain, whether or not the app has deployed to it yet. */
+  prodHost: optional(Schema.String),
 });
 export type AppSummary = typeof AppSummary.Type;
 
@@ -477,6 +561,8 @@ export const CreateDeploymentRequest = Schema.Struct({
   message: optional(Schema.String),
   /** The `@ericminassian/platform` version the bundles were built with (`MIN_SDK_VERSION`). */
   sdk: optional(Schema.String),
+  /** What the CLI did to make them, and how long it took. */
+  build: optional(Schema.Array(BuildStep).check(Schema.isMaxLength(12))),
 });
 export type CreateDeploymentRequest = typeof CreateDeploymentRequest.Encoded;
 
@@ -506,6 +592,55 @@ export const RollbackResponse = Schema.Struct({
   servedElsewhere: optional(Schema.String),
 });
 export type RollbackResponse = typeof RollbackResponse.Type;
+
+/** Requests, 5xx and p95 over the same length of time on either side of a deployment going live. */
+export const ImpactWindow = Schema.Struct({
+  from: Schema.String,
+  to: Schema.String,
+  requests: Schema.Finite,
+  s5xx: Schema.Finite,
+  p95: Schema.NullOr(Schema.Finite),
+});
+export type ImpactWindow = typeof ImpactWindow.Type;
+
+/** `GET /v1/deployments/:id/impact`. */
+export const DeploymentImpact = Schema.Struct({
+  /** Minutes in each window: 60, or as long as it was live. */
+  minutes: Schema.Finite,
+  /** Null for a stage's first deployment, and one that never went live. */
+  before: Schema.NullOr(ImpactWindow),
+  after: Schema.NullOr(ImpactWindow),
+  /** Routes whose 5xx or p95 moved the most, worst first. */
+  routes: Schema.Array(
+    Schema.Struct({
+      method: Schema.String,
+      route: Schema.String,
+      before: Schema.Struct({
+        requests: Schema.Finite,
+        s5xx: Schema.Finite,
+        p95: Schema.NullOr(Schema.Finite),
+      }),
+      after: Schema.Struct({
+        requests: Schema.Finite,
+        s5xx: Schema.Finite,
+        p95: Schema.NullOr(Schema.Finite),
+      }),
+    }),
+  ),
+  /** Error groups first seen while it was live, by how many events they have. */
+  newErrors: Schema.Array(
+    Schema.Struct({
+      fingerprint: Schema.String,
+      name: Schema.String,
+      message: Schema.String,
+      count: Schema.Finite,
+    }),
+  ),
+});
+export type DeploymentImpact = typeof DeploymentImpact.Type;
+
+/** Answered with 202: the app goes once its stages have. */
+export const AppDeleting = Schema.Struct({ status: Schema.Literal('deleting') });
 
 /** Answered with 202: the stage is being torn down. */
 export const StageDestroying = Schema.Struct({ status: Schema.Literal('destroying') });
@@ -773,6 +908,42 @@ export const SuppressedResponse = Schema.Struct({
 });
 export type SuppressedResponse = typeof SuppressedResponse.Type;
 
+/**
+ * An address someone puts on the list by hand. SES keeps one of its two reasons with it: `bounce` by default.
+ */
+export const SuppressRequest = Schema.Struct({
+  address: Schema.Trim,
+  reason: optional(Schema.Literals(['bounce', 'complaint'])),
+});
+export type SuppressRequest = typeof SuppressRequest.Type;
+
+/** A record the sending domain has to have, and whether DNS answers it. */
+export const EmailDnsRecord = Schema.Struct({
+  type: Schema.Literals(['CNAME', 'MX', 'TXT']),
+  /**
+   * What it's for: signatures (`dkim`), SES sending for the domain (`spf`), bounces coming back (`mx`),
+   * forgeries (`dmarc`).
+   */
+  purpose: Schema.Literals(['dkim', 'spf', 'mx', 'dmarc']),
+  name: Schema.String,
+  /** What it should answer. */
+  value: Schema.String,
+  /** What it answers now, when that's something else; empty when there's no such record. */
+  found: optional(Schema.Array(Schema.String)),
+  ok: Schema.Boolean,
+});
+export type EmailDnsRecord = typeof EmailDnsRecord.Type;
+
+/** The domain every app sends from, as SES and DNS have it now. */
+export const EmailDomainResponse = Schema.Struct({
+  domain: Schema.String,
+  /** SES takes mail from it: its DKIM records were found. */
+  verified: Schema.Boolean,
+  records: Schema.Array(EmailDnsRecord),
+  checkedAt: Schema.String,
+});
+export type EmailDomainResponse = typeof EmailDomainResponse.Type;
+
 export const ErrorStatus = Schema.Literals(['open', 'resolved', 'ignored']);
 export type ErrorStatus = typeof ErrorStatus.Type;
 
@@ -802,9 +973,6 @@ export const ErrorGroup = Schema.Struct({
   }),
 });
 export type ErrorGroup = typeof ErrorGroup.Type;
-
-export const UpdateErrorRequest = Schema.Struct({ status: ErrorStatus });
-export type UpdateErrorRequest = typeof UpdateErrorRequest.Type;
 
 /** Log stream of a line: `web`, `worker`, or `browser` (the analytics agent's lines). */
 export const LogStream = Schema.String;
@@ -889,6 +1057,13 @@ export const TraceSummary = Schema.Struct({
   /** Calls it made that weren't written. */
   calls: optional(Schema.Finite),
   rev: optional(Schema.String),
+  /** A job's attempt, when it isn't the first, and what a failed one does next. */
+  attempt: optional(Schema.Finite),
+  next: optional(Schema.Literals(['retry', 'dead'])),
+  /** What a failed job failed with, or the last line one that worked logged; cut short. */
+  said: optional(Schema.String),
+  /** The start of a job's payload, as JSON (`JOB_PAYLOAD_PREVIEW_CHARS`). */
+  payload: optional(Schema.String),
 });
 export type TraceSummary = typeof TraceSummary.Type;
 
@@ -930,17 +1105,6 @@ export const ErrorOccurrencesResponse = Schema.Struct({
   revs: Schema.Array(FacetCount),
 });
 export type ErrorOccurrencesResponse = typeof ErrorOccurrencesResponse.Type;
-
-/**
- * Every error group's events per bucket over a range, from one Logs Insights read: the groups
- * that had any, each with a count per timestamp. A group that isn't here had none.
- */
-export const ErrorsOccurrencesResponse = Schema.Struct({
-  res: QueryResolution,
-  timestamps: Schema.Array(Schema.String),
-  groups: Schema.Array(Schema.Struct({ fingerprint: Schema.String, counts: Schema.Array(Schema.Finite) })),
-});
-export type ErrorsOccurrencesResponse = typeof ErrorsOccurrencesResponse.Type;
 
 /** One line of a series answer: a group's values (key `all` when ungrouped), one per timestamp. */
 export const SeriesLine = Schema.Struct({
@@ -1008,6 +1172,16 @@ export const CostResponse = Schema.Struct({
   currency: Schema.Literal('USD'),
   days: Schema.Array(Schema.Struct({ date: Schema.String, usd: Schema.Finite })),
   monthToDateUsd: Schema.Finite,
+  /** The same days by AWS service, most expensive first: a cost per day of `days`. */
+  services: optional(
+    Schema.Array(
+      Schema.Struct({
+        service: Schema.String,
+        usd: Schema.Array(Schema.Finite),
+        monthToDateUsd: Schema.Finite,
+      }),
+    ),
+  ),
   /** Servers of the app's non-preview stages (previews run request mode). */
   compute: optional(Schema.Array(StageCompute)),
 });
@@ -1022,6 +1196,8 @@ export const SecretInfo = Schema.Struct({
   scope: Schema.Literals(['stage', 'shared']),
   stage: optional(Schema.String),
   updatedAt: optional(Schema.String),
+  /** Who last set it, when the activity still says. */
+  updatedBy: optional(Schema.String),
 });
 export type SecretInfo = typeof SecretInfo.Type;
 
@@ -1030,6 +1206,8 @@ export const SecretsResponse = Schema.Struct({
   /** Names `plat.config.ts` declares on the live deployment. */
   declared: Schema.Array(Schema.String),
   missing: Schema.Array(Schema.String),
+  /** What each is for, where the config says. */
+  descriptions: optional(Schema.Record(Schema.String, Schema.String)),
 });
 export type SecretsResponse = typeof SecretsResponse.Type;
 
@@ -1051,10 +1229,143 @@ export const DataCollections = Schema.Struct({
    * the stage was never deployed; a table kept after turning `db` off counts.
    */
   database: Schema.Boolean,
-  /** Item counts come from a bounded scan sample, so large collections are undercounted. */
-  collections: Schema.Array(Schema.Struct({ name: Schema.String, sampled: Schema.Finite })),
+  collections: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      /** Documents of it in a bounded scan of the table. */
+      sampled: Schema.Finite,
+      /**
+       * How many documents it has and their bytes: exact when the scan read the whole table, else its
+       * share of the scan applied to the table's own count (DynamoDB updates that every six hours).
+       */
+      size: optional(
+        Schema.Struct({ documents: Schema.Finite, bytes: Schema.Finite, exact: Schema.Boolean }),
+      ),
+      /** How the running app defines it; absent until a deployment on an SDK that says so uses it. */
+      definition: optional(CollectionDefinition),
+      /** The deployment that reported the definition. */
+      rev: optional(Schema.String),
+      /**
+       * The definition isn't the live deployment's, which hasn't used the collection yet: its documents
+       * can be read, but not written (409 `undeclared`).
+       */
+      outdated: optional(Schema.Boolean),
+      /**
+       * Documents of those sampled without a field the definition's schema requires, from before it
+       * did: how many, and one of them.
+       */
+      incomplete: optional(
+        Schema.Struct({
+          documents: Schema.Finite,
+          name: Schema.String,
+          fields: Schema.Array(Schema.String),
+        }),
+      ),
+    }),
+  ),
 });
 export type DataCollections = typeof DataCollections.Type;
+
+/** A document's key in the table. */
+export const DocumentKey = Schema.Struct({ pk: Schema.String, sk: Schema.String });
+export type DocumentKey = typeof DocumentKey.Type;
+
+const KeyValueSchema = Schema.Union([Schema.String, Schema.Finite]);
+
+/** A sort key's condition. `between` takes two values, the rest one. */
+export const SortCondition = Schema.Struct({
+  op: Schema.Literals(['eq', 'begins_with', 'between', 'gt', 'gte', 'lt', 'lte']),
+  values: Schema.Array(KeyValueSchema).check(Schema.isMinLength(1), Schema.isMaxLength(2)),
+});
+export type SortCondition = typeof SortCondition.Type;
+
+/** A condition on a document's field, checked after the read (it narrows what's shown, not what's read). */
+export const DataFilter = Schema.Struct({
+  /** A field, or a path into one (`prefs.digest`). */
+  field: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(200)),
+  op: Schema.Literals(['eq', 'ne', 'lt', 'lte', 'gt', 'gte', 'contains', 'begins_with', 'exists', 'missing']),
+  value: optional(Schema.Unknown),
+});
+export type DataFilter = typeof DataFilter.Type;
+
+/** `POST /v1/apps/:app/data/query`: a query when `partition` is given, else a scan of the collection. */
+export const DataQueryRequest = Schema.Struct({
+  collection: Schema.String.check(Schema.isNonEmpty()),
+  /** One of its indexes, by name; its own key without. */
+  index: optional(Schema.String),
+  /**
+   * A value for every field of the key's (or the index's) partition. For a collection whose key the
+   * platform doesn't know yet, its partition value whole: `{ pk: 'src_1' }`.
+   */
+  partition: optional(Schema.Record(Schema.String, KeyValueSchema)),
+  sort: optional(SortCondition),
+  filters: optional(Schema.Array(DataFilter).check(Schema.isMaxLength(10))),
+  /** Last first, by the sort key. Queries only. */
+  reverse: optional(Schema.Boolean),
+  cursor: optional(Schema.String),
+  limit: optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 200 }))),
+});
+export type DataQueryRequest = typeof DataQueryRequest.Type;
+
+export const DataDocument = Schema.Struct({
+  key: DocumentKey,
+  document: Schema.Record(Schema.String, Schema.Unknown),
+});
+export type DataDocument = typeof DataDocument.Type;
+
+export const DataQueryResponse = Schema.Struct({
+  documents: Schema.Array(DataDocument),
+  cursor: optional(Schema.String),
+  /** What the page cost to read. A scan reads every collection's documents: `scanned` counts them. */
+  read: Schema.Struct({
+    mode: Schema.Literals(['query', 'scan']),
+    units: Schema.Finite,
+    scanned: Schema.Finite,
+    bytes: Schema.Finite,
+    ms: Schema.Finite,
+  }),
+});
+export type DataQueryResponse = typeof DataQueryResponse.Type;
+
+/** Documents one write request changes at most; they're written all or none. */
+export const DATA_WRITE_MAX = 50;
+
+/**
+ * One change to a document. `expect` holds the values the caller saw of the fields it changes: the
+ * whole request is refused (409 `changed`) when any of them no longer holds, so an edit never
+ * undoes one it didn't see. A deleted document's `expect` is all of it.
+ */
+export const DataWrite = Schema.Union([
+  Schema.Struct({ op: Schema.Literal('insert'), document: Schema.Record(Schema.String, Schema.Unknown) }),
+  Schema.Struct({
+    op: Schema.Literal('update'),
+    key: DocumentKey,
+    set: optional(Schema.Record(Schema.String, Schema.Unknown)),
+    remove: optional(Schema.Array(Schema.String)),
+    expect: Schema.Record(Schema.String, Schema.Unknown),
+  }),
+  Schema.Struct({
+    op: Schema.Literal('delete'),
+    key: DocumentKey,
+    expect: Schema.Record(Schema.String, Schema.Unknown),
+  }),
+]);
+export type DataWrite = typeof DataWrite.Type;
+
+/** `POST /v1/apps/:app/data/write`. The documents are checked against the collection's schema first. */
+export const DataWriteRequest = Schema.Struct({
+  collection: Schema.String.check(Schema.isNonEmpty()),
+  writes: Schema.Array(DataWrite).check(Schema.isMinLength(1), Schema.isMaxLength(DATA_WRITE_MAX)),
+});
+export type DataWriteRequest = typeof DataWriteRequest.Type;
+
+export const DataWriteResponse = Schema.Struct({
+  /** The documents as they are now, in the order written; a deleted one is left out. */
+  documents: Schema.Array(DataDocument),
+  /** Its activity event, which `revertActivity` takes back. */
+  activity: Schema.String,
+});
+export type DataWriteResponse = typeof DataWriteResponse.Type;
 
 export const DataPage = Schema.Struct({
   items: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
@@ -1066,6 +1377,16 @@ export const StoredObjectInfo = Schema.Struct({
   key: Schema.String,
   size: Schema.Finite,
   lastModified: optional(Schema.String),
+  /**
+   * In a listing with `?links=1`: a presigned GET of an image small enough to draw, for five minutes or more.
+   */
+  url: optional(Schema.String),
+  /**
+   * Its content type, and what wrote it (a map node's id, `uses.ts`, or `console` for someone there): in a
+   * listing, with `?details=1`.
+   */
+  type: optional(Schema.String),
+  writtenBy: optional(Schema.String),
 });
 export type StoredObjectInfo = typeof StoredObjectInfo.Type;
 
@@ -1075,9 +1396,106 @@ export type StoredObjectInfo = typeof StoredObjectInfo.Type;
  */
 export const StorageResponse = Schema.Union([
   Schema.Struct({ stores: Schema.Array(Schema.String), public: optional(Schema.Array(Schema.String)) }),
-  Schema.Struct({ objects: Schema.Array(StoredObjectInfo), cursor: optional(Schema.String) }),
+  Schema.Struct({
+    objects: Schema.Array(StoredObjectInfo),
+    /** With `?folders=1`: the names under the prefix that hold more, each ending in `/`. */
+    folders: optional(Schema.Array(Schema.String)),
+    cursor: optional(Schema.String),
+    /**
+     * With `?sort=` or `?find=`, which read the folder whole: how many files that found, on every
+     * page. `exact` is false when it stopped reading (`STORAGE_COUNT_MAX`).
+     */
+    found: optional(Schema.Struct({ files: Schema.Finite, exact: Schema.Boolean })),
+  }),
 ]);
 export type StorageResponse = typeof StorageResponse.Type;
+
+/** Files and bytes under a prefix. `exact` is false when it stopped counting (`STORAGE_COUNT_MAX`). */
+export const StorageUsage = Schema.Struct({
+  prefix: Schema.String,
+  files: Schema.Finite,
+  bytes: Schema.Finite,
+  exact: Schema.Boolean,
+});
+export type StorageUsage = typeof StorageUsage.Type;
+
+/** Files a usage count reads at most, per store. */
+export const STORAGE_COUNT_MAX = 50_000;
+
+/** `GET /v1/apps/:app/storage/usage`: each store's totals, and one store's by top-level folder. */
+export const StorageUsageResponse = Schema.Struct({
+  stores: Schema.Array(
+    Schema.Struct({
+      store: Schema.String,
+      public: Schema.Boolean,
+      expireAfterDays: optional(Schema.Finite),
+      total: StorageUsage,
+      /** Its largest top-level folders, and `''` for the files in none. */
+      folders: Schema.Array(StorageUsage),
+      /** Its newest file, when all were counted; `by` as an object's `writtenBy`. */
+      lastWrite: optional(
+        Schema.Struct({ key: Schema.String, at: Schema.String, by: optional(Schema.String) }),
+      ),
+    }),
+  ),
+});
+export type StorageUsageResponse = typeof StorageUsageResponse.Type;
+
+/** `GET /v1/apps/:app/storage/object`: one file. */
+export const StoredObject = Schema.Struct({
+  ...StoredObjectInfo.fields,
+  cacheControl: optional(Schema.String),
+  /** The deployment that wrote it. */
+  rev: optional(Schema.String),
+  /** A public store's: where the edge serves it. */
+  publicUrl: optional(Schema.String),
+  /** A presigned GET, five minutes long, for the preview and a download. */
+  url: Schema.String,
+});
+export type StoredObject = typeof StoredObject.Type;
+
+export const STORAGE_UPLOAD_MAX = 50;
+
+/** Asks for a presigned PUT per file. One that exists already is refused (409 `exists`) unless `replace`. */
+export const StorageUploadRequest = Schema.Struct({
+  store: Schema.String,
+  replace: optional(Schema.Boolean),
+  files: Schema.Array(
+    Schema.Struct({
+      key: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(900)),
+      size: Schema.Int,
+      type: optional(Schema.String),
+      cacheControl: optional(Schema.String),
+    }),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(STORAGE_UPLOAD_MAX)),
+});
+export type StorageUploadRequest = typeof StorageUploadRequest.Type;
+
+export const StorageUploadResponse = Schema.Struct({
+  uploads: Schema.Array(
+    Schema.Struct({
+      key: Schema.String,
+      url: Schema.String,
+      /** Headers the PUT must send. */
+      headers: Schema.Record(Schema.String, Schema.String),
+    }),
+  ),
+});
+export type StorageUploadResponse = typeof StorageUploadResponse.Type;
+
+/** After the PUTs: records them, and has the edge drop a public store's old copies. */
+export const StorageUploadedRequest = Schema.Struct({
+  store: Schema.String,
+  keys: Schema.Array(Schema.String).check(Schema.isMinLength(1), Schema.isMaxLength(STORAGE_UPLOAD_MAX)),
+  replaced: optional(Schema.Array(Schema.String)),
+});
+export type StorageUploadedRequest = typeof StorageUploadedRequest.Type;
+
+export const StorageDeleteRequest = Schema.Struct({
+  store: Schema.String,
+  keys: Schema.Array(Schema.String).check(Schema.isMinLength(1), Schema.isMaxLength(200)),
+});
+export type StorageDeleteRequest = typeof StorageDeleteRequest.Type;
 
 export const UrlResponse = Schema.Struct({ url: Schema.String });
 export type UrlResponse = typeof UrlResponse.Type;
@@ -1099,6 +1517,179 @@ export const InvokeJobResponse = Schema.Struct({
   bytes: Schema.Number,
 });
 export type InvokeJobResponse = typeof InvokeJobResponse.Type;
+
+/** `POST /v1/apps/:app/queues/:name/messages` and `/events/:name/publish`: what app code would send. */
+export const SendJobRequest = Schema.Struct({
+  /** The JSON the queue's or event's schema encodes to; checked against it when the manifest has one. */
+  payload: optional(Schema.Unknown),
+  /** Queues only: wait this long first. */
+  delaySeconds: optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 900 }))),
+  /** The trace of the run whose payload this sends again. */
+  rerunOf: optional(Schema.String),
+});
+export type SendJobRequest = typeof SendJobRequest.Type;
+
+export const SendJobResponse = Schema.Struct({ trace: Schema.String, bytes: Schema.Finite });
+export type SendJobResponse = typeof SendJobResponse.Type;
+
+// ---------------------------------------------------------------------------
+// Email messages
+// ---------------------------------------------------------------------------
+
+/** How long a sent message is listed, and its body kept. */
+export const EMAIL_MESSAGE_DAYS = 30;
+
+export const EmailEventType = Schema.Literals([
+  'sent',
+  'delivered',
+  'delayed',
+  'bounced',
+  'complained',
+  'rejected',
+]);
+export type EmailEventType = typeof EmailEventType.Type;
+
+export const SentEmail = Schema.Struct({
+  /** SES's message id. */
+  id: Schema.String,
+  ts: Schema.String,
+  to: Schema.String,
+  subject: Schema.String,
+  /** `Email.send`'s `tag`, when it gave one. */
+  tag: optional(Schema.String),
+  /** What became of it: the furthest any of its events says it got, whatever order they came in. */
+  status: EmailEventType,
+  events: Schema.Array(
+    Schema.Struct({
+      type: EmailEventType,
+      ts: Schema.String,
+      /** What the receiving server said. */
+      detail: optional(Schema.String),
+    }),
+  ),
+  from: optional(Schema.String),
+  bytes: optional(Schema.Finite),
+  /** What sent it: a map node's id (`uses.ts`), and its trace. */
+  sentBy: optional(Schema.String),
+  trace: optional(Schema.String),
+  /** Whether its body was kept (`email.keepBodies`). */
+  body: Schema.Boolean,
+});
+export type SentEmail = typeof SentEmail.Type;
+
+export const SentEmailsResponse = Schema.Struct({
+  /** Newest first. */
+  messages: Schema.Array(SentEmail),
+  cursor: optional(Schema.String),
+});
+export type SentEmailsResponse = typeof SentEmailsResponse.Type;
+
+/** A sent message's body, for the console's preview (sandboxed). */
+export const EmailBodyResponse = Schema.Struct({
+  html: optional(Schema.String),
+  text: optional(Schema.String),
+});
+export type EmailBodyResponse = typeof EmailBodyResponse.Type;
+
+// ---------------------------------------------------------------------------
+// Realtime
+// ---------------------------------------------------------------------------
+
+/** An event seen on a channel while the console listens. Nothing is stored. */
+export const RealtimeMessage = Schema.Struct({
+  ts: Schema.String,
+  channel: Schema.String,
+  event: Schema.Unknown,
+  bytes: Schema.Finite,
+});
+export type RealtimeMessage = typeof RealtimeMessage.Type;
+
+export const RealtimePublishRequest = Schema.Struct({
+  /** A concrete channel, one a declared pattern covers. */
+  channel: Schema.String,
+  /** The JSON its schema encodes to; checked against it when the manifest has one. */
+  event: Schema.Unknown,
+});
+export type RealtimePublishRequest = typeof RealtimePublishRequest.Type;
+
+// ---------------------------------------------------------------------------
+// The metrics board
+// ---------------------------------------------------------------------------
+
+export const BOARD_MAX_CHARTS = 24;
+
+export const BoardChart = Schema.Struct({
+  id: Schema.String.check(Schema.isPattern(/^[a-z0-9-]{1,40}$/)),
+  title: Schema.Trim.check(Schema.isNonEmpty(), Schema.isMaxLength(80)),
+  view: MetricsView,
+  /** Across the whole board, or half of it. */
+  wide: optional(Schema.Boolean),
+});
+export type BoardChart = typeof BoardChart.Type;
+
+/** An app's charts, the same for everyone who can open it. */
+export const Board = Schema.Struct({
+  charts: Schema.Array(BoardChart).check(Schema.isMaxLength(BOARD_MAX_CHARTS)),
+  /** False while nobody has changed it: the charts are the platform's own choice for the app. */
+  saved: Schema.Boolean,
+  updatedAt: optional(Schema.String),
+  updatedBy: optional(Schema.String),
+});
+export type Board = typeof Board.Type;
+
+export const SaveBoardRequest = Schema.Struct({
+  charts: Schema.Array(BoardChart).check(Schema.isMaxLength(BOARD_MAX_CHARTS)),
+  /** The `updatedAt` the change was made to; 409 `changed` when someone saved since. */
+  base: optional(Schema.String),
+});
+export type SaveBoardRequest = typeof SaveBoardRequest.Type;
+
+// ---------------------------------------------------------------------------
+// Domains
+// ---------------------------------------------------------------------------
+
+/** A name in DNS that has to say something for a host to work, and whether it does. */
+export const DnsRecordCheck = Schema.Struct({
+  type: Schema.Literals(['CNAME', 'A', 'AAAA']),
+  name: Schema.String,
+  /** What it should answer. */
+  value: Schema.String,
+  /** What it answers now, when that's something else. */
+  found: optional(Schema.Array(Schema.String)),
+  ok: Schema.Boolean,
+});
+export type DnsRecordCheck = typeof DnsRecordCheck.Type;
+
+/** A host that serves one of an app's stages, as the control plane found it just now. */
+export const DomainStatus = Schema.Struct({
+  host: Schema.String,
+  stage: Schema.String,
+  /** The stage's own host under the platform's zone, or one from `platform.config.ts`. */
+  own: Schema.Boolean,
+  /** Read from a TLS handshake with the host; null when it didn't answer one. */
+  certificate: Schema.NullOr(
+    Schema.Struct({
+      /** The name on it: the host, or a wildcard that covers it. */
+      subject: Schema.String,
+      expiresAt: Schema.String,
+      /** `ECDSA P-384`. */
+      key: optional(Schema.String),
+    }),
+  ),
+  /** Records someone has to have added. Empty for a name the platform's own wildcard answers. */
+  records: Schema.Array(DnsRecordCheck),
+  /** Whether the host reaches the platform's edge. */
+  reachable: Schema.Boolean,
+  /** Why it doesn't, when it doesn't (`StageRecord.servedElsewhere`). */
+  problem: optional(Schema.String),
+});
+export type DomainStatus = typeof DomainStatus.Type;
+
+export const DomainsResponse = Schema.Struct({
+  checkedAt: Schema.String,
+  domains: Schema.Array(DomainStatus),
+});
+export type DomainsResponse = typeof DomainsResponse.Type;
 
 // ---------------------------------------------------------------------------
 // Admin
@@ -1179,7 +1770,14 @@ export type EdgeFloorResponse = typeof EdgeFloorResponse.Type;
 
 /** Body of every API error, whatever the status. */
 export const ApiErrorBody = Schema.Struct({
-  error: Schema.Struct({ code: Schema.String, message: Schema.String }),
+  error: Schema.Struct({
+    code: Schema.String,
+    message: Schema.String,
+    /** What a refused write found in its way (`Conflict`). */
+    current: Schema.optional(Schema.Unknown),
+    /** And what it expected there that's been deleted (`Conflict`). */
+    gone: Schema.optional(Schema.Unknown),
+  }),
 });
 export type ApiErrorBody = typeof ApiErrorBody.Type;
 

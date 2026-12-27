@@ -13,7 +13,9 @@ import {
   readDeadLetter,
   retryDelaySeconds,
   toJob,
+  unloggedHandlers,
 } from '../src/index.ts';
+import { parseManifestSync } from '../src/parse-manifest.ts';
 
 const job: JobPayload = {
   __platform: 'job',
@@ -182,5 +184,30 @@ describe('invoke payloads', () => {
       expect(INVOKE_NAME_PATTERN.test(name)).toBe(true);
     for (const name of ['', '-x', 'a/b', 'a b', 'x'.repeat(101)])
       expect(INVOKE_NAME_PATTERN.test(name)).toBe(false);
+  });
+});
+
+describe('unloggedHandlers', () => {
+  const unlogged = (config: Record<string, unknown>) =>
+    unloggedHandlers(parseManifestSync({ name: 'demo', ...config }));
+
+  it('are those that say so', () => {
+    expect(
+      unlogged({
+        queues: { refresh: {}, 'card-charges': { logPayload: false } },
+        events: { signup: { logPayload: false } },
+        crons: { digest: '0 7 * * *' },
+      }),
+    ).toEqual(['queue:card-charges', 'event:signup']);
+  });
+
+  it('are all but those that say otherwise when the worker says so, and its direct jobs', () => {
+    expect(
+      unlogged({
+        worker: { entry: 'src/worker.ts', logPayload: false },
+        queues: { refresh: { logPayload: true }, parse: {} },
+        crons: { digest: '0 7 * * *' },
+      }),
+    ).toEqual(['queue:parse', 'invoke']);
   });
 });

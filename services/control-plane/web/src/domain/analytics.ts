@@ -10,14 +10,13 @@ import {
   type AnalyticsFilters,
   type AnalyticsStep,
   type AnalyticsTotals,
-  type RetentionPeriod,
   type Vital,
+  VITAL_DIMENSIONS,
   VITAL_SPECS,
   type VitalRating,
   vitalRating,
 } from '@ericminassian/platform-core';
-import type { Tone } from './format.ts';
-import { fmtNum, fmtPct } from './format.ts';
+import { fmtNum, fmtPct, type Tone } from './format.ts';
 import type { TimeSearch } from './time.ts';
 
 export const DIMENSION_LABELS: Record<AnalyticsDimension, string> = {
@@ -58,16 +57,6 @@ export const bounceRate = (t: Pick<AnalyticsTotals, 'bounces' | 'sessions'>): nu
 /** The average session's visible time, ms. */
 export const sessionTime = (t: Pick<AnalyticsTotals, 'visMs' | 'sessions'>): number | null =>
   t.sessions ? t.visMs / t.sessions : null;
-
-/** `1h 4m`, `3m 12s`, `42s`: a span of time people spend, not a latency. */
-export function fmtSpan(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`;
-  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
-}
 
 /** `+0:12`, `+12:03`, `+1:02:03`: an offset into a session. */
 export function fmtOffset(ms: number): string {
@@ -189,6 +178,10 @@ export const RATING_LABEL: Record<VitalRating, string> = {
 export const ratingOf = (vital: Vital, value: number | null | undefined): VitalRating | undefined =>
   value === null || value === undefined ? undefined : vitalRating(vital, value);
 
+/** The filters that apply to a page's vitals. */
+export const vitalFilters = (filters: AnalyticsFilters): AnalyticsFilters =>
+  filters.filter((f) => VITAL_DIMENSIONS.includes(f.dim));
+
 /** Where a vital's ratings change, in words: `good up to 2.5s, poor above 4s`. */
 export const thresholdsOf = (vital: Vital): string =>
   `good up to ${fmtVitalTick(vital)(VITAL_SPECS[vital].good)}, poor above ${fmtVitalTick(vital)(VITAL_SPECS[vital].poor)}`;
@@ -209,12 +202,6 @@ export function stepOf(key: string): AnalyticsStep | undefined {
 
 /** How a step reads: `list.shared`, or `Viewed /board`. */
 export const stepLabel = (s: AnalyticsStep): string => (s.kind === 'event' ? s.name : `Viewed ${s.route}`);
-
-/**
- * The window a retention view reads, as a relative range (the API's own
- * defaults: a day's window holds one weekly cohort).
- */
-export const RETENTION_SPANS: Record<RetentionPeriod, string> = { week: '56d', day: '14d' };
 
 // ---------------------------------------------------------------------------
 // Places

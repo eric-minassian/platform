@@ -4,6 +4,7 @@ import { type AppAccess, type RouteRecord, signAccessGrant } from '@ericminassia
 import { AppName, type CiPrincipal, StageName } from '@ericminassian/platform-core/platform-api';
 import type { SetStageAccessInput } from '@ericminassian/platform-engine';
 import { Clock, Effect } from 'effect';
+import { TestClock } from 'effect/testing';
 import { accessKeyFor, membersFingerprint } from '../src/access.ts';
 import { canOpenStage } from '../src/authz.ts';
 import type { StageItem } from '../src/records.ts';
@@ -15,17 +16,10 @@ import {
   platform,
   refusal,
   type SeedApp,
+  shop,
   type TestServices,
   testServices,
 } from './support.ts';
-
-const shop: SeedApp = {
-  name: 'shop',
-  repo: 'bob/shop',
-  owners: ['bob'],
-  createdBy: 'bob',
-  createdAt: '2026-11-01T00:00:00.000Z',
-};
 
 const route = (stage: string, over: Partial<RouteRecord> = {}): RouteRecord => ({
   v: 1,
@@ -122,6 +116,7 @@ describe('access', () => {
 
   it.effect('protects the stages a policy names, at once, and only to platform members', () =>
     Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse('2026-12-01T00:00:00.000Z'));
       const writes: SetStageAccessInput[] = [];
       const store = memoryState({ apps: [shop], stages: [stageOf('prod'), stageOf('pr-1')] });
       const bob = (yield* handlers({ store, routeWrites: writes }))('bob');
@@ -144,7 +139,19 @@ describe('access', () => {
       yield* bob.apps.setAccess(shopAccess(policy));
       assert.strictEqual(writes.length, 1);
       const first = writes[0]?.accessKey;
+      yield* TestClock.adjust('1 minute');
       yield* bob.apps.setAccess(shopAccess({ protect: 'all', members: [], emails: [] }));
+      const { events } = yield* bob.changes.activity({
+        params: { app: AppName.make('shop') },
+        query: { group: 'access' },
+      });
+      assert.deepStrictEqual(
+        events.map((e) => [e.kind, e.actor, e.changes?.find((c) => c.path === 'protect')]),
+        [
+          ['access.update', 'bob', { path: 'protect', before: 'previews', after: 'all' }],
+          ['access.update', 'bob', { path: 'protect', before: 'none', after: 'previews' }],
+        ],
+      );
       assert.deepStrictEqual(
         writes
           .slice(1)

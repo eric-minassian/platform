@@ -9,18 +9,21 @@ import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Component, Head } from 'effect/ui';
 import { Html } from 'effect/ui/html';
+import { liveOn } from '#domain/deployments';
 import { failureOf } from '#domain/errors';
 import { FEATURE_NOUN, navItemOf } from '#domain/nav';
 import { ChartGroupLive } from '../../charts/ChartGroup.ts';
-import { appsHref, hereOf, pageHref, stageOf } from '../../links.ts';
+import { appsHref, hereOf, stageOf } from '../../links.ts';
 import { GetAppSummary } from '../../queries/apps.ts';
 import { GetDeployment } from '../../queries/deployments.ts';
 import { AppPageRoute } from '../../routes.ts';
 import { ErrorState } from '../../ui/ErrorState.ts';
+import { NotFound } from '../../ui/NotFound.ts';
 import { Page } from '../../ui/Page.ts';
-import { EmptyState, PageHeader, Panel, WithCode } from '../../ui/parts.ts';
+import { EmptyState, WithCode } from '../../ui/parts.ts';
+import { NothingLive } from './NothingLive.ts';
 
-const AppLayoutNoDeps = Html.component({
+export const AppLayout = Html.component({
   name: 'AppLayout',
   props: Schema.Struct({ route: AppPageRoute }),
   model: Schema.Null,
@@ -30,12 +33,7 @@ const AppLayoutNoDeps = Html.component({
     summary: { query: GetAppSummary, args: ({ props }) => ({ app: props.route.params.app }) },
     live: {
       query: GetDeployment,
-      args: ({ props, queries }) => {
-        if (!AsyncResult.isSuccess(queries.summary)) return undefined;
-        const stage = stageOf(props.route);
-        const id = queries.summary.value.stages.find((s) => s.stage === stage)?.currentDeployment;
-        return id === undefined ? undefined : { id };
-      },
+      args: ({ props, queries }) => liveOn(queries.summary, stageOf(props.route)),
     },
   },
 })
@@ -57,49 +55,34 @@ const AppLayoutNoDeps = Html.component({
       // The page renders while the summary loads, so its own reads start at once; only a failure replaces it.
       if (AsyncResult.isFailure(summary)) {
         const failure = failureOf(summary);
-        // Drawn in place of the app's page, which rose in as the summary was read: a page keeps its
-        // header ("Logs"), so the gap reads as this page's rather than a blank console. An Overview's
-        // header is the app's name beside its mark, which the card would say again ("No app nope"):
-        // there the card, in the header's place, is the page's heading, so no name is drawn twice and
-        // none moves out from under the mark. A missing app is named as typed, as a missing org is,
-        // with the way back; a failed read is said as every page says one, with Retry.
-        const item = navItemOf(route._tag);
-        const overview = item === undefined || item.tag === 'Overview';
-        const title = overview ? app : item.label;
-        return Page(h, {
-          inPlace: true,
-          children: [
-            overview ? null : PageHeader(h, { title }),
-            // Keyed: mounted in place, not the page's loading cards slid into position.
-            Panel(h, {
-              label: title,
+        // Drawn in place of the app's page, which rose in as the summary was read, so without that
+        // entrance again. A missing app is named as typed, as a missing org is, with the way back; a
+        // failed read is said as every page says one, with Retry.
+        return failure?.kind === 'not_found'
+          ? Page(h, {
+              inPlace: true,
               children: [
-                failure?.kind === 'not_found'
-                  ? EmptyState(h, {
-                      icon: 'grid-view',
-                      title: `No app ${app}`,
-                      heading: overview,
-                      children: [
-                        "It doesn't exist, or you're not one of its members. ",
-                        h.a
-                          .class('link')
-                          .attr('href', appsHref(hereOf(route)))
-                          .children('All apps'),
-                      ],
-                    }).class('wrap-anywhere')
-                  : ErrorState(h, {
-                      key: 'error',
-                      props: {
-                        title: `Couldn't load ${app}`,
-                        heading: overview,
-                        waiting: summary.waiting,
-                        ...(failure === undefined ? {} : { failure }),
-                      },
-                    }),
+                NotFound(h, {
+                  title: ['No app ', h.span.class('mono').children(app)],
+                  body: 'It doesn’t exist, or you’re not one of its members.',
+                  action: { href: appsHref(hereOf(route)), label: 'All apps' },
+                }),
               ],
-            }).key('failed'),
-          ],
-        });
+            })
+          : Page(h, {
+              title: app,
+              inPlace: true,
+              children: [
+                ErrorState(h, {
+                  key: 'error',
+                  props: {
+                    title: `Couldn’t load ${app}`,
+                    waiting: summary.waiting,
+                    ...(failure === undefined ? {} : { failure }),
+                  },
+                }),
+              ],
+            });
       }
       const item = navItemOf(route._tag);
       if (item?.feature !== undefined && AsyncResult.isSuccess(summary)) {
@@ -111,23 +94,15 @@ const AppLayoutNoDeps = Html.component({
         const absent = !live || (features !== undefined && !features.includes(item.feature));
         if (absent) {
           return Page(h, {
+            title: item.label,
             children: [
-              PageHeader(h, {
-                title: item.label,
-                about: item.about === undefined ? undefined : WithCode(h, item.about),
-              }),
-              Panel(h, {
-                label: item.label,
-                children: [
-                  EmptyState(h, {
+              live
+                ? EmptyState(h, {
                     icon: item.icon,
-                    title: live
-                      ? `${app} has no ${FEATURE_NOUN[item.feature]} on ${stage}`
-                      : `Nothing is live on ${stage}`,
-                    children: live ? WithCode(h, item.absent ?? '') : ['Deploy the app to see this page.'],
-                  }),
-                ],
-              }),
+                    title: `${app} has no ${FEATURE_NOUN[item.feature]} on ${stage}`,
+                    children: WithCode(h, item.absent ?? ''),
+                  })
+                : NothingLive(h, route),
             ],
           });
         }
@@ -143,9 +118,5 @@ export const titleOf = (route: AppPageRoute): string => {
   const where = stage === 'prod' ? route.params.app : `${route.params.app} ${stage}`;
   const item = navItemOf(route._tag);
   if (route._tag === 'AppNotFound' || item === undefined) return `Not found · ${where}`;
-  return `${item.label} · ${where}`;
+  return `${route._tag === 'Settings' ? 'Settings' : item.label} · ${where}`;
 };
-
-export const AppLayout = AppLayoutNoDeps;
-
-export { hereOf, pageHref };

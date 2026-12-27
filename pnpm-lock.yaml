@@ -622,6 +622,9 @@ importers:
       d3-scale:
         specifier: ^4.0.3
         version: 4.0.3
+      jsdom:
+        specifier: ^31.0.1
+        version: 31.0.1
       lucide:
         specifier: ^1.72.0
         version: 1.72.0
@@ -3516,8 +3519,7 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
-  '@exodus/bytes@1.16.0':
-    optional: true
+  '@exodus/bytes@1.16.0': {}
 
   '@fontsource-variable/geist-mono@5.3.0': {}
 
@@ -4225,15 +4227,13 @@ snapshots:
 
   base64-js@1.5.1: {}
 
-  bcp-47-match@2.0.3:
-    optional: true
+  bcp-47-match@2.0.3: {}
 
   bcp-47@2.1.2:
     dependencies:
       is-alphabetical: 2.0.1
       is-alphanumerical: 2.0.1
       is-decimal: 2.0.1
-    optional: true
 
   bowser@2.15.0: {}
 
@@ -4384,10 +4384,8 @@ snapshots:
       whatwg-url: 17.3.0
     transitivePeerDependencies:
       - '@noble/hashes'
-    optional: true
 
-  decimal.js@10.6.0:
-    optional: true
+  decimal.js@10.6.0: {}
 
   delaunator@5.1.0:
     dependencies:
@@ -4404,8 +4402,7 @@ snapshots:
       graceful-fs: 4.2.12
       tapable: 2.3.4
 
-  entities@9.0.0:
-    optional: true
+  entities@9.0.0: {}
 
   es-module-lexer@2.3.2: {}
 
@@ -4474,26 +4471,21 @@ snapshots:
       '@exodus/bytes': 1.16.0
     transitivePeerDependencies:
       - '@noble/hashes'
-    optional: true
 
   internmap@1.0.1: {}
 
   internmap@2.0.3: {}
 
-  is-alphabetical@2.0.1:
-    optional: true
+  is-alphabetical@2.0.1: {}
 
   is-alphanumerical@2.0.1:
     dependencies:
       is-alphabetical: 2.0.1
       is-decimal: 2.0.1
-    optional: true
 
-  is-decimal@2.0.1:
-    optional: true
+  is-decimal@2.0.1: {}
 
-  is-potential-custom-element-name@1.0.1:
-    optional: true
+  is-potential-custom-element-name@1.0.1: {}
 
   jiti@2.7.0: {}
 
@@ -4521,7 +4513,6 @@ snapshots:
       xml-name-validator: 5.0.0
     transitivePeerDependencies:
       - '@noble/hashes'
-    optional: true
 
   lightningcss-android-arm64@1.33.0:
     optional: true
@@ -4572,8 +4563,7 @@ snapshots:
       lightningcss-win32-arm64-msvc: 1.33.0
       lightningcss-win32-x64-msvc: 1.33.0
 
-  lru-cache@11.5.3:
-    optional: true
+  lru-cache@11.5.3: {}
 
   lucide@1.72.0: {}
 
@@ -4656,12 +4646,10 @@ snapshots:
   parse5-parser-stream@8.1.1:
     dependencies:
       parse5: 8.1.1
-    optional: true
 
   parse5@8.1.1:
     dependencies:
       entities: 9.0.0
-    optional: true
 
   picocolors@1.1.1: {}
 
@@ -4679,8 +4667,7 @@ snapshots:
       picocolors: 1.1.1
       source-map-js: 1.2.2
 
-  punycode@2.3.1:
-    optional: true
+  punycode@2.3.1: {}
 
   pvtsutils@1.3.6:
     dependencies:
@@ -4756,7 +4743,6 @@ snapshots:
   saxes@6.0.0:
     dependencies:
       xmlchars: 2.2.0
-    optional: true
 
   scheduler@0.28.0: {}
 
@@ -4781,23 +4767,19 @@ snapshots:
 
   tinypool@2.2.0: {}
 
-  tldts-core@7.5.5:
-    optional: true
+  tldts-core@7.5.5: {}
 
   tldts@7.5.5:
     dependencies:
       tldts-core: 7.5.5
-    optional: true
 
   tough-cookie@6.1.0:
     dependencies:
       tldts: 7.5.5
-    optional: true
 
   tr46@7.0.0:
     dependencies:
       punycode: 2.3.1
-    optional: true
 
   tslib@1.14.1: {}
 
@@ -4889,7 +4871,6 @@ snapshots:
   w3c-xmlserializer@6.0.0:
     dependencies:
       xml-name-validator: 5.0.0
-    optional: true
 
   wawoff2@2.0.1:
     dependencies:
@@ -4897,11 +4878,9 @@ snapshots:
 
   web-vitals@6.2.3: {}
 
-  webidl-conversions@8.0.1:
-    optional: true
+  webidl-conversions@8.0.1: {}
 
-  whatwg-mimetype@5.0.0:
-    optional: true
+  whatwg-mimetype@5.0.0: {}
 
   whatwg-url@17.3.0:
     dependencies:
@@ -4910,14 +4889,11 @@ snapshots:
       webidl-conversions: 8.0.1
     transitivePeerDependencies:
       - '@noble/hashes'
-    optional: true
 
   why-is-node-running@3.2.1: {}
 
   ws@8.23.1: {}
 
-  xml-name-validator@5.0.0:
-    optional: true
+  xml-name-validator@5.0.0: {}
 
-  xmlchars@2.2.0:
-    optional: true
+  xmlchars@2.2.0: {}

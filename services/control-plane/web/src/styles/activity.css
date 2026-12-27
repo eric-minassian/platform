@@ -1,0 +1,81 @@
+/* Activity: a line for each change, a head for each day. */
+@layer pages {
+  /* The list has no frame of its own: a line parts it from what narrows it. */
+  .index-tools:has(~ .activity > .activity-day) {
+    margin-bottom: -16px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--divider);
+  }
+  .activity-day {
+    position: sticky;
+    z-index: 2;
+    top: 0;
+    display: flex;
+    align-items: center;
+    min-height: 46px;
+    padding: 20px 12px 8px;
+    background: var(--surface);
+  }
+  .activity-day > h2 {
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .activity-time {
+    flex: none;
+    width: 56px;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .activity-stage {
+    flex: none;
+    width: 64px;
+    overflow: hidden;
+  }
+  .activity-stage .stage-txt,
+  .activity-stage .mono {
+    color: var(--text-2);
+    font-weight: 400;
+  }
+  /* What it changed, under its words. */
+  .activity-open {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 0 12px 12px 108px;
+    /* Its day's head stays over it. */
+    scroll-margin: 96px 0 16px;
+  }
+  .activity-row:has(.activity-stage) > .activity-open {
+    padding-left: 184px;
+  }
+  .activity-open .diff {
+    background: var(--surface);
+  }
+  .activity-acts {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 12px;
+  }
+  .activity-when {
+    margin-right: auto;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  @media (max-width: 767px) {
+    .activity-day {
+      top: 52px;
+      padding-left: 8px;
+    }
+    .activity-stage {
+      grid-row: 2;
+      grid-column: 3;
+      width: auto;
+    }
+    .activity-open,
+    .activity-row:has(.activity-stage) > .activity-open {
+      padding: 0 8px 12px 34px;
+      scroll-margin-block: 160px 88px;
+    }
+  }
+}

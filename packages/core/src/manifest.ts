@@ -17,7 +17,7 @@ import {
   responseHeaderNameError,
   responseHeaderValueError,
 } from './headers.ts';
-import { DEFAULT_ATTEMPTS, MAX_ATTEMPTS } from './jobs.ts';
+import { DEFAULT_ATTEMPTS, handlerKey, MAX_ATTEMPTS } from './jobs.ts';
 import {
   APP_NAME_PATTERN,
   ENV_NAME_PATTERN,
@@ -142,12 +142,14 @@ const WorkerSchema = Schema.Struct({
   entry: Schema.String.pipe(orElse('src/worker.ts')),
   timeoutSeconds: timeoutSeconds.pipe(orElse(WORKER_TIMEOUT_SECONDS)),
   memoryMb: memoryMb.pipe(orElse(WORKER_MEMORY_MB)),
+  logPayload: Schema.optional(Schema.Boolean),
 });
 
 /** A queue, event or cron handler's own settings; unset ones are the worker's. */
 const HandlerFields = {
   timeoutSeconds: Schema.optional(timeoutSeconds),
   memoryMb: Schema.optional(memoryMb),
+  logPayload: Schema.optional(Schema.Boolean),
 };
 const attempts = intBetween(1, MAX_ATTEMPTS);
 /** An event handler's settings. Unset attempts are `DEFAULT_ATTEMPTS.event`. */
@@ -216,6 +218,7 @@ const EmailSchema = Schema.Union([
     ),
     // The platform's ceiling (`limits.emailsPerDay`) is checked when a deployment is created.
     dailyLimit: Schema.optional(intBetween(1, 1_000_000)),
+    keepBodies: Schema.optional(Schema.Boolean),
   }),
 ]);
 
@@ -237,7 +240,20 @@ const AnalyticsSchema = Schema.Union([
   }),
 ]);
 
+/** What a secret or flag is for, shown beside it in the console. */
+const Purpose = Schema.String.check(Schema.isMaxLength(200));
+
+/** The JSON Schema of each payload declared with one, by name, which the CLI adds to the config. */
+const PayloadSchemas = Schema.Struct({
+  queues: Schema.Record(Schema.String, Schema.Unknown).pipe(orElse({})),
+  events: Schema.Record(Schema.String, Schema.Unknown).pipe(orElse({})),
+  channels: Schema.Record(Schema.String, Schema.Unknown).pipe(orElse({})),
+});
+/** All of a config's payload schemas together, as JSON; past it the CLI leaves the largest out. */
+export const PAYLOAD_SCHEMAS_MAX_CHARS = 60_000;
+
 const FlagSchema = Schema.Struct({
+  description: Schema.optional(Purpose),
   variants: Schema.optional(
     Schema.Array(Schema.String.check(Schema.isPattern(VARIANT_PATTERN, { message: VARIANT_MESSAGE }))).check(
       Schema.makeFilter((v) =>
@@ -275,7 +291,11 @@ export const ManifestSchema = Schema.Struct({
     Schema.Array(resourceKey),
     recordOf(RESOURCE_KEY_PATTERN, StoreSchema, RESOURCE_KEY_MESSAGE),
   ]).pipe(orElse([])),
-  secrets: Schema.Array(envName).pipe(orElse([])),
+  secrets: Schema.Union([
+    Schema.Array(envName),
+    recordOf(ENV_NAME_PATTERN, Schema.Struct({ description: Schema.optional(Purpose) })),
+  ]).pipe(orElse([])),
+  schemas: Schema.optional(PayloadSchemas),
   env: recordOf(ENV_NAME_PATTERN, Schema.String).pipe(orElse({})),
   realtime: Schema.optional(RealtimeSchema),
   email: EmailSchema.pipe(orElse(false)),
@@ -481,6 +501,11 @@ export interface WorkerConfig {
   timeoutSeconds?: number;
   /** 128-10240. Default 512. Handlers can set their own (`HandlerConfig`). */
   memoryMb?: number;
+  /**
+   * Whether the worker's log keeps what each run was given (`HandlerConfig.logPayload`): for handlers
+   * that don't say, and the only say for `invoke` handlers. Default `true`.
+   */
+  logPayload?: boolean;
 }
 
 /**
@@ -494,6 +519,12 @@ export interface HandlerConfig {
   timeoutSeconds?: number | undefined;
   /** 128-10240. Default: the worker's `memoryMb`. */
   memoryMb?: number | undefined;
+  /**
+   * Write what each run was given to the worker's log (its first 2,000 characters), which the console
+   * lists beside the run and can send again. `false` for payloads that shouldn't be in a log. Default: the
+   * worker's `logPayload`.
+   */
+  logPayload?: boolean | undefined;
 }
 
 /** How often a failed run is tried again, for every kind of handler. */
@@ -590,6 +621,11 @@ export interface EmailConfig {
    * `limits.emailsPerDay`. Previews and `plat dev` get at most 50.
    */
   dailyLimit?: number;
+  /**
+   * Keep each message's body for 30 days (`EMAIL_MESSAGE_DAYS`), so the console can show what was
+   * sent to everyone who manages the app. Leave it off for mail such as sign-in links. Default `false`.
+   */
+  keepBodies?: boolean;
 }
 
 /** Declare one with `tracked<Props>()` to type a `track()` event's props. */
@@ -657,6 +693,8 @@ export interface AuthConfig {
 /** Declare one with `flag()` (on or off) or `flag({ variants: ['control', 'b'] })` (the first is the default). */
 export interface FlagConfig<Variant extends string = string> {
   readonly variants?: readonly Variant[];
+  /** What it turns on, up to 200 characters. The console shows it beside the flag. */
+  readonly description?: string;
 }
 
 export interface AppConfig {
@@ -689,8 +727,11 @@ export interface AppConfig {
    * private once it has files: declare a new one instead.
    */
   storage?: readonly string[] | { readonly [name: string]: StoreConfig };
-  /** Secret names like `STRIPE_KEY`; values are set with `plat secrets set`. */
-  secrets?: readonly string[];
+  /**
+   * Secret names like `STRIPE_KEY`; values are set in the console or with `plat secrets set`. A record
+   * says what each is for: `{ STRIPE_KEY: { description: 'Charges cards' } }`.
+   */
+  secrets?: readonly string[] | { readonly [name: string]: { readonly description?: string } };
   /** Plain, non-secret configuration exposed as environment variables. */
   env?: { readonly [name: string]: string };
   /** Live updates pushed to browsers on typed channels. */
@@ -775,7 +816,7 @@ export function tracked<Props extends TrackProps = {}>(): TrackedConfig<NoInfer<
  * ['control', 'cheap'] })` serves one of its variants (the first by default).
  */
 export function flag<const Variant extends string = never>(
-  options: { readonly variants?: readonly Variant[] } = {},
+  options: { readonly variants?: readonly Variant[]; readonly description?: string } = {},
 ): FlagConfig<NoInfer<Variant>> {
   // NoInfer: `flag()` inside `flags` would otherwise take `string` variants from the declaration's type.
   return options;
@@ -825,13 +866,26 @@ export const ResolvedManifest = Schema.Struct({
     Schema.Struct({ public: Schema.Boolean, expireAfterDays: Schema.optional(Schema.Finite) }),
   ).pipe(orElse({})),
   secrets: Schema.Array(Schema.String),
+  /** What each secret is for, where the config says. A field of its own, as `eventOptions` is. */
+  secretDescriptions: Schema.Record(Schema.String, Schema.String).pipe(orElse({})),
+  /** The JSON Schema of declared payloads (`PayloadSchemas`). Absent from deployments by older CLIs. */
+  schemas: Schema.optional(PayloadSchemas),
   env: Schema.Record(Schema.String, Schema.String),
   /** Present when the stage has a channel namespace. `channels` are the declared patterns. */
   realtime: Schema.optional(
     Schema.Struct({ subscribe: RealtimeSubscribeSchema, channels: Schema.Array(Schema.String) }),
   ),
-  /** Present when the stage sends email. `dailyLimit` is the declared one (prod's). */
-  email: Schema.optional(Schema.Struct({ name: Schema.optional(Schema.String), dailyLimit: Schema.Finite })),
+  /**
+   * Present when the stage sends email. `dailyLimit` is the declared one (prod's); `keepBodies` is
+   * absent from deployments recorded before bodies were kept, whose SDK keeps none.
+   */
+  email: Schema.optional(
+    Schema.Struct({
+      name: Schema.optional(Schema.String),
+      dailyLimit: Schema.Finite,
+      keepBodies: Schema.Boolean.pipe(orElse(false)),
+    }),
+  ),
   /**
    * Present when the stage has browser analytics: its declared event names,
    * and the share of sessions it records for replay (0: none).
@@ -842,7 +896,10 @@ export const ResolvedManifest = Schema.Struct({
   /** Declared flags, by name: their variants, absent for on/off flags. */
   flags: Schema.Record(
     Schema.String,
-    Schema.Struct({ variants: Schema.optional(Schema.Array(Schema.String)) }),
+    Schema.Struct({
+      variants: Schema.optional(Schema.Array(Schema.String)),
+      description: Schema.optional(Schema.String),
+    }),
   ).pipe(orElse({})),
 });
 export type ResolvedManifest = typeof ResolvedManifest.Type;
@@ -915,6 +972,7 @@ export function resolveManifest(m: Manifest): ResolvedManifest {
         ...(q.concurrency !== undefined ? { concurrency: q.concurrency } : {}),
         ...(q.timeoutSeconds !== undefined ? { timeoutSeconds: q.timeoutSeconds } : {}),
         ...(q.memoryMb !== undefined ? { memoryMb: q.memoryMb } : {}),
+        ...(q.logPayload !== undefined ? { logPayload: q.logPayload } : {}),
       },
     ]),
   );
@@ -924,6 +982,7 @@ export function resolveManifest(m: Manifest): ResolvedManifest {
       : {
           ...(m.email !== true && m.email.name ? { name: m.email.name } : {}),
           dailyLimit: (m.email !== true && m.email.dailyLimit) || EMAIL_DEFAULT_DAILY_LIMIT,
+          keepBodies: m.email !== true && m.email.keepBodies === true,
         };
   const analytics: ResolvedManifest['analytics'] =
     m.analytics === false
@@ -935,7 +994,13 @@ export function resolveManifest(m: Manifest): ResolvedManifest {
             replay: m.analytics.replay === true ? 1 : m.analytics.replay === false ? 0 : m.analytics.replay,
           };
   const flags: ResolvedManifest['flags'] = Object.fromEntries(
-    Object.entries(m.flags).map(([name, f]) => [name, f.variants ? { variants: [...f.variants] } : {}]),
+    Object.entries(m.flags).map(([name, f]) => [
+      name,
+      {
+        ...(f.variants ? { variants: [...f.variants] } : {}),
+        ...(f.description ? { description: f.description } : {}),
+      },
+    ]),
   );
   const crons: ResolvedManifest['crons'] = Object.fromEntries(
     Object.entries(m.crons).map(([key, c]) => [key, typeof c === 'string' ? { schedule: c } : c]),
@@ -957,7 +1022,13 @@ export function resolveManifest(m: Manifest): ResolvedManifest {
     crons,
     storage: Object.keys(stores),
     storageOptions: stores,
-    secrets: [...new Set(m.secrets)],
+    secrets: isSecretList(m.secrets) ? [...new Set(m.secrets)] : Object.keys(m.secrets),
+    secretDescriptions: isSecretList(m.secrets)
+      ? {}
+      : Object.fromEntries(
+          Object.entries(m.secrets).flatMap(([name, s]) => (s.description ? [[name, s.description]] : [])),
+        ),
+    ...(m.schemas ? { schemas: m.schemas } : {}),
     env: m.env,
     ...(m.realtime
       ? { realtime: { subscribe: m.realtime.subscribe, channels: Object.keys(m.realtime.channels) } }
@@ -970,6 +1041,7 @@ export function resolveManifest(m: Manifest): ResolvedManifest {
 }
 
 const isStoreList = (storage: Manifest['storage']): storage is readonly string[] => Array.isArray(storage);
+const isSecretList = (secrets: Manifest['secrets']): secrets is readonly string[] => Array.isArray(secrets);
 const isEventList = (events: Manifest['events']): events is readonly string[] => Array.isArray(events);
 
 /** The stores the edge serves (`public: true`). */
@@ -1042,6 +1114,22 @@ export function workerHandlers(m: WorkerManifest): HandlerSettings[] {
   return HANDLER_KINDS.flatMap((kind) =>
     Object.keys(declared[kind]).map((name) => handlerSettings(m, kind, name)),
   );
+}
+
+/**
+ * `JobBindings.unlogged`: the handlers whose payloads stay out of the log, each as it says or else as
+ * the worker does, and `invoke` when the worker says so (its direct jobs have no settings of their own).
+ * Not crons: they're given nothing, and a function's environment, which this goes in, holds 4 KB.
+ */
+export function unloggedHandlers(m: WorkerManifest): string[] {
+  const declared = declaredHandlers(m);
+  const byDefault = m.worker?.logPayload ?? true;
+  const unlogged = (['queue', 'event'] as const).flatMap((kind) =>
+    Object.entries(declared[kind]).flatMap(([name, h]) =>
+      (h.logPayload ?? byDefault) ? [] : [handlerKey(kind, name)],
+    ),
+  );
+  return byDefault ? unlogged : [...unlogged, 'invoke'];
 }
 
 /** The handlers that run in functions of their own. The worker's function runs the rest. */

@@ -30,7 +30,8 @@ const app = defineApp({
   },
   // The telemetry processor, crons and rollbacks: mostly waiting on DynamoDB and HTTP, so little
   // memory (Lambda bills GB-seconds). Below 512 MB this bundle's cold start, CPU-bound, drags.
-  worker: { entry: 'src/worker.ts', timeoutSeconds: 300, memoryMb: 512 },
+  // Its invoke jobs' payloads stay out of its logs: SES's events hold apps' recipients and subjects.
+  worker: { entry: 'src/worker.ts', timeoutSeconds: 300, memoryMb: 512, logPayload: false },
   queues: {
     // Deploys and destroys, in a function of their own: Lambda's full 15 minutes, and room for
     // artifacts. One run each: the watchdog fails a deploy whose run died, and a deploy is retried

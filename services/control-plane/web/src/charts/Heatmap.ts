@@ -8,6 +8,7 @@
  * light and dark schemes: whichever the page resolves to, a busier cell stands
  * further from the surface.
  */
+import './charts.css';
 import { LATENCY_BUCKETS_MS } from '@ericminassian/platform-core';
 import { defineChart, rect } from '@tanstack/charts';
 import { crosshair } from '@tanstack/charts/crosshair';
@@ -25,8 +26,8 @@ import { CHART_THEME, timeAxis, timeDomain, valueAxis } from './axis.ts';
 import { ChartFrames } from './ChartFrames.ts';
 import { ChartGroup } from './ChartGroup.ts';
 import { ChartEmpty } from './Legend.ts';
-import { PLOT_TOP_PX } from './overlay.ts';
-import { hostPlot } from './plot.ts';
+import { ChartMarkers, PLOT_TOP_PX } from './overlay.ts';
+import { describePlot, hostPlot } from './plot.ts';
 
 /** Bin labels: each bin's upper bound, then the overflow. */
 export const LATENCY_BIN_LABELS: readonly string[] = [
@@ -50,7 +51,7 @@ export const HeatmapArgs = Schema.Struct({
   height: Schema.Finite,
   ariaLabel: Schema.String,
   utc: Schema.Boolean,
-  markers: Schema.Array(Schema.Struct({ ts: Schema.Finite, label: Schema.String, detail: Schema.String })),
+  markers: ChartMarkers,
   /** The page's window, epoch ms. */
   window: Schema.optional(Schema.Struct({ from: Schema.Finite, to: Schema.Finite })),
   /** The window moves with now: the axis ends on now's label. */
@@ -150,7 +151,6 @@ function definitionOf(
         }),
       },
     },
-    // The top's room is fixed: a deployment's label sits across the plot's top edge, half in it.
     margin: { top: PLOT_TOP_PX },
     color: { scale: () => scaleSequential(shareColor), domain: [0, 1] },
     theme: CHART_THEME,
@@ -199,7 +199,7 @@ export const DrawHeatmap = Mount.makeStream(
                 height: args.height,
                 ariaLabel: args.ariaLabel,
               }),
-              { onZoom: (from, to) => Queue.offerUnsafe(queue, { from, to }) },
+              (from, to) => Queue.offerUnsafe(queue, { from, to }),
             );
             yield* Stream.runForEach(changes, (next) => Effect.sync(() => plot.redraw(next))).pipe(
               Effect.forkScoped,
@@ -223,7 +223,17 @@ export const Heatmap = <M>(
         .key('chart')
         .class('chart-host')
         .style({ height: `${args.height}px` })
-        .attrs({ role: 'img', 'aria-label': args.ariaLabel })
+        .attrs({
+          role: 'img',
+          'aria-label': describePlot(
+            args.ariaLabel,
+            args,
+            args.window ?? {
+              from: args.timestamps[0] ?? 0,
+              to: (args.timestamps.at(-1) ?? 0) + args.stepMs,
+            },
+          ),
+        })
         .onMount(
           DrawHeatmap({ ...args, zoomable: options.onZoom !== undefined }).pipe(
             Mount.map(({ from, to }: { readonly from: number; readonly to: number }) =>

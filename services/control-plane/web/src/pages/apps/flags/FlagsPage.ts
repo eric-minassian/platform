@@ -1,376 +1,316 @@
 /**
- * A stage's feature flags: every flag the live deployment declares (and the
- * kept rules of ones it dropped), each with its switch, who gets what, the
- * users it pins, its last day's exposures by variant and its running
- * experiment. Changes reach servers and browsers within 30 seconds, without a
- * deploy.
+ * An app's flags, each worked from its row on production and on a preview beside it: a preview's
+ * change is made at once, with Undo, and production's wait together for one review. How often each was
+ * read on production, who changed it last, and what changed lately on any of them.
  */
-import { FlagSummary } from '@ericminassian/platform-core';
-import type { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Effect, Schema, Stream } from 'effect';
+import '../../../styles/flags.css';
+import { type FlagSummary, flagVariants, PROD_STAGE } from '@ericminassian/platform-core';
+import type { StageName } from '@ericminassian/platform-core/platform-api';
+import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Command, Head, Router, Subscription, UiSchema } from 'effect/ui';
+import { Command, Component, Head, Router, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
-import { failureOf } from '#domain/errors';
-import { relTime } from '#domain/format';
-import {
-  DeleteFlagDialog,
-  Exposures,
-  FlagSwitch,
-  FlagUndo,
-  flagMenu,
-  flagShapeOf,
-  listedMemory,
-  overridesText,
-  RememberListed,
-  rulesText,
-  variantsOf,
-} from '../../../features/flags/parts.ts';
-import { flagHref, type Here, hereOf, pageTitle, stageOf } from '../../../links.ts';
+import { type ApiFailure, failureOf } from '#domain/errors';
+import { agoFormat, fmtNum } from '#domain/format';
+import { ConfigLink } from '../../../features/deployments/ConfigLink.ts';
+import { PROD } from '../../../features/flags/changes.ts';
+import { FlagCommandsLive } from '../../../features/flags/commands.ts';
+import { EvaluatedCell, evaluationsOf } from '../../../features/flags/Evaluated.ts';
+import { FlagControl } from '../../../features/flags/FlagControl.ts';
+import { RecentFlagChanges } from '../../../features/flags/Recent.ts';
+import { FlagReview } from '../../../features/flags/Review.ts';
+import { variantLabel } from '../../../features/flags/settings.ts';
+import { previewBeside } from '../../../features/flags/stages.ts';
+import { flagHref, hereOf, pageTitle, stageOf } from '../../../links.ts';
 import { GetAppSummary } from '../../../queries/apps.ts';
-import { GetDeployment } from '../../../queries/deployments.ts';
-import { ListFlags } from '../../../queries/flags.ts';
+import { FlagsLive, ListFlags } from '../../../queries/flags.ts';
+import { GetUses, UsesLive } from '../../../queries/uses.ts';
 import { AppRoute } from '../../../routes.ts';
-import { ErrorState } from '../../../ui/ErrorState.ts';
+import { ConsoleKey } from '../../../shell/ConsoleKey.ts';
+import { UnreadCell } from '../../../ui/ErrorState.ts';
+import { ClearFilters, FilterField, NoMatches } from '../../../ui/Filters.ts';
+import { awaited } from '../../../ui/held.ts';
+import { HelpTip } from '../../../ui/HelpTip.ts';
+import { IndexTable, IndexTools, TwoLines } from '../../../ui/IndexTable.ts';
 import { Page } from '../../../ui/Page.ts';
-import { Badge, EmptyLoading, EmptyState, PageHeader, Panel, Skeleton } from '../../../ui/parts.ts';
-import { Row, RowControls, RowLink } from '../../../ui/rows.ts';
+import { Badge, EmptyState, WithCode } from '../../../ui/parts.ts';
 
 const FlagsRoute = AppRoute.subset(['Flags']);
 
 const FlagsMessage = UiSchema.TaggedEnum({
-  OpenedFlag: { flag: Schema.String },
-  /** `after`: the id of what takes focus once the rules are deleted, and the row with them. */
-  AskedDelete: { flag: Schema.String, after: Schema.String },
-  ClosedDelete: {},
-  ReadListed: { key: Schema.String, flags: Schema.NullOr(Schema.Array(FlagSummary)) },
-  /** The flags answered: the stage's are remembered. */
-  Answered: {},
+  ChangedText: { text: Schema.String },
+  ClearedFilters: {},
 });
+type FlagsMessage = typeof FlagsMessage.Type;
 
-/** Whose flags: the app's stage. */
-const listKey = (route: typeof FlagsRoute.Type) => `${route.params.app}/${stageOf(route)}`;
+/** One flag, on each stage that has it. */
+interface FlagRow {
+  readonly name: string;
+  /** As either stage says it: production's where it has it. */
+  readonly any: FlagSummary;
+  readonly on: Readonly<Record<string, FlagSummary | undefined>>;
+}
 
-const listedOf = (key: string) => {
-  const flags = listedMemory.read(key);
-  return flags === null ? null : { key, flags };
+/** Every flag of either stage: the declared ones first, each stage's order kept. */
+const rowsOf = (
+  stages: ReadonlyArray<{ readonly stage: string; readonly flags: ReadonlyArray<FlagSummary> }>,
+): ReadonlyArray<FlagRow> => {
+  const names = [...new Set(stages.flatMap(({ flags }) => flags.map((flag) => flag.name)))];
+  return names
+    .map((name) => {
+      const on = Object.fromEntries(
+        stages.map(({ stage, flags }) => [stage, flags.find((flag) => flag.name === name)]),
+      );
+      const known = Object.values(on).filter((flag) => flag !== undefined);
+      return { name, on, any: known.find((flag) => flag.declared) ?? known[0]! };
+    })
+    .toSorted((a, b) => Number(b.any.declared) - Number(a.any.declared));
 };
+
+const HELP =
+  'Flags are declared in plat.config.ts. What they serve is set here for each stage, and reaches its servers and browsers within 30 seconds, without a deploy. A preview changes at once; changes on prod are reviewed first.';
 
 export const FlagsPage = Html.component({
   name: 'FlagsPage',
   props: Schema.Struct({ route: FlagsRoute }),
-  model: Schema.Struct({
-    /**
-     * The dropped flag whose rules a delete is asked about. The page keeps the question, past the
-     * row that asked (it goes with the rules), and while it closes (`open` false).
-     */
-    deleting: Schema.NullOr(
-      Schema.Struct({ flag: Schema.String, after: Schema.String, open: Schema.Boolean }),
-    ),
-    /** The stage's flags as this browser last read them (`key` is its `app/stage`): the rows held. */
-    listed: Schema.NullOr(Schema.Struct({ key: Schema.String, flags: Schema.Array(FlagSummary) })),
-  }),
+  model: Schema.Null,
   message: FlagsMessage,
-  restore: (model) => ({ ...model, deleting: null }),
+  reads: { prefs: { owner: ConsoleKey, optional: true } },
   queries: {
-    flags: {
+    prod: {
       query: ListFlags,
-      args: ({ props }) => ({ app: props.route.params.app, stage: stageOf(props.route) }),
-      onChange: () => FlagsMessage.Answered(),
+      args: ({ props }) => ({ app: props.route.params.app, stage: PROD }),
     },
+    uses: { query: GetUses, args: ({ props }) => evaluationsOf(props.route.params.app, PROD) },
     summary: { query: GetAppSummary, args: ({ props }) => ({ app: props.route.params.app }) },
-    live: {
-      query: GetDeployment,
+    preview: {
+      query: ListFlags,
       args: ({ props, queries }) => {
-        if (!AsyncResult.isSuccess(queries.summary)) return undefined;
-        const stage = stageOf(props.route);
-        const id = queries.summary.value.stages.find((s) => s.stage === stage)?.currentDeployment;
-        return id === undefined ? undefined : { id };
+        const stage = previewBeside(
+          AsyncResult.isSuccess(queries.summary) ? queries.summary.value : undefined,
+          stageOf(props.route),
+        );
+        return stage === undefined ? undefined : { app: props.route.params.app, stage };
       },
+      // What a control sets starts from what its own stage serves, never another's.
+      dropPrevious: true,
     },
   },
-}).make({
-  init: ({ props }) => ({ deleting: null, listed: listedOf(listKey(props.route)) }),
-  subscriptions: ({ props }) => [
-    Subscription.make('listed', listKey(props.route), (key) =>
-      Stream.fromEffect(Effect.sync(() => FlagsMessage.ReadListed({ key, flags: listedMemory.read(key) }))),
-    ),
-  ],
-  update: ($, message) =>
-    FlagsMessage.match(message, {
-      ReadListed: ({ key, flags }) =>
-        flags === null || $.model.listed?.key === key ? $.model : $.evolve({ listed: { key, flags } }),
-      Answered: () => {
-        const result = $.queries.flags;
-        if (!AsyncResult.isSuccess(result)) return $.model;
-        const key = listKey($.props.route);
-        const flags = result.value.flags;
-        return $.model.listed?.key === key && JSON.stringify($.model.listed.flags) === JSON.stringify(flags)
-          ? $.model
-          : $.evolve({ listed: { key, flags } }).run(
-              RememberListed.make({ key, flags }).pipe(Command.asNoop),
-            );
-      },
-      // The flag's shape goes with it, as its link's does, so its page draws it as it is.
-      OpenedFlag: ({ flag }) => {
-        const { params, search } = $.props.route;
-        const result = $.queries.flags;
-        const listed = AsyncResult.isSuccess(result)
-          ? result.value.flags.find((f) => f.name === flag)
-          : undefined;
-        return $.run(
-          Router.push(
-            AppRoute,
-            AppRoute.Flag({
-              params: { app: params.app, flag },
-              search: {
-                stage: search.stage,
-                range: search.range,
-                from: search.from,
-                to: search.to,
-                ...(listed === undefined ? {} : flagShapeOf(listed)),
+})
+  .make({
+    init: () => null,
+    update: ($, message) =>
+      $.run(
+        Router.patchSearch(
+          FlagsRoute,
+          $.props.route,
+          { q: message._tag === 'ChangedText' && message.text !== '' ? message.text : undefined },
+          { history: 'replace' },
+        ).pipe(Command.asNoop),
+      ),
+    head: ({ props }) => [Head.title(pageTitle('Flags', props.route))],
+    view: (h) => {
+      const ago = agoFormat(h.reads.prefs?.utc === true);
+      const { route } = h.props;
+      const { app } = route.params;
+      const { q = '' } = route.search;
+      const stage = stageOf(route);
+      const here = hereOf(route);
+      const { prod, preview } = h.queries;
+      const summary = AsyncResult.isSuccess(h.queries.summary) ? h.queries.summary.value : undefined;
+      const beside = previewBeside(summary, stage);
+      // Which preview goes beside production is known with the app's stages: rows without it would
+      // take their columns' widths, then give them up.
+      const decided = beside !== undefined || !AsyncResult.isInitial(h.queries.summary);
+      const onProd = AsyncResult.isSuccess(prod) ? prod.value.flags : undefined;
+      const onPreview =
+        beside !== undefined && AsyncResult.isSuccess(preview) ? preview.value.flags : undefined;
+      // Rows from the preview alone would say nothing of production, so its answer is waited for; and
+      // the preview's, which may have more: a row that came later would push the others down.
+      const all =
+        !decided ||
+        onProd === undefined ||
+        (beside !== undefined && onPreview === undefined && !AsyncResult.isFailure(preview))
+          ? undefined
+          : rowsOf([
+              { stage: PROD_STAGE, flags: onProd },
+              ...(beside === undefined ? [] : [{ stage: beside, flags: onPreview ?? [] }]),
+            ]);
+      const text = q.trim().toLowerCase();
+      const rows = all?.filter(({ name, any }) =>
+        `${name} ${any.description ?? ''} ${(any.variants ?? []).join(' ')}`.toLowerCase().includes(text),
+      );
+      const none = all !== undefined && all.length === 0;
+      const besides = { width: 160, yields: stage === PROD ? 4 : undefined, card: 'line' } as const;
+      const control = (on: StageName, failure: ApiFailure | undefined) => (row: FlagRow) => {
+        const flag = row.on[on];
+        // Its name says it's declared nowhere: each stage saying it again would add nothing.
+        if (!row.any.declared) return h.span.class('flag-none flag-nowhere').children('—');
+        return flag !== undefined
+          ? FlagControl(h, { key: `${on}:${row.name}`, props: { app, stage: on, flag } })
+          : failure !== undefined
+            ? UnreadCell(h, `Couldn’t load the flags on ${on}`)
+            : h.span.class('flag-none').attr('title', `${on} doesn’t declare it`).children('Not declared');
+      };
+      return Page(h, {
+        title: 'Flags',
+        children: [
+          none
+            ? null
+            : IndexTools(h, {
+                children: [
+                  FilterField(h, {
+                    value: q,
+                    label: 'Filter flags',
+                    onInput: (value) => FlagsMessage.ChangedText({ text: value }),
+                  }),
+                  text !== '' && rows !== undefined && rows.length > 0
+                    ? ClearFilters(h, FlagsMessage.ClearedFilters())
+                    : null,
+                ],
+                end: [
+                  HelpTip(h, { key: 'help', props: { label: 'About flags', text: HELP } }),
+                  ConfigLink(h, { summary: h.queries.summary, app, stage, here, what: 'flags' }),
+                ],
+              }).key('tools'),
+          IndexTable(h, {
+            label: 'Flags',
+            noun: 'the flags',
+            held: app,
+            filling: awaited(h.queries.uses, h.queries.summary, preview),
+            waiting: AsyncResult.isSuccess(prod) && prod.waiting && !AsyncResult.isInitial(preview),
+            rows,
+            failure: failureOf(prod),
+            id: (row) => row.name,
+            name: {
+              label: 'Flag',
+              mono: true,
+              wraps: true,
+              least: 240,
+              // A sentence of what it's for.
+              room: 336,
+              href: ({ name, on }) =>
+                flagHref(
+                  app,
+                  // On the stage it's opened from, unless only the other one has it.
+                  on[stage] !== undefined || beside === undefined
+                    ? here
+                    : { ...here, stage: stage === PROD ? beside : PROD },
+                  name,
+                ),
+              text: (row) => row.name,
+              beside: ({ any }) =>
+                any.declared
+                  ? any.variants === undefined
+                    ? null
+                    : h.span.class('flag-kind').children(any.variants.join(' · '))
+                  : Badge(h, 'Not declared', 'warn'),
+              sub: ({ any }) =>
+                any.description ??
+                (any.declared ? 'No description' : 'No longer declared; its rules are kept'),
+            },
+            columns: [
+              {
+                key: PROD_STAGE,
+                label: PROD_STAGE,
+                stage: true,
+                width: 160,
+                yields: stage === PROD ? undefined : 4,
+                card: 'line',
+                cell: control(PROD, undefined),
               },
-            }),
-          ).pipe(Command.asNoop),
-        );
-      },
-      AskedDelete: ({ flag, after }) => $.evolve({ deleting: { flag, after, open: true } }),
-      ClosedDelete: () => $.evolve({ deleting: (d) => (d === null ? null : { ...d, open: false }) }),
-    }),
-  head: ({ props }) => [Head.title(pageTitle('Flags', props.route))],
-  view: (h, model) => {
-    const { route } = h.props;
-    const app = route.params.app;
-    const stage = stageOf(route);
-    const { deleting } = model;
-    const here = hereOf(route);
-    const result = h.queries.flags;
-    const failure = failureOf(result);
-    // A stage whose deployment declares no flags gets the layout's message once its manifest is read:
-    // until then a read without declared flags holds the skeleton, rather than an empty table first.
-    const undecided = AsyncResult.isInitial(h.queries.live) || AsyncResult.isInitial(h.queries.summary);
-    const flags = AsyncResult.isSuccess(result) ? result.value.flags : undefined;
-    // As many rows as the stage had last time (or the line saying it had none); four on a first visit.
-    const rows = model.listed?.key === listKey(route) ? model.listed.flags.length : undefined;
-    return Page(h, {
-      children: [
-        FlagUndo(h, { key: 'undo', props: { app } }),
-        PageHeader(h, {
-          title: 'Flags',
-          about: [
-            'Declared in ',
-            h.code.class('mono').children('plat.config.ts'),
-            ". Changes here reach the stage's servers and browsers within 30 seconds, without a deploy.",
-          ],
-        }),
-        Panel(h, {
-          label: 'Flags',
-          flush: true,
-          dimmed: AsyncResult.isSuccess(result) && result.waiting,
-          children: [
-            flags === undefined || (undecided && !flags.some((f) => f.declared))
-              ? failure !== undefined && flags === undefined
-                ? ErrorState(h, {
-                    key: 'error',
-                    props: { title: "Couldn't load the flags", failure: failure },
-                  })
-                : rows === 0
-                  ? EmptyLoading(h, { body: NO_FLAGS })
-                  : flagsLoading(h, rows ?? 4)
-              : flags.length === 0
-                ? EmptyState(h, {
-                    icon: 'flag',
-                    title: `No flags on ${stage}`,
-                    children: [
-                      'Declare them in ',
-                      h.code.class('mono').children('plat.config.ts'),
-                      ' and deploy.',
-                    ],
-                  })
-                : flagsTable(
+              ...(beside === undefined
+                ? // Its place is kept until the app's stages say whether there's one.
+                  decided
+                  ? []
+                  : [{ key: 'preview', label: '', ...besides, cell: () => null }]
+                : [
+                    {
+                      key: 'preview',
+                      label: beside,
+                      stage: true,
+                      ...besides,
+                      cell: control(beside, failureOf(preview)),
+                    },
+                  ]),
+              {
+                key: 'exposures',
+                label: 'Exposures on prod, last 24 hours',
+                title: 'Reads of the flag by a request or a page view, by what it answered',
+                width: [208, 216],
+                yields: 2,
+                cell: (row) => exposuresOf(h, row.on[PROD_STAGE]),
+              },
+              {
+                key: 'evaluated',
+                label: 'Evaluated in',
+                title: 'The routes and jobs that evaluated it on prod, last 7 days',
+                width: 160,
+                yields: 1,
+                cell: (row) => EvaluatedCell(h, { uses: h.queries.uses, stage: PROD, flag: row.name }),
+              },
+              {
+                key: 'changed',
+                label: 'Changed',
+                width: 124,
+                yields: 3,
+                cell: (row) => changedOf(h, row, ago),
+              },
+            ],
+            empty: none
+              ? EmptyState(h, {
+                  icon: 'flag',
+                  title: 'No flags declared',
+                  children: WithCode(
                     h,
-                    flags.toSorted(
-                      (a, b) => Number(b.declared) - Number(a.declared) || a.name.localeCompare(b.name),
-                    ),
-                    { app, stage, here },
+                    'Declare them under `flags` in `plat.config.ts` and deploy, then choose here who gets each.',
                   ),
-          ],
-        })
-          // Where focus goes once the last flag's rules are deleted, and its row with them.
-          .id(flagIds.panel(h))
-          .attr('tabindex', '-1'),
-        deleting === null
-          ? null
-          : DeleteFlagDialog(h, {
-              key: `delete:${deleting.flag}`,
-              props: {
-                app,
-                stage,
-                name: deleting.flag,
-                open: deleting.open,
-                menuId: flagIds.menu(h, deleting.flag),
-                after: deleting.after,
-              },
-              onEmit: {
-                Closed: () => FlagsMessage.ClosedDelete(),
-                Deleted: () => FlagsMessage.ClosedDelete(),
-              },
-            }),
-      ],
-    });
-  },
-});
+                })
+              : NoMatches(h, {
+                  title: `No flags match “${q.trim()}”`,
+                  onClear: FlagsMessage.ClearedFilters(),
+                }),
+          }),
+          none ? null : RecentFlagChanges(h, { key: 'recent', props: { app, here } }),
+          onProd === undefined ? null : FlagReview(h, { key: 'review', props: { app, flags: onProd } }),
+        ],
+      });
+    },
+  })
+  .pipe(Component.provide([FlagCommandsLive, FlagsLive, UsesLive]));
 
-/** The ids of what takes focus once a flag's rules are deleted (`DeleteFlag`'s `after`). */
-const flagIds = {
-  panel: <M>(h: Html.H<M>) => h.id('flags'),
-  row: <M>(h: Html.H<M>, name: string) => h.id('flag-row', name),
-  menu: <M>(h: Html.H<M>, name: string) => h.id('flag-menu', name),
+/** How many reads got something else than its default, of all of them: how far it really reaches. */
+const exposuresOf = (h: Html.H<FlagsMessage>, flag: FlagSummary | undefined) => {
+  const counts = Object.entries(flag?.exposures ?? {}).filter(([, n]) => n > 0);
+  const total = counts.reduce((sum, [, n]) => sum + n, 0);
+  if (flag === undefined) return h.span.class('t-secondary').children('—');
+  if (total === 0) return h.span.class('flag-none').children('None');
+  const [off = ''] = flagVariants(flag);
+  const [only] = counts;
+  const said = (variant: string) => variantLabel(flag, variant);
+  // All one variant: which, rather than a bar that's full either way.
+  const on = total - (flag.exposures[off] ?? 0);
+  const [share, words] =
+    counts.length === 1 && only !== undefined
+      ? [flag.variants === undefined && only[0] === off ? 0 : 1, `all ${said(only[0])} · ${fmtNum(total)}`]
+      : flag.variants === undefined
+        ? [on / total, undefined]
+        : [on / total, counts.map(([variant, n]) => `${variant} ${fmtNum(n)}`).join(' · ')];
+  return h.div.class('flag-share').children(
+    h.div
+      .class('meter')
+      .attr('aria-hidden', 'true')
+      .children(h.span.style({ width: `${(share * 100).toFixed(1)}%` })),
+    h.div.class('flag-share-words').children(words ?? [h.b.children(fmtNum(on)), ` of ${fmtNum(total)} on`]),
+  );
 };
 
-/**
- * Once `flags[at]`'s rules are deleted, focus goes on to the row of the flag listed after it (else
- * before it). None left, the list itself takes it.
- */
-const afterDelete = <M>(h: Html.H<M>, flags: ReadonlyArray<FlagSummary>, at: number) => {
-  const beside = flags[at + 1] ?? flags[at - 1];
-  return beside === undefined ? flagIds.panel(h) : flagIds.row(h, beside.name);
+/** When it was last changed on either stage, and by whom. */
+const changedOf = (h: Html.H<FlagsMessage>, row: FlagRow, ago: (iso: string) => string) => {
+  const last = Object.values(row.on)
+    .filter((flag) => flag?.updatedAt !== undefined)
+    .toSorted((a, b) => b!.updatedAt!.localeCompare(a!.updatedAt!))[0];
+  return last?.updatedAt === undefined
+    ? h.span.class('flag-none').children('Never set')
+    : TwoLines(h, ago(last.updatedAt), last.updatedBy ?? '');
 };
-
-const flagsTable = (
-  h: Html.H<typeof FlagsMessage.Type>,
-  flags: ReadonlyArray<FlagSummary>,
-  options: { readonly app: AppName; readonly stage: StageName; readonly here: Here },
-) => {
-  const { app, stage, here } = options;
-  // Only a dropped flag has a menu: without one, there's no column for them.
-  const menus = flags.some((f) => !f.declared);
-  return h.table
-    .class('tbl flags-table')
-    .attr('aria-label', 'Flags')
-    .children(
-      h.thead.children(
-        h.tr.children(
-          h.th.class('max-sm:w-full').children('Flag'),
-          h.th.children('Status'),
-          h.th.class('max-sm:hidden').children('Who gets what'),
-          h.th.class('max-sm:hidden w-full').children('Exposures, 24 hours'),
-          h.th.class('max-wide:hidden').children('Changed'),
-          menus
-            ? h.th
-                .class('max-sm:hidden')
-                .attr('data-shrink', '')
-                .children(h.span.class('sr-only').children('Actions'))
-            : null,
-        ),
-      ),
-      h.tbody.children(
-        flags.map((f, at) => {
-          // A click anywhere on the row opens the flag, but on its switch, its menu and its experiment's
-          // link; its name is the flag's link, to open in a tab.
-          return Row(h, { open: FlagsMessage.OpenedFlag({ flag: f.name }), label: f.name })
-            .key(f.name)
-            .id(flagIds.row(h, f.name))
-            .children(
-              h.td.class('max-sm:max-w-0').children(
-                h.div.class('flag-name').children(
-                  h.span.class('flag-name-line').children(
-                    RowLink(h, flagHref(app, here, f.name, undefined, flagShapeOf(f)))
-                      .class('mono truncate font-medium')
-                      .children(f.name),
-                    f.declared ? null : Badge(h, 'Not declared', 'warn'),
-                    f.state.experiment === undefined
-                      ? null
-                      : RowControls(h, [
-                          h.a
-                            .class('shrink-0')
-                            .attr('href', flagHref(app, here, f.name, f.state.experiment.id, flagShapeOf(f)))
-                            .children(Badge(h, 'Experiment running')),
-                        ]),
-                  ),
-                  h.span
-                    .class('t-small t-secondary truncate max-sm:hidden')
-                    .children(f.variants === undefined ? 'On or off' : variantsOf(f).join(' · ')),
-                  // A phone shows who gets what here, in place of its own column.
-                  h.span.class('t-small t-secondary truncate sm:hidden').children(rulesText(f.state)),
-                ),
-              ),
-              // The switch keeps its own clicks (`FlagSwitch`); its words, "Held on by its
-              // experiment", open the row.
-              h.td.children(
-                FlagSwitch(h, { key: `switch:${f.name}`, props: { app, stage, flag: f, stacked: true } }),
-              ),
-              h.td
-                .class('max-sm:hidden')
-                .children(
-                  h.div
-                    .class('flex min-w-0 flex-col gap-0.5', !f.declared && 'opacity-60')
-                    .children(
-                      h.span.class('truncate').children(rulesText(f.state)),
-                      h.span.class('t-small t-secondary truncate').children(overridesText(f.state)),
-                    ),
-                ),
-              // Takes the room the other columns leave; its legend wraps rather than widening the table.
-              h.td
-                .class('max-sm:hidden max-w-0')
-                .children(
-                  h.div
-                    .class('w-full max-w-64')
-                    .children(Exposures(h, { variants: variantsOf(f), exposures: f.exposures })),
-                ),
-              h.td.class('max-wide:hidden').children(
-                f.updatedAt === undefined
-                  ? h.span.class('t-secondary').children('Never')
-                  : h.span.class('flex flex-col whitespace-nowrap').children(
-                      h.span.class('t-secondary').children(relTime(f.updatedAt)),
-                      // Who changed it, on a line of its own: the same two lines whether or not it says.
-                      h.span.class('t-small t-secondary truncate').children(f.updatedBy ?? '​'),
-                    ),
-              ),
-              // A dropped flag's menu, holding the delete of its rules; a declared one's would only repeat
-              // the row's links. On a phone a flag's page has its Delete.
-              !menus
-                ? null
-                : f.declared
-                  ? h.td.class('max-sm:hidden').attr('data-shrink', '')
-                  : h.td
-                      .class('max-sm:hidden')
-                      .attr('data-shrink', '')
-                      .children(
-                        RowControls(h, [
-                          flagMenu(h, {
-                            name: f.name,
-                            id: flagIds.menu(h, f.name),
-                            onDelete: FlagsMessage.AskedDelete({
-                              flag: f.name,
-                              after: afterDelete(h, flags, at),
-                            }),
-                          }),
-                        ]),
-                      ),
-            );
-        }),
-      ),
-    );
-};
-
-/** The empty list's line, as its loading state draws it. */
-const NO_FLAGS = 'Declare them in plat.config.ts and deploy.';
-
-const flagsLoading = <M>(h: Html.H<M>, rows: number) =>
-  h.div
-    .class('flex flex-col')
-    .attr('aria-busy', 'true')
-    .children(
-      Array.from({ length: rows }, (_, i) =>
-        h.div
-          .key(String(i))
-          .class('flex h-[62px] items-center gap-6 border-b border-[var(--divider-2)] px-4')
-          .children(
-            h.div.class('grid w-48 gap-1.5').children(Skeleton(h, 'h-3.5 w-32'), Skeleton(h, 'h-3 w-24')),
-            Skeleton(h, 'h-4 w-16'),
-            Skeleton(h, 'h-3.5 w-36 max-sm:hidden'),
-            Skeleton(h, 'h-1.5 w-48 max-sm:hidden'),
-          ),
-      ),
-    );

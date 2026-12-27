@@ -4,6 +4,7 @@
  * `/llms.txt`). The server sends a login it turned away back here with
  * `?denied=<login>`.
  */
+import '../styles/login.css';
 import { Schema } from 'effect';
 import { Head } from 'effect/ui';
 import { Html } from 'effect/ui/html';
@@ -39,13 +40,17 @@ export const LoginPage = Html.component({
     const denied = h.props.route.search.denied;
     return h.main.class('login').children(
       h.div.class('login-box').children(
-        h.section.class('panel login-card').children(
-          h.span.class('login-mark').children(Icon(h, 'mark', 'l')),
+        h.section.class('login-card').children(
+          // As the console's own switcher shows the platform, so the mark stays put past the sign-in.
+          h.span
+            .class('app-mark')
+            .attrs({ 'data-size': 'l', 'data-platform': '', 'aria-hidden': 'true' })
+            .children(Icon(h, 'box', 'l')),
           h.div
-            .class('grid gap-1')
+            .class('login-head')
             .children(
-              h.h1.class('t-heading-l').children('Sign in'),
-              h.p.class('t-secondary').children('Members sign in with their GitHub account.'),
+              h.h1.children('Sign in to Platform'),
+              h.p.children('Members sign in with their GitHub account.'),
             ),
           denied === undefined
             ? null
@@ -53,7 +58,7 @@ export const LoginPage = Html.component({
                 tone: 'warn',
                 alert: true,
                 children: [
-                  `@${denied} isn't a member. Members are listed in `,
+                  `@${denied} isn’t a member. Members are listed in `,
                   h.code.class('mono').children('platform.config.ts'),
                   '.',
                 ],
@@ -73,7 +78,7 @@ export const LoginPage = Html.component({
           .class('login-note')
           .children(
             'Agents and scripts use the CLI instead: ',
-            h.code.class('mono text-[var(--heading)]').children('plat login'),
+            h.code.class('mono').children('plat login'),
             ' signs in with your GitHub CLI token. The guide is at ',
             Link(h, '/llms.txt', { server: true }).children('/llms.txt'),
             '.',

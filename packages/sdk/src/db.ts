@@ -1,8 +1,14 @@
-import { APP_CONFIG_FILE } from '@ericminassian/platform-core';
+import {
+  APP_CONFIG_FILE,
+  type GetOptions,
+  type QueryAllOptions,
+  type QueryOptions,
+} from '@ericminassian/platform-core';
 import { Context, Effect, Layer, type Option, Schema, SchemaAST } from 'effect';
 import type { InvalidCursor } from './api.ts';
 import { Bindings } from './runtime/bindings.ts';
 import { AwsClients } from './runtime/clients.ts';
+import type { AnyCollectionOptions } from './runtime/collection-definition.ts';
 import { makeCursors } from './runtime/cursor.ts';
 import { memoryBackend } from './runtime/db-memory.ts';
 import {
@@ -12,16 +18,14 @@ import {
   DocumentExists,
   DocumentNotFound,
   dynamoBackend,
-  type GetOptions,
   MAX_TRANSACT_ITEMS,
-  type QueryAllOptions,
-  type QueryOptions,
   type StoreWrite,
   TransactionCanceled,
 } from './runtime/db.ts';
+import { currentSink, emit, type Sink, TelemetrySink } from './runtime/telemetry.ts';
 import { isSealedSchema } from './sealed.ts';
 
-export type { GetOptions, KeyValue, QueryAllOptions, QueryOptions } from './runtime/db.ts';
+export type { GetOptions, KeyValue, QueryAllOptions, QueryOptions } from '@ericminassian/platform-core';
 export { ConditionFailed, DocumentExists, DocumentNotFound, TransactionCanceled } from './runtime/db.ts';
 
 /**
@@ -211,12 +215,38 @@ export class Db extends Context.Service<
       const table = b.table;
       if (table === undefined) return noTable;
       const ddb = yield* (yield* AwsClients).ddb;
-      return makeDb(dynamoBackend(ddb, table, makeCursors(b.stageKey)));
+      return makeDb(
+        dynamoBackend(ddb, table, makeCursors(b.stageKey)),
+        collectionReporter(yield* TelemetrySink),
+      );
     }),
   );
 
   /** In memory, with DynamoDB's key, index, ordering, cursor and transaction rules. Each layer starts empty. */
   static readonly layerMemory = (): Layer.Layer<Db> => Layer.sync(Db, () => makeDb(memoryBackend()));
+}
+
+/**
+ * Writes a `coll` line for each collection the first time one of its operations runs, for the console
+ * (core's `collections.ts`): a process that uses none, or only some, says nothing of the rest. It's
+ * made once the operation's own call to DynamoDB is on its way, but on the same thread: the first of a
+ * process takes about 20 ms of a full core, with the JSON Schema compiler to load, and later ones 2 to 4.
+ */
+function collectionReporter(fallback: Sink): (name: string, options: AnyCollectionOptions) => void {
+  const reported = new Set<string>();
+  return (name, options) => {
+    if (reported.has(name)) return;
+    reported.add(name);
+    const sink = currentSink(fallback);
+    setImmediate(() => {
+      import('./runtime/collection-definition.ts')
+        .then(({ collectionDefinition }) =>
+          emit(sink, undefined, 'coll', { def: collectionDefinition(name, options) }),
+        )
+        // What the console knows of a collection is never worth an app's request.
+        .catch(() => {});
+    });
+  };
 }
 
 /** The `Db` of a stage with no table: every use is a defect naming the fix. */
@@ -275,7 +305,10 @@ type WriteOf<W> = <C extends boolean>(
   prepare: Effect.Effect<W>,
 ) => TransactWrite<C>;
 
-function makeDb<W extends StoreWrite>(backend: Backend<W>): Db['Service'] {
+function makeDb<W extends StoreWrite>(
+  backend: Backend<W>,
+  onUse: ReturnType<typeof collectionReporter> = () => {},
+): Db['Service'] {
   // Writes are plain values; this map holds how each becomes a backend write, and so
   // also tells apart writes made by another database (another layer).
   const prepared = new WeakMap<TransactWrite, Effect.Effect<W>>();
@@ -318,7 +351,8 @@ function makeDb<W extends StoreWrite>(backend: Backend<W>): Db['Service'] {
     });
 
   return Db.of({
-    collection: (name, options) => makeCollection(backend, writeOf, name, options),
+    collection: (name, options) =>
+      makeCollection(backend, writeOf, name, options, () => onUse(name, options)),
     // Only conditional writes can cancel a transaction; the signature says so.
     transact: transact as Db['Service']['transact'],
   });
@@ -334,6 +368,7 @@ function makeCollection<
   writeOf: WriteOf<W>,
   name: string,
   options: CollectionOptions<S, P, K>,
+  onUse: () => void,
 ): Collection<S['Type'], P | K> {
   type T = S['Type'];
   const { schema } = options;
@@ -348,7 +383,7 @@ function makeCollection<
       throw new Error(
         `collection "${name}": "${field}" is Sealed, so it can't be part of a key or an index (the server can't read it, and it seals differently each time)`,
       );
-  const raw = backend.collection(name, options);
+  const raw = backend.collection(name, options, onUse);
   const encode = (document: object) => Effect.orDie(Schema.encodeEffect(schema)(document));
   // Stored items are untrusted: an older revision may have written another shape.
   const decode = (item: unknown) => Effect.orDie(Schema.decodeUnknownEffect(schema)(item));

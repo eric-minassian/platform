@@ -202,7 +202,7 @@ describe('vault', () => {
       expect(swapped.reason).toBe('tampered');
       expect((yield* Effect.flip(openBytes(key, kid, bound))).reason).toBe('tampered');
 
-      const flipped = sealed.slice(0, -2) + (sealed.endsWith('A') ? 'B' : 'A') + sealed.slice(-1);
+      const flipped = sealed.slice(0, -2) + (sealed.at(-2) === 'A' ? 'B' : 'A') + sealed.slice(-1);
       expect((yield* Effect.flip(openBytes(key, kid, flipped))).reason).toBe('tampered');
 
       const reset = yield* appKeyFor(newRootKey(), 'todo', 'prod');

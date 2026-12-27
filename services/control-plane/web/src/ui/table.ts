@@ -2,7 +2,8 @@
  * Sortable tables: a column's header is a button that sorts by it. Numbers
  * start with the largest and text at A; a second press reverses, a third goes
  * back to the table's own order. `aria-sort` says which. The owner keeps the
- * sort in its Model and orders its rows with `sortedBy`.
+ * sort in its address (`sortParam`, `sortOf`) or its Model, and orders its
+ * rows with `sortedBy`.
  */
 import { Schema } from 'effect';
 import type { Html } from 'effect/ui/html';
@@ -10,6 +11,20 @@ import { Icon } from './Icon.ts';
 
 export const Sort = Schema.Struct({ key: Schema.String, desc: Schema.Boolean });
 export type Sort = typeof Sort.Type;
+
+/** A sort as an address keeps it: `cost`, or `-cost` for the largest first. */
+export const sortParam = (sort: Sort | null): string | undefined =>
+  sort === null ? undefined : `${sort.desc ? '-' : ''}${sort.key}`;
+
+/**
+ * The sort an address asks for; a column the table doesn't have sorts nothing (`sortedBy` leaves its order).
+ */
+export const sortOf = (param: string | undefined): Sort | null =>
+  param === undefined || param === '' || param === '-'
+    ? null
+    : param.startsWith('-')
+      ? { key: param.slice(1), desc: true }
+      : { key: param, desc: false };
 
 /** The order after a press on `key`'s header. */
 export const nextSort = (sort: Sort | null, key: string, numeric = false): Sort | null =>

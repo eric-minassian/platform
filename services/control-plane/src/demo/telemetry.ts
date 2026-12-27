@@ -2,9 +2,9 @@
  * The telemetry table as the demo has it. Rollups, error groups, uptime and
  * cost are generated from `data.ts`'s functions of time as they're read, so
  * the real queries over them answer what the demo's minutes add up to.
- * Everything else (alert history, flags documents) is kept in memory like the
- * state table, and a write to a generated row keeps that row in memory from
- * then on, over what was generated: triaging an error group, a cron run by
+ * Everything else (alert history, activity, flags documents) is kept in memory
+ * like the state table, and a write to a generated row keeps that row in memory
+ * from then on, over what was generated: triaging an error group, a cron run by
  * hand.
  */
 import {
@@ -20,7 +20,9 @@ import { PLATFORM_COST_KEY, TOTAL_COST_KEY } from '../jobs/cost.ts';
 import { type RangeOptions, type RowSchema, TelemetryTable } from '../repos/telemetry.ts';
 import { browserErrorGroups, browserRow, eventRows } from './analytics.ts';
 import {
+  accountCostServices,
   accountCostUsd,
+  appCostServices,
   appCostUsd,
   APPS,
   bucketTraffic,
@@ -33,11 +35,16 @@ import {
   noise,
   nowMinute,
   PAGE_VIEW_SHARE,
+  sharedCostServices,
   sharedCostUsd,
   stageScale,
   diurnal,
+  T0,
 } from './data.ts';
+import { messagesIn, messageRow } from './emails.ts';
+import { RunByHand, runsByHandKey } from './jobs.ts';
 import { errorGroups } from './observe.ts';
+import { useRow } from './uses.ts';
 
 const MIN = 60_000;
 const DAY = 86_400_000;
@@ -144,16 +151,6 @@ function limitRows(app: DemoApp, stage: string, t: number, step: number) {
   });
 }
 
-/**
- * Crons run by hand ("Run now"): each lands in the job rollups once it has
- * finished, a few seconds after it was started, as a worker's run would.
- * Kept in memory (`run#<app>#<stage>`, sk `<finish>#<cron>`), so a reset
- * forgets them.
- */
-export const RunByHand = Schema.Struct({ name: Schema.String, at: Schema.Finite, dur: Schema.Finite });
-export type RunByHand = typeof RunByHand.Type;
-export const runsByHandKey = (app: string, stage: string): string => `run#${app}#${stage}`;
-
 /** An app's jobs' runs in a bucket, as the job rollups keep them: their schedules' and those run by hand. */
 function jobRows(app: DemoApp, stage: string, t: number, step: number, byHand: ReadonlyArray<RunByHand>) {
   const now = Date.now();
@@ -161,7 +158,7 @@ function jobRows(app: DemoApp, stage: string, t: number, step: number, byHand: R
     const scheduled = jobBucket(j, t, step, stage);
     const b = { ...scheduled, hist: [...scheduled.hist] };
     for (const run of byHand) {
-      if (j.kind !== 'cron' || run.name !== j.name || run.at < t || run.at >= t + step || run.at > now)
+      if (run.kind !== j.kind || run.name !== j.name || run.at < t || run.at >= t + step || run.at > now)
         continue;
       b.ok++;
       b.dur += run.dur;
@@ -203,13 +200,51 @@ function uptimeRow(app: DemoApp, t: number): GeneratedRow {
     : { sk: iso(t), ok: true, source: 'check', status: 200, ms: 140 };
 }
 
-const COST_OF: Readonly<Record<string, (day: number) => number>> = {
-  [TOTAL_COST_KEY]: accountCostUsd,
-  [PLATFORM_COST_KEY]: sharedCostUsd,
-  ...Object.fromEntries(APPS.map((a) => [a.record.name, (day: number) => appCostUsd(a.record.name, day)])),
+interface DemoCost {
+  readonly usd: (day: number) => number;
+  readonly services: (day: number) => Readonly<Record<string, number>>;
+}
+const COST_OF: Readonly<Record<string, DemoCost>> = {
+  [TOTAL_COST_KEY]: { usd: accountCostUsd, services: accountCostServices },
+  [PLATFORM_COST_KEY]: { usd: sharedCostUsd, services: sharedCostServices },
+  ...Object.fromEntries(
+    APPS.filter((a) => a.stages.length).map(({ record: { name } }): [string, DemoCost] => [
+      name,
+      { usd: (day) => appCostUsd(name, day), services: (day) => appCostServices(name, day) },
+    ]),
+  ),
 };
 
-/** How the rows of `pk` are generated (with the crons run by hand on its stage); none for a partition kept in memory. */
+/** Of the edge's requests a server doesn't answer, how many its cache does. */
+const EDGE_CACHED = 0.93;
+/** Of the edge's requests, how many are for a file of a public store, and how many of those the cache has. */
+const STORE_SHARE = 0.38;
+const STORE_CACHED = 0.94;
+
+/** What the edge answered in a bucket: a server's requests and the page's files beside them. */
+function edgeRow(app: DemoApp, stage: string, t: number, step: number): Item | undefined {
+  const m = scaled(bucketTraffic(app, app.routes, t, step, stage), EDGE_PER_SERVER_REQUEST);
+  if (m.req === 0) return undefined;
+  const { cold: _cold, hist: _hist, ...counts } = m;
+  const stores = (app.publicStorage ?? []).flatMap((store) => {
+    const n = Math.round(m.req * STORE_SHARE * (0.9 + 0.2 * noise(t, 95)));
+    return [
+      [`store:${store}`, n],
+      [`storehit:${store}`, Math.round(n * STORE_CACHED * (0.98 + 0.04 * noise(t, 96)))],
+    ] as const;
+  });
+  return {
+    ...counts,
+    pages: Math.round(m.req * PAGE_VIEW_SHARE),
+    hits: Math.round(m.req * (1 - 1 / EDGE_PER_SERVER_REQUEST) * EDGE_CACHED * (0.97 + 0.06 * noise(t, 94))),
+    ...Object.fromEntries(stores),
+  };
+}
+
+/**
+ * How the rows of `pk` are generated (with the runs started by hand on its stage); none for a partition kept
+ * in memory.
+ */
 function generatorOf(pk: string, byHand: ReadonlyArray<RunByHand> = []): Generator | undefined {
   const [family = '', name = '', stage = '', res] = pk.split('#');
   if (family === 'cost') {
@@ -220,7 +255,7 @@ function generatorOf(pk: string, byHand: ReadonlyArray<RunByHand> = []): Generat
           step: DAY,
           horizon: COST_DAYS * DAY,
           time: (t) => iso(t).slice(0, 10),
-          rows: (t) => [{ sk: iso(t).slice(0, 10), usd: cost(t) }],
+          rows: (t) => [{ sk: iso(t).slice(0, 10), usd: cost.usd(t), services: cost.services(t) }],
         }
       : undefined;
   }
@@ -241,6 +276,10 @@ function generatorOf(pk: string, byHand: ReadonlyArray<RunByHand> = []): Generat
       horizon: UPTIME_DAYS * DAY,
       rows: (t) => (stage === 'prod' ? [uptimeRow(app, t)] : []),
     };
+  if (pk === telemetryKeys.usesMinute(name, stage))
+    return rollup('1m', (t, step) => single(t, useRow(app, stage, t, step)));
+  if (pk === telemetryKeys.uses(name, stage))
+    return rollup('1h', (t, step) => single(t, useRow(app, stage, t, step)));
   if (!isResolution(res)) return undefined;
   switch (family) {
     case 'm':
@@ -272,11 +311,7 @@ function generatorOf(pk: string, byHand: ReadonlyArray<RunByHand> = []): Generat
     case 'l':
       return rollup(res, (t, step) => named(t, limitRows(app, stage, t, step)));
     case 'v':
-      return rollup(res, (t, step) => {
-        const m = scaled(bucketTraffic(app, app.routes, t, step, stage), EDGE_PER_SERVER_REQUEST);
-        const { cold: _cold, hist: _hist, ...counts } = m;
-        return single(t, m.req > 0 ? { ...counts, pages: Math.round(m.req * PAGE_VIEW_SHARE) } : undefined);
-      });
+      return rollup(res, (t, step) => single(t, edgeRow(app, stage, t, step)));
     case 'b':
       return rollup(res, (t, step) => single(t, browserRow(app, stage, t, step)));
     case 'be':
@@ -327,6 +362,9 @@ function generate(
   return out.slice(0, limit);
 }
 
+/** Sorts before every generated row's key: DynamoDB takes no empty string for a bound. */
+const FIRST_SK = '0';
+
 /** Rows as stored, whatever their attributes: the in-memory part, merged with what's generated. */
 const StoredRow = Schema.Record(Schema.String, Schema.Unknown);
 
@@ -336,7 +374,7 @@ const StoredRow = Schema.Record(Schema.String, Schema.Unknown);
  * generated with its key.
  */
 function withGenerated(memory: TelemetryTable['Service']): TelemetryTable['Service'] {
-  /** How `pk` is generated: a stage's job rollups count the crons run by hand on it. */
+  /** How `pk` is generated: a stage's job rollups count the runs started by hand on it. */
   const generatorFor = (pk: string) => {
     const [family, app = '', stage = ''] = pk.split('#');
     return family === 'j'
@@ -385,6 +423,22 @@ function withGenerated(memory: TelemetryTable['Service']): TelemetryTable['Servi
     if (Option.isNone(kept)) yield* memory.put({ Item: { pk, ...generated } });
   }, Effect.orDie);
 
+  /**
+   * Writes what a stage has sent since the demo started before its messages are read, as the worker
+   * would when SES says so (`seedDemo` wrote those before, up to an event that was still to come).
+   */
+  const deliver = (pk: string) => {
+    const [family, name = '', stage = ''] = pk.split('#');
+    const app = family === 'em' ? findApp(name) : undefined;
+    return app
+      ? Effect.forEach(
+          messagesIn(app, stage, T0 - 2 * 60 * MIN, Date.now()),
+          (m) => memory.put({ Item: messageRow(app, stage, m) }),
+          { discard: true },
+        ).pipe(Effect.orDie)
+      : Effect.void;
+  };
+
   return TelemetryTable.of({
     range: (row, pk, from, to, options) =>
       Effect.flatMap(generatorFor(pk), (g) =>
@@ -395,10 +449,11 @@ function withGenerated(memory: TelemetryTable['Service']): TelemetryTable['Servi
         if (!g) return memory.partition(row, pk, options);
         const { before, ...rest } = options ?? {};
         return before === undefined
-          ? read(g, row, pk, '', '\uffff', rest)
-          : read(g, row, pk, '', before, { ...rest, upTo: false });
+          ? read(g, row, pk, FIRST_SK, '\uffff', rest)
+          : read(g, row, pk, FIRST_SK, before, { ...rest, upTo: false });
       }),
-    page: (pk, from, to, options) => memory.page(pk, from, to, options),
+    page: (pk, from, to, options) => Effect.andThen(deliver(pk), memory.page(pk, from, to, options)),
+    item: (pk, sk, options) => memory.item(pk, sk, options),
     get: (row, pk, sk, options) =>
       Effect.flatMap(generatorFor(pk), (g) =>
         g

@@ -1,0 +1,503 @@
+/* Traffic: visitors, what they looked at and from where, and how fast its pages are. */
+@reference 'tailwindcss';
+
+@layer pages {
+  .vital-value > .dot {
+    width: 6px;
+    height: 6px;
+  }
+  .kpi-value > .vital-value {
+    display: flex;
+    gap: 8px;
+    height: auto;
+  }
+
+  /* ── Traffic: the figures and the pages, what narrows them beside ──────── */
+  .tr-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 300px;
+    gap: 32px;
+    align-items: start;
+  }
+  .tr-main,
+  .tr-rail {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 32px;
+    align-content: start;
+    min-width: 0;
+  }
+  .tr-grid .section {
+    gap: 8px;
+  }
+  .tr-meta {
+    margin-left: 0;
+  }
+  .section-head:has(> .section-end > .tr-meta) > .section-end {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .tr-rail .tr-none {
+    padding: 6px 0;
+  }
+  .tr-more {
+    justify-self: start;
+    margin-left: -8px;
+  }
+
+  /* Pages: the name takes what the figures leave. */
+  .tr-pages {
+    min-width: 0;
+  }
+  .tr-table {
+    table-layout: fixed;
+  }
+  .tr-table th {
+    position: static;
+  }
+  .tr-table th:first-child,
+  .tr-table td:first-child {
+    padding-left: 0;
+  }
+  .tr-table tr[data-selected] > td:first-child {
+    padding-left: 10px;
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .tr-table tr[data-selected] > td {
+    background: var(--selected);
+  }
+  .tr-table [data-column='views'] {
+    width: 76px;
+  }
+  .tr-table [data-column='visitors'],
+  .tr-table [data-column='entries'],
+  .tr-table [data-column='sessions'],
+  .tr-table [data-column='lcp'],
+  .tr-table [data-column='inp'] {
+    width: 84px;
+  }
+  .tr-table [data-column='bounce'],
+  .tr-table [data-column='cls'] {
+    width: 72px;
+  }
+  .tr-table [data-column='errors'] {
+    width: 132px;
+  }
+  .tr-table [data-column='speed'] {
+    width: 40px;
+    padding: 0 8px 0 0;
+  }
+  .tr-page {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    border: 0;
+    background: none;
+    color: var(--heading);
+    text-align: left;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tr-page:hover {
+    text-decoration: underline;
+    text-decoration-color: var(--link-line);
+    text-underline-offset: 0.22em;
+  }
+  .tr-errors {
+    color: inherit;
+    white-space: nowrap;
+  }
+  .tr-errors > .dot {
+    width: 6px;
+    height: 6px;
+    margin-right: 6px;
+    vertical-align: 1px;
+  }
+  .tr-errors:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .tr-go {
+    opacity: 0;
+  }
+  .tr-table tr:hover .tr-go,
+  .tr-go:focus-visible {
+    opacity: 1;
+  }
+  @media (hover: none) {
+    .tr-go {
+      opacity: 1;
+    }
+  }
+
+  /* ── Speed ─────────────────────────────────────────────────────────────── */
+  .tr-top {
+    min-width: 0;
+  }
+  .tr-vitals {
+    display: flex;
+    flex: none;
+    align-items: center;
+    border-bottom: 1px solid var(--divider);
+  }
+  .tr-vitals > .kpis {
+    flex: 1;
+    min-width: 0;
+    border-bottom: 0;
+  }
+  .tr-vitals .kpi {
+    padding-block: 10px 9px;
+  }
+  .tr-vitals .kpi:first-child {
+    padding-left: var(--gutter);
+  }
+  .tr-vitals .help-tip {
+    margin: 0 var(--gutter) 0 12px;
+  }
+  .tr-ratings {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .tr-ratings > .split-bar {
+    flex: 1;
+    min-width: 40px;
+  }
+  .tr-ratings-poor {
+    flex: none;
+    width: 64px;
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .tr-loads-word {
+    display: none;
+  }
+  .tr-line {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+  }
+
+  /* One page's speed. */
+  .tr-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px;
+    align-items: start;
+  }
+  .tr-spread {
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    height: 168px;
+    margin: 0;
+    padding: 12px 16px;
+    list-style: none;
+  }
+  .tr-spread > li {
+    display: grid;
+    flex: 1;
+    grid-template-rows: minmax(0, 1fr) 16px;
+    gap: 6px;
+    min-width: 0;
+    height: 100%;
+  }
+  .tr-spread-bar {
+    align-self: end;
+    border-radius: 2px 2px 0 0;
+    transition: opacity var(--motion-fast) var(--ease-responsive);
+  }
+  .tr-spread:hover > li:not(:hover) > .tr-spread-bar {
+    opacity: 0.55;
+  }
+  /* Under the bar's left edge, where its bucket starts. */
+  .tr-spread-at {
+    width: 0;
+    color: var(--text-2);
+    font-size: var(--fs-micro);
+    font-variant-numeric: tabular-nums;
+    line-height: 16px;
+    white-space: nowrap;
+  }
+  .tr-spread-at > span {
+    display: inline-block;
+    translate: -50%;
+  }
+  .tr-ratings-rows {
+    display: grid;
+    gap: 14px;
+    align-content: center;
+    height: 168px;
+    margin: 0;
+    padding: 12px 16px;
+    font-size: var(--fs-1);
+  }
+  .tr-ratings-rows > div {
+    display: grid;
+    gap: 6px;
+  }
+  .tr-ratings-rows dt {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .tr-ratings-rows dd {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 0;
+    color: var(--heading);
+    font-variant-numeric: tabular-nums;
+  }
+  .tr-ratings-track {
+    flex: 1;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--divider-2);
+  }
+  .tr-ratings-track > span {
+    display: block;
+    height: 100%;
+    border-radius: 2px;
+  }
+  .tr-line-main {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--heading);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tr-line-value {
+    display: flex;
+    flex: none;
+    justify-content: flex-end;
+    width: 76px;
+    color: var(--heading);
+  }
+  .tr-visit-when {
+    margin-left: auto;
+  }
+
+  /*
+   * What visitors are, beside the pages while they have room for a name and every figure; narrower, under
+   * them, three abreast; then the figures tighten and an error's kind goes to its title. The widths are the
+   * page's own (`page`), so a folded sidebar gives the table its room back.
+   */
+  @container page (width < 1188px) {
+    .tr-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .tr-rail {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 24px;
+    }
+  }
+  @container page (width < 868px) {
+    .tr-table [data-column='visitors'],
+    .tr-table [data-column='entries'],
+    .tr-table [data-column='sessions'],
+    .tr-table [data-column='lcp'] {
+      width: 72px;
+    }
+    .tr-table [data-column='views'],
+    .tr-table [data-column='cls'] {
+      width: 64px;
+    }
+    .tr-table [data-column='bounce'] {
+      width: 68px;
+    }
+    .tr-table [data-column='inp'],
+    .tr-table [data-column='errors'] {
+      width: 76px;
+    }
+    .tr-errors-kind {
+      @apply sr-only;
+    }
+    .tr-pair {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  @container page (width < 748px) {
+    .tr-table [data-column='inp'],
+    .tr-table [data-column='cls'] {
+      display: none;
+    }
+  }
+  /* The column at its least: the words alone. */
+  @container index (width < 710px) {
+    .index-table .tr-ratings > .split-bar {
+      display: none;
+    }
+    .tr-ratings-poor {
+      width: auto;
+    }
+  }
+  /* Two lines a page: its name and first figure, then the rest by name. */
+  @container page (width < 608px) {
+    .tr-table,
+    .tr-table > tbody {
+      display: block;
+    }
+    .tr-table {
+      border-top: 1px solid var(--divider);
+    }
+    .tr-table > thead {
+      @apply sr-only;
+    }
+    .tr-table > tbody > tr {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 6px;
+      align-items: baseline;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--divider-2);
+    }
+    .tr-table > tbody > tr[data-selected] {
+      padding-left: 10px;
+      background: var(--selected);
+      box-shadow: inset 2px 0 0 var(--accent);
+    }
+    .tr-table > tbody > tr > td[data-column] {
+      width: auto;
+    }
+    .tr-table > tbody > tr > td {
+      display: inline-flex;
+      gap: 6px;
+      align-items: baseline;
+      width: auto;
+      height: auto;
+      padding: 0;
+      border: 0;
+      background: none;
+      box-shadow: none;
+      font-size: var(--fs-2);
+    }
+    /* Leaves the line room for the first figure alone. */
+    .tr-table > tbody > tr > td:first-child {
+      flex: 1 1 calc(100% - 80px);
+      min-width: 0;
+      padding: 0;
+      box-shadow: none;
+    }
+    .tr-table > tbody > tr > td:nth-child(2) {
+      flex: none;
+      margin-left: auto;
+      color: var(--heading);
+      font-size: var(--fs-1);
+    }
+    .tr-table > tbody > tr > td:nth-child(n + 3)::before {
+      content: attr(data-label);
+      color: var(--text-2);
+    }
+    .tr-table > tbody > tr > td:nth-child(n + 4) {
+      margin-left: 6px;
+    }
+    /* The second line starts under the name. */
+    .tr-table > tbody > tr > td:nth-child(3)::before {
+      margin-left: 0;
+    }
+    /* The second line is its vitals: what else the table counts by it is left to the table. */
+    .tr-table > tbody > tr > td[data-column='lcp'] {
+      margin-left: 0;
+    }
+    .tr-table > tbody > tr > td:is([data-column='inp'], [data-column='cls']) {
+      display: inline-flex;
+    }
+    .tr-table
+      > tbody
+      > tr:has(> [data-column='lcp'])
+      > td:is([data-column='entries'], [data-column='bounce']),
+    .tr-table > tbody > tr > [data-column='visitors'] ~ [data-column='views'] {
+      display: none;
+    }
+    .tr-table > tbody > tr > td[data-column='errors'] {
+      margin-left: auto;
+    }
+    .tr-table > tbody > tr > td[data-column='errors']::before {
+      content: none;
+    }
+    .tr-table > tbody > tr > td[data-column='errors']:not(:has(.tr-errors)),
+    .tr-table > tbody > tr > td[data-column='speed'] {
+      display: none;
+    }
+    .tr-table .tr-errors-kind {
+      @apply not-sr-only;
+      white-space: inherit;
+    }
+    .tr-table > tbody > tr > td.index-failed {
+      display: block;
+      width: 100%;
+    }
+  }
+  @media (max-width: 767px) {
+    /* Its bar sticks to the top of the page, not of this box. */
+    .tr-top {
+      display: contents;
+    }
+    .tr-grid,
+    .tr-main,
+    .tr-rail {
+      gap: 24px;
+    }
+    .tr-rail {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .tr-rail .bar-row {
+      height: 40px;
+    }
+    .tr-grid .section-head {
+      flex-wrap: wrap;
+    }
+    .tr-main .section-head > .section-end:has(> .tr-meta) {
+      flex: 1 0 100%;
+    }
+    /* The five vitals in two rows, three and then two, so none is cut at the edge. */
+    .tr-vitals > .kpis,
+    .tr-five > .kpis {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+    .tr-vitals .kpi,
+    .tr-five .kpi {
+      grid-column: span 2;
+      padding: 8px 12px;
+      border-top: 0;
+      border-left: 1px solid var(--divider-2);
+    }
+    .tr-vitals .kpi:nth-child(n + 4),
+    .tr-five .kpi:nth-child(n + 4) {
+      grid-column: span 3;
+      border-top: 1px solid var(--divider-2);
+    }
+    .tr-vitals .kpi:nth-child(3n + 1),
+    .tr-five .kpi:nth-child(3n + 1) {
+      border-left: 0;
+    }
+    .tr-vitals .kpi:nth-child(3n + 1) {
+      padding-left: var(--gutter);
+    }
+    .tr-vitals .kpi-value,
+    .tr-five .kpi-value {
+      font-size: 16px;
+      line-height: 22px;
+    }
+    .tr-vitals .help-tip,
+    .tr-loads-word {
+      display: revert;
+    }
+    .tr-vitals .help-tip {
+      display: none;
+    }
+    .index-lines > div:has(> .tr-ratings) {
+      flex: 1 1 100%;
+    }
+    .index-lines .tr-ratings-poor {
+      width: auto;
+    }
+    .index-lines .vital-value {
+      color: var(--heading);
+    }
+  }
+}

@@ -17,32 +17,39 @@ import {
   type SeriesResponse,
   type StatusClass,
   type TelemetryEvent,
-  type TraceFilters,
   type TraceSummary,
 } from '@ericminassian/platform-core';
 import type { RealtimeMeasure } from '../jobs/realtime.ts';
 import {
   APPS,
-  bucketTraffic,
   type DemoApp,
   type DemoRoute,
-  deploymentsOf,
   diurnal,
   INCIDENT,
   inIncident,
   jobBucket,
   jobFailures,
   jobMinute,
-  jobRunsAt,
   type MinuteRoute,
   noise,
   nowMinute,
   pct,
+  revAt,
   routeMinute,
   stageScale,
   sumMinutes,
   T0,
 } from './data.ts';
+import {
+  byHandDetail,
+  errorOf,
+  jobEvent,
+  passesTrace,
+  type RunByHand,
+  runError,
+  runsAt,
+  type TracePicks,
+} from './jobs.ts';
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
@@ -79,7 +86,8 @@ export function realtimeSeries(
   res: QueryResolution,
 ): SeriesResponse {
   const k = stageScale(stage);
-  const per = { events: 90, publishes: 30, subscribes: 6, errors: 0.05 }[measure];
+  // As many publishes as saving a note makes (`uses.ts`), some of them with several events.
+  const per = { events: 13, publishes: 6.7, subscribes: 6, errors: 0.05 }[measure];
   const salt = measure.length;
   const minute = (t: number) => {
     const x = per * diurnal(t) * (0.6 + 0.8 * noise(t, 11 + salt)) * k;
@@ -104,27 +112,6 @@ export function realtimeSeries(
       },
     ],
   };
-}
-
-/**
- * Each route's traffic in a window, as the API's route summaries read it:
- * the hours (days, past two weeks) from the one the window starts in, each
- * the route series' minutes summed. Routes without a request are left out,
- * as they have no rows.
- */
-export function routeTraffic(
-  app: DemoApp,
-  stage: string,
-  w: Window,
-): Array<{ readonly route: DemoRoute; readonly traffic: MinuteRoute }> {
-  const res: QueryResolution = w.to - w.from <= 14 * 24 * HOUR ? '1h' : '1d';
-  const starts = buckets(w, res);
-  return app.routes
-    .map((route) => ({
-      route,
-      traffic: sumMinutes(starts.map((t) => bucketTraffic(app, [route], t, QUERY_RESOLUTION_MS[res], stage))),
-    }))
-    .filter((r) => r.traffic.req > 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -269,26 +256,15 @@ export interface DemoRequest {
   readonly rev: string;
   readonly recorded: boolean;
   readonly calls: number;
+  /** What it threw, by its error group; one that failed without it answered for a call that did. */
+  readonly threw?: Thrown;
 }
 
-/**
- * A stage's succeeded deployments, newest first, with when each went live. Every request line
- * asks for its `rev`, so these are built once rather than as records each time (the demo's
- * deployments never change while it runs).
- */
-const liveDeployments = new Map<string, ReadonlyArray<{ readonly at: number; readonly id: string }>>();
-
-/** The live deployment's id at `ts`, for `rev` fields. */
-export function revAt(app: string, stage: string, ts: number): string {
-  const key = `${app}/${stage}`;
-  let live = liveDeployments.get(key);
-  if (!live) {
-    live = deploymentsOf(app, stage)
-      .filter((d) => d.status === 'succeeded')
-      .map((d) => ({ at: Date.parse(d.finishedAt ?? d.createdAt), id: d.id }));
-    liveDeployments.set(key, live);
-  }
-  return live.find((d) => d.at <= ts)?.id ?? 'dep_unknown';
+interface Thrown {
+  readonly fingerprint: string;
+  readonly name: string;
+  readonly message: string;
+  readonly stack?: string;
 }
 
 /** A trace id that encodes its request: minute, route and sequence, so the trace endpoint can rebuild it. */
@@ -308,6 +284,34 @@ export function decodeTrace(trace: string): { minute: number; routeIndex: number
     seq: Number.parseInt(trace.slice(12, 16), 16),
   };
 }
+
+/** `n` moments from `first` to `last`, those two among them, about as far apart as each other. */
+const spread = (first: number, last: number, n: number, salt: number): number[] =>
+  Array.from({ length: n }, (_, i) => {
+    const at = i === 0 || i === n - 1 ? i : i + noise(first + i * MIN, salt) - 0.5;
+    return Math.round(first + ((last - first) * at) / (n - 1));
+  });
+
+/** As its dead letter has it too: the route runs the job's own code. */
+const FEED_URL: Thrown = {
+  fingerprint: 'fp_feedurl',
+  ...errorOf("TypeError: Cannot read properties of undefined (reading 'feedUrl')"),
+};
+const RANKING: Thrown = {
+  fingerprint: 'fp_timeout',
+  name: 'TimeoutError',
+  message: 'search ranking took longer than 5000ms',
+  stack:
+    'TimeoutError: search ranking took longer than 5000ms\n    at rank (src/search/rank.ts:61:9)\n    at search (src/routes/search.ts:28:18)',
+};
+
+/**
+ * Atlas's searches whose ranking timed out, since soon after the deployment that changed it, by their minute.
+ */
+const TIMED_OUT = new Map(
+  spread(T0 - 3 * HOUR + 23 * MIN, T0 - 40 * MIN, 6, 10).map((at) => [Math.floor(at / MIN) * MIN, at]),
+);
+const SEARCH = '/api/search';
 
 /** The requests of one minute, a sample of at most `cap` per route. */
 export function requestsAt(app: DemoApp, stage: string, minute: number, cap = 6): DemoRequest[] {
@@ -329,8 +333,20 @@ export function requestsAt(app: DemoApp, stage: string, minute: number, cap = 6)
         rev: revAt(app.record.name, stage, minute),
         recorded: failed || dur >= 1000 || noise(minute, salt + 77) < 0.05,
         calls: 2 + Math.floor(noise(minute, salt + 31) * 6),
+        ...(failed && route.broken && inIncident(minute) ? { threw: FEED_URL } : {}),
       });
     }
+    const timedOut = TIMED_OUT.get(minute);
+    const first = out.find((r) => r.route === route);
+    if (timedOut !== undefined && route.route === SEARCH && stage === 'prod' && first !== undefined)
+      out[out.indexOf(first)] = {
+        ...first,
+        ts: timedOut,
+        status: 500,
+        dur: 5_012,
+        recorded: true,
+        threw: RANKING,
+      };
   });
   return out;
 }
@@ -339,24 +355,26 @@ export function traceSummaries(
   app: DemoApp,
   stage: string,
   w: Window,
-  f: TraceFilters | undefined,
+  picks: TracePicks,
   limit: number,
 ): { traces: TraceSummary[]; truncated: boolean } {
   const out: TraceSummary[] = [];
+  const { f } = picks;
   const end = Math.min(w.to, Date.now());
+  if (f?.kind === 'job' || (f?.jobs?.length && !f.routes?.length)) return { traces: [], truncated: false };
   // Sample whole minutes newest first; long ranges step over minutes to stay quick.
   const minutes = Math.max(1, Math.floor((end - w.from) / MIN));
   const stride = Math.max(1, Math.floor(minutes / 400));
   for (let m = Math.floor(end / MIN) * MIN; m >= w.from && out.length < limit + 1; m -= stride * MIN) {
-    if (f?.kind === 'job') break;
     for (const r of requestsAt(app, stage, m, 3)) {
       const name = `${r.route.method} ${r.route.route}`;
-      if (f?.routes?.length && !f.routes.includes(name)) continue;
+      if (f?.routes?.length && !f.routes.includes(name) && !f.routes.includes(r.route.route)) continue;
+      if (f?.status?.length && !f.status.some((c) => Math.floor(r.status / 100) === Number(c[0]))) continue;
       if (f?.outcome === 'error' && r.status < 500) continue;
       if (f?.outcome === 'ok' && r.status >= 500) continue;
       if (f?.minMs !== undefined && r.dur < f.minMs) continue;
       if (f?.recorded && !r.recorded) continue;
-      out.push({
+      const row: TraceSummary = {
         trace: r.trace,
         ts: new Date(r.ts - r.dur).toISOString(),
         kind: 'req',
@@ -367,7 +385,8 @@ export function traceSummaries(
         recorded: r.recorded,
         ...(r.recorded ? {} : { calls: r.calls }),
         rev: r.rev,
-      });
+      };
+      if (passesTrace(row, picks)) out.push(row);
     }
   }
   out.sort((a, b) => b.ts.localeCompare(a.ts));
@@ -418,11 +437,17 @@ export function traceEvents(app: DemoApp, stage: string, trace: string): Telemet
           ['db.query', 'items', 0.86, 0.03, 'ok'],
           ['storage.put', 'feeds/src_19.xml', 0.9, 0.04, failed ? 'error' : 'ok'],
         ]
-      : [
-          ['db.get', 'session', 0.02, 0.05, 'ok'],
-          ['db.query', r.route.route.includes('search') ? 'items by title' : 'items', 0.1, 0.55, 'ok'],
-          ['fetch', 'api.example.net/rank', 0.68, 0.25, 'ok'],
-        ];
+      : r.threw === RANKING
+        ? [
+            ['db.get', 'session', 0.001, 0.003, 'ok'],
+            ['db.query', 'items by title', 0.005, 0.025, 'ok'],
+            ['fetch', 'api.example.net/rank', 0.032, 0.965, 'error'],
+          ]
+        : [
+            ['db.get', 'session', 0.02, 0.05, 'ok'],
+            ['db.query', r.route.route.includes('search') ? 'items by title' : 'items', 0.1, 0.55, 'ok'],
+            ['fetch', 'api.example.net/rank', 0.68, 0.25, failed ? 'error' : 'ok'],
+          ];
     spans.forEach(([op, name, s, dur, status], i) =>
       events.push({
         ...b(start + Math.round((s + dur) * r.dur)),
@@ -440,29 +465,17 @@ export function traceEvents(app: DemoApp, stage: string, trace: string): Telemet
       ...b(start + Math.round(0.95 * r.dur)),
       t: 'log',
       level: failed ? 'error' : 'info',
-      msg: failed ? 'refresh failed' : 'served from index',
+      msg: !failed ? 'served from index' : r.threw === undefined ? UPSTREAM_FAILED : 'the request failed',
       parent,
     });
   }
-  if (failed) {
-    events.push({
-      ...b(r.ts - 2),
-      t: 'err',
-      source: 'http',
-      name: 'TypeError',
-      message: "Cannot read properties of undefined (reading 'feedUrl')",
-      stack: ERROR_STACK,
-      route: r.route.route,
-      fingerprint: 'fp_feedurl',
-    });
-  }
+  if (r.threw !== undefined)
+    events.push({ ...b(r.ts - 2), t: 'err', source: 'http', ...r.threw, route: r.route.route });
   return events.toSorted((a, c) => a.ts - c.ts);
 }
 
-export const ERROR_STACK = `TypeError: Cannot read properties of undefined (reading 'feedUrl')
-    at refreshSource (src/sources/refresh.ts:42:31)
-    at handler (src/routes/sources.ts:88:12)
-    at processTicksAndRejections (node:internal/process/task_queues:95:5)`;
+/** What a request that failed without throwing logged. */
+const UPSTREAM_FAILED = 'api.example.net answered 503';
 
 // ---------------------------------------------------------------------------
 // Logs
@@ -482,47 +495,54 @@ function lineFor(app: DemoApp, stage: string, r: DemoRequest, traced: DemoReques
     },
   ];
   if (r.status >= 500) {
+    const at = { ...base(app.record.name, stage, r.ts + 3, r.rev, r.trace) };
     lines.push({
       ts: new Date(r.ts + 3).toISOString(),
       stream: 'web',
       level: 'error',
-      message: "TypeError: Cannot read properties of undefined (reading 'feedUrl')",
+      message: r.threw === undefined ? UPSTREAM_FAILED : `${r.threw.name}: ${r.threw.message}`,
       trace: r.trace,
-      event: {
-        ...base(app.record.name, stage, r.ts + 3, r.rev, r.trace),
-        t: 'err',
-        source: 'http',
-        name: 'TypeError',
-        message: "Cannot read properties of undefined (reading 'feedUrl')",
-        stack: ERROR_STACK,
-        route: r.route.route,
-        fingerprint: 'fp_feedurl',
-      },
+      event:
+        r.threw === undefined
+          ? { ...at, t: 'log', level: 'error', msg: UPSTREAM_FAILED }
+          : { ...at, t: 'err', source: 'http', ...r.threw, route: r.route.route },
     });
   }
   return lines;
 }
 
-function workerLines(app: DemoApp, stage: string, minute: number): LogLine[] {
-  const out: LogLine[] = [];
-  for (const job of app.jobs) {
-    for (const run of jobRunsAt(job, minute, stage)) {
-      const trace = `${Math.floor(run.at / MIN)
-        .toString(16)
-        .padStart(10, '0')}ff0000${'0'.repeat(16)}`;
-      out.push({
-        ts: new Date(run.at).toISOString(),
-        stream: 'worker',
-        level: run.failed ? 'error' : 'info',
-        message: !run.failed
-          ? `${job.kind} ${job.name} → ok · ${run.dur >= 1000 ? `${(run.dur / 1000).toFixed(2)}s` : `${run.dur}ms`}`
-          : inIncident(run.at)
-            ? `${job.kind} ${job.name} failed: TypeError: Cannot read properties of undefined (reading 'feedUrl') · retrying`
-            : `${job.kind} ${job.name} failed: news.example.org answered 429 Too Many Requests · retrying in 30s`,
-        trace,
-      });
-    }
-  }
+/** `byHand` are the runs started from the console that finished in this minute. */
+function workerLines(
+  app: DemoApp,
+  stage: string,
+  minute: number,
+  byHand: ReadonlyArray<RunByHand>,
+): LogLine[] {
+  const now = Date.now();
+  const started = byHand
+    .filter((r) => r.at >= minute && r.at < minute + MIN && r.at <= now)
+    .map(byHandDetail);
+  const out = [...runsAt(app, stage, minute), ...started].flatMap((run): ReadonlyArray<LogLine> => {
+    const took = run.dur >= 1000 ? `${(run.dur / 1000).toFixed(2)}s` : `${run.dur}ms`;
+    const error = runError(app, stage, run);
+    const line = (at: number, rest: Pick<LogLine, 'level' | 'message' | 'event'>): LogLine => ({
+      ts: new Date(at).toISOString(),
+      stream: 'worker',
+      trace: run.trace,
+      ...rest,
+    });
+    return [
+      ...(error === undefined
+        ? []
+        : [line(run.at - 2, { level: 'error', message: run.said ?? '', event: error })]),
+      // A failed run's error is the line before it: its own is `info`, as the platform reads it.
+      line(run.at, {
+        level: 'info',
+        message: `${run.kind} ${run.name} → ${run.failed ? 'failed' : 'ok'} · ${took}${run.next === 'retry' ? ' · retrying in 30s' : ''}`,
+        event: jobEvent(app, stage, run),
+      }),
+    ];
+  });
   if (noise(minute, 61) < 0.08) {
     out.push({
       ts: new Date(minute + 59_000).toISOString(),
@@ -561,6 +581,7 @@ export function matchesLine(
     return false;
   if (f.revs?.length && !f.revs.includes(event?.rev ?? '')) return false;
   if (f.trace && l.trace !== f.trace) return false;
+  if (f.error && !(l.event?.t === 'err' && l.event.fingerprint === f.error)) return false;
   if (f.status?.length) {
     const s = STATUS_RE.exec(l.message)?.[1];
     if (!s || !f.status.includes(`${s[0]}xx` as StatusClass)) return false;
@@ -579,6 +600,8 @@ export function logLines(
     f?: LogFilters | undefined;
     limit: number;
     before?: number | undefined;
+    /** Runs started from the console. */
+    byHand?: ReadonlyArray<RunByHand> | undefined;
     /** More lines of a minute (the browser's). */
     extra?: ((minute: number) => LogLine[]) | undefined;
   },
@@ -592,7 +615,7 @@ export function logLines(
     const traced = new Map(tracedRequestsAt(app, stage, m).map((r) => [r.trace, r]));
     const minute = [
       ...requestsAt(app, stage, m, 3).flatMap((r) => lineFor(app, stage, r, traced.get(r.trace))),
-      ...workerLines(app, stage, m),
+      ...workerLines(app, stage, m, opts.byHand ?? []),
       ...(opts.extra?.(m) ?? []),
     ]
       .filter((l) => Date.parse(l.ts) < end && matchesLine(l, opts.q, opts.stream, opts.f))
@@ -633,19 +656,23 @@ export function errorGroups(app: DemoApp, stage: string): ErrorGroup[] {
   const groups: ErrorGroup[] = [];
   if (app.record.name === 'atlas') {
     const throttled = throttledFailures();
+    const last = Math.floor(throttled.at(-1)! / MIN) * MIN;
+    const lastRun = runsAt(app, stage, last).find((run) => run.at === throttled.at(-1));
+    const timeouts = [...TIMED_OUT.values()];
+    const throttledError = errorOf('FetchError: news.example.org answered 429 Too Many Requests');
     groups.push(
       {
-        fingerprint: 'fp_feedurl',
+        fingerprint: FEED_URL.fingerprint,
         stage,
-        name: 'TypeError',
-        message: "Cannot read properties of undefined (reading 'feedUrl')",
+        name: FEED_URL.name,
+        message: FEED_URL.message,
         source: 'http',
         count: 214,
         firstSeen: new Date(INCIDENT.from + 60_000).toISOString(),
         lastSeen: new Date(INCIDENT.to - 30_000).toISOString(),
         status: 'resolved',
         sample: {
-          stack: ERROR_STACK,
+          ...(FEED_URL.stack === undefined ? {} : { stack: FEED_URL.stack }),
           route: '/api/sources/:id/refresh',
           trace: traceId(INCIDENT.from + 20 * MIN, 3, 0),
           rev: revAt('atlas', 'prod', INCIDENT.from + MIN),
@@ -654,35 +681,39 @@ export function errorGroups(app: DemoApp, stage: string): ErrorGroup[] {
       {
         fingerprint: 'fp_fetch429',
         stage,
-        name: 'FetchError',
-        message: 'news.example.org answered 429 Too Many Requests',
+        name: throttledError.name,
+        message: throttledError.message,
         source: 'job',
         count: throttled.length,
         firstSeen: new Date(throttled[0]!).toISOString(),
         lastSeen: new Date(throttled.at(-1)!).toISOString(),
         status: 'open',
         sample: {
-          stack:
-            'FetchError: news.example.org answered 429 Too Many Requests\n    at fetchFeed (src/sources/fetch.ts:19:11)\n    at refreshSource (src/sources/refresh.ts:30:22)',
+          stack: throttledError.stack,
           job: 'queue:refresh',
+          ...(lastRun === undefined ? {} : { trace: lastRun.trace }),
           rev: revAt('atlas', 'prod', throttled.at(-1)!),
         },
       },
       {
-        fingerprint: 'fp_timeout',
+        fingerprint: RANKING.fingerprint,
         stage,
-        name: 'TimeoutError',
-        message: 'search ranking took longer than 5000ms',
+        name: RANKING.name,
+        message: RANKING.message,
         source: 'http',
-        count: 6,
-        firstSeen: new Date(T0 - 26 * 3_600_000).toISOString(),
-        lastSeen: new Date(T0 - 2 * 3_600_000).toISOString(),
+        count: timeouts.length,
+        firstSeen: new Date(timeouts[0]!).toISOString(),
+        lastSeen: new Date(timeouts.at(-1)!).toISOString(),
         status: 'open',
         sample: {
-          route: '/api/search',
-          rev: revAt('atlas', 'prod', T0 - 2 * 3_600_000),
-          stack:
-            'TimeoutError: search ranking took longer than 5000ms\n    at rank (src/search/rank.ts:61:9)',
+          route: SEARCH,
+          trace: traceId(
+            timeouts.at(-1)!,
+            app.routes.findIndex((r) => r.route === SEARCH),
+            0,
+          ),
+          rev: revAt('atlas', 'prod', timeouts.at(-1)!),
+          stack: RANKING.stack!,
         },
       },
     );
@@ -712,14 +743,11 @@ export function errorGroups(app: DemoApp, stage: string): ErrorGroup[] {
 export function errorEventTimes(group: ErrorGroup): number[] {
   // The feed host's 429s are failed job runs: their own times, as the Jobs page counts them.
   if (group.fingerprint === 'fp_fetch429') return [...throttledFailures()];
+  if (group.fingerprint === RANKING.fingerprint) return [...TIMED_OUT.values()];
   const first = Date.parse(group.firstSeen);
   const last = Date.parse(group.lastSeen);
   if (group.count < 2) return group.count === 1 ? [last] : [];
-  const salt = group.fingerprint.length;
-  return Array.from({ length: group.count }, (_, i) => {
-    const at = i === 0 || i === group.count - 1 ? i : i + noise(first + i * 60_000, salt) - 0.5;
-    return Math.round(first + ((last - first) * at) / (group.count - 1));
-  });
+  return spread(first, last, group.count, group.fingerprint.length);
 }
 
 export { APPS };

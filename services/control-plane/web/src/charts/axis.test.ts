@@ -15,7 +15,7 @@ import {
   timeAxis,
   timeDomain,
 } from './axis.ts';
-import { clusterMarkers, geometryOf, MARKER_LABEL_PX, markerLabelTop, PLOT_TOP_PX } from './overlay.ts';
+import { geometryOf, markerDots, placeName, PLOT_TOP_PX } from './overlay.ts';
 
 test('a linear axis ends on a round tick just above the data, at most five ticks', () => {
   expect(linearAxis(430).ticks).toEqual([0, 250, 500]);
@@ -882,21 +882,43 @@ test('a rate merges to its busiest bucket, every series from that one bucket', (
   ]);
 });
 
-test('deployment labels that would collide merge into one, each keeping its line', () => {
-  const plot = { x: 40, width: 400 };
+test('deployments too close to tell apart share a dot, each keeping its line', () => {
   const map = (ms: number) => 40 + ms;
-  const marker = (ts: number) => ({ ts, label: `c${ts}`.padEnd(7, '0'), detail: `Deployed ${ts}` });
-  const clusters = clusterMarkers([marker(100), marker(120), marker(300)], map, plot);
-  expect(clusters.map((c) => c.text)).toEqual(['2 deploys', 'c300000']);
-  expect(clusters[0]!.xs).toEqual([140, 160]);
-  // A label near the edge stays inside the plot.
-  const [edge] = clusterMarkers([marker(398)], map, plot);
-  expect(edge!.left + edge!.width).toBeLessThanOrEqual(plot.x + plot.width);
+  const marker = (ts: number) => ({ ts, label: `d${ts}`, detail: `Deployed d${ts}` });
+  const dots = markerDots([marker(300), marker(100), marker(108)], map);
+  expect(dots.map((dot) => dot.markers.map((m) => m.label))).toEqual([['d100', 'd108'], ['d300']]);
+  expect(dots[0]).toMatchObject({ xs: [140, 148], x: 144 });
+  // The dot two share stands between them, nearer the one before: it shares that one's too.
+  expect(markerDots([marker(100), marker(113), marker(114)], map)).toHaveLength(1);
+  expect(markerDots([], map)).toEqual([]);
 });
 
-test('a deployment label sits across the top gridline, its upper half in the room every plot keeps', () => {
-  expect(markerLabelTop(PLOT_TOP_PX)).toBe(PLOT_TOP_PX - MARKER_LABEL_PX / 2);
-  expect(markerLabelTop(PLOT_TOP_PX)).toBeGreaterThanOrEqual(0);
+test("a reference line's name takes the first end of its line that's clear, over it and then under", () => {
+  const plot = { width: 400, height: 150 };
+  const name = (drawn: Parameters<typeof placeName>[3], y = 60) => placeName('Threshold 1s', y, plot, drawn);
+  const box = (x0: number, x1: number, y0: number, y1: number) => ({ x0, x1, y0, y1 });
+  const free = name([])!;
+  expect(free).toMatchObject({ x1: 400 });
+  expect(free.y1).toBeLessThan(60);
+  const right = box(300, 400, 0, 59);
+  const left = box(0, 100, 0, 59);
+  expect(name([right])!.x0).toBeLessThan(10);
+  expect(name([right])!.y0).toBe(free.y0);
+  const under = name([right, left])!;
+  expect(under.x1).toBe(400);
+  expect(under.y0).toBeGreaterThan(60);
+  expect(name([box(0, 400, 0, 59), box(0, 400, 61, 150)])).toBeUndefined();
+  // It takes the end that fewer deployments' lines run through, its own when they're as many.
+  const line = (x: number) => box(x - 2, x + 2, 0, 150);
+  const past = (...xs: ReadonlyArray<number>) =>
+    placeName('Threshold 1s', 60, plot, [box(0, 400, 61, 150)], xs.map(line));
+  expect(past(350)).toEqual(name([right]));
+  expect(past(350, 30)).toEqual(free);
+  expect(past(350, 390, 30)).toEqual(name([right]));
+  // At the top it still fits in the room above the plot; at the bottom there's none under.
+  expect(name([], 6)!.y0).toBeGreaterThanOrEqual(-PLOT_TOP_PX);
+  expect(name([box(0, 400, 100, 148)], 149)).toBeUndefined();
+  expect(placeName('A name far too long for the plot it is on'.repeat(3), 60, plot, [])).toBeUndefined();
 });
 
 test("a render's scene gives the plot, its domains and the scales' mapping both ways", () => {

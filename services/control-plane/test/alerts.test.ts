@@ -1,17 +1,17 @@
 import type { PublishCommandInput } from '@aws-sdk/client-sns';
 import { assert, it as effect } from '@effect/vitest';
-import type { AlertEvent, AlertRule, AlertRuleInput, SeriesQuery } from '@ericminassian/platform-core';
+import {
+  type AlertEvent,
+  type AlertRule,
+  type AlertRuleInput,
+  alertWindow,
+  type SeriesQuery,
+} from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
 import { Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
-import {
-  AlertEvaluator,
-  alertNotification,
-  alertWindow,
-  decideAlert,
-  RECORD_EVERY_MS,
-} from '../src/alerts/evaluator.ts';
+import { AlertEvaluator, alertNotification, decideAlert, RECORD_EVERY_MS } from '../src/alerts/evaluator.ts';
 import { AlertsTopic } from '../src/alerts/topic.ts';
 import { resetsState } from '../src/api/alerts.ts';
 import { type MemoryDynamo, memoryDynamo } from '../src/aws/memory.ts';
@@ -145,7 +145,7 @@ describe('alert decisions', () => {
     const n = alertNotification(slow, 'ok', 'alarm', 1000, alertWindow(NOW, 15), CONSOLE);
     expect(n.subject).toHaveLength(100);
     expect(n.subject.startsWith('[ALARM] atlas/prod: p95 latency of GET /api/xxx')).toBe(true);
-    expect(n.message).toContain(', 15 min to 14:02 UTC: 1000 ms\nFires when above 800 ms.');
+    expect(n.message).toContain(', 15 min to 14:02 UTC: 1000ms\nFires when above 800ms.');
     const denials = rule({
       query: { metric: 'rate_limit', stat: 'count' },
       condition: { op: 'below', threshold: 1, minutes: 60 },

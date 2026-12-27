@@ -5,8 +5,14 @@ import {
   cognitoIssuer,
   EDGE_FLOOR_JOB,
   EDGE_LOG_FIELDS,
+  EMAIL_BODY_ROOT,
+  EMAIL_DMARC_RECORD,
+  EMAIL_EVENT_JOB,
   EMAIL_LOGIN_LOCAL_PART,
+  EMAIL_MESSAGE_DAYS,
+  EMAIL_SPF_RECORD,
   emailDomain,
+  emailFeedbackHost,
   emailMailFromDomain,
   HOST_HEADER,
   NOT_FOUND_FILE,
@@ -22,6 +28,7 @@ import {
   REPLAY_RETENTION_DAYS,
   REPLAY_SESSIONS_PER_DAY,
   SITES_ORIGIN_ID,
+  OBJECT_META_HEADERS,
   STORAGE_DEFAULT_CACHE_CONTROL,
   STORAGE_PATH,
   STORAGE_RESPONSE_HEADERS,
@@ -80,6 +87,8 @@ export const TELEMETRY_OUTPUTS = {
   logsRole: 'TelemetryLogsRoleArn',
   trigger: 'TelemetryTriggerArn',
 } as const;
+/** The stack output holding the rule that hands SES's events about messages to the worker. */
+export const EMAIL_EVENTS_OUTPUT = 'EmailEventsRuleArn';
 /** The control plane is deployed by the engine as an ordinary app, after this stack. */
 export const CONTROL_PLANE_APP = platformNames.controlPlaneApp;
 
@@ -210,7 +219,15 @@ export class FoundationStack extends Stack {
           maxAge: 3600,
         },
       ],
-      lifecycleRules: [{ id: 'abort-multipart', abortIncompleteMultipartUploadAfter: Duration.days(2) }],
+      lifecycleRules: [
+        { id: 'abort-multipart', abortIncompleteMultipartUploadAfter: Duration.days(2) },
+        // The bodies of what apps sent (`email.keepBodies`), as long as the console lists the messages.
+        {
+          id: 'expire-email-bodies',
+          prefix: EMAIL_BODY_ROOT,
+          expiration: Duration.days(EMAIL_MESSAGE_DAYS),
+        },
+      ],
       removalPolicy: RemovalPolicy.RETAIN,
     });
     tag(storage, 'storage');
@@ -340,6 +357,7 @@ export class FoundationStack extends Stack {
       customHeadersBehavior: {
         customHeaders: [{ header: 'Cache-Control', value: STORAGE_DEFAULT_CACHE_CONTROL, override: false }],
       },
+      removeHeaders: OBJECT_META_HEADERS,
     });
 
     // Response headers (`web.headers`, core headers.ts) on every other behavior. This policy adds the
@@ -672,20 +690,50 @@ export class FoundationStack extends Stack {
     new route53.MxRecord(this, 'MailFromMx', {
       zone,
       recordName: mailFromDomain,
-      values: [{ priority: 10, hostName: `feedback-smtp.${this.region}.amazonses.com` }],
+      values: [{ priority: 10, hostName: emailFeedbackHost(this.region) }],
     });
     new route53.TxtRecord(this, 'MailFromSpf', {
       zone,
       recordName: mailFromDomain,
-      values: ['v=spf1 include:amazonses.com ~all'],
+      values: [EMAIL_SPF_RECORD],
     });
-    // Receivers quarantine mail that claims the domain without aligned DKIM or
-    // SPF. No `rua`: there is no mailbox to receive aggregate reports.
     new route53.TxtRecord(this, 'MailDmarc', {
       zone,
       recordName: `_dmarc.${mailDomain}`,
-      values: ['v=DMARC1; p=quarantine; adkim=r; aspf=r'],
+      values: [EMAIL_DMARC_RECORD],
     });
+
+    // What becomes of each message (sent, delivered, bounced, …): the engine has every stage's
+    // configuration set publish it to the default bus, the only one SES can use, and this rule hands
+    // it to the control plane's worker, which keeps the console's list of messages. As the edge
+    // floor's trigger: the worker by ARN, its permission from the deploy (src/deploy.ts).
+    const emailEvents = new events.Rule(this, 'EmailEvents', {
+      ruleName: platformNames.emailEventsRule,
+      description: "Hands SES's events about apps' messages to the control plane",
+      eventPattern: {
+        source: ['aws.ses'],
+        detailType: [
+          'Email Sent',
+          'Email Delivered',
+          'Email Delivery Delayed',
+          'Email Bounced',
+          'Email Complaint Received',
+          'Email Rejected',
+        ],
+      },
+    });
+    emailEvents.addTarget({
+      bind: () => ({
+        arn: controlPlaneWorkerArn,
+        input: events.RuleTargetInput.fromObject({
+          __platform: 'invoke',
+          name: EMAIL_EVENT_JOB,
+          payload: events.EventField.fromPath('$.detail'),
+        }),
+        retryPolicy: { maximumEventAgeInSeconds: Duration.days(1).toSeconds(), maximumRetryAttempts: 185 },
+      }),
+    });
+    tag(emailEvents, 'email');
 
     // ------------------------------------------------------------ identity
     // App end users, shared by every app (SSO across apps). Apps get their
@@ -815,8 +863,9 @@ export class FoundationStack extends Stack {
     // declares `realtime` a channel namespace in it. Browsers reach it through
     // the router (`/__platform/realtime` on the app's own host). Publishing is
     // IAM only (stage roles); subscribing takes the public API key or a token
-    // from the app's server, which this authorizer checks. There is no API key
-    // here: the control plane owns it and extends it nightly, and a drift-
+    // from the app's server, which this authorizer checks. The control plane
+    // connects and subscribes with IAM, for the console's live view. There is
+    // no API key here: the control plane owns it and extends it nightly, and a drift-
     // reverting stack deploy would fight that.
     const authorizerLogs = new logs.LogGroup(this, 'RealtimeAuthorizerLogs', {
       logGroupName: `/aws/lambda/${platformNames.realtimeAuthorizer}`,
@@ -885,7 +934,7 @@ export class FoundationStack extends Stack {
             },
           },
         ],
-        connectionAuthModes: [{ authType: 'API_KEY' }, { authType: 'AWS_LAMBDA' }],
+        connectionAuthModes: [{ authType: 'API_KEY' }, { authType: 'AWS_IAM' }, { authType: 'AWS_LAMBDA' }],
         defaultPublishAuthModes: [{ authType: 'AWS_IAM' }],
         defaultSubscribeAuthModes: [{ authType: 'AWS_LAMBDA' }],
       },
@@ -1350,6 +1399,7 @@ export class FoundationStack extends Stack {
     new CfnOutput(this, TELEMETRY_OUTPUTS.stream, { value: telemetryStream.attrArn });
     new CfnOutput(this, TELEMETRY_OUTPUTS.logsRole, { value: telemetryLogsRole.roleArn });
     new CfnOutput(this, TELEMETRY_OUTPUTS.trigger, { value: telemetryTrigger.ruleArn });
+    new CfnOutput(this, EMAIL_EVENTS_OUTPUT, { value: emailEvents.ruleArn });
   }
 }
 

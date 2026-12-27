@@ -3,6 +3,7 @@
  * DTOs. The mapping functions are pure (unit tested); `TelemetryQuery` does the I/O.
  */
 import {
+  alertWindow,
   type AppSummary,
   autoQueryResolution,
   bucketStart,
@@ -10,8 +11,11 @@ import {
   type CustomMetricPoint,
   type CustomMetricsResponse,
   type CustomMetricStats,
+  type DeploymentImpact,
   type ErrorGroup,
   type ErrorStatus,
+  flagUsesOfRows,
+  type ImpactWindow,
   JobKind,
   type JobStats,
   LATENCY_BUCKETS_MS,
@@ -43,14 +47,24 @@ import {
   sampledResolution,
   type StatusClass,
   type UptimePoint,
+  type UsesResponse,
+  usesBucket,
+  parseNodeId,
+  usesOfRows,
   VITAL_SPECS,
   type Vital,
   vitalAttr,
   vitalPercentile,
   widerSampledNote,
+  autoResolution,
+  keptResolution,
+  type DeploymentRecord,
+  wentLive,
+  wentLiveAt,
 } from '@ericminassian/platform-core';
 import { absurd, Clock, Context, Duration, Effect, Exit, Layer, Option, Schema } from 'effect';
 import { Aws } from '../aws/clients.ts';
+import type { Item } from '../aws/dynamodb.ts';
 import {
   BrowserEventRow,
   type BrowserRow,
@@ -72,6 +86,7 @@ import {
   UptimeRow,
   VITAL_HIST_LEN,
 } from '../repos/telemetry.ts';
+import { readUses, type StageCalls } from './uses.ts';
 
 export function histogramOf(row: Histogram): number[] {
   return Array.from({ length: HIST_LEN }, (_, i) => row[`l${i}`] ?? 0);
@@ -95,25 +110,28 @@ export function addVitalHist(into: number[], from: readonly number[]): void {
   for (let i = 0; i < VITAL_HIST_LEN; i++) into[i] = (into[i] ?? 0) + (from[i] ?? 0);
 }
 
-/** Picks a resolution that keeps a chart to a few hundred points. */
-export function autoResolution(fromMs: number, toMs: number): Resolution {
-  const span = toMs - fromMs;
-  if (span <= 6 * 3_600_000) return '1m';
-  if (span <= 14 * 86_400_000) return '1h';
-  return '1d';
-}
-
 export interface TimeRange {
   from: number;
   to: number;
   res: Resolution;
 }
 
+/** The query params that name a range. */
+export interface RangeQuery {
+  readonly from?: string | undefined;
+  readonly to?: string | undefined;
+  readonly range?: string | undefined;
+  readonly res?: string | undefined;
+}
+
+/** A range as the stored rows can answer it: in the next resolution up where its own have expired. */
+export const storedRange = (range: TimeRange, now: number): TimeRange => ({
+  ...range,
+  res: keptResolution(range.res, range.from, now),
+});
+
 /** Parses `from`/`to` (ISO or epoch ms, or relative like `24h`) and `res` query params. */
-export function parseRange(
-  q: { from?: string; to?: string; range?: string; res?: string },
-  now = Date.now(),
-): TimeRange {
+export function parseRange(q: RangeQuery, now = Date.now()): TimeRange {
   const parse = (v: string | undefined): number | undefined => {
     if (!v) return undefined;
     if (/^\d+$/.test(v)) return Number(v);
@@ -446,7 +464,7 @@ export interface SeriesRange {
  * about `TARGET_POINTS` buckets given how far back minute data reaches.
  */
 export function parseSeriesRange(
-  q: { from?: string; to?: string; range?: string },
+  q: Omit<RangeQuery, 'res'>,
   res: QueryResolution | undefined,
   now: number,
   minuteHorizonMs: number,
@@ -468,9 +486,6 @@ export function seriesBuckets(range: SeriesRange) {
     times.push(t);
   return { step, times, slot: new Map(times.map((t, i) => [t, i])) };
 }
-
-/** How far back rows of a stored resolution reach (their TTL). */
-export const storedHorizonMs = (res: Resolution): number => RESOLUTION_TTL_DAYS[res] * 86_400_000;
 
 /** The stored rows each resolution is built from: 5m–30m are sums of minute rows, 3h and 6h of hourly ones. */
 const STORED_RES: Record<QueryResolution, Resolution> = {
@@ -494,17 +509,16 @@ export function seriesPlan(
   range: SeriesRange,
   now: number,
 ): { readonly range: SeriesRange; readonly stored: Resolution; readonly note?: string } {
-  let res = range.res;
-  let note: string | undefined;
-  if (STORED_RES[res] === '1m' && range.from < now - storedHorizonMs('1m')) {
-    res = '1h';
-    note = `minute data is kept for ${RESOLUTION_TTL_DAYS['1m']} days, so this range is in 1h buckets`;
-  }
-  if (res === '1h' && range.from < now - storedHorizonMs('1h')) {
-    res = '1d';
-    note = `hourly data is kept for ${RESOLUTION_TTL_DAYS['1h']} days, so this range is in 1d buckets`;
-  }
-  return { range: { ...range, res }, stored: STORED_RES[res], ...(note ? { note } : {}) };
+  const wanted = STORED_RES[range.res];
+  const stored = keptResolution(wanted, range.from, now);
+  if (stored === wanted) return { range, stored };
+  const [kept, days] =
+    stored === '1h' ? ['minute', RESOLUTION_TTL_DAYS['1m']] : ['hourly', RESOLUTION_TTL_DAYS['1h']];
+  return {
+    range: { ...range, res: stored },
+    stored,
+    note: `${kept} data is kept for ${days} days, so this range is in ${stored} buckets`,
+  };
 }
 
 /** The rollup family a query reads (`telemetryKeys`); none for the CloudWatch metrics. */
@@ -578,7 +592,7 @@ export function seriesAttributes(q: SeriesQuery): ReadonlyArray<string> {
     case 'job_duration':
       return ['kind', 'dur', ...HIST_ATTRS];
     case 'custom':
-      return ['name', 'count', 'sum', 'max'];
+      return ['name', 'unit', 'count', 'sum', 'max'];
     case 'rate_limit':
       return ['name', 'allowed', 'denied'];
     case 'realtime':
@@ -882,6 +896,15 @@ export function vitalPct(vital: Vital, hist: readonly number[], p: number): numb
   return VITAL_SPECS[vital].unit === 'score' ? Math.round(v * 1000) / 1000 : Math.round(v);
 }
 
+/**
+ * What a query's values are in: a custom metric's are in its own unit, when every line records the same one.
+ */
+const unitOf = (q: SeriesQuery, units: ReadonlySet<string | undefined>): string => {
+  const [only] = units;
+  const own = q.metric === 'custom' && (q.stat === 'sum' || q.stat === 'avg' || q.stat === 'max');
+  return own && units.size === 1 && only !== undefined ? only : seriesUnit(q);
+};
+
 /** Groups a chart keeps, by volume; the rest are left out with a `note`. */
 export const MAX_SERIES_LINES = 10;
 
@@ -991,17 +1014,10 @@ export function toSeriesResponse(
       ...(sampled ? { samples: buckets.map((b) => b.den) } : {}),
     };
   });
-  // A custom metric's values are in its own unit, when every line records the same one.
-  const units = new Set(keys.map((k) => groups.get(k)!.unit));
-  const [only] = units;
-  const ownUnit =
-    q.metric === 'custom' && (q.stat === 'sum' || q.stat === 'avg' || q.stat === 'max') && units.size === 1
-      ? only
-      : undefined;
   return {
     res: range.res,
     timestamps: times.map((t) => telemetryKeys.time(t)),
-    unit: ownUnit ?? seriesUnit(q),
+    unit: unitOf(q, new Set(keys.map((k) => groups.get(k)!.unit))),
     series,
     ...(q.stat === 'histogram'
       ? {
@@ -1064,6 +1080,50 @@ export function windowValue(
   return statValue(acc, q, (to - from) / 1000);
 }
 
+/**
+ * The query at each whole minute of `from`..`to` (`to` excluded) as an alert rule with a window of
+ * `minutes` checks it then (`alertWindow`): what it would have fired on, and when. Rows are minute rollups.
+ */
+export function toRuleChecks(
+  items: readonly SeriesRow[],
+  q: SeriesQuery,
+  family: SeriesFamily,
+  o: { readonly minutes: number; readonly from: number; readonly to: number },
+): SeriesResponse {
+  const { groupBy: _, ...ungrouped } = q;
+  const byMinute = new Map<number, Acc>();
+  const units = new Set<string | undefined>();
+  for (const i of items) {
+    if (typeof i.unit === 'string') units.add(i.unit);
+    const at = i.sk.indexOf('#');
+    const minute = Math.floor(Date.parse(at === -1 ? i.sk : i.sk.slice(0, at)) / MINUTE) * MINUTE;
+    const acc = byMinute.get(minute) ?? emptyAcc();
+    for (const [, c] of rowContributions(ungrouped, family, i)) addAcc(acc, c);
+    byMinute.set(minute, acc);
+  }
+  const times: number[] = [];
+  for (let t = Math.ceil(o.from / MINUTE) * MINUTE; t < o.to; t += MINUTE) times.push(t);
+  return {
+    res: '1m',
+    timestamps: times.map((t) => telemetryKeys.time(t)),
+    unit: unitOf(q, units),
+    series: [
+      {
+        key: ALL_SERIES,
+        values: times.map((t) => {
+          const { from, to } = alertWindow(t, o.minutes);
+          const acc = emptyAcc();
+          for (let m = from; m < to; m += MINUTE) {
+            const minute = byMinute.get(m);
+            if (minute !== undefined) addAcc(acc, minute);
+          }
+          return statValue(acc, q, o.minutes * 60);
+        }),
+      },
+    ],
+  };
+}
+
 // ------------------------------------------------------------------ I/O
 
 /** The sort keys of a range's rows: from its first bucket's start up to, not including, its end. */
@@ -1073,17 +1133,189 @@ const isoRange = (r: TimeRange): [string, string] => [
 ];
 
 /**
- * The route, job, metric and limit summaries read hourly and daily rows:
- * those families have had minute rows only since November 2026, and only the
- * explorer's series read them.
- */
-const seriesRange = (r: TimeRange): TimeRange => ({ ...r, res: r.res === '1m' ? '1h' : r.res });
-
-/**
  * Rows a series reads at most. A day of 10-minute buckets of 20 routes is
  * 28,800 minute rows (about 6 MB, a second of reads).
  */
 const SERIES_MAX_ROWS = 100_000;
+
+/** Which of a stage's calls, and what's known of when it began to count them. */
+export interface UsesOf {
+  /** Only the calls from and to this part, and those to it over time. */
+  readonly node?: string | undefined;
+  /** With `node`: of those over time, this part's alone. */
+  readonly caller?: string | undefined;
+  /** `countsUsesSince`. */
+  readonly since?: number | undefined;
+}
+
+/** The first SDK whose request and job lines tally the calls they made (`uses.ts`). */
+export const USES_SDK_VERSION = '0.15.0';
+
+/** A deployment's part in what a stage counts. */
+type Served = Pick<DeploymentRecord, 'status' | 'finishedAt' | 'sdk'>;
+
+/**
+ * When a stage began to tally its calls (epoch ms), from its deployments, newest first (pure). Undefined when
+ * none of them is known to have been live before that without doing so.
+ */
+export function countsUsesSince(deployments: ReadonlyArray<Served>): number | undefined {
+  const served = deployments.filter(wentLive);
+  const last = served[served.findIndex((d) => !countsUses(d.sdk)) - 1];
+  return last && wentLiveAt(last);
+}
+
+/** Whether an app built with SDK `version` writes tallies (pure). */
+export function countsUses(version: string | undefined): boolean {
+  const parse = (v: string) => v.split('-')[0]!.split('.').map(Number);
+  const [live, min] = [parse(version ?? ''), parse(USES_SDK_VERSION)];
+  if (live.length !== 3 || live.some((n) => !Number.isInteger(n))) return false;
+  const at = live.findIndex((n, i) => n !== min[i]);
+  return at === -1 || live[at]! > min[at]!;
+}
+
+/**
+ * What the edge answered for a stage, and for each of its public stores, over some `v#` rows; for
+ * `node`, when it's a store, by row too (pure).
+ */
+export function toEdgeHits(rows: ReadonlyArray<Item>, node?: string): UsesResponse['edge'] {
+  const asked = node === undefined ? undefined : parseNodeId(node);
+  const n = (v: unknown) => (typeof v === 'number' ? v : 0);
+  const stores = new Map<string, { requests: number; hits: number }>();
+  let requests = 0;
+  let hits = 0;
+  for (const row of rows) {
+    requests += n(row.req);
+    hits += n(row.hits);
+    for (const [attribute, value] of Object.entries(row)) {
+      const [, figure, store] = /^(store|storehit):(.+)$/.exec(attribute) ?? [];
+      if (!store) continue;
+      const at = stores.get(store) ?? { requests: 0, hits: 0 };
+      if (figure === 'store') at.requests += n(value);
+      else at.hits += n(value);
+      stores.set(store, at);
+    }
+  }
+  return {
+    requests,
+    hits,
+    stores: [...stores].map(([store, at]) => ({ store, ...at })).toSorted((a, b) => b.requests - a.requests),
+    ...(asked?.kind === 'store'
+      ? {
+          buckets: rows
+            .map((row) => ({
+              time: String(row['sk']),
+              requests: n(row[`store:${asked.name}`]),
+              hits: n(row[`storehit:${asked.name}`]),
+            }))
+            .filter((bucket) => bucket.requests > 0),
+        }
+      : {}),
+  };
+}
+
+/** A cost's services by day (pure): undefined while no day says. */
+export function toCostServices(
+  rows: ReadonlyArray<CostRow>,
+  month: string,
+): CostResponse['services'] | undefined {
+  if (!rows.some((r) => r.services)) return undefined;
+  const all = new Set(rows.flatMap((r) => Object.keys(r.services ?? {})));
+  return [...all]
+    .map((service) => {
+      const usd = rows.map((r) => r.services?.[service] ?? 0);
+      const toDate = rows.reduce((n, r, i) => (r.sk.startsWith(month) ? n + usd[i]! : n), 0);
+      return { service, usd, monthToDateUsd: Math.round(toDate * 10_000) / 10_000 };
+    })
+    .toSorted(
+      (a, b) =>
+        b.monthToDateUsd - a.monthToDateUsd ||
+        b.usd.reduce((x, y) => x + y, 0) - a.usd.reduce((x, y) => x + y, 0),
+    );
+}
+
+/** Minutes compared on each side of a deployment going live. */
+const IMPACT_MINUTES = 60;
+/** Routes an impact lists, and new errors. */
+const IMPACT_ROUTES = 10;
+const IMPACT_ERRORS = 20;
+
+const MINUTE = 60_000;
+const HOUR = 3_600_000;
+
+/**
+ * What to compare for a deployment live from `from` until `until` (or still, at `now`): the same
+ * length of time on either side of it, whole buckets only (pure). Minute rows last three days;
+ * after that, the whole hours next to the one it went live in. None when it was live for less than
+ * a bucket, or when it's too long ago for either.
+ */
+export function impactWindows(
+  live: { readonly from: number; readonly until?: number | undefined },
+  now: number,
+): { readonly minutes: number; readonly before: TimeRange; readonly after: TimeRange } | undefined {
+  const end = Math.min(live.until ?? now, now);
+  const kept = (from: number, res: Resolution) => now - from < RESOLUTION_TTL_DAYS[res] * 86_400_000;
+  const start = Math.ceil(live.from / MINUTE) * MINUTE;
+  if (kept(start - IMPACT_MINUTES * MINUTE, '1m')) {
+    const minutes = Math.min(IMPACT_MINUTES, Math.floor((end - start) / MINUTE));
+    if (minutes < 1) return undefined;
+    const at = Math.floor(live.from / MINUTE) * MINUTE;
+    return {
+      minutes,
+      before: { from: at - minutes * MINUTE, to: at, res: '1m' },
+      after: { from: start, to: start + minutes * MINUTE, res: '1m' },
+    };
+  }
+  const next = Math.ceil(live.from / HOUR) * HOUR;
+  if (next + HOUR > end || !kept(next - 2 * HOUR, '1h')) return undefined;
+  const hour = Math.floor(live.from / HOUR) * HOUR;
+  return {
+    minutes: 60,
+    before: { from: hour - HOUR, to: hour, res: '1h' },
+    after: { from: next, to: next + HOUR, res: '1h' },
+  };
+}
+
+const NO_REQUESTS = { requests: 0, s5xx: 0, p95: null };
+
+const impactWindow = (rows: ReadonlyArray<StageRow>, range: TimeRange): ImpactWindow => {
+  const hist = Array.from({ length: HIST_LEN }, () => 0);
+  for (const row of rows) addHist(hist, histogramOf(row));
+  return {
+    from: new Date(range.from).toISOString(),
+    to: new Date(range.to).toISOString(),
+    requests: rows.reduce((n, r) => n + r.req, 0),
+    s5xx: rows.reduce((n, r) => n + r.s5xx, 0),
+    p95: percentile(hist, 95),
+  };
+};
+
+/**
+ * Routes by how much worse they got (pure): the change in the share of 5xx first, then in p95. One
+ * with too few requests on either side to have a p95 is ranked by its 5xx alone.
+ */
+export function impactRoutes(
+  before: ReadonlyArray<RouteStats>,
+  after: ReadonlyArray<RouteStats>,
+): DeploymentImpact['routes'] {
+  const figures = (r: RouteStats | undefined) =>
+    r ? { requests: r.req, s5xx: r.s5xx, p95: r.req >= MIN_BUCKET_REQUESTS ? r.p95 : null } : NO_REQUESTS;
+  const id = (r: RouteStats) => `${r.method} ${r.route}`;
+  const was = new Map(before.map((r) => [id(r), r]));
+  const is = new Map(after.map((r) => [id(r), r]));
+  const failing = (f: { readonly requests: number; readonly s5xx: number }) =>
+    f.s5xx / Math.max(1, f.requests);
+  return [...new Map([...was, ...is])]
+    .map(([key, { method, route }]) => {
+      const sides = { before: figures(was.get(key)), after: figures(is.get(key)) };
+      const slower =
+        sides.before.p95 === null || sides.after.p95 === null ? 0 : sides.after.p95 - sides.before.p95;
+      return { method, route, ...sides, slower, failing: failing(sides.after) - failing(sides.before) };
+    })
+    .filter((r) => r.failing !== 0 || r.slower !== 0)
+    .toSorted((a, b) => b.failing - a.failing || b.slower - a.slower)
+    .slice(0, IMPACT_ROUTES)
+    .map(({ slower: _slower, failing: _failing, ...route }) => route);
+}
 
 /** Cost items: pk `cost#<app>` (or `cost#_total`), sk `YYYY-MM-DD`, written by the cost job. */
 export const costKey = (app: string) => `cost#${app}`;
@@ -1096,6 +1328,16 @@ export class TelemetryQuery extends Context.Service<
     metrics(app: string, stage: string, range: TimeRange): Effect.Effect<MetricsResponse>;
     /** The explorer's query over `range`, from rollups (not `realtime`). */
     series(app: string, stage: string, query: SeriesQuery, range: SeriesRange): Effect.Effect<SeriesResponse>;
+    /**
+     * The query as a rule with a window of `minutes` checks it at each minute of `from`..`to`
+     * (`toRuleChecks`).
+     */
+    ruleChecks(
+      app: string,
+      stage: string,
+      query: SeriesQuery,
+      range: { readonly minutes: number; readonly from: number; readonly to: number },
+    ): Effect.Effect<SeriesResponse>;
     /** The query's statistic over the whole of `from`..`to` (`windowValue`), from minute rollups. */
     seriesWindow(
       app: string,
@@ -1143,6 +1385,25 @@ export class TelemetryQuery extends Context.Service<
     uptime(app: string, stage: string, range: TimeRange): Effect.Effect<ReadonlyArray<UptimePoint>>;
     /** The stage's newest uptime row: the pinger's memory of how it last knew the stage was up. */
     lastUptime(app: string, stage: string): Effect.Effect<Option.Option<UptimePoint>>;
+    /**
+     * What called what over the minutes or hours `range` touches (`readUses`), kept 35 days, and what the
+     * edge answered.
+     */
+    uses(
+      app: string,
+      stage: string,
+      range: Pick<TimeRange, 'from' | 'to'>,
+      sdk: string | undefined,
+      of?: UsesOf,
+    ): Effect.Effect<UsesResponse>;
+    /**
+     * Figures on either side of a deployment that was live from `live.from`; `first`: nothing was before it.
+     */
+    impact(
+      app: string,
+      stage: string,
+      live: { readonly from: number; readonly until?: number | undefined; readonly first: boolean },
+    ): Effect.Effect<DeploymentImpact>;
     /** Daily cost over the last `days` days (default 35). */
     cost(app: string, days?: number): Effect.Effect<CostResponse>;
     /** Last-hour health of an app's prod stage. */
@@ -1181,8 +1442,9 @@ export class TelemetryQuery extends Context.Service<
       const metrics = Effect.fn('TelemetryQuery.metrics')(function* (
         app: string,
         stage: string,
-        range: TimeRange,
+        asked: TimeRange,
       ) {
+        const range = storedRange(asked, yield* Clock.currentTimeMillis);
         const [a, b] = isoRange(range);
         const items = yield* queryRange(StageRow, telemetryKeys.stage(app, stage, range.res), a, b);
         return {
@@ -1225,6 +1487,23 @@ export class TelemetryQuery extends Context.Service<
         return toSeriesResponse(items, query, family, plan.range, note || undefined);
       }, Effect.orDie);
 
+      const ruleChecks = Effect.fn('TelemetryQuery.ruleChecks')(function* (
+        app: string,
+        stage: string,
+        query: SeriesQuery,
+        range: { readonly minutes: number; readonly from: number; readonly to: number },
+      ) {
+        const family = yield* familyOf(query);
+        const items = yield* queryRange(
+          seriesRow(query, family),
+          FAMILY_KEY[family](app, stage, '1m'),
+          telemetryKeys.time(alertWindow(range.from, range.minutes).from),
+          `${telemetryKeys.time(alertWindow(range.to, range.minutes).to)}\uffff`,
+          { limit: SERIES_MAX_ROWS, attributes: seriesAttributes(query) },
+        );
+        return toRuleChecks(items, query, family, range);
+      }, Effect.orDie);
+
       const seriesWindow = Effect.fn('TelemetryQuery.seriesWindow')(function* (
         app: string,
         stage: string,
@@ -1254,49 +1533,52 @@ export class TelemetryQuery extends Context.Service<
       const routes = Effect.fn('TelemetryQuery.routes')(function* (
         app: string,
         stage: string,
-        range: TimeRange,
+        asked: TimeRange,
       ) {
-        const r = seriesRange(range);
-        const [a, b] = isoRange(r);
-        return toRouteStats(yield* queryRange(RouteRow, telemetryKeys.route(app, stage, r.res), a, b));
+        const range = storedRange(asked, yield* Clock.currentTimeMillis);
+        const [a, b] = isoRange(range);
+        return toRouteStats(yield* queryRange(RouteRow, telemetryKeys.route(app, stage, range.res), a, b));
       }, Effect.orDie);
 
       const jobs = Effect.fn('TelemetryQuery.jobs')(function* (
         app: string,
         stage: string,
-        range: TimeRange,
+        asked: TimeRange,
         declared: ReadonlyArray<{ kind: JobStats['kind']; name: string }>,
       ) {
-        const r = seriesRange(range);
-        const [a, b] = isoRange(r);
-        return toJobStats(yield* queryRange(JobRow, telemetryKeys.job(app, stage, r.res), a, b), declared);
+        const range = storedRange(asked, yield* Clock.currentTimeMillis);
+        const [a, b] = isoRange(range);
+        return toJobStats(
+          yield* queryRange(JobRow, telemetryKeys.job(app, stage, range.res), a, b),
+          declared,
+        );
       }, Effect.orDie);
 
       const customMetrics = Effect.fn('TelemetryQuery.customMetrics')(function* (
         app: string,
         stage: string,
-        range: TimeRange,
+        asked: TimeRange,
       ) {
-        const r = seriesRange(range);
-        const [a, b] = isoRange(r);
-        const items = yield* queryRange(MetricRow, telemetryKeys.metric(app, stage, r.res), a, b);
+        const range = storedRange(asked, yield* Clock.currentTimeMillis);
+        const [a, b] = isoRange(range);
+        const items = yield* queryRange(MetricRow, telemetryKeys.metric(app, stage, range.res), a, b);
         return {
           app,
           stage,
-          res: r.res,
-          metrics: toCustomMetricStats(items, r),
+          res: range.res,
+          metrics: toCustomMetricStats(items, range),
         } satisfies CustomMetricsResponse;
       }, Effect.orDie);
 
       const limits = Effect.fn('TelemetryQuery.limits')(function* (
         app: string,
         stage: string,
-        range: TimeRange,
+        asked: TimeRange,
       ) {
-        const r = seriesRange(range);
-        const [a, b] = isoRange(r);
-        const items = yield* queryRange(LimitRow, telemetryKeys.limit(app, stage, r.res), a, b);
-        return { app, stage, res: r.res, limits: toLimitStats(items, r) } satisfies LimitsResponse;
+        const range = storedRange(asked, yield* Clock.currentTimeMillis);
+        const [a, b] = isoRange(range);
+        const items = yield* queryRange(LimitRow, telemetryKeys.limit(app, stage, range.res), a, b);
+        return { app, stage, res: range.res, limits: toLimitStats(items, range) } satisfies LimitsResponse;
       }, Effect.orDie);
 
       const errors = Effect.fn('TelemetryQuery.errors')(function* (app: string, stage: string) {
@@ -1362,12 +1644,91 @@ export class TelemetryQuery extends Context.Service<
         const series = items.map((i) => ({ date: i.sk, usd: i.usd }));
         const month = today.slice(0, 7);
         const monthToDateUsd = series.filter((d) => d.date.startsWith(month)).reduce((a, d) => a + d.usd, 0);
+        const services = toCostServices(items, month);
         return {
           app,
           currency: 'USD',
           days: series,
           monthToDateUsd: Math.round(monthToDateUsd * 100) / 100,
+          ...(services ? { services } : {}),
         } satisfies CostResponse;
+      }, Effect.orDie);
+
+      const uses = Effect.fn('TelemetryQuery.uses')(function* (
+        app: string,
+        stage: string,
+        { from, to }: Pick<TimeRange, 'from' | 'to'>,
+        sdk: string | undefined,
+        { node, caller, since }: UsesOf = {},
+      ) {
+        const read: StageCalls = yield* readUses(telemetry, app, stage, { from, to });
+        const counting = Math.max(since ?? 0, read.kept ?? 0);
+        const all = usesOfRows(read.calls);
+        const flags = flagUsesOfRows(read.calls);
+        return {
+          app,
+          stage,
+          from: telemetryKeys.time(read.from),
+          to: telemetryKeys.time(read.to),
+          res: read.res,
+          sdk: {
+            ...(sdk ? { live: sdk } : {}),
+            min: USES_SDK_VERSION,
+            counts: countsUses(sdk),
+            ...(counting > read.from ? { since: telemetryKeys.time(counting) } : {}),
+          },
+          uses: node === undefined ? all : all.filter((use) => use.from === node || use.to === node),
+          flags: node === undefined ? flags : flags.filter((use) => use.from === node),
+          ...(node === undefined
+            ? {}
+            : {
+                buckets: read.calls
+                  .map((row) => usesBucket(String(row['sk']), row, node, caller))
+                  .filter((bucket) => bucket.reads > 0 || bucket.writes > 0),
+              }),
+          edge: toEdgeHits(read.edge, node),
+        } satisfies UsesResponse;
+      }, Effect.orDie);
+
+      const impact = Effect.fn('TelemetryQuery.impact')(function* (
+        app: string,
+        stage: string,
+        live: { readonly from: number; readonly until?: number | undefined; readonly first: boolean },
+      ) {
+        const now = yield* Clock.currentTimeMillis;
+        const side = Effect.fnUntraced(function* (range: TimeRange) {
+          const [a, b] = isoRange(range);
+          return yield* Effect.all(
+            [
+              queryRange(StageRow, telemetryKeys.stage(app, stage, range.res), a, b),
+              queryRange(RouteRow, telemetryKeys.route(app, stage, range.res), a, b),
+            ],
+            { concurrency: 'unbounded' },
+          );
+        });
+        const windows = impactWindows(live, now);
+        const [before, after, groups] = yield* Effect.all(
+          [
+            windows && !live.first ? side(windows.before) : Effect.undefined,
+            windows ? side(windows.after) : Effect.undefined,
+            errors(app, stage),
+          ],
+          { concurrency: 'unbounded' },
+        );
+        return {
+          minutes: windows?.minutes ?? IMPACT_MINUTES,
+          before: windows && before ? impactWindow(before[0], windows.before) : null,
+          after: windows && after ? impactWindow(after[0], windows.after) : null,
+          routes: before && after ? impactRoutes(toRouteStats(before[1]), toRouteStats(after[1])) : [],
+          newErrors: groups
+            .filter((g) => {
+              const first = Date.parse(g.firstSeen);
+              return first >= live.from && first < (live.until ?? now);
+            })
+            .toSorted((a, b) => b.count - a.count)
+            .slice(0, IMPACT_ERRORS)
+            .map(({ fingerprint, name, message, count }) => ({ fingerprint, name, message, count })),
+        } satisfies DeploymentImpact;
       }, Effect.orDie);
 
       const health = Effect.fn('TelemetryQuery.health')(function* (app: string, up: boolean | null) {
@@ -1427,6 +1788,7 @@ export class TelemetryQuery extends Context.Service<
         stageTraffic,
         metrics,
         series: readSeries,
+        ruleChecks,
         seriesWindow,
         traffic,
         routes,
@@ -1438,6 +1800,8 @@ export class TelemetryQuery extends Context.Service<
         setErrorStatus,
         uptime,
         lastUptime,
+        uses,
+        impact,
         cost,
         health,
       });

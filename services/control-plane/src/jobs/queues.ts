@@ -2,18 +2,27 @@
  * An app stage's jobs that aren't running: retries and delayed sends waiting
  * for their time (one-shot schedules), and dead letters (the stage's
  * dead-letter queue, which nothing polls). Redrive runs dead letters again from
- * their first attempt; discard deletes them. Also "run cron now", and running an `invoke` handler.
+ * their first attempt; discard deletes them. Also what app code would send, sent from the console: a
+ * queue's message, an event, a cron's run, an `invoke` job.
  */
 import type { Message } from '@aws-sdk/client-sqs';
 import {
+  atExpression,
+  type CronFiring,
   DEAD_LETTERS_READ,
   type DeadLetterItem,
   type DeadLettersResponse,
   type DeadLetterView,
   handlerFunctionName,
+  IAM_APP_PATH,
   type InvokePayload,
+  type JobPayload,
+  jobScheduleName,
   jobSchedulePrefix,
+  MIN_SCHEDULE_LEAD_SECONDS,
   names,
+  newId,
+  platformNames,
   type QueueStats,
   readDeadLetter,
   type ResolvedManifest,
@@ -26,6 +35,14 @@ import { Settings } from '../config.ts';
 
 /** How much of a dead letter's payload the list shows. */
 const PREVIEW_CHARS = 300;
+
+/** The control plane's own app, whose functions run as its privileged role. */
+const PLATFORM_APP = 'platform';
+
+const stageRoleArn = (accountId: string, app: string, stage: string) =>
+  `arn:aws:iam::${accountId}:role${
+    app === PLATFORM_APP ? `/${platformNames.controlPlaneRole}` : `${IAM_APP_PATH}${names.role(app, stage)}`
+  }`;
 
 /** A dead letter as read, with what acting on it needs. */
 interface Letter {
@@ -46,25 +63,43 @@ export class AppQueues extends Context.Service<
     deadLetters(app: string, stage: string): Effect.Effect<DeadLettersResponse>;
     /**
      * Runs dead letters again (`ids`, or all of them) from their first attempt, on the function
-     * their handler runs in now; answers how many. Letters whose handler is gone stay.
+     * their handler runs in now; answers the job of each. Letters whose handler is gone stay.
      */
     redrive(
       app: string,
       stage: string,
       manifest: ResolvedManifest,
       ids: ReadonlyArray<string> | undefined,
-    ): Effect.Effect<number, AwsError>;
-    /** Deletes dead letters (`ids`, or all of them); answers how many. */
+    ): Effect.Effect<ReadonlyArray<string>, AwsError>;
+    /** Deletes dead letters (`ids`, or all of them); answers the job of each, '' where it named none. */
     discard(
       app: string,
       stage: string,
       ids: ReadonlyArray<string> | undefined,
-    ): Effect.Effect<number, AwsError>;
+    ): Effect.Effect<ReadonlyArray<string>, AwsError>;
     /**
      * Fires a cron now (async): the payload the scheduler sends, to the function it sends it to
      * (the cron's own when it sets its memory, timeout or concurrency, else the worker's).
      */
-    runCron(app: string, stage: string, manifest: ResolvedManifest, cron: string): Effect.Effect<void>;
+    runCron(
+      app: string,
+      stage: string,
+      manifest: ResolvedManifest,
+      cron: string,
+      trace: string,
+    ): Effect.Effect<void>;
+    /**
+     * Sends a queue's message or an event to the function its handler runs in, as the SDK does
+     * (async): now, or through a one-shot schedule, which fires a minute from now at the earliest.
+     * An event reaches its handler without the stage's bus, which only its own handlers read.
+     */
+    send(
+      app: string,
+      stage: string,
+      manifest: ResolvedManifest,
+      job: JobPayload,
+      delaySeconds?: number,
+    ): Effect.Effect<void>;
     /** Runs an `invoke` handler (async): `job` to the stage's worker, as `Jobs.invoke` sends it. */
     invokeJob(app: string, stage: string, job: InvokePayload): Effect.Effect<void>;
   }
@@ -79,6 +114,16 @@ export class AppQueues extends Context.Service<
         const { accountId, region } = yield* settings.runtime;
         return `https://sqs.${region}.amazonaws.com/${accountId}/${names.deadLetters(app, stage)}`;
       });
+
+      const invokeAsync = (fn: string, payload: unknown) =>
+        aws.lambda.send(
+          (m) =>
+            new m.InvokeCommand({
+              FunctionName: fn,
+              InvocationType: 'Event',
+              Payload: new TextEncoder().encode(JSON.stringify(payload)),
+            }),
+        );
 
       /** Messages in the queue; 0 when it doesn't exist (no worker, or not deployed yet). */
       const total = (url: string) =>
@@ -95,7 +140,7 @@ export class AppQueues extends Context.Service<
             Effect.orElseSucceed(() => 0),
           );
 
-      const receive = (url: string, visibility: number) =>
+      const receive = (url: string, visibility: number, waitSeconds = 0) =>
         aws.sqs
           .send(
             (m) =>
@@ -103,6 +148,7 @@ export class AppQueues extends Context.Service<
                 QueueUrl: url,
                 MaxNumberOfMessages: 10,
                 VisibilityTimeout: visibility,
+                WaitTimeSeconds: waitSeconds,
                 MessageAttributeNames: ['All'],
               }),
           )
@@ -118,10 +164,10 @@ export class AppQueues extends Context.Service<
        * them from a redrive. SQS returns a sample per call, so this reads until a call brings
        * nothing new.
        */
-      const peek = Effect.fnUntraced(function* (url: string, max: number) {
+      const peek = Effect.fnUntraced(function* (url: string, max: number, waitSeconds?: number) {
         const seen = new Map<string, Letter>();
         while (seen.size < max) {
-          const batch = yield* receive(url, 0).pipe(Effect.orElseSucceed(() => []));
+          const batch = yield* receive(url, 0, waitSeconds).pipe(Effect.orElseSucceed(() => []));
           const fresh = batch.filter((m) => m.MessageId && !seen.has(m.MessageId));
           if (fresh.length === 0) break;
           for (const m of fresh) seen.set(m.MessageId!, letter(m));
@@ -132,7 +178,7 @@ export class AppQueues extends Context.Service<
       /**
        * Takes dead letters (`ids`, or all) off the queue for `act` to handle, one batch at a time,
        * hidden while it runs. `act` answers whether the letter is done (it's then deleted) or stays
-       * (made visible again). Answers how many were done.
+       * (made visible again). Answers the job of each that's done.
        */
       const take = Effect.fnUntraced(function* (
         url: string,
@@ -141,7 +187,7 @@ export class AppQueues extends Context.Service<
       ) {
         const wanted = ids ? new Set(ids) : undefined;
         const seen = new Set<string>();
-        let done = 0;
+        const done: string[] = [];
         for (;;) {
           if (wanted && wanted.size === 0) break;
           const batch = (yield* receive(url, 60)).filter((m) => m.MessageId && !seen.has(m.MessageId));
@@ -149,12 +195,13 @@ export class AppQueues extends Context.Service<
           for (const m of batch) {
             seen.add(m.MessageId!);
             const mine = !wanted || wanted.has(m.MessageId!);
-            const finished = mine ? yield* act(letter(m)) : false;
+            const read = letter(m);
+            const finished = mine ? yield* act(read) : false;
             if (finished) {
               yield* aws.sqs.send(
                 (q) => new q.DeleteMessageCommand({ QueueUrl: url, ReceiptHandle: m.ReceiptHandle }),
               );
-              done++;
+              done.push(read.view?.name ?? '');
               wanted?.delete(m.MessageId!);
             } else {
               // Back to the queue at once, for the next look or another redrive.
@@ -213,9 +260,11 @@ export class AppQueues extends Context.Service<
 
       const deadLetters = Effect.fn('AppQueues.deadLetters')(function* (app: string, stage: string) {
         const url = yield* deadQueueUrl(app, stage);
-        const [count, letters] = yield* Effect.all([total(url), peek(url, DEAD_LETTERS_READ)], {
+        const [count, first] = yield* Effect.all([total(url), peek(url, DEAD_LETTERS_READ)], {
           concurrency: 'unbounded',
         });
+        // Without a wait SQS asks only some of its servers, and can miss the few letters there are.
+        const letters = first.length || !count ? first : yield* peek(url, DEAD_LETTERS_READ, 1);
         return { total: Math.max(count, letters.length), items: letters.map(toItem) };
       });
 
@@ -242,14 +291,7 @@ export class AppQueues extends Context.Service<
               if (!declared[v.kind].includes(v.name)) return false;
               fn = handlerFunctionName(app, stage, manifest, v.kind, v.name);
             }
-            yield* aws.lambda.send(
-              (m) =>
-                new m.InvokeCommand({
-                  FunctionName: fn,
-                  InvocationType: 'Event',
-                  Payload: new TextEncoder().encode(JSON.stringify(v.redrive)),
-                }),
-            );
+            yield* invokeAsync(fn, v.redrive);
             return true;
           }),
         );
@@ -268,13 +310,42 @@ export class AppQueues extends Context.Service<
         stage: string,
         manifest: ResolvedManifest,
         cron: string,
+        trace: string,
       ) {
-        yield* aws.lambda.send(
+        const firing: CronFiring = { __platform: 'cron', name: cron, trace };
+        yield* invokeAsync(handlerFunctionName(app, stage, manifest, 'cron', cron), firing);
+      }, Effect.orDie);
+
+      const send = Effect.fn('AppQueues.send')(function* (
+        app: string,
+        stage: string,
+        manifest: ResolvedManifest,
+        job: JobPayload,
+        delaySeconds?: number,
+      ) {
+        const fn = handlerFunctionName(app, stage, manifest, job.kind, job.name);
+        if (!delaySeconds) return yield* invokeAsync(fn, job);
+        const { accountId, region } = yield* settings.runtime;
+        const at = job.sentAt + Math.max(delaySeconds, MIN_SCHEDULE_LEAD_SECONDS) * 1000;
+        return yield* aws.scheduler.send(
           (m) =>
-            new m.InvokeCommand({
-              FunctionName: handlerFunctionName(app, stage, manifest, 'cron', cron),
-              InvocationType: 'Event',
-              Payload: new TextEncoder().encode(JSON.stringify({ __platform: 'cron', name: cron })),
+            new m.CreateScheduleCommand({
+              Name: jobScheduleName(job.kind, job.name, newId()),
+              GroupName: names.scheduleGroup(app, stage),
+              ScheduleExpression: atExpression(new Date(at)),
+              ScheduleExpressionTimezone: 'UTC',
+              FlexibleTimeWindow: { Mode: 'OFF' },
+              ActionAfterCompletion: 'DELETE',
+              Target: {
+                Arn: `arn:aws:lambda:${region}:${accountId}:function:${fn}`,
+                RoleArn: stageRoleArn(accountId, app, stage),
+                Input: JSON.stringify(job),
+                // As the SDK's delayed sends: one that can't be delivered is dead-lettered, not lost.
+                RetryPolicy: { MaximumRetryAttempts: 10, MaximumEventAgeInSeconds: 86_400 },
+                DeadLetterConfig: {
+                  Arn: `arn:aws:sqs:${region}:${accountId}:${names.deadLetters(app, stage)}`,
+                },
+              },
             }),
         );
       }, Effect.orDie);
@@ -284,18 +355,11 @@ export class AppQueues extends Context.Service<
         stage: string,
         job: InvokePayload,
       ) {
-        yield* aws.lambda.send(
-          (m) =>
-            new m.InvokeCommand({
-              // Invoke handlers always run in the worker's own function.
-              FunctionName: names.workerFunction(app, stage),
-              InvocationType: 'Event',
-              Payload: new TextEncoder().encode(JSON.stringify(job)),
-            }),
-        );
+        // Invoke handlers always run in the worker's own function.
+        yield* invokeAsync(names.workerFunction(app, stage), job);
       }, Effect.orDie);
 
-      return AppQueues.of({ stats, deadLetters, redrive, discard, runCron, invokeJob });
+      return AppQueues.of({ stats, deadLetters, redrive, discard, runCron, send, invokeJob });
     }),
   );
 }

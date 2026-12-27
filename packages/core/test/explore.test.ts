@@ -156,6 +156,15 @@ describe('checkSeriesQuery', () => {
     );
     expect(describeQuery({ metric: 'page_views', stat: 'count' })).toBe('page views');
   });
+
+  it('names one job as its list does, without its kind', () => {
+    const failed: SeriesQuery = { metric: 'jobs', stat: 'count', filter: { outcome: 'error' } };
+    const of = (...jobs: ReadonlyArray<string>) =>
+      describeQuery({ ...failed, filter: { ...failed.filter, jobs } });
+    expect(of('queue:refresh')).toBe('failed job runs of refresh');
+    expect(of('event:source.updated')).toBe('failed job runs of source.updated');
+    expect(of('queue:refresh', 'cron:digest')).toBe('failed job runs of 2 jobs');
+  });
 });
 
 describe('checkAlertThreshold', () => {

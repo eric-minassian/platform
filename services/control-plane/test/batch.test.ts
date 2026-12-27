@@ -20,6 +20,7 @@ import {
   addEdgeLines,
   addLines,
   aggregate,
+  MAX_ADDS,
   type RollupUpdate,
 } from '../src/telemetry/aggregate.ts';
 import {
@@ -68,6 +69,8 @@ const job = (app: string, stage: string, name: string) =>
   line({ app, stage, t: 'job', ts: T, kind: 'cron', name, status: 'ok', dur: 7, trace: `j${lineId}` });
 const metric = (app: string, stage: string, name: string, value = 1) =>
   line({ app, stage, t: 'metric', ts: T, name, value });
+const coll = (app: string, stage: string, name: string) =>
+  line({ app, stage, t: 'coll', ts: T, def: { name, partition: ['id'], sort: [], indexes: [] } });
 const err = (app: string, stage: string, fingerprint: string) =>
   line({ app, stage, t: 'err', ts: T, source: 'http', name: 'TypeError', message: 'boom', fingerprint });
 const view = (app: string, stage: string) =>
@@ -194,19 +197,63 @@ describe('delivered payloads', () => {
 
 describe('batch writes', () => {
   const agg = aggregate(
-    [req('todo', 'prod'), err('todo', 'prod', 'fp1'), metric('todo', 'prod', 'cart')].map(
-      (l) => JSON.parse(l.message) as TelemetryEvent,
-    ),
+    [
+      req('todo', 'prod'),
+      coll('todo', 'prod', 'items'),
+      err('todo', 'prod', 'fp1'),
+      metric('todo', 'prod', 'cart'),
+    ].map((l) => JSON.parse(l.message) as TelemetryEvent),
     () => undefined,
   );
-  const writes = batchWrites(agg);
+  const writes = batchWrites(agg, T);
 
-  it('makes the rollup rows first and the error groups after, each in key order', () => {
+  it('makes the rollup rows first, the error groups after and the definitions last, each in key order', () => {
     const kinds = writes.map((w) => w.kind);
     assert.strictEqual(kinds.indexOf('group'), agg.rollups.length);
+    assert.deepStrictEqual(kinds.slice(-2), ['group', 'definition']);
     assert.deepStrictEqual(
       writes.map((w) => w.key),
       writes.map((w) => w.key).toSorted(),
+    );
+  });
+
+  it('names each update of a row that takes several, so a retry makes only those left', () => {
+    const uses = Array.from({ length: MAX_ADDS }, (_, i) => ({
+      ...(JSON.parse(req('todo', 'prod').message) as Extract<TelemetryEvent, { t: 'req' }>),
+      route: `/r${i}`,
+      uses: [{ op: 'db.get', name: 'items', n: 1, ms: 1 }],
+    }));
+    const calls = batchWrites(
+      aggregate(uses, () => undefined),
+      T,
+    ).filter((w) => w.key.includes('x#todo#prod'));
+    assert.lengthOf(calls, 2);
+    const p = progressAfter(calls, NO_PROGRESS, calls, [calls[1]!]);
+    assert.deepStrictEqual(remainingWrites(calls, p), [calls[0]!]);
+  });
+
+  it('marks a day it adds calls to once the day is over, after they are in', () => {
+    const uses = [
+      {
+        ...(JSON.parse(req('todo', 'prod').message) as Extract<TelemetryEvent, { t: 'req' }>),
+        uses: [{ op: 'db.get', name: 'items', n: 1, ms: 1 }],
+      },
+    ];
+    const calls = aggregate(uses, () => undefined);
+    const midnight = Date.parse('2026-11-15T00:00:00.000Z');
+    assert.notInclude(
+      batchWrites(calls, midnight - 1).map((w) => w.kind),
+      'late',
+    );
+    const last = batchWrites(calls, midnight).at(-1);
+    assert.deepStrictEqual(last?.kind === 'late' && [last.day.pk, last.day.sk], [
+      'xd#todo#prod',
+      '2026-11-14T00:00:00.000Z',
+    ]);
+    // A batch without calls has no day to mark.
+    assert.notInclude(
+      batchWrites(agg, midnight).map((w) => w.kind),
+      'late',
     );
   });
 
@@ -250,9 +297,12 @@ describe('batch writes', () => {
 interface Table {
   readonly rows: Map<string, Record<string, number>>;
   readonly groups: Map<string, number>;
+  readonly definitions: string[];
   readonly alerts: string[];
   readonly traces: Set<string>;
-  /** Writes made, rows and groups. */
+  /** The days marked as having lines that came in late. */
+  readonly late: string[];
+  /** Writes made: rows, groups and definitions. */
   writes: number;
 }
 
@@ -278,7 +328,15 @@ const processor = (o: {
   /** How long each rollup write takes (on the test clock). */
   readonly writeMs?: number;
 }) => {
-  const table: Table = { rows: new Map(), groups: new Map(), alerts: [], traces: new Set(), writes: 0 };
+  const table: Table = {
+    rows: new Map(),
+    groups: new Map(),
+    definitions: [],
+    alerts: [],
+    traces: new Set(),
+    late: [],
+    writes: 0,
+  };
   const ledger = o.ledger ?? new Map<string, LedgerRow>();
   const fail = o.fail ?? (() => false);
   const failure = (row: string) =>
@@ -314,6 +372,19 @@ const processor = (o: {
           table.groups.set(row, (before ?? 0) + g.count);
           table.writes++;
           return Effect.succeed(before === undefined);
+        }),
+      definition: (d) =>
+        Effect.suspend(() => {
+          const row = `${d.pk} ${d.sk}`;
+          if (fail(row)) return Effect.fail(failure(row));
+          table.definitions.push(row);
+          table.writes++;
+          return Effect.void;
+        }),
+      late: (day) =>
+        Effect.sync(() => {
+          table.late.push(`${day.pk} ${day.sk}`);
+          table.writes++;
         }),
       alert: (g) => Effect.sync(() => void table.alerts.push(g.sk)),
       list: (items) =>
@@ -508,31 +579,64 @@ describe('telemetry processor', () => {
 
   it.effect('goes on from the writes a failed run made, and alerts once on a group it found new', () =>
     Effect.gen(function* () {
-      const batch = [req('todo', 'prod'), err('todo', 'prod', 'fp1'), metric('todo', 'prod', 'cart')];
+      const batch = [
+        req('todo', 'prod', { uses: [{ op: 'db.query', name: 'items', n: 2, ms: 8 }] }),
+        coll('todo', 'prod', 'items'),
+        err('todo', 'prod', 'fp1'),
+        metric('todo', 'prod', 'cart'),
+      ];
+      const hour = telemetryKeys.time(Date.parse('2026-11-14T10:00:00.000Z'));
+      const calls = row(telemetryKeys.uses('todo', 'prod'), hour);
+      const definition = row(telemetryKeys.collections('todo', 'prod'), 'items');
       const objects = { [KEY]: buffer(record(payload(web('todo', 'prod'), batch))) };
       const clean = processor({ objects });
       yield* clean.run((s) => s.buffer({ bucket: BUCKET, key: KEY }, plenty));
 
-      // The minute's stage row and the hour's metric row are throttled past the SDK's retries once.
-      const flaky = new Set([
-        row('m#todo#prod#1m'),
-        row('c#todo#prod#1h', `${telemetryKeys.time(Date.parse('2026-11-14T10:00:00.000Z'))}#cart`),
-      ]);
+      // The minute's stage row, the hour's calls and the definition are throttled past the SDK's retries
+      // once.
+      const flaky = new Set([row('m#todo#prod#1m'), calls, definition]);
       const p = processor({ objects, fail: (r) => flaky.delete(r) });
       const first = yield* Effect.exit(p.run((s) => s.buffer({ bucket: BUCKET, key: KEY }, plenty)));
       assert.isTrue(Exit.isFailure(first));
-      assert.strictEqual(p.table.writes, clean.table.writes - 2);
+      assert.strictEqual(p.table.writes, clean.table.writes - 3);
       // Released with what got in, for the retry.
       assert.isUndefined(p.ledger.get(KEY)?.owner);
-      assert.strictEqual(p.ledger.get(KEY)?.progress.applied.length, clean.table.writes - 2);
+      assert.strictEqual(p.ledger.get(KEY)?.progress.applied.length, clean.table.writes - 3);
       assert.deepStrictEqual(p.table.alerts, ['fp1']);
 
       const retry = yield* p.run((s) => s.buffer({ bucket: BUCKET, key: KEY }, plenty));
-      assert.strictEqual(retry.writes, 2);
+      assert.strictEqual(retry.writes, 3);
       assert.deepStrictEqual(new Map(p.table.rows), new Map(clean.table.rows));
+      assert.deepStrictEqual(Object.values(p.table.rows.get(calls)!), [2, 8]);
+      assert.deepStrictEqual(p.table.definitions, [definition]);
       assert.deepStrictEqual([...p.table.groups], [[`${telemetryKeys.errors('todo', 'prod')} fp1`, 1]]);
       assert.deepStrictEqual(p.table.alerts, ['fp1']);
       assert.isDefined(p.ledger.get(KEY)?.done);
+    }),
+  );
+
+  it.effect('marks a day only once every line of it is in, the ones a failed run left too', () =>
+    Effect.gen(function* () {
+      // The day after the batch's.
+      yield* TestClock.setTime(Date.parse('2026-11-15T09:00:00.000Z'));
+      const batch = [req('todo', 'prod', { uses: [{ op: 'db.query', name: 'items', n: 2, ms: 8 }] })];
+      const calls = row(
+        telemetryKeys.uses('todo', 'prod'),
+        telemetryKeys.time(Date.parse('2026-11-14T10:00:00.000Z')),
+      );
+      const flaky = new Set([calls]);
+      const p = processor({
+        objects: { [KEY]: buffer(record(payload(web('todo', 'prod'), batch))) },
+        fail: (r) => flaky.delete(r),
+      });
+      const run = Effect.exit(p.run((s) => s.buffer({ bucket: BUCKET, key: KEY }, plenty)));
+      assert.isTrue(Exit.isFailure(yield* run));
+      assert.deepStrictEqual([p.table.rows.has(calls), p.table.late], [false, []]);
+      assert.isTrue(Exit.isSuccess(yield* run));
+      assert.deepStrictEqual(
+        [p.table.rows.has(calls), p.table.late],
+        [true, ['xd#todo#prod 2026-11-14T00:00:00.000Z']],
+      );
     }),
   );
 
@@ -569,7 +673,10 @@ describe('telemetry processor', () => {
     const events = metrics.map((l) => JSON.parse(l.message) as TelemetryEvent);
     return {
       objects: { [KEY]: buffer(record(payload(worker('todo', 'prod'), metrics))) },
-      writes: batchWrites(aggregate(events, () => undefined)),
+      writes: batchWrites(
+        aggregate(events, () => undefined),
+        T,
+      ),
     };
   };
 

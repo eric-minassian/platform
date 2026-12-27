@@ -6,6 +6,12 @@
     <meta name="color-scheme" content="light dark" />
     <style>
       /*
+       * The order of the stylesheets' layers, whichever arrives first. Pages' own styles come after the
+       * components they adjust and before utilities: a page's rule wins over a component's without
+       * out-specifying it.
+       */
+      @layer theme, base, components, pages, utilities;
+      /*
        * Before the stylesheet arrives: the canvas in the chosen scheme, and the
        * copy of the signed-out page (for clients that don't run scripts) hidden.
        */

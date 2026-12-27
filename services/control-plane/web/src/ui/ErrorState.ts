@@ -2,7 +2,7 @@
  * A read that failed, said the one way every page and card says it, in place
  * of what it would have shown: what couldn't be loaded ("Couldn't load the
  * apps"), why in plain words, and Retry, which reads everything on screen
- * again. An answer this console can't read would come back the same, so it
+ * again (`Retry.ts`). An answer this console can't read would come back the same, so it
  * offers Reload instead, for the console the platform serves now. The API's
  * status code stays out of the sentence, in its tooltip. Amber, as the top
  * bar's "Some reads failed" is: a read that failed is a warning about what's
@@ -10,11 +10,13 @@
  *
  * A failure takes one of three sizes, by how much of the screen its read fills:
  *
- * 1. The page's: `ErrorState` alone, an empty state's shape, when the read the
- *    whole page shows failed and there's nothing else to show.
- * 2. A card's: `ErrorState` with `inline`, one row in the card's body, which
- *    keeps its height (`height`, or the body's own room): a chart (charts'
- *    `ChartFailed`), a list, a breakdown.
+ * 1. The page's: `ErrorState` alone, an empty state's shape and never in a
+ *    card, when the one read a page is about failed (an issue, a flag, the
+ *    map) and there's nothing else to show.
+ * 2. A card's or a list's: `ErrorState` with `inline`. In a card it's one row
+ *    in the body, which keeps its height (`height`, or the body's own room): a
+ *    chart (charts' `ChartFailed`), a breakdown. A list says it where its first
+ *    row would be, in the list's own frame, a page's only list too.
  * 3. A figure's or a cell's: `Unread` or `UnreadCell`, "—" where the value
  *    would be. The row of the card or page that read it says why and offers
  *    Retry, once.
@@ -29,16 +31,16 @@ import { Html } from 'effect/ui/html';
 import { Tooltip } from 'effect/ui/kit';
 import { ApiFailure } from '#domain/errors';
 import { isUnreadable } from '../api/ConsoleClient.ts';
-import { RetryReads } from '../queries/refresh.ts';
 import { Icon } from './Icon.ts';
 import { Button } from './parts.ts';
+import { RetryButton } from './Retry.ts';
 
 /** Why a read failed, for a person: no status codes. */
 export const failureReason = (failure: ApiFailure | undefined): string => {
   if (failure === undefined) return 'Something went wrong reading it.';
   switch (failure.kind) {
     case 'unreachable':
-      return "Couldn't reach the platform. Check your connection.";
+      return 'Couldn’t reach the platform. Check your connection.';
     case 'server':
       return 'The platform ran into a problem. Try again in a moment.';
     case 'unauthenticated':
@@ -81,8 +83,6 @@ export const ErrorState = Html.component({
     flush: Schema.optional(Schema.Boolean),
     /** The read is being asked again. */
     waiting: Schema.optional(Schema.Boolean),
-    /** The page's own heading: a page that is only this failure (an app that couldn't be read). */
-    heading: Schema.optional(Schema.Boolean),
     /**
      * Its card asks the read again itself (`Retried`): a list's next page, which reading everything
      * on screen again wouldn't load.
@@ -95,27 +95,31 @@ export const ErrorState = Html.component({
 }).make({
   init: () => null,
   update: {
-    ClickedRetry: ($) => ($.props.own ? $.emit(ErrorStateEvents.Retried()) : $.run(RetryReads.make())),
+    ClickedRetry: ($) => $.emit(ErrorStateEvents.Retried()),
     ClickedReload: ($) => $.run(ReloadConsole.make().pipe(Command.asNoop)),
   },
   view: (h) => {
     const { title, failure, inline, height, flush, waiting } = h.props;
     const reload = isUnreadable(failure);
-    const retrying = !reload && (waiting === true || (h.props.own !== true && h.isRunning(RetryReads)));
-    const press = () =>
-      reload ? ErrorStateMessage.ClickedReload() : retrying ? undefined : ErrorStateMessage.ClickedRetry();
-    const label = reload ? 'Reload' : retrying ? 'Retrying…' : 'Retry';
-    const retry = Button(h, { size: 's', icon: 'refresh', spinning: retrying, disabled: retrying })
-      .attr('aria-busy', retrying ? 'true' : undefined)
-      .on('click', press)
-      .children(label);
+    const again =
+      reload || h.props.own
+        ? (inline
+            ? h.button.class('btn-inline').attr('type', 'button')
+            : Button(h, { size: 's', icon: 'refresh-cw' })
+          )
+            .on('click', reload ? ErrorStateMessage.ClickedReload() : ErrorStateMessage.ClickedRetry())
+            .children(reload ? 'Reload' : 'Retry')
+        : RetryButton(h, {
+            key: 'retry',
+            props: { size: 's', ...(inline ? { look: 'inline' } : {}), ...(waiting ? { waiting } : {}) },
+          });
     if (inline) {
       return h.div
         .class('error-row', height !== undefined && 'content-center justify-center', flush && 'p-0')
         .attr('role', 'alert')
         .style(height === undefined ? {} : { minHeight: `${height}px` })
         .children(
-          Icon(h, 'status-warning', 's'),
+          Icon(h, 'triangle-exclamation-point', 's'),
           // The title and Retry run as one line of text beside the icon: where it wraps (a phone's
           // chart), it wraps under itself, and the icon stays on its first line.
           h.span.class('error-row-body').children(
@@ -124,11 +128,7 @@ export const ErrorState = Html.component({
               .attr('title', [failureReason(failure), detailOf(failure)].filter(Boolean).join(' · '))
               .children(title),
             h.span.class('sr-only').children(`. ${failureReason(failure)}`),
-            h.button
-              .class('btn-inline')
-              .attrs({ type: 'button', 'aria-disabled': retrying ? 'true' : undefined })
-              .on('click', press)
-              .children(label),
+            again,
           ),
         );
     }
@@ -136,12 +136,10 @@ export const ErrorState = Html.component({
       .class('empty')
       .attr('role', 'alert')
       .children(
-        h.span.class('empty-icon').attr('data-tone', 'warn').children(Icon(h, 'status-warning')),
-        h.props.heading
-          ? h.h1.class('empty-title').children(title)
-          : h.p.class('empty-title').children(title),
+        h.span.class('empty-icon').attr('data-tone', 'warn').children(Icon(h, 'triangle-exclamation-point')),
+        h.p.class('empty-title').children(title),
         h.div.class('empty-body').attr('title', detailOf(failure)).children(failureReason(failure)),
-        h.div.class('empty-action').children(retry),
+        h.div.class('empty-action').children(again),
       );
   },
 });

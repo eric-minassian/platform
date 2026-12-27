@@ -12,12 +12,14 @@
  */
 import {
   ANALYTICS_EVENT_PATTERN,
-  BOOLEAN_VARIANTS,
   type Experiment,
   type ExperimentGoal,
   FLAGS_SK,
   type FlagsDocument,
   type FlagState,
+  flagVariants,
+  isFlagUser,
+  MAX_FLAG_USERS,
   newFlagState,
   type ResolvedManifest,
   type StartExperimentRequest,
@@ -33,18 +35,6 @@ import { TelemetryTable } from './repos/telemetry.ts';
 
 /** Declared flags, as a resolved manifest has them. */
 export type DeclaredFlags = ResolvedManifest['flags'];
-
-/** A flag's variants: its declared ones, or `false`, `true`. */
-export const variantsOf = (state: Pick<FlagState, 'variants'>): ReadonlyArray<string> =>
-  state.variants ?? BOOLEAN_VARIANTS;
-
-/** Overrides a flag keeps at most. */
-export const MAX_FLAG_USERS = 100;
-
-/** A user hash as `req` lines carry it (`fingerprint([sub])`). */
-const USER_HASH = /^[0-9a-f]{8}$/;
-/** Enough of an email to pin a user by: one `@`, no spaces, no quotes. */
-const EMAIL = /^[^\s@"\\]{1,64}@[^\s@"\\]{1,190}$/;
 
 /** A random bucketing salt: a new one reshuffles who gets what. */
 export function newSalt(): string {
@@ -69,7 +59,7 @@ const without = <T extends object, K extends keyof T>(o: T, ...keys: K[]): Omit<
  */
 export function withVariants(state: FlagState, variants: ReadonlyArray<string> | undefined): FlagState {
   const next: FlagState = variants ? { ...state, variants: [...variants] } : without(state, 'variants');
-  const known = new Set(variantsOf(next));
+  const known = new Set(flagVariants(next));
   const split = next.split && Object.fromEntries(Object.entries(next.split).filter(([v]) => known.has(v)));
   const users = next.users && Object.fromEntries(Object.entries(next.users).filter(([, v]) => known.has(v)));
   return {
@@ -159,7 +149,7 @@ export function updateFlag(
   state: FlagState,
   change: UpdateFlagRequest,
 ): FlagState | { readonly error: string } {
-  const variants = variantsOf(state);
+  const variants = flagVariants(state);
   if (state.experiment) {
     const owned = (['enabled', 'rollout', 'serve'] as const).filter(
       (k) => change[k] !== undefined && change[k] !== state[k],
@@ -178,8 +168,7 @@ export function updateFlag(
     users = {};
     for (const [key, variant] of entries) {
       const who = key.trim().toLowerCase();
-      if (!USER_HASH.test(who) && !EMAIL.test(who))
-        return { error: `${JSON.stringify(key)} is neither an email nor a user hash` };
+      if (!isFlagUser(who)) return { error: `${JSON.stringify(key)} is neither an email nor a user hash` };
       if (!variants.includes(variant))
         return { error: `${key} must get one of ${variants.join(', ')}, not ${JSON.stringify(variant)}` };
       users[who] = variant;
@@ -233,7 +222,7 @@ export function startExperiment(
   if (state.experiment) return { error: `experiment ${state.experiment.id} is already running on this flag` };
   const goalProblem = checkGoal(request.goal, o.events);
   if (goalProblem) return { error: goalProblem };
-  const variants = variantsOf(state);
+  const variants = flagVariants(state);
   const equal = Math.round((100 / variants.length) * 100) / 100;
   const split = request.split ?? Object.fromEntries(variants.map((v) => [v, equal]));
   for (const [variant, weight] of Object.entries(split)) {
@@ -279,7 +268,7 @@ export function stopExperiment(
   o: { readonly ship?: string | undefined; readonly now: number; readonly by: string },
 ): { readonly state: FlagState; readonly experiment: Experiment } | { readonly error: string } {
   if (experiment.status !== 'running') return { error: `experiment ${experiment.id} has already stopped` };
-  const variants = variantsOf(state);
+  const variants = flagVariants(state);
   if (o.ship !== undefined && !variants.includes(o.ship))
     return { error: `ship must be one of ${variants.join(', ')}` };
   const rest = without(state, 'experiment', 'split');

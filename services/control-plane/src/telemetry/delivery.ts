@@ -61,7 +61,6 @@ const DataMessage = Schema.Struct({
   logStream: Schema.optional(Schema.Unknown),
   logEvents: Schema.optional(Schema.Array(Schema.Unknown)),
 });
-const decodeDataMessage = Schema.decodeUnknownOption(DataMessage);
 const decodeDataMessageJson = Schema.decodeUnknownOption(Schema.fromJsonString(DataMessage));
 const isEvent = Schema.is(LogEvent);
 
@@ -70,14 +69,6 @@ const toPayload = (m: typeof DataMessage.Type): LogsPayload => ({
   logStream: Predicate.isString(m.logStream) ? m.logStream : '',
   logEvents: (m.logEvents ?? []).filter(isEvent),
 });
-
-/**
- * A decoded subscription payload as `LogsPayload`; undefined for a control message (CloudWatch
- * Logs checks a destination with one) and anything that isn't a payload.
- */
-export function logsPayload(value: unknown): LogsPayload | undefined {
-  return Option.getOrUndefined(Option.map(decodeDataMessage(value), toPayload));
-}
 
 /**
  * The payloads in an object Firehose wrote: its records end to end, each one payload as CloudWatch

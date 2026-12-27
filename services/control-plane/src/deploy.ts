@@ -9,13 +9,16 @@ import {
   DEPLOYMENT_HEADER,
   DEPLOYMENT_PIN_SECONDS,
   type DeploymentEventEntry,
+  manifestChanges,
   pinnable,
   PROD_STAGE,
   type ResolvedManifest,
   type RollbackResponse,
   type RouteRecord,
   signDeploymentPin,
+  STAGE_SWITCHES_KEPT,
   stageHost,
+  type StageSwitch,
   webComputeFor,
 } from '@ericminassian/platform-core';
 import { parseManifest } from '@ericminassian/platform-core/parse-manifest';
@@ -48,8 +51,10 @@ import { EDGE_TIMEOUT_SECONDS, waitForEdge } from './edge.ts';
 import { type DeclaredFlags, Flags, flagsDuring } from './flags.ts';
 import { stageCompute } from './records.ts';
 import type { DeploymentItem, DeploymentSummary, StageItem } from './records.ts';
+import { Removal } from './removal.ts';
 import { Apps } from './repos/apps.ts';
 import { Deployments } from './repos/deployments.ts';
+import { Mutes } from './repos/mutes.ts';
 import { Orgs } from './repos/orgs.ts';
 import { Stages } from './repos/stages.ts';
 import type { Patch } from './repos/state.ts';
@@ -140,13 +145,20 @@ export class Deployer extends Context.Service<
   {
     /** Runs a queued deployment; a second run of the same one does nothing. */
     run(id: string): Effect.Effect<void>;
-    /** Tears a stage down (prod keeps its data); fails, so the job retries, if the engine fails. */
+    /**
+     * Tears a stage down (prod keeps its data), and with its last one an app that's being deleted.
+     * Fails when the engine does, and the stage says why.
+     */
     destroy(app: string, stage: string): Effect.Effect<void, DeployFailed>;
-    /** Points a stage back at an earlier successful deployment (default: the previous one). */
+    /**
+     * Points a stage back at an earlier successful deployment (default: the previous one), for the
+     * member `by`.
+     */
     rollback(
       app: string,
       stage: string,
       toDeployment?: string,
+      by?: string,
     ): Effect.Effect<RollbackResponse, RollbackRefused>;
   }
 >()('@ericminassian/platform-control-plane/Deployer') {
@@ -163,7 +175,9 @@ export class Deployer extends Context.Service<
     | StageEngine
     | Apps
     | Deployments
+    | Mutes
     | Orgs
+    | Removal
     | Stages
   > = Layer.effect(
     Deployer,
@@ -178,7 +192,9 @@ export class Deployer extends Context.Service<
       const stageAccess = yield* StageAccess;
       const appRepo = yield* Apps;
       const deploymentRepo = yield* Deployments;
+      const mutes = yield* Mutes;
       const orgRepo = yield* Orgs;
+      const removal = yield* Removal;
       const stageRepo = yield* Stages;
 
       /** The access key the app's record calls for on `stage`, for the route the engine writes. */
@@ -269,10 +285,10 @@ export class Deployer extends Context.Service<
           ),
         );
 
-      /** What the deployment now live on a stage declares (nothing without one). */
-      const liveFlags = Effect.fnUntraced(function* (deploymentId: string | undefined) {
-        if (!deploymentId) return {};
-        return Option.getOrUndefined(yield* deploymentRepo.get(deploymentId))?.manifest?.flags ?? {};
+      /** The config of the deployment now live on a stage (none without one). */
+      const liveManifest = Effect.fnUntraced(function* (deploymentId: string | undefined) {
+        if (!deploymentId) return undefined;
+        return Option.getOrUndefined(yield* deploymentRepo.get(deploymentId))?.manifest;
       });
 
       /**
@@ -418,14 +434,11 @@ export class Deployer extends Context.Service<
           if ('note' in choice && choice.note) push({ level: 'warn', msg: choice.note });
         }
 
+        const live = yield* liveManifest(previous?.currentDeployment);
         // The new code reads its flags from the document as soon as it serves.
-        const created = yield* flagsBefore(
-          app,
-          stage,
-          yield* liveFlags(previous?.currentDeployment),
-          manifest.flags,
-          dep.actor,
-        ).pipe(Effect.mapError((message) => new DeployFailed({ message })));
+        const created = yield* flagsBefore(app, stage, live?.flags ?? {}, manifest.flags, dep.actor).pipe(
+          Effect.mapError((message) => new DeployFailed({ message })),
+        );
         if (created.length)
           push({ level: 'info', msg: `new flags, off until they're turned on: ${created.join(', ')}` });
 
@@ -448,7 +461,7 @@ export class Deployer extends Context.Service<
             const route = r.route;
             // None while the host is answered elsewhere: a request carrying it would reach the
             // distribution that answers the name, never this router.
-            if (elsewhere || !route?.pk || !pinnable(served, route)) return Effect.succeed(undefined);
+            if (elsewhere || !route?.pk || !pinnable(served, route)) return Effect.undefined;
             const key = route.pk;
             return Effect.flatMap(Clock.currentTimeMillis, (now) =>
               Effect.promise(() =>
@@ -526,7 +539,7 @@ export class Deployer extends Context.Service<
                   const seconds = ((yield* Clock.currentTimeMillis) - start) / 1000;
                   return { ...(ok ? { servedAt: yield* nowIso } : {}), seconds } satisfies EdgeSeen;
                 })
-              : Effect.succeed(undefined),
+              : Effect.undefined,
           ),
           Effect.forkIn(observing),
         );
@@ -559,17 +572,19 @@ export class Deployer extends Context.Service<
         yield* Fiber.join(recorded);
         yield* convergeAccess(app);
         yield* syncFlags(app, stage, manifest, dep.actor, push);
+        // What its config changed, against the one it took over from.
+        const changes = live && manifestChanges(live, manifest);
         const pinned = yield* pin;
         if (pinned) {
           // The event log closes when this returns, and `plat deploy` reads the pin with the URL.
           yield* Deferred.await(announced);
           push({ level: 'info', msg: `live at ${result.url} as each edge picks up the route` });
-          return { result, manifest, pin: pinned, edge: edgeCheck };
+          return { result, manifest, changes, pin: pinned, edge: edgeCheck };
         }
         const seen = yield* Fiber.join(edgeCheck);
         if (seen) push(edgeServed(seen));
         push({ level: 'info', msg: `live at ${result.url}` });
-        return { result, manifest, servedAt: seen?.servedAt };
+        return { result, manifest, changes, servedAt: seen?.servedAt };
       });
 
       /**
@@ -649,6 +664,12 @@ export class Deployer extends Context.Service<
                 Effect.gen(function* () {
                   const newer = yield* awaitTurn(found.value, push);
                   if (newer) return { superseded: newer };
+                  // What it would make for an app deleted since it was started, nothing would delete.
+                  const record = Option.getOrUndefined(yield* appRepo.get(app, true));
+                  if (!record || record.deleting)
+                    return yield* new DeployFailed({
+                      message: `${app} ${record ? 'is being' : 'was'} deleted`,
+                    });
                   // Read once its turn came: an earlier deployment may have just changed it.
                   return yield* deployStage(found.value, yield* stageRepo.get(app, stage), push, observing);
                 }),
@@ -681,6 +702,7 @@ export class Deployer extends Context.Service<
                 finishedAt: yield* nowIso,
                 url: result.url,
                 manifest,
+                changes: done.changes,
                 route: result.route,
                 compute: result.compute,
                 revisionId: result.webFunction?.revisionId,
@@ -720,10 +742,11 @@ export class Deployer extends Context.Service<
             finishedAt: yield* nowIso,
             error: failureMessage(outcome.cause),
           });
+          const now = Option.getOrUndefined(yield* stageRepo.get(app, stage, true));
+          // Asked to be destroyed since this deployment was started: what that makes of it stands.
+          if (now?.status === 'destroying' || now?.status === 'destroyed') return;
           // The previous deployment (if any) is still live: failures never flip the route.
-          const now = yield* stageRepo.get(app, stage);
-          const live = Option.isSome(now) && now.value.currentDeployment !== undefined;
-          yield* stageRepo.update(app, stage, { status: live ? 'active' : 'failed' });
+          yield* stageRepo.update(app, stage, { status: now?.currentDeployment ? 'active' : 'failed' });
         },
         (effect, id) => Effect.annotateLogs(Effect.scoped(effect), { deployment: id }),
       );
@@ -746,23 +769,37 @@ export class Deployer extends Context.Service<
           );
           if (Exit.isFailure(destroyed)) {
             yield* Effect.logError('destroy failed', destroyed.cause);
-            yield* stageRepo.update(app, stage, { status: 'failed' });
+            yield* stageRepo.update(app, stage, {
+              status: 'failed',
+              destroyError: failureMessage(destroyed.cause),
+            });
             return yield* Effect.failCause(destroyed.cause);
           }
-          // Prod keeps its data through a destroy, its flags' rules and experiments too. The
-          // stage is gone by now, so rules left behind are only a warning: they'd come back if
-          // the stage were deployed again.
+          // Prod keeps its data through a destroy, its flags' rules and experiments too, and which
+          // issues are muted. The stage is gone by now, so what's left behind is only a warning: it
+          // would come back if the stage were deployed again.
           if (stage !== 'prod')
-            yield* flags
-              .removeStage(app, stage)
-              .pipe(
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("could not delete a destroyed stage's flags", cause),
-                ),
-              );
-          return yield* stageRepo
-            .update(app, stage, { status: 'destroyed', route: undefined, previousRoute: undefined })
-            .pipe(Effect.asVoid);
+            yield* Effect.all([flags.removeStage(app, stage), mutes.removeAll(app, stage)], {
+              discard: true,
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("could not delete a destroyed stage's flags and mutes", cause),
+              ),
+            );
+          yield* stageRepo.update(app, stage, {
+            status: 'destroyed',
+            route: undefined,
+            previousRoute: undefined,
+            destroyError: undefined,
+          });
+          // The last stage of an app being deleted takes it along. The stage is gone either way, and
+          // the watchdog finishes what this can't.
+          return yield* removal.finish(app).pipe(
+            Effect.asVoid,
+            Effect.catchCause((cause) =>
+              Effect.logWarning('an app being deleted was not removed after its last stage', cause),
+            ),
+          );
         },
         (effect, app, stage) => Effect.annotateLogs(effect, { app, stage }),
       );
@@ -773,6 +810,7 @@ export class Deployer extends Context.Service<
         app: string,
         stage: string,
         toDeployment?: string,
+        by?: string,
       ) {
         const current = Option.getOrUndefined(yield* stageRepo.get(app, stage));
         if (!current?.currentDeployment) return yield* refuse(`${app}/${stage} has no live deployment`);
@@ -791,7 +829,7 @@ export class Deployer extends Context.Service<
         yield* flagsBefore(
           app,
           stage,
-          yield* liveFlags(current.currentDeployment),
+          (yield* liveManifest(current.currentDeployment))?.flags ?? {},
           target.manifest?.flags ?? {},
           'rollback',
         ).pipe(
@@ -820,6 +858,11 @@ export class Deployer extends Context.Service<
             ...(target.responseHeaders ? { responseHeaders: target.responseHeaders } : {}),
           })
           .pipe(Effect.catchTag('DeployFailed', (e) => refuse(e.message)));
+        const switched: StageSwitch = {
+          at: yield* nowIso,
+          from: current.currentDeployment,
+          ...(by ? { by } : {}),
+        };
         // Rolling back restores the target's mode too.
         const compute = stageCompute(target);
         const elsewhere = yield* elsewhereFor(app, stage);
@@ -838,7 +881,14 @@ export class Deployer extends Context.Service<
           ...(target.url ? { url: target.url } : {}),
         });
         yield* convergeAccess(app);
-        yield* deploymentRepo.update(app, current.currentDeployment, { status: 'rolled_back' });
+        // Going forward again, to one rolled back before, is no rollback of the one it leaves. Ids
+        // sort by creation time.
+        if (targetId < current.currentDeployment)
+          yield* deploymentRepo.update(app, current.currentDeployment, { status: 'rolled_back' });
+        yield* deploymentRepo.update(app, targetId, {
+          switchedTo: [...(target.switchedTo ?? []), switched].slice(-STAGE_SWITCHES_KEPT),
+          ...(target.status === 'rolled_back' ? { status: 'succeeded' as const } : {}),
+        });
         // The flags document follows the deployment now live: the flags it declares.
         if (target.manifest)
           yield* flags

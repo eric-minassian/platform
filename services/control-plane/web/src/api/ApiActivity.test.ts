@@ -56,6 +56,17 @@ describe('API activity', () => {
     }).pipe(Effect.provide(ApiActivity.layer)),
   );
 
+  it.effect('remembers when a page’s own reads answered, not every one ever made', () =>
+    Effect.gen(function* () {
+      yield* settle('ok', '/long-ago');
+      for (let n = 0; n < 200; n++) yield* settle('ok', `/${n}`);
+      yield* settle('server', '/199');
+      expect((yield* status)?.dataFrom).toBeTypeOf('number');
+      yield* settle('server', '/long-ago');
+      expect((yield* status)?.dataFrom).toBeNull();
+    }).pipe(Effect.provide(ApiActivity.layer)),
+  );
+
   it.effect("another page forgets the last one's failures", () =>
     Effect.gen(function* () {
       yield* settle('server', '/gone');
@@ -65,15 +76,18 @@ describe('API activity', () => {
     }).pipe(Effect.provide(ApiActivity.layer)),
   );
 
-  it.effect('names the reads that failed, each once, for the notice', () =>
+  it.effect('names the reads that failed, each once and with why, for the notice', () =>
     Effect.gen(function* () {
       yield* settle('server', 'http://console/v1/apps/atlas/metrics?range=24h');
       yield* settle('server', 'http://console/v1/apps/atlas/metrics?range=7d');
-      yield* settle('server', 'http://console/v1/apps/atlas/routes');
       yield* settle('ok', 'http://console/v1/apps/atlas/deployments');
-      expect((yield* status)?.reads).toEqual(['Traffic', 'Routes']);
+      yield* settle('offline', 'http://console/v1/apps/atlas/routes');
+      expect((yield* status)?.reads).toEqual([
+        { name: 'Traffic', why: 'server' },
+        { name: 'Routes', why: 'offline' },
+      ]);
       yield* settle('ok', 'http://console/v1/apps/atlas/routes');
-      expect((yield* status)?.reads).toEqual(['Traffic']);
+      expect((yield* status)?.reads).toEqual([{ name: 'Traffic', why: 'server' }]);
     }).pipe(Effect.provide(ApiActivity.layer)),
   );
 
