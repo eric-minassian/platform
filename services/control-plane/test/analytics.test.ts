@@ -3,6 +3,7 @@ import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { assert, it as effect } from '@effect/vitest';
 import {
   type AnalyticsStep,
+  canNarrowTo,
   type DeploymentRecord,
   type ResolvedManifest,
   type SeriesQuery,
@@ -18,11 +19,15 @@ import { describe, it } from 'vitest';
 import {
   breakdownQuery,
   checkFilters,
+  checkWhere,
   experimentCountsOf,
   experimentQuery,
   eventLinesQuery,
   eventPropNamesOf,
   eventPropsQuery,
+  eventSeriesOf,
+  eventSeriesQueries,
+  eventUsersQuery,
   filterConditions,
   funnelOf,
   funnelQuery,
@@ -32,6 +37,7 @@ import {
   sampleShare,
   sessionCountsQuery,
   sessionLinesQuery,
+  sessionPathsQuery,
   sessionsOf,
   sessionsQuery,
   sessionsWithQuery,
@@ -40,6 +46,8 @@ import {
   userSample,
   vitalElementsQuery,
   vitalPagesOf,
+  vitalVisitsOf,
+  vitalVisitsQuery,
   vitalsQueries,
   vitalSummariesOf,
 } from '../src/analytics/queries.ts';
@@ -70,13 +78,13 @@ import {
   apiTest,
   awsLayer,
   memoryState,
-  refusal,
   platform,
+  refusal,
   runtime,
   settingsLayer,
-  type TestServices,
+  shop,
   testServices,
-  type SeedApp,
+  type TestServices,
 } from './support.ts';
 
 const T = Date.parse('2026-11-14T10:15:30.000Z');
@@ -489,23 +497,35 @@ describe('analytics from rollups', () => {
   it('sums minute rows into the range’s buckets', () => {
     const from = Math.floor(T / HOUR) * HOUR;
     const series = analyticsSeries(
-      [b(from + 60_000, { views: 2, sessions: 1 }), b(from + 120_000, { views: 3, visitors: 1 })],
+      [
+        b(from + 60_000, { views: 2, sessions: 1, bounces: 2, visMs: 40 }),
+        b(from + 120_000, { views: 3, visitors: 1, visMs: 2 }),
+        // A visit from before the range that turned out to be more than a bounce, in it.
+        b(from + 40 * 60_000, { bounces: -1 }),
+      ],
       { from, to: from + HOUR - 1, res: '30m' },
     );
     assert.deepStrictEqual(series, [
-      { t: telemetryKeys.time(from), visitors: 1, views: 5, sessions: 1 },
-      { t: telemetryKeys.time(from + 30 * 60_000), visitors: 0, views: 0, sessions: 0 },
+      { t: telemetryKeys.time(from), visitors: 1, views: 5, sessions: 1, bounces: 1, visMs: 42 },
+      {
+        t: telemetryKeys.time(from + 30 * 60_000),
+        visitors: 0,
+        views: 0,
+        sessions: 0,
+        bounces: 0,
+        visMs: 0,
+      },
     ]);
   });
 
   it('breaks down by page, entry page and dimension, busiest first', () => {
     const pages = [
       { sk: `${hour}#/`, route: '/', views: 4, entries: 3, bounces: 1, visMs: 100 },
-      { sk: `${hour}#/b`, route: '/b', views: 9, visMs: 50 },
+      { sk: `${hour}#/b`, route: '/b', views: 9, visMs: 50, errors: 2 },
     ];
     assert.deepStrictEqual(toBreakdown(pages, 'page', 10), [
-      { value: '/b', views: 9, visMs: 50 },
-      { value: '/', views: 4, visMs: 100 },
+      { value: '/b', views: 9, visMs: 50, entries: 0, entryBounces: 0, errors: 2 },
+      { value: '/', views: 4, visMs: 100, entries: 3, entryBounces: 1, errors: 0 },
     ]);
     assert.deepStrictEqual(toBreakdown(pages, 'entry', 10), [{ value: '/', sessions: 3, bounces: 1 }]);
     const dims = [
@@ -544,9 +564,13 @@ describe('analytics from rollups', () => {
     assert.deepStrictEqual([lcp.vital, lcp.count, lcp.good, lcp.poor], ['lcp', 4, 0.75, 0.25]);
     assert.isNull(vitalSummaries(vitalHistograms([]))[1]!.p75);
     assert.deepStrictEqual(
-      vitalPages([rowsOf[0]!], 5).map((p) => [p.route, p.views]),
-      [['/', 3]],
+      vitalPages([rowsOf[0]!], 5).map((p) => [p.route, p.views, p.split]),
+      [['/', 3, { lcp: { good: 0.75, needsImprovement: 0, poor: 0.25 } }]],
     );
+    // The buckets behind the shares, for the vitals the page reported.
+    const hist = vitalPages([rowsOf[0]!], 5)[0]?.hist;
+    assert.deepStrictEqual(Object.keys(hist ?? {}), ['lcp']);
+    assert.deepStrictEqual([hist?.lcp?.[0], hist?.lcp?.[8]], [3, 1]);
     const [mobile] = vitalDevices([rowsOf[1]!]);
     assert.deepStrictEqual([mobile?.device, mobile?.views, (mobile?.lcp ?? 0) > 4000], ['mobile', 2, true]);
   });
@@ -569,16 +593,22 @@ describe('analytics from rollups', () => {
     ]);
   });
 
-  it('sums exposures by flag and variant', () => {
+  it('counts exposures by flag and variant, an hour at a time', () => {
+    const at = (n: number) => telemetryKeys.time(Date.parse('2026-11-28T00:00:00Z') + n * 3_600_000);
     assert.deepStrictEqual(
       [
-        ...exposuresByFlag([
-          { sk: 't1#f#a', flag: 'f', variant: 'a', count: 2 },
-          { sk: 't2#f#a', flag: 'f', variant: 'a', count: 3 },
-          { sk: 't1#f#b', flag: 'f', variant: 'b', count: 1 },
-        ]),
+        ...exposuresByFlag(
+          [
+            { sk: `${at(1)}#f#a`, flag: 'f', variant: 'a', count: 2 },
+            { sk: `${at(3)}#f#a`, flag: 'f', variant: 'a', count: 3 },
+            { sk: `${at(1)}#f#b`, flag: 'f', variant: 'b', count: 1 },
+            { sk: `${at(9)}#f#b`, flag: 'f', variant: 'b', count: 9 },
+          ],
+          Date.parse('2026-11-28T01:20:00Z'),
+          Date.parse('2026-11-28T04:00:00Z'),
+        ),
       ],
-      [['f', { a: 5, b: 1 }]],
+      [['f', { a: [2, 0, 3], b: [1, 0, 0] }]],
     );
   });
 
@@ -690,6 +720,18 @@ describe('analytics queries', () => {
       vitalElementsQuery({ vital: 'inp', from: 0, to: 1, limit: 5 }),
       eventPropsQuery({ name: 'signup', prop: 'plan', from: 0, to: 1, limit: 5 }),
       eventLinesQuery({ name: 'signup', from: 0, to: 1 }),
+      eventUsersQuery({ from: 0, to: 1 }),
+      ...Object.values(
+        eventSeriesQueries({
+          name: 'signup',
+          by: 'plan',
+          where: { prop: 'size', value: 'L' },
+          from: 0,
+          to: 1,
+          res: '1h',
+        }),
+      ).filter((q) => q !== undefined),
+      vitalVisitsQuery({ vital: 'lcp', route: '/', filters: [], from: 0, to: 1, limit: 5 }),
       funnelQuery({ steps, unit: 'session', from: 0, to: 1, keep: 10 }),
       funnelQuery({ steps, unit: 'user', from: 0, to: 1, count: true }),
       retentionQuery({ period: 'day', start: steps[0], return: steps[1], from: 0, to: 1, keep: 8 }),
@@ -697,6 +739,7 @@ describe('analytics queries', () => {
       sessionsQuery({ filters: { page: '/' }, from: 0, to: 1, limit: 5 }),
       sessionsWithQuery({ kind: 'err', from: 0, to: 1, limit: 5 }),
       sessionCountsQuery({ sids: ['s1'], from: 0, to: 1 }),
+      sessionPathsQuery({ sids: ['s1'], from: 0, to: 1 }),
       sessionLinesQuery('s1', 0, 1),
       experimentQuery({
         experiment: { flag: 'f', goal: { kind: 'page', route: '/' }, variants: ['false', 'true'] },
@@ -797,8 +840,14 @@ describe('analytics queries', () => {
     assert.include(v.pages, 'stats sum(isView) as views, pct(lcp, 75) as p75_lcp');
     assert.deepStrictEqual(Object.values(v).flatMap(aliasProblems), []);
     assert.deepStrictEqual(vitalPagesOf([{ route: '/', views: '3', p75_lcp: '2400.2', p75_cls: '0.1234' }]), [
-      { route: '/', views: 3, lcp: 2400, inp: null, cls: 0.123, fcp: null, ttfb: null },
+      { route: '/', views: 3, lcp: 2400, inp: null, cls: 0.123, fcp: null, ttfb: null, split: {} },
     ]);
+    assert.deepStrictEqual(
+      vitalPagesOf([{ route: '/', views: '3', lcp_n: '3', lcp_g: '1', lcp_p: '1' }])[0]?.split,
+      {
+        lcp: { good: 0.3333, needsImprovement: 0.3333, poor: 0.3333 },
+      },
+    );
     const [lcp, inp] = vitalSummariesOf({ lcp_n: '4', lcp_p75: '2612.5', lcp_g: '2', lcp_p: '1' });
     assert.deepStrictEqual(lcp, {
       vital: 'lcp',
@@ -960,6 +1009,12 @@ describe('analytics queries', () => {
         },
       ],
       [{ sid: 's1', errors: '1', events: '3', replays: '2', last: '9000' }],
+      [
+        { sid: 's1', route: '/' },
+        { sid: 's2', route: '/other' },
+        { sid: 's1', route: '/' },
+        { sid: 's1', route: '/b' },
+      ],
     );
     assert.deepStrictEqual(list, [
       {
@@ -974,8 +1029,97 @@ describe('analytics queries', () => {
         errors: 1,
         events: 3,
         replay: true,
+        path: ['/', '/b'],
       },
     ]);
+  });
+
+  it('counts an event over time, narrowed by one prop and split by another', () => {
+    const o = { name: 'signup', from: 0, to: HOUR, res: '30m' as const };
+    const q = eventSeriesQueries({ ...o, by: 'plan', where: { prop: 'size', value: '2' } });
+    // As text: the prop may have been a number.
+    assert.include(q.totals, 'fields concat(props.size, "") as wanted\n| filter wanted = "2"');
+    assert.include(q.groups, 'by bin(30m) as bucket, value');
+    assert.isUndefined(eventSeriesQueries(o).groups);
+    assert.throws(() => eventSeriesQueries({ ...o, by: 'a.b' }));
+    assert.throws(() => eventSeriesQueries({ ...o, where: { prop: 'size', value: '"' } }));
+    // What the console offers to press is what's taken here.
+    for (const value of ['"', '\\', 'a\nb', '\u2028', 'x'.repeat(201)]) {
+      assert.isFalse(canNarrowTo(value), JSON.stringify(value));
+      assert.isDefined(checkWhere({ prop: 'size', value }));
+    }
+    for (const value of ['', "it's", 'a/b', 'é', 'x'.repeat(200)]) {
+      assert.isTrue(canNarrowTo(value), JSON.stringify(value));
+      assert.isUndefined(checkWhere({ prop: 'size', value }));
+    }
+
+    const start = Math.floor(T / HOUR) * HOUR;
+    const at = (ms: number, f: Record<string, string>) => ({
+      // As Logs Insights writes a `bin()`.
+      bucket: new Date(start + ms).toISOString().replace('T', ' ').replace('Z', ''),
+      ...f,
+    });
+    const found = eventSeriesOf(
+      {
+        totals: [{ hits: '14', people: '5' }],
+        series: [at(0, { hits: '4', people: '3' }), at(HOUR / 2, { hits: '10', people: '4' })],
+        groups: [
+          at(HOUR / 2, { value: 'free', hits: '5' }),
+          at(HOUR / 2, { value: 'team', hits: '2' }),
+          at(HOUR / 2, { value: 'pro', hits: '2' }),
+          at(0, { value: 'pro', hits: '2' }),
+          at(0, { value: 'trial', hits: '1' }),
+          at(HOUR / 2, { hits: '1' }),
+          at(0, { value: '', hits: '1' }),
+        ],
+      },
+      [start, start + HOUR / 2],
+      '30m',
+    );
+    assert.deepStrictEqual([found.count, found.users], [14, 5]);
+    // The three commonest, then the lines without the prop; `trial` is in neither.
+    assert.deepStrictEqual(found.groups, [
+      { value: 'free', count: 5 },
+      { value: 'pro', count: 4 },
+      { value: 'team', count: 2 },
+      { value: null, count: 2 },
+    ]);
+    assert.deepStrictEqual(
+      found.series.map((b) => [b.count, b.users, b.groups]),
+      [
+        [4, 3, [0, 2, 0, 1]],
+        [10, 4, [5, 2, 2, 1]],
+      ],
+    );
+  });
+
+  it('finds a page’s slowest visits, each session once, on the line that carries the vital', () => {
+    const o = {
+      route: '/',
+      filters: [{ dim: 'device' as const, value: 'mobile' }],
+      from: 0,
+      to: 1,
+      limit: 2,
+    };
+    assert.include(vitalVisitsQuery({ ...o, vital: 'lcp' }), 't = "leave" and route = "/"');
+    assert.include(vitalVisitsQuery({ ...o, vital: 'ttfb' }), 't = "view" and route = "/"');
+    assert.include(vitalVisitsQuery({ ...o, vital: 'lcp' }), 'dev = "mobile"');
+    assert.deepStrictEqual(
+      vitalVisitsOf(
+        'cls',
+        [
+          { sid: 's1', at: '1000', worst: '0.61234', country: 'DE' },
+          { sid: 's1', at: '2000', worst: '0.5' },
+          { sid: 's2', at: '3000', worst: '0.4', user: 'abcd1234' },
+          { sid: 's3', at: '4000', worst: '0.3' },
+        ],
+        2,
+      ),
+      [
+        { sid: 's1', ts: new Date(1_000).toISOString(), value: 0.612, country: 'DE' },
+        { sid: 's2', ts: new Date(3_000).toISOString(), value: 0.4, user: 'abcd1234' },
+      ],
+    );
   });
 
   it('counts each variant’s units from first exposure, and their conversions after it', () => {
@@ -1270,14 +1414,6 @@ describe('visitor salts', () => {
 
 // ------------------------------------------------------------------ the API
 
-const shop: SeedApp = {
-  name: 'shop',
-  repo: 'bob/shop',
-  owners: ['bob'],
-  createdBy: 'bob',
-  createdAt: '2026-11-01T00:00:00Z',
-};
-
 const liveWith = (manifest: Partial<ResolvedManifest>): DeploymentItem => ({
   id: 'd1',
   app: 'shop',
@@ -1298,6 +1434,7 @@ const liveWith = (manifest: Partial<ResolvedManifest>): DeploymentItem => ({
     storage: [],
     storageOptions: {},
     secrets: [],
+    secretDescriptions: {},
     env: {},
     e2ee: false,
     flags: {},
@@ -1458,6 +1595,19 @@ describe('analytics API', () => {
             params: { app: AppName.make('shop'), name: 'signup' },
             query: { prop: 'a.b' },
           }),
+        ),
+        badRequest,
+      );
+      for (const query of [{ by: 'a.b' }, { where: { prop: 'size', value: 'x"' } }])
+        assert.deepStrictEqual(
+          yield* refusal(
+            bob.analytics.eventSeries({ params: { app: AppName.make('shop'), name: 'signup' }, query }),
+          ),
+          badRequest,
+        );
+      assert.deepStrictEqual(
+        yield* refusal(
+          bob.analytics.vitalVisits({ params: shopApp, query: { vital: 'lcp', route: 'home' } }),
         ),
         badRequest,
       );

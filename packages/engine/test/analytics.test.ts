@@ -22,7 +22,7 @@ import {
 } from '@ericminassian/platform-core';
 import { Schema } from 'effect';
 import { transformSync } from 'esbuild';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   clientNetwork,
   cloudWatchLogSink,
@@ -1163,13 +1163,21 @@ describe('ingest: what one beacon may cost', () => {
   it('leaves a frame unmapped when its map takes too long, and tries again next time', async () => {
     const key = names.sourceMapKey(APP, STAGE, REV, 'assets/slow-Ab12Cd34.js.map');
     const { ingest, lines, mapReads } = setup({ hangingMap: key });
-    const started = Date.now();
-    await ingest(post(beacon([err(frames(1, () => 'assets/slow-Ab12Cd34.js'))])));
-    expect(Date.now() - started).toBeLessThan(5_000);
+    const slow = () => ingest(post(beacon([err(frames(1, () => 'assets/slow-Ab12Cd34.js'))])));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      for (const reads of [1, 2]) {
+        const answered = slow();
+        await vi.waitFor(() => expect(mapReads).toHaveLength(reads));
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect((await answered).status).toBe(204);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
     expect(String(lines()[0]?.stack)).toContain('/assets/slow-Ab12Cd34.js:1:1');
-    await ingest(post(beacon([err(frames(1, () => 'assets/slow-Ab12Cd34.js'))])));
     expect(mapReads).toEqual([key, key]);
-  }, 10_000);
+  });
 });
 
 describe('ingest: browser errors', () => {

@@ -124,6 +124,7 @@ function line(e: LineEventOf): { level: string; text: string; failed: boolean } 
     };
   if (e.t === 'exposure') return { level: 'flag', text: `${e.flag} = ${e.variant}`, failed: false };
   if (e.t === 'replay') return { level: 'replay', text: `recording chunk ${e.seq}`, failed: false };
+  if (e.t === 'coll') return { level: 'schema', text: `collection ${e.def.name} defined`, failed: false };
   const detail = e.initMs !== undefined ? ` (init ${e.initMs}ms)` : '';
   return { level: 'env', text: `${e.runtime} ${e.event}${detail}`, failed: false };
 }

@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { contentTypeFor, isServableKey, names, PUBLIC_STORAGE_ROOT, storagePath } from '../src/index.ts';
+import {
+  contentTypeFor,
+  isServableKey,
+  names,
+  objectWriter,
+  PUBLIC_STORAGE_ROOT,
+  storagePath,
+} from '../src/index.ts';
 
 describe('storage', () => {
   it('keeps public stores under a prefix no app can have', () => {
@@ -36,5 +43,15 @@ describe('storage', () => {
     expect(contentTypeFor('a/B.PNG')).toBe('image/png');
     expect(contentTypeFor('v1.2/readme')).toBe('application/octet-stream');
     expect(contentTypeFor('noext')).toBe('application/octet-stream');
+  });
+
+  it('names what wrote a file in ASCII, within what S3 takes of metadata', () => {
+    expect(objectWriter('route:POST /api/covers/:id')).toBe(encodeURIComponent('route:POST /api/covers/:id'));
+    // Cut between characters: what's left still decodes.
+    const cut = objectWriter(`job:${'é😀'.repeat(1_000)}`);
+    expect(cut.length).toBeLessThanOrEqual(512);
+    expect(cut.length).toBeGreaterThan(490);
+    expect(`job:${'é😀'.repeat(1_000)}`.startsWith(decodeURIComponent(cut))).toBe(true);
+    expect(objectWriter('job:\ud800')).toBe(encodeURIComponent('job:\ufffd'));
   });
 });

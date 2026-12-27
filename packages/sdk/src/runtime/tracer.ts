@@ -1,6 +1,7 @@
 import { newSpanId, newTraceId } from '@ericminassian/platform-core';
-import { Clock, Context, Effect, Exit, Fiber, Option, Tracer } from 'effect';
+import { Cause, Clock, Context, Effect, Exit, Fiber, Option, Tracer } from 'effect';
 import { currentContext, type RootContext } from './context.ts';
+import { tally } from './tallies.ts';
 import { emitSpan } from './telemetry.ts';
 
 /**
@@ -19,6 +20,7 @@ const NAME = 'platform.name';
 /** An `HttpClient` call's span: written as the `fetch` it is. */
 const HTTP_URL = 'url.full';
 const HTTP_METHOD = 'http.request.method';
+const HTTP_STATUS = 'http.response.status_code';
 
 export class PlatformSpan implements Tracer.Span {
   readonly _tag = 'Span';
@@ -59,11 +61,20 @@ export class PlatformSpan implements Tracer.Span {
     const root = this.root;
     const parent = Option.getOrUndefined(this.parent);
     if (!root || !parent || !this.sampled) return;
+    const call = this.opAndName();
+    const dur = millis(endTime - startTime);
+    if (root.spans && !root.spans.ended && call.op !== 'traced') {
+      const answered = this.attributes.get(HTTP_STATUS);
+      const status = typeof answered === 'number' ? answered : undefined;
+      // `HttpClient` ends its span as failed for a 4xx or 5xx: its status says so already.
+      const failed = status === undefined && wentWrong(call.op, exit);
+      tally(root.spans.calls, { ...call, ms: dur, failed, status });
+    }
     emitSpan(root, {
       ts: Number(endTime / 1_000_000n),
       trace: root.trace,
-      ...this.opAndName(),
-      dur: millis(endTime - startTime),
+      ...call,
+      dur,
       status: Exit.isSuccess(exit) ? 'ok' : 'error',
       span: this.spanId,
       parent: parent.spanId,
@@ -105,6 +116,15 @@ export class PlatformSpan implements Tracer.Span {
     return { op: 'traced', name: this.name };
   }
 }
+
+/**
+ * Whether a call that ended in `exit` counts as an error of what it was made to. A document that is
+ * already there, or isn't, is the database's answer (its only typed failures: the rest are
+ * defects), and a call that was interrupted was given up on, not refused.
+ */
+const wentWrong = (op: string, exit: Exit.Exit<unknown, unknown>): boolean =>
+  Exit.isFailure(exit) &&
+  exit.cause.reasons.some((r) => Cause.isDieReason(r) || (Cause.isFailReason(r) && !op.startsWith('db.')));
 
 /** Milliseconds, to a tenth. */
 const millis = (nanos: bigint) => Math.round(Number(nanos) / 100_000) / 10;
@@ -198,6 +218,7 @@ export function installFetchInstrumentation(): void {
     const end = (exit: Exit.Exit<unknown, unknown>) => span.end(caller.clock.currentTimeNanosUnsafe(), exit);
     return original(input, init).then(
       (response) => {
+        span.attribute(HTTP_STATUS, response.status);
         end(Exit.void);
         return response;
       },

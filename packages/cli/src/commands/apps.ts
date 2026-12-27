@@ -205,7 +205,7 @@ export function registerApps(program: Command): void {
       Effect.fn('apps.delete')(function* (name: string, opts: CommonOpts & { yes?: boolean }) {
         const app = yield* appName(name);
         yield* confirmByTyping(`unregister ${name}?`, name, opts.yes);
-        yield* (yield* Api).apps.remove({ params: { app } });
+        yield* (yield* Api).apps.remove({ params: { app }, query: {} });
         yield* (yield* Output).result(
           { app: name, deleted: true },
           () => `${pc.green('✓')} unregistered ${name}`,

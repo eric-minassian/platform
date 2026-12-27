@@ -71,6 +71,8 @@ describe('log filters', () => {
     assert.match(checkLogFilters({ routes: ['/a\\b'] }) ?? '', /must be a path pattern/);
     assert.match(checkLogFilters({ revs: ['d1" or "'] }) ?? '', /isn't a deployment id/);
     assert.strictEqual(checkLogFilters({ trace: 'xyz' }), 'invalid trace id');
+    assert.strictEqual(checkLogFilters({ error: 'a1b2c3d4' }), undefined);
+    assert.match(checkLogFilters({ error: 'a" or 1=1' }) ?? '', /fingerprint/);
   });
 
   it('needs Logs Insights only for filters a log group choice can’t make', () => {
@@ -88,6 +90,7 @@ describe('log filters', () => {
         revs: ['d1'],
         trace: 'abcdef01',
         streams: ['web'],
+        error: 'a1b2c3d4',
       }),
       [
         `(${LEVEL_CONDITIONS.warn} or ${LEVEL_CONDITIONS.debug})`,
@@ -95,6 +98,7 @@ describe('log filters', () => {
         '((status >= 400 and status < 500) or (status >= 500 and status < 600))',
         'rev in ["d1"]',
         'trace = "abcdef01"',
+        't = "err" and fingerprint = "a1b2c3d4"',
       ],
     );
   });
@@ -136,6 +140,17 @@ describe('log filters', () => {
     assert.notOk(matchesLogFilters(req, { levels: ['info'] }));
     assert.notOk(matchesLogFilters(req, { status: ['2xx'] }));
     assert.notOk(matchesLogFilters(req, { streams: ['worker'] }));
+    const thrown = line({
+      ...base,
+      t: 'err',
+      name: 'TypeError',
+      message: 'x is undefined',
+      fingerprint: 'a1b2c3d4',
+      source: 'http',
+    });
+    assert.ok(matchesLogFilters(thrown, { error: 'a1b2c3d4' }));
+    assert.notOk(matchesLogFilters(thrown, { error: 'b1b2c3d4' }));
+    assert.notOk(matchesLogFilters(req, { error: 'a1b2c3d4' }));
     const job = line({ ...base, t: 'job', kind: 'queue', name: 'q', status: 'error', dur: 5 });
     // A job's status is ok or error, not an HTTP status.
     assert.notOk(matchesLogFilters(job, { status: ['5xx'] }));
@@ -308,7 +323,7 @@ describe('levels', () => {
     );
     assert.strictEqual(
       LEVEL_CONDITIONS.info,
-      '(`_p` = 1 and ((t = "log" and level = "info") or (t = "req" and status < 500) or t in ["job", "span", "metric", "limit", "env", "view", "leave", "track", "exposure", "replay"]))',
+      '(`_p` = 1 and ((t = "log" and level = "info") or (t = "req" and status < 500) or t in ["job", "span", "metric", "limit", "env", "view", "leave", "track", "exposure", "replay", "coll"]))',
     );
   });
 });
@@ -520,7 +535,13 @@ describe('traces', () => {
       checkTraceFilters({ routes: ['GET /api/items/:id'], jobs: ['cron:digest'] }),
       undefined,
     );
-    assert.match(checkTraceFilters({ routes: ['/api/x'] }) ?? '', /METHOD \/pattern/);
+    assert.strictEqual(
+      checkTraceFilters({ routes: ['/api/x'], revs: ['tasgq7dp'], trace: base.trace }),
+      undefined,
+    );
+    assert.match(checkTraceFilters({ routes: ['api/x'] }) ?? '', /METHOD \/pattern/);
+    assert.match(checkTraceFilters({ revs: ['a"b'] }) ?? '', /deployment id/);
+    assert.match(checkTraceFilters({ trace: 'x' }) ?? '', /trace id/);
     assert.match(checkTraceFilters({ routes: ['GET /a"b'] }) ?? '', /path pattern/);
     assert.match(checkTraceFilters({ jobs: ['refresh'] }) ?? '', /kind:name/);
     assert.match(checkTraceFilters({ jobs: ['queue:a"b'] }) ?? '', /kind:name/);
@@ -551,6 +572,25 @@ describe('traces', () => {
         'sort @timestamp desc',
         'limit 201',
       ].join('\n| '),
+    );
+    assert.include(
+      tracesQuery({
+        filters: { routes: ['/a'], status: ['4xx', '5xx'], revs: ['d1'], trace: base.trace },
+        terms: ['a/b'],
+        from: 0,
+        to: 1,
+        limit: 1,
+      }),
+      ' and ((t = "req" and route = "/a"))' +
+        ' and (t = "req" and ((status >= 400 and status < 500) or (status >= 500 and status < 600)))' +
+        ` and rev in ["d1"] and trace = "${base.trace}"` +
+        ' and (trace like /a\\/b/ or (t = "req" and concat(method, " ", route) like /a\\/b/)' +
+        ' or (t = "view" and concat("view ", route) like /a\\/b/)' +
+        ' or (t = "job" and (concat(kind, " ", name) like /a\\/b/ or said like /a\\/b/ or substr(payload, 0, 120) like /a\\/b/)))',
+    );
+    assert.include(
+      tracesQuery({ filters: { next: 'retry' }, from: 0, to: 1, limit: 1 }),
+      't in ["req", "job"] and ispresent(trace) and (t = "job" and next = "retry")',
     );
     assert.match(
       tracesQuery({ filters: { kind: 'job', outcome: 'ok' }, from: 0, to: 1, limit: 1 }),

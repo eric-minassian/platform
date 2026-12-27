@@ -7,14 +7,21 @@ import { Schema } from 'effect';
 import { UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { Menu } from 'effect/ui/kit';
+import { fmtNum } from '#domain/format';
 import { Icon } from './Icon.ts';
 import type { IconName } from './icons.ts';
+import { MemberAvatar } from './members.ts';
+import { StageDot } from './parts.ts';
 
 const Tone = Schema.Literals(['ok', 'warn', 'bad', 'info', 'muted']);
 
 export const MenuEntry = Schema.Struct({
   value: Schema.String,
   label: Schema.String,
+  /** A line under the label saying what it is, or what picking it takes. */
+  sub: Schema.optional(Schema.String),
+  /** The label is a stage's name: its dot goes before it. */
+  stage: Schema.optional(Schema.Boolean),
   /** Navigates, as a link. */
   href: Schema.optional(Schema.String),
   /** The link leaves the console: it opens in a new tab. */
@@ -25,6 +32,8 @@ export const MenuEntry = Schema.Struct({
   detail: Schema.optional(Schema.String),
   detailTone: Schema.optional(Tone),
   icon: Schema.optional(Schema.String),
+  /** A member's login, whose photo leads the entry. */
+  member: Schema.optional(Schema.String),
   /** Marks after the label, such as "Preview" or a lock. */
   badge: Schema.optional(Schema.String),
   locked: Schema.optional(Schema.Boolean),
@@ -51,28 +60,30 @@ export const MenuButton = Html.component({
     entries: Schema.Array(MenuEntry),
     /** The trigger's visible text; none for an icon button. */
     text: Schema.optional(Schema.String),
-    /** A picker's status beside its value: a stage's "Live". */
-    status: Schema.optional(Schema.Struct({ text: Schema.String, tone: Tone })),
+    /** How many things the choice has, where the trigger is a list's heading. */
+    count: Schema.optional(Schema.Finite),
+    /** The text is a stage's name: its dot goes before it. */
+    stage: Schema.optional(Schema.Boolean),
     /** The trigger's accessible name, when its text doesn't say it all. */
     label: Schema.optional(Schema.String),
     icon: Schema.optional(Schema.String),
-    /** `picker`: a field showing the current choice; `button`: a normal button; `icon`/`link`: quiet ones. */
-    look: Schema.Literals(['picker', 'button', 'icon', 'link']),
+    /**
+     * `picker`: a field showing the current choice; `filter`: a page's filter, named by `text`, with
+     * what it's set to (`chosen`) after its name; `button`: a normal button; `icon`/`link`: quiet ones.
+     */
+    look: Schema.Literals(['picker', 'filter', 'button', 'icon', 'link']),
+    chosen: Schema.optional(Schema.Struct({ text: Schema.String, mono: Schema.optional(Schema.Boolean) })),
     align: Schema.optional(Schema.Literals(['start', 'center', 'end'])),
     size: Schema.optional(Schema.Literals(['s'])),
+    /** Off for now (a change is being saved): it keeps focus, and doesn't open. */
     disabled: Schema.optional(Schema.Boolean),
     /** A short heading inside the popup. */
     heading: Schema.optional(Schema.String),
     /**
      * The trigger's id, for a dialog an entry opens to hand focus back to
-     * (`ConfirmDialog`'s `returnTo`): the entry that had it is gone by then.
+     * (`ReviewDialog`'s `returnTo`): the entry that had it is gone by then.
      */
     id: Schema.optional(Schema.String),
-    /**
-     * The popup id of a dialog that focuses this trigger as it closes (the kit's
-     * `data-final-focus`): for a row the dialog itself added, which wasn't there to open it.
-     */
-    finalFocusOf: Schema.optional(Schema.String),
   }),
   model: Schema.Struct({ open: Schema.Boolean }),
   message: MenuButtonMessage,
@@ -81,13 +92,14 @@ export const MenuButton = Html.component({
 }).make({
   init: () => ({ open: false }),
   update: {
-    RequestedOpenMenu: ($) => $.evolve({ open: true }),
+    RequestedOpenMenu: ($) => ($.props.disabled ? $.model : $.evolve({ open: true })),
     RequestedCloseMenu: ($) => $.evolve({ open: false }),
     PickedEntry: ($, { value }) => $.evolve({ open: false }).emit(MenuButtonEvents.Picked({ value })),
   },
   view: (h, model) => {
     const { entries, look, text, label, icon } = h.props;
-    const triggerClass = look === 'picker' ? 'picker' : 'btn';
+    const { chosen } = h.props;
+    const triggerClass = look === 'picker' ? 'picker' : look === 'filter' ? 'filter-pick' : 'btn';
     const variant = look === 'icon' ? 'icon' : look === 'link' ? 'link' : undefined;
     return Menu(h, {
       props: {
@@ -100,7 +112,6 @@ export const MenuButton = Html.component({
         align: h.props.align ?? 'start',
         side: 'bottom',
         sideOffset: 4,
-        ...(h.props.disabled ? { disabled: true } : {}),
       },
       onEmit: {
         RequestedOpen: () => MenuButtonMessage.RequestedOpenMenu(),
@@ -116,10 +127,11 @@ export const MenuButton = Html.component({
             .trigger({
               element: h.button.class(triggerClass).attrs({
                 id: h.props.id,
-                'data-final-focus': h.props.finalFocusOf,
                 type: 'button',
                 'data-variant': variant,
                 'data-size': h.props.size,
+                'data-on': chosen === undefined ? undefined : '',
+                'aria-disabled': h.props.disabled ? 'true' : undefined,
                 'aria-label': label,
                 title: look === 'icon' ? label : undefined,
               }),
@@ -128,14 +140,16 @@ export const MenuButton = Html.component({
               icon === undefined ? null : Icon(h, icon as IconName),
               text === undefined
                 ? null
-                : h.span.class(look === 'picker' ? 'picker-value' : '').children(text),
-              h.props.status === undefined
-                ? null
                 : h.span
-                    .class('picker-status t-small')
-                    .attr('data-tone', h.props.status.tone)
-                    .children(h.props.status.text),
-              look === 'icon' ? null : Icon(h, 'angle-down', 's'),
+                    .class(look === 'picker' && 'picker-value', h.props.stage && 'stage-txt')
+                    .children(
+                      h.props.stage ? [StageDot(h, text), h.span.class('mono').children(text)] : text,
+                    ),
+              h.props.count === undefined ? null : h.span.class('count').children(fmtNum(h.props.count)),
+              chosen === undefined
+                ? null
+                : h.b.class('filter-pick-value', chosen.mono && 'mono').children(chosen.text),
+              look === 'icon' ? null : Icon(h, 'chevron-down', 's'),
             ),
           menu.positioner(h.div.class('menu-positioner')).children(
             menu.popup(h.div.class('pop')).children(
@@ -171,11 +185,20 @@ export const MenuButton = Html.component({
                     })
                     .children(
                       entry.icon === undefined ? null : Icon(h, entry.icon as IconName),
-                      h.span.class('min-w-0 flex-1 truncate').children(entry.label),
+                      entry.member === undefined
+                        ? null
+                        : MemberAvatar(h, entry.member, { key: `member:${entry.value}` }),
+                      entry.stage ? StageDot(h, entry.label) : null,
+                      entry.sub === undefined
+                        ? h.span.class('min-w-0 flex-1 truncate', entry.stage && 'mono').children(entry.label)
+                        : h.span
+                            .class('min-w-0 flex-1')
+                            .children(
+                              h.span.class('menu-main').children(entry.label),
+                              h.span.class('menu-sub').children(entry.sub),
+                            ),
                       entry.badge === undefined ? null : h.span.class('badge').children(entry.badge),
-                      entry.locked
-                        ? h.span.attr('title', 'Protected').children(Icon(h, 'lock-private', 's'))
-                        : null,
+                      entry.locked ? h.span.attr('title', 'Protected').children(Icon(h, 'lock', 's')) : null,
                       entry.detail === undefined
                         ? null
                         : h.span

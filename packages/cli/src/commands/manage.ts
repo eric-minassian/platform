@@ -30,18 +30,27 @@ export function registerManage(program: Command): void {
   withTarget(secrets.command('list').description('secret names for a stage (and shared ones)')).action(
     action(
       Effect.fn('secrets.list')(function* () {
-        const { secrets: list } = yield* (yield* Api).manage.secrets({
+        const out = yield* Output;
+        const answer = yield* (yield* Api).manage.secrets({
           params: { app: yield* targetApp },
           query: { stage: yield* targetStage },
         });
-        yield* (yield* Output).encoded(Schema.Array(SecretInfo), list, (l) =>
+        const { secrets: list, missing, descriptions = {} } = answer;
+        const described = Object.keys(descriptions).length > 0;
+        yield* out.encoded(Schema.Array(SecretInfo), list, (l) =>
           table(
             l.map((s) => ({
               name: s.name,
               scope: s.scope,
               stage: s.stage ?? '',
               updated: s.updatedAt ? shortTime(s.updatedAt) : '',
+              ...(described ? { 'what for': descriptions[s.name] ?? '' } : {}),
             })),
+          ),
+        );
+        yield* Effect.forEach(missing, (name) =>
+          out.warn(
+            `${name} is declared but not set${descriptions[name] ? pc.dim(` (${descriptions[name]})`) : ''}`,
           ),
         );
       }),

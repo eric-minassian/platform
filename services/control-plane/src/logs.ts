@@ -12,8 +12,8 @@ import type {
 } from '@aws-sdk/client-cloudwatch-logs';
 import {
   autoQueryResolution,
+  type ErrorGroup,
   type ErrorOccurrencesResponse,
-  type ErrorsOccurrencesResponse,
   type InsightsResponse,
   type LogContextResponse,
   type LogFilters,
@@ -47,6 +47,7 @@ import {
   contextLines,
   decodeInsightsCursor,
   encodeInsightsCursor,
+  type ErrorsOccurrences,
   errorsOccurrencesOf,
   errorsOccurrencesQuery,
   FINGERPRINT_PATTERN,
@@ -171,7 +172,8 @@ export function toLogLine(stream: LogStream, timestamp: number, message: string)
     level: telemetryLevel(event),
     message: describe(event),
     ...(event.trace ? { trace: event.trace } : {}),
-    event,
+    // A CLI older than collection lines (0.15.0) refuses an answer holding an event it doesn't know.
+    ...(event.t === 'coll' ? {} : { event }),
   };
 }
 
@@ -210,6 +212,8 @@ export function describe(e: TelemetryEvent): string {
       return `flag ${e.flag} = ${e.variant}`;
     case 'replay':
       return `replay chunk ${e.seq} (${e.bytes} bytes)`;
+    case 'coll':
+      return `collection ${e.def.name} in use`;
     default:
       return absurd(e);
   }
@@ -337,6 +341,13 @@ export interface Seen {
   readonly first: number;
   readonly last: number;
 }
+
+/** Undefined where the row's times don't read as times: the group could be anywhere in a range. */
+export const seenOf = (g: Pick<ErrorGroup, 'firstSeen' | 'lastSeen'>): Seen | undefined => {
+  const first = Date.parse(g.firstSeen);
+  const last = Date.parse(g.lastSeen);
+  return Number.isFinite(first) && Number.isFinite(last) ? { first, last } : undefined;
+};
 
 interface Span {
   readonly from: number;
@@ -523,6 +534,8 @@ export class Logs extends Context.Service<
       readonly stage: string;
       readonly from: number;
       readonly to: number;
+      /** Text to find in their names, trace ids, and what a job was given or said. */
+      readonly q?: string | undefined;
       readonly filters?: TraceFilters | undefined;
       readonly limit?: number | undefined;
     }): Effect.Effect<TracesResponse, BadRequest>;
@@ -562,7 +575,7 @@ export class Logs extends Context.Service<
       readonly res?: QueryResolution | undefined;
       /** Each of the stage's groups' first and last occurrence (epoch ms), or undefined when unknown. */
       readonly seen: ReadonlyArray<Seen | undefined>;
-    }): Effect.Effect<ErrorsOccurrencesResponse, BadRequest>;
+    }): Effect.Effect<ErrorsOccurrences, BadRequest>;
     /**
      * The rows of a Logs Insights query the control plane built from
      * validated values (never a member's text), over the stage's log groups
@@ -1032,14 +1045,18 @@ export class Logs extends Context.Service<
           readonly stage: string;
           readonly from: number;
           readonly to: number;
+          readonly q?: string | undefined;
           readonly filters?: TraceFilters | undefined;
           readonly limit?: number | undefined;
         }) {
           const problem = checkTraceFilters(options.filters);
           if (problem) return yield* BadRequest.of(problem);
+          const text = searchTerms(options.q);
+          if ('error' in text) return yield* BadRequest.of(text.error);
+          const { terms } = text;
           const limit = Math.max(1, Math.min(options.limit ?? 200, 1000));
           const listed = yield* orInsights(
-            listTraces(lists, settings.platform, { ...options, limit }),
+            listTraces(lists, settings.platform, { ...options, terms, limit }),
             'trace',
           );
           if (Option.isSome(listed)) return listed.value;
@@ -1051,6 +1068,7 @@ export class Logs extends Context.Service<
             // One more than asked for tells whether there were more.
             query: tracesQuery({
               filters: options.filters,
+              terms,
               from: options.from,
               to: options.to,
               limit: limit + 1,

@@ -2,7 +2,14 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { APP_CONFIG_FILE, type ResolvedManifest } from '@ericminassian/platform-core';
+import {
+  APP_CONFIG_FILE,
+  type AppConfig,
+  PAYLOAD_SCHEMAS_MAX_CHARS,
+  payloadJsonSchema,
+  payloadSchemaOf,
+  type ResolvedManifest,
+} from '@ericminassian/platform-core';
 import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import { InvalidManifest } from '@ericminassian/platform-core/platform-api';
 import { build as esbuild } from 'esbuild';
@@ -15,7 +22,10 @@ const LEGACY_MANIFEST_FILE = 'platform.json';
 export interface LoadedProject {
   /** Directory containing plat.config.ts. */
   root: string;
-  /** The config's default export as JSON: exactly what is validated, built and deployed. */
+  /**
+   * The config's default export as JSON, with its payloads' JSON Schemas (`payloadSchemas`): exactly
+   * what is validated, built and deployed.
+   */
   raw: Record<string, unknown>;
   manifest: ResolvedManifest;
 }
@@ -60,10 +70,51 @@ export async function loadProject(cwd: string): Promise<LoadedProject> {
   // The platform receives JSON, so validate (and later deploy) the JSON form.
   const raw = JSON.parse(JSON.stringify(exported)) as Record<string, unknown>;
   try {
+    // Once it's known to be a config: a broken one's issues come before what its schemas hold.
+    parseManifestSync(raw);
+    const schemas = payloadSchemas(exported as AppConfig);
+    if (schemas) raw.schemas = schemas;
     return { root, raw, manifest: parseManifestSync(raw) };
   } catch (err) {
     if (err instanceof InvalidManifest) throw new CliError(err.message, { exitCode: EXIT.usage });
     throw err;
+  }
+}
+
+type PayloadSchemas = NonNullable<ResolvedManifest['schemas']>;
+
+/**
+ * The JSON Schemas of the queue, event and channel payloads the config declares: its Effect schemas
+ * don't survive as JSON, and the console, which sends messages by hand, never runs app code. A
+ * payload with no JSON form is left out, and so are the largest past `PAYLOAD_SCHEMAS_MAX_CHARS`.
+ * Undefined when that leaves none.
+ */
+function payloadSchemas(config: AppConfig): PayloadSchemas | undefined {
+  const declared = {
+    queues: config.queues,
+    events: Array.isArray(config.events) ? undefined : config.events,
+    channels: config.realtime?.channels,
+  };
+  const found = (Object.keys(declared) as Array<keyof typeof declared>).flatMap((kind) =>
+    Object.entries(declared[kind] ?? {}).flatMap(([name, declaration]) => {
+      const payload = payloadSchemaOf(declaration);
+      const schema = payload && payloadJsonSchema(payload);
+      return schema ? [{ kind, name, schema, chars: JSON.stringify(schema).length }] : [];
+    }),
+  );
+  const largestFirst = found.toSorted((a, b) => b.chars - a.chars);
+  for (;;) {
+    if (!largestFirst.length) return undefined;
+    const kept = new Set(largestFirst);
+    const schemasOf = (kind: keyof typeof declared) =>
+      Object.fromEntries(found.filter((f) => f.kind === kind && kept.has(f)).map((f) => [f.name, f.schema]));
+    const schemas = {
+      queues: schemasOf('queues'),
+      events: schemasOf('events'),
+      channels: schemasOf('channels'),
+    };
+    if (JSON.stringify(schemas).length <= PAYLOAD_SCHEMAS_MAX_CHARS) return schemas;
+    largestFirst.shift();
   }
 }
 

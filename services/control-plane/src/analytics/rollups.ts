@@ -15,15 +15,17 @@ import {
   telemetryKeys,
   VITALS,
   type Vital,
+  type VitalPage,
   vitalShares,
+  type VitalSplit,
   type VitalSummary,
+  storedHorizonMs,
 } from '@ericminassian/platform-core';
 import type { AnalyticsRow } from '../repos/telemetry.ts';
 import {
   addVitalHist,
   type SeriesRange,
   seriesBuckets,
-  storedHorizonMs,
   VITAL_HIST_LEN,
   vitalHistogramOf,
   vitalPct,
@@ -74,10 +76,20 @@ export function analyticsTotals(items: ReadonlyArray<Item>): AnalyticsTotals {
   return { ...t, bounces: Math.min(Math.max(0, bounces), t.sessions) };
 }
 
-/** Visitors, views and sessions per bucket of `range` from `b#` rows (summed into coarser buckets). */
+/**
+ * What `analyticsTotals` adds up, per bucket of `range`, from `b#` rows (summed into coarser buckets).
+ * A bucket's bounces are kept within its sessions, as the totals' are.
+ */
 export function analyticsSeries(items: ReadonlyArray<Item>, range: SeriesRange): AnalyticsPoint[] {
   const { step, times, slot } = seriesBuckets(range);
-  const points = times.map((t) => ({ t: telemetryKeys.time(t), visitors: 0, views: 0, sessions: 0 }));
+  const points = times.map((t) => ({
+    t: telemetryKeys.time(t),
+    visitors: 0,
+    views: 0,
+    sessions: 0,
+    bounces: 0,
+    visMs: 0,
+  }));
   for (const i of items) {
     const at = slot.get(Math.floor(rowTime(i) / step) * step);
     if (at === undefined) continue;
@@ -85,8 +97,10 @@ export function analyticsSeries(items: ReadonlyArray<Item>, range: SeriesRange):
     p.visitors += i.visitors ?? 0;
     p.views += i.views ?? 0;
     p.sessions += i.sessions ?? 0;
+    p.bounces += i.bounces ?? 0;
+    p.visMs += i.visMs ?? 0;
   }
-  return points;
+  return points.map((p) => ({ ...p, bounces: Math.min(Math.max(0, p.bounces), p.sessions) }));
 }
 
 /** Rows with a bucket time in `[from, to)`. */
@@ -118,7 +132,8 @@ const byVisitors = (a: BreakdownRow, b: BreakdownRow) =>
   a.value.localeCompare(b.value);
 
 /**
- * A breakdown from rollup rows: `bp#` rows by page (views, time visible) or
+ * A breakdown from rollup rows: `bp#` rows by page (views, time visible, the
+ * sessions that began there with their bounces, errors) or
  * entry page (sessions that started there, their bounces), `bd#` rows of one
  * dimension (sessions, visitors, and views and bounces where rows count
  * them). Busiest first, at most `limit`.
@@ -136,7 +151,13 @@ export function toBreakdown(
   };
   for (const i of items) {
     if (by === 'page') {
-      add((i.route ?? '') || rowKey(i), { views: i.views ?? 0, visMs: i.visMs ?? 0 });
+      add((i.route ?? '') || rowKey(i), {
+        views: i.views ?? 0,
+        visMs: i.visMs ?? 0,
+        entries: i.entries ?? 0,
+        entryBounces: i.bounces ?? 0,
+        errors: i.errors ?? 0,
+      });
     } else if (by === 'entry') {
       if ((i.entries ?? 0) > 0 || (i.bounces ?? 0) !== 0)
         add((i.route ?? '') || rowKey(i), { sessions: i.entries ?? 0, bounces: i.bounces ?? 0 });
@@ -150,7 +171,16 @@ export function toBreakdown(
       });
     }
   }
-  const counted = new Set(['views', 'visMs', 'sessions', 'visitors', 'bounces']);
+  const counted = new Set([
+    'views',
+    'visMs',
+    'sessions',
+    'visitors',
+    'bounces',
+    'entries',
+    'entryBounces',
+    'errors',
+  ]);
   return [...acc]
     .map(([value, row]) => {
       const out: { -readonly [K in keyof BreakdownRow]: BreakdownRow[K] } = { value };
@@ -158,6 +188,8 @@ export function toBreakdown(
       // Bounces taken back from a session started before the range: keep within 0 and the sessions.
       if (out.bounces !== undefined)
         out.bounces = Math.min(Math.max(0, out.bounces), out.sessions ?? out.bounces);
+      if (out.entryBounces !== undefined)
+        out.entryBounces = Math.min(Math.max(0, out.entryBounces), out.entries ?? 0);
       return out;
     })
     .filter((r) => (r.views ?? 0) + (r.sessions ?? 0) + (r.visitors ?? 0) > 0)
@@ -186,21 +218,37 @@ export function vitalHistograms(items: ReadonlyArray<Item>): VitalHistograms {
 const p75s = (h: VitalHistograms) =>
   Object.fromEntries(VITALS.map((v) => [v, vitalPct(v, h[v], 75)])) as Record<Vital, number | null>;
 
+const round4 = (x: number) => Math.round(x * 10_000) / 10_000;
+
+/** A vital's good, needs-improvement and poor shares, or undefined when nothing reported it. */
+export function vitalSplit(vital: Vital, hist: readonly number[]): VitalSplit | undefined {
+  const shares = vitalShares(vital, hist);
+  return shares === null
+    ? undefined
+    : {
+        good: round4(shares.good),
+        needsImprovement: round4(shares.needsImprovement),
+        poor: round4(shares.poor),
+      };
+}
+
 /** Each vital's count, p75 and good, needs-improvement and poor shares. */
 export function vitalSummaries(h: VitalHistograms): VitalSummary[] {
-  return VITALS.map((vital) => {
-    const hist = h[vital];
-    const shares = vitalShares(vital, hist);
-    const round = (x: number) => Math.round(x * 10_000) / 10_000;
-    return {
-      vital,
-      count: hist.reduce((a, b) => a + b, 0),
-      p75: vitalPct(vital, hist, 75),
-      good: shares ? round(shares.good) : 0,
-      needsImprovement: shares ? round(shares.needsImprovement) : 0,
-      poor: shares ? round(shares.poor) : 0,
-    };
-  });
+  return VITALS.map((vital) => ({
+    vital,
+    count: h[vital].reduce((a, b) => a + b, 0),
+    p75: vitalPct(vital, h[vital], 75),
+    ...(vitalSplit(vital, h[vital]) ?? { good: 0, needsImprovement: 0, poor: 0 }),
+  }));
+}
+
+/** A page's split by rating and its histogram, for the vitals its loads reported. */
+export function vitalSpread(h: VitalHistograms): Required<Pick<VitalPage, 'split' | 'hist'>> {
+  const reported = VITALS.filter((v) => h[v].some((n) => n > 0));
+  return {
+    split: Object.fromEntries(reported.map((v) => [v, vitalSplit(v, h[v])])),
+    hist: Object.fromEntries(reported.map((v) => [v, h[v]])),
+  };
 }
 
 /** Each vital's p75 per bucket of `range`, from `b#` rows. */
@@ -215,8 +263,8 @@ export function vitalSeries(items: ReadonlyArray<Item>, range: SeriesRange) {
   return times.map((t, at) => ({ t: telemetryKeys.time(t), ...p75s(buckets[at]!) }));
 }
 
-/** Views and each vital's p75 by page (`bp#` rows), most viewed first. */
-export function vitalPages(items: ReadonlyArray<Item>, limit: number) {
+/** Views and each vital's p75 and spread by page (`bp#` rows), most viewed first. */
+export function vitalPages(items: ReadonlyArray<Item>, limit: number): VitalPage[] {
   const pages = new Map<string, { views: number; rows: Item[] }>();
   for (const i of items) {
     const route = (i.route ?? '') || rowKey(i);
@@ -226,7 +274,10 @@ export function vitalPages(items: ReadonlyArray<Item>, limit: number) {
     pages.set(route, p);
   }
   return [...pages]
-    .map(([route, p]) => ({ route, views: p.views, ...p75s(vitalHistograms(p.rows)) }))
+    .map(([route, p]) => {
+      const h = vitalHistograms(p.rows);
+      return { route, views: p.views, ...p75s(h), ...vitalSpread(h) };
+    })
     .filter((p) => p.views > 0 || VITALS.some((v) => p[v] !== null))
     .toSorted((a, b) => b.views - a.views || a.route.localeCompare(b.route))
     .slice(0, limit);
@@ -290,15 +341,26 @@ export function toEvents(
   };
 }
 
-/** Exposures by flag and variant from `bx#` rows. */
-export function exposuresByFlag(items: ReadonlyArray<Item>): Map<string, Record<string, number>> {
-  const out = new Map<string, Record<string, number>>();
+/**
+ * Exposures by flag and variant from hourly `bx#` rows: each hour's from the one holding `from` up to `to`.
+ */
+export function exposuresByFlag(
+  items: ReadonlyArray<Item>,
+  from: number,
+  to: number,
+): Map<string, Record<string, number[]>> {
+  const step = RESOLUTION_MS['1h'];
+  const first = Math.floor(from / step);
+  const hours = Math.floor((to - 1) / step) - first + 1;
+  const out = new Map<string, Record<string, number[]>>();
   for (const i of items) {
     const flag = i.flag ?? '';
     const variant = i.variant ?? '';
-    if (!flag || !variant) continue;
+    const hour = Math.floor(rowTime(i) / step) - first;
+    if (!flag || !variant || hour < 0 || hour >= hours) continue;
     const byVariant = out.get(flag) ?? {};
-    byVariant[variant] = (byVariant[variant] ?? 0) + (i.count ?? 0);
+    const counts = (byVariant[variant] ??= Array.from({ length: hours }, () => 0));
+    counts[hour] = (counts[hour] ?? 0) + (i.count ?? 0);
     out.set(flag, byVariant);
   }
   return out;

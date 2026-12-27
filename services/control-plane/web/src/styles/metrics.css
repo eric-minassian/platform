@@ -1,0 +1,786 @@
+/* Metrics: its board of charts, a chart open in its editor, and alert rules. */
+@layer pages {
+  /* The value picker: a field showing what's picked, opening a searchable list. */
+  .picker.value-picker {
+    max-width: 18rem;
+  }
+  .picker.value-picker:not([data-picked]) > .picker-value {
+    color: var(--text-2);
+  }
+  .pop.value-picker-pop {
+    display: grid;
+    gap: 4px;
+    width: 20rem;
+    padding: 6px;
+  }
+  .value-picker-list {
+    max-height: 280px;
+    overflow-y: auto;
+  }
+  .value-picker-check {
+    display: inline-flex;
+    flex: none;
+    width: 12px;
+  }
+  .value-picker-search > .ctl {
+    height: var(--control-height-s);
+  }
+
+  /* ── Metrics: the board ───────────────────────────────────────────────── */
+  .board {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .board-slot {
+    display: grid;
+    min-width: 0;
+    scroll-margin: 16px;
+  }
+  .board-slot[data-wide] {
+    grid-column: 1 / -1;
+  }
+  .board-card {
+    container: board-card / inline-size;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 10px;
+    min-width: 0;
+    padding: 12px 16px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+  }
+  .board-card > *,
+  .rule-chart > * {
+    min-width: 0;
+  }
+  .board-card[data-open] {
+    border-color: var(--input-focus);
+  }
+  .board-card[data-fresh] {
+    animation: board-fresh 1.6s var(--ease-responsive);
+  }
+  .board-card-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    min-height: 32px;
+    margin-right: -8px;
+  }
+  .board-card-title {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--heading);
+    font-size: var(--fs-section);
+    font-weight: 600;
+    line-height: 20px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .board-firing {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    color: var(--bad);
+    font-size: var(--fs-2);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .board-firing:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .board-figure {
+    display: flex;
+    flex: none;
+    align-items: baseline;
+    gap: 6px;
+    margin-left: auto;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .board-figure > b {
+    color: var(--heading);
+    font-size: var(--fs-title);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    line-height: 24px;
+  }
+  .board-figure > [data-bad] {
+    color: var(--bad);
+  }
+  .board-figure .mono {
+    font-size: 11px;
+  }
+  .board-card-head > .btn:last-child {
+    flex: none;
+  }
+  .board-card-head > .board-card-title:nth-last-child(2),
+  .board-card-head > .board-firing:nth-last-child(2) {
+    margin-right: auto;
+  }
+  /* A narrow card: the figure gets a line of its own, so the title isn't cut to a few letters. */
+  @container board-card (max-width: 520px) {
+    .board-card-head {
+      flex-wrap: wrap;
+      gap: 0 8px;
+    }
+    .board-card-title {
+      flex: 1 1 0;
+    }
+    .board-figure {
+      flex: 1 0 100%;
+      order: 1;
+      min-width: 0;
+      overflow: hidden;
+    }
+  }
+  /* What two deployments are compared over, above their charts. */
+  .board-note {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    color: var(--text-2);
+    font-size: var(--fs-1);
+  }
+  .board-note > .icon {
+    flex: none;
+  }
+  .board-note .mono {
+    color: var(--text);
+    font-size: 12px;
+  }
+  .board-note > .link-quiet {
+    flex: none;
+    margin-left: auto;
+  }
+  .board-compare {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
+    font-size: var(--fs-1);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  @media (max-width: 767px) {
+    .board {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
+    .board-card {
+      padding: 12px 12px 10px;
+    }
+    .board-compare-more,
+    .board-add-label {
+      display: none;
+    }
+    .board-note {
+      flex-wrap: wrap;
+      align-items: flex-start;
+    }
+    .board-note > p {
+      flex: 1 1 calc(100% - 22px);
+    }
+    .board-note > .link-quiet {
+      margin-left: 22px;
+    }
+  }
+  /* A card too narrow for its whole legend cuts the rule's name short before it drops a series. */
+  .board-card .legend-item:nth-last-child(2):has(> [data-mark='reference']) {
+    flex: 0 1 auto;
+    min-width: 84px;
+  }
+  .board-card .legend-item:nth-last-child(2) > .truncate {
+    min-width: 0;
+  }
+  /* The inspector takes its room from the board: one column where two would be slivers. */
+  @container page (max-width: 720px) {
+    .board {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  /* ── Metrics: a chart in the editor ───────────────────────────────────── */
+  .chart-form {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 20px;
+  }
+  .chart-preview {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 12px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+  }
+  .chart-preview-title {
+    overflow: hidden;
+    color: var(--heading);
+    font-size: var(--fs-1);
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .chart-query {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .query-editor,
+  .query-form {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    min-width: 0;
+  }
+  .query-editor .seg,
+  .query-form .picker {
+    justify-self: start;
+    max-width: 100%;
+  }
+  .query-form .picker,
+  .rule-row-value .picker {
+    height: var(--control-height-s);
+  }
+  /* What a chart can draw: a row each, scrolling in its own box so the fields after it stay near. */
+  .series-list {
+    display: grid;
+    align-content: start;
+    gap: 1px;
+    position: relative;
+    max-height: 296px;
+    margin-inline: -8px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .series-group {
+    padding: 8px 8px 4px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-weight: 500;
+  }
+  .series-group:first-child {
+    padding-top: 0;
+  }
+  .series-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    height: 32px;
+    padding: 0 8px;
+    border-radius: var(--radius-control);
+    color: var(--text);
+    font-size: var(--fs-1);
+    cursor: pointer;
+  }
+  .series-row[aria-hidden] {
+    cursor: default;
+  }
+  .series-row > .icon {
+    flex: none;
+    color: var(--text-2);
+  }
+  .series-row > .mono {
+    font-size: 12px;
+  }
+  .series-row:hover:not([aria-hidden]) {
+    background: var(--hover);
+    color: var(--heading);
+  }
+  .series-row[data-picked] {
+    background: var(--nav-current);
+    color: var(--heading);
+  }
+  /* Several queries, each folded under its letter. */
+  .query-items {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+  }
+  .query-item + .query-item {
+    border-top: 1px solid var(--divider-2);
+  }
+  .query-item > .query-form {
+    padding: 4px 16px 16px;
+  }
+  .query-item[data-hidden] .query-item-toggle {
+    opacity: 0.55;
+  }
+  .query-item-head {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    min-height: 40px;
+    padding: 0 6px 0 10px;
+  }
+  .query-item-toggle {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    height: 40px;
+    color: var(--heading);
+    font-size: var(--fs-1);
+    text-align: left;
+  }
+  .query-item-toggle > .icon {
+    flex: none;
+    margin-left: auto;
+    color: var(--text-2);
+    transition: rotate var(--motion-fast);
+  }
+  .query-item-toggle[aria-expanded='true'] > .icon {
+    rotate: 180deg;
+  }
+  .query-item-label {
+    display: grid;
+    gap: 6px;
+    padding: 0 10px 10px 36px;
+  }
+  .query-item-head > .query-id + .ctl {
+    margin-inline: 4px 2px;
+  }
+  /* A query's or expression's letter, as expressions refer to it: a name, so neutral like a badge. */
+  .query-id {
+    display: grid;
+    flex: none;
+    place-items: center;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: var(--radius-row);
+    background: var(--badge-grey);
+    color: var(--badge-grey-text);
+    font: 600 11px/1 var(--font-code);
+  }
+  .query-id[data-expression] {
+    border: 1px dashed var(--input-border);
+    background: none;
+    color: var(--text-2);
+  }
+  /* One query as a sentence's controls: what an alert rule watches. */
+  .query-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  /* Each series' figures: its name over them, so the columns fit beside an open chart. */
+  .summary {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .summary th,
+  .summary td {
+    padding: 2px 0;
+    font-weight: 400;
+    line-height: 18px;
+    text-align: right;
+  }
+  .summary > thead th {
+    padding-bottom: 6px;
+    color: var(--text-2);
+  }
+  .summary > tbody {
+    border-top: 1px solid var(--divider-2);
+  }
+  .summary > tbody > tr:first-child > th {
+    padding-top: 6px;
+    text-align: left;
+  }
+  .summary > tbody > tr:last-child > td {
+    padding-bottom: 6px;
+    color: var(--heading);
+  }
+  .summary-name {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    color: var(--text);
+  }
+  .summary-swatch {
+    flex: none;
+    width: 12px;
+    height: 2px;
+    border-radius: 1px;
+  }
+
+  /* ── Metrics: alert rules ─────────────────────────────────────────────── */
+  .rule-state {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 8px;
+    white-space: nowrap;
+  }
+  .rule-condition {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    color: var(--text-2);
+    line-height: 18px;
+    white-space: normal;
+  }
+  .rule-condition > b {
+    color: var(--text);
+    font-weight: 500;
+  }
+  .rule-condition > .mono {
+    font-size: 12px;
+  }
+  .section:has(> .alert-log) {
+    margin-top: 16px;
+  }
+  /* State changes as a log: when, what, whose, and how far it went. */
+  .alert-log {
+    overflow: hidden;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+  }
+  .alert-log > ul {
+    display: grid;
+    /* The first with the row's own padding in it. */
+    grid-template-columns: 108px 88px minmax(120px, 2fr) minmax(0, 3fr) auto;
+    column-gap: 16px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .alert-log-none {
+    padding: 11px 16px;
+    color: var(--text-2);
+    font-size: var(--fs-1);
+  }
+  .alert-log-row {
+    display: grid;
+    grid-template-columns: subgrid;
+    grid-column: 1 / -1;
+    align-items: center;
+    min-height: 40px;
+    padding: 0 12px 0 16px;
+    border-bottom: 1px solid var(--divider-2);
+    font-size: var(--fs-1);
+  }
+  .alert-log-row:last-child {
+    border-bottom: 0;
+  }
+  .alert-log-row > time {
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .alert-log-rule {
+    justify-self: start;
+    min-width: 0;
+    max-width: 100%;
+    color: var(--heading);
+  }
+  a.alert-log-rule:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .alert-log-text {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* No way on from it: its words have that room too. */
+  .alert-log-text:where(:last-child) {
+    grid-column: span 2;
+  }
+  @container page (max-width: 800px) {
+    .alert-log > ul {
+      grid-template-columns: 96px 80px fit-content(200px) minmax(0, 1fr) auto;
+      column-gap: 12px;
+    }
+  }
+  .alert-log > .show-more {
+    border-top: 1px solid var(--divider-2);
+  }
+
+  /* One rule: a sentence with its blanks filled in. */
+  /* As wide as what's typed: the text, unseen, holds the field open. */
+  .item-title-grow {
+    display: inline-grid;
+    min-width: 140px;
+    max-width: 100%;
+    margin: -2px 0 -2px -7px;
+  }
+  .item-title-grow::after {
+    content: attr(data-text);
+    padding-inline: 7px 9px;
+    overflow: hidden;
+    white-space: pre;
+    visibility: hidden;
+  }
+  .item-title-grow > .item-title-field,
+  .item-title-grow::after {
+    grid-area: 1 / 1;
+    min-width: 0;
+  }
+  .item-title-field {
+    width: 100%;
+    height: 32px;
+    padding: 0 6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-control);
+    outline: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+  }
+  .item-title-field:hover {
+    border-color: var(--divider);
+  }
+  .item-title-field::placeholder {
+    color: var(--placeholder);
+    font-weight: 500;
+  }
+  .item-title-field:focus {
+    border-color: var(--input-focus);
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+  .rule-form {
+    display: grid;
+    align-content: start;
+    gap: 4px;
+    max-width: 760px;
+    margin-block: 4px 12px;
+  }
+  .rule-row {
+    display: grid;
+    grid-template-columns: 64px minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    min-height: 40px;
+  }
+  .rule-row-name {
+    color: var(--text-2);
+    font-size: var(--fs-1);
+    text-align: right;
+  }
+  .rule-row-value {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  /* With a line under the field, the row's name stays beside the field. */
+  .rule-row[data-bad] {
+    align-items: start;
+    padding-block: 5px;
+  }
+  .rule-row[data-bad] > .rule-row-name {
+    line-height: var(--control-height-s);
+  }
+  .rule-row-value > .field-error {
+    flex: 1 0 100%;
+  }
+  .rule-threshold {
+    width: 112px;
+  }
+  .rule-threshold > .ctl {
+    padding-inline: 10px 36px;
+    font-weight: 500;
+  }
+  .rule-threshold > .ctl-end {
+    right: 10px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    pointer-events: none;
+  }
+  .rule-edited {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    margin-inline: -2px 4px;
+    border-radius: 50%;
+    background: var(--text-2);
+  }
+  .rule-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
+    font-size: var(--fs-1);
+    cursor: pointer;
+  }
+  .rule-chart {
+    padding: 12px 12px 8px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+  }
+  /* It ends with how often the rule would have fired. */
+  .section:has(> .rule-chart) > .section-head > .section-note {
+    white-space: normal;
+  }
+  .rule-chart[data-dimmed] {
+    opacity: 0.6;
+    transition: opacity var(--motion-slow);
+  }
+  .rule-chart-none {
+    display: grid;
+    min-height: 202px;
+    place-items: center;
+  }
+  .rule-fired {
+    margin: 0;
+    padding: 0;
+    border-top: 1px solid var(--divider);
+    list-style: none;
+  }
+  .rule-fired > li {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 40px;
+    border-bottom: 1px solid var(--divider-2);
+    font-size: var(--fs-1);
+    font-variant-numeric: tabular-nums;
+  }
+  .rule-earlier > .rule-fired {
+    border-top: 0;
+  }
+  .rule-earlier > summary {
+    padding-block: 10px;
+    border-bottom: 1px solid var(--divider-2);
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    cursor: pointer;
+  }
+  .rule-earlier > summary:hover {
+    color: var(--heading);
+  }
+  .rule-fired-when {
+    flex: 1;
+    min-width: 0;
+    color: var(--text);
+  }
+  .rule-fired-peak {
+    min-width: 96px;
+    color: var(--heading);
+    font-weight: 500;
+    text-align: right;
+  }
+  /* What agreeing to a change means, under what it changes. */
+  .review-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    line-height: 18px;
+  }
+  .review-note > .icon {
+    flex: none;
+    margin-top: 3px;
+  }
+  @media (max-width: 767px) {
+    /* Save apart from Pause and Delete, at the edge a thumb is at. */
+    .item-head:has(~ .rule-form) > .item-actions {
+      flex: 1 1 100%;
+
+      & > [data-slot='2'] {
+        order: 1;
+        margin-left: auto;
+      }
+    }
+    .alert-log > ul {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .alert-log-row {
+      grid-template-columns: 82px minmax(0, 1fr) auto;
+      gap: 4px 12px;
+      padding: 10px 14px;
+    }
+    .alert-log-rule {
+      grid-column: 2;
+      grid-row: 1;
+    }
+    .alert-log-what {
+      grid-column: 3;
+      grid-row: 1;
+    }
+    .alert-log-text {
+      grid-column: 2 / -1;
+      white-space: normal;
+    }
+    .alert-log-row > .link-quiet {
+      grid-column: 2 / -1;
+      justify-self: start;
+    }
+    .section:has(> .rule-chart) > .section-head > .section-note {
+      flex-basis: 100%;
+      margin-left: 0;
+    }
+    .rule-row {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 6px;
+      padding-block: 4px;
+    }
+    .rule-row-name {
+      text-align: left;
+    }
+    .rule-row[data-bad] > .rule-row-name {
+      line-height: inherit;
+    }
+    .rule-fired > li {
+      flex-wrap: wrap;
+      gap: 2px 10px;
+      padding-block: 8px;
+    }
+    .rule-fired-when {
+      flex: 1 0 calc(100% - 40px);
+    }
+    /* Under the date: past the dot and its gap. */
+    .rule-fired > li > .rule-fired-when + * {
+      margin-left: 18px;
+    }
+    .rule-fired-peak {
+      margin-left: auto;
+    }
+    .series-row {
+      height: 40px;
+    }
+  }
+}
+
+@keyframes board-fresh {
+  from {
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+}

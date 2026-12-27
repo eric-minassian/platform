@@ -1,34 +1,36 @@
 /*
  * The workspace: the sidebar on the canvas, the page on a panel inset beside
- * it with the top bar over it, the inspector on the page's right for the
- * selected row, and a drawer beside the panel for alerts and help. On a phone,
- * the sidebar is a sheet and a glass bar at the bottom holds the destinations.
+ * it with the top bar over it, and the inspector of a list's open row on the
+ * page's right. On a phone the document itself scrolls, between a bar at the
+ * top (where you are) and one at the bottom (the main pages).
  */
 @layer components {
   .shell {
-    --nav-open-width: 232px;
-    --nav-width: var(--nav-open-width);
-    --rail-width: 56px;
     --topbar-height: 48px;
-    position: relative;
     display: grid;
-    grid-template-columns: var(--nav-width) minmax(0, 1fr);
+    grid-template-columns: 232px minmax(0, 1fr);
     height: 100dvh;
     background: var(--canvas);
     transition: grid-template-columns var(--motion-slow) var(--ease-responsive);
   }
-  .shell[data-nav='folded'] {
-    --nav-width: var(--rail-width);
-  }
-  .shell[data-resizing] {
-    transition: none;
-    cursor: col-resize;
-    user-select: none;
+  .shell[data-layout='rail'] {
+    grid-template-columns: 56px minmax(0, 1fr);
   }
   @media (prefers-reduced-motion: reduce) {
     .shell {
       transition: none;
     }
+  }
+  /* For the keyboard: over everything, only while it has focus. */
+  .skip-link {
+    position: fixed;
+    z-index: 100;
+    top: -64px;
+    left: 12px;
+    transition: top var(--motion-fast) var(--ease-responsive);
+  }
+  .skip-link:focus-visible {
+    top: 12px;
   }
 
   /* ── Sidebar ────────────────────────────────────────────────────────── */
@@ -42,38 +44,42 @@
   }
   .nav-head {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
     padding-bottom: 6px;
   }
   .nav-list {
-    flex: 1;
-    min-height: 0;
     display: flex;
+    flex: 1;
     flex-direction: column;
     gap: 1px;
+    min-height: 0;
     margin: 0 -4px;
     padding: 4px 4px 8px;
     overflow: hidden auto;
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+  .nav-list:hover {
+    scrollbar-color: var(--input-border) transparent;
   }
   .nav-section {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
+    flex: none;
   }
   .nav-item {
     position: relative;
     display: flex;
+    flex: none;
     align-items: center;
     gap: 10px;
     width: 100%;
-    height: 32px;
+    height: 30px;
     padding: 0 9px;
     border: 0;
     border-radius: var(--radius-control);
     background: none;
     color: var(--text);
     font: inherit;
-    font-weight: 450;
     text-align: left;
     text-decoration: none;
     white-space: nowrap;
@@ -83,26 +89,31 @@
   }
   .nav-item > .icon {
     color: var(--text-2);
-    transition: color var(--motion-fast) var(--ease-responsive);
   }
   .nav-item:hover {
     background: var(--hover);
     color: var(--heading);
   }
-  .nav-item:hover > .icon {
-    color: var(--text);
-  }
-  .nav-item[aria-current='page'] {
+  .nav-item:is([aria-current='page'], [data-here], [data-popup-open]) {
     background: var(--nav-current);
     color: var(--heading);
-    font-weight: 520;
   }
-  .nav-item[aria-current='page'] > .icon,
-  .nav-item[data-here] > .icon {
+  .nav-item:is([aria-current='page'], [data-here]) {
+    font-weight: 500;
+  }
+  .nav-item:is([aria-current='page'], [data-here]) > .icon:first-child {
     color: var(--heading);
   }
-  .nav-item[data-here] {
-    color: var(--heading);
+  .nav-item[aria-disabled] {
+    background: none;
+    color: var(--placeholder);
+    cursor: default;
+  }
+  .nav-item[aria-disabled] > .icon {
+    color: var(--placeholder);
+  }
+  :is(.nav-item, .nav-account, .scope, .nav-search):focus-visible {
+    outline-offset: -2px;
   }
   .nav-label {
     flex: 1;
@@ -110,30 +121,44 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .nav-caret {
-    display: inline-flex;
-    color: var(--text-2);
+  .nav-sec > .icon:last-child {
+    color: var(--placeholder);
     transition: rotate var(--motion-moderate) var(--ease-responsive);
   }
-  .nav-item[aria-expanded='true'] > .nav-caret {
+  .nav-sec[aria-expanded='true'] > .icon:last-child {
     rotate: 90deg;
   }
   /* A section's pages, under a hairline that runs from its icon. */
   .nav-sub {
     position: relative;
-    display: flex;
-    flex-direction: column;
+    display: grid;
     gap: 1px;
+    margin: 1px 0 4px 17px;
+    padding-left: 10px;
     animation: nav-sub-in var(--motion-moderate) var(--ease-responsive);
   }
   .nav-sub::before {
     content: '';
     position: absolute;
-    top: 3px;
-    bottom: 3px;
-    left: 17px;
+    top: 2px;
+    bottom: 2px;
+    left: 0;
     width: 1px;
     background: var(--divider);
+  }
+  .nav-subitem {
+    height: 28px;
+  }
+  .nav-subitem:not(:hover, [aria-current='page'], [aria-disabled]) {
+    color: var(--text-2);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .nav-sec > .icon:last-child {
+      transition: none;
+    }
+    .nav-sub {
+      animation: none;
+    }
   }
   /* A row not known yet (a section that waits on the stage's parts): no hover, nothing to press. */
   .nav-placeholder,
@@ -141,32 +166,54 @@
     background: none;
     cursor: default;
   }
-  .nav-item[data-sub] {
-    height: 30px;
-    padding-left: 32px;
-    color: var(--text-2);
+  /* Neutral: the count says how many, its dot that one is an alert firing now. */
+  .nav-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 6px;
+    background: var(--hover);
+    color: var(--text);
+    font-size: var(--fs-micro);
+    font-weight: 500;
+    line-height: 18px;
+    font-variant-numeric: tabular-nums;
   }
-  .nav-item[data-sub]:hover,
-  .nav-item[data-sub][aria-current='page'] {
-    color: var(--heading);
-  }
-  .nav-item > .badge {
-    flex: none;
+  .nav-count > .dot {
+    width: 5px;
+    height: 5px;
   }
   .nav-pip {
     position: absolute;
-    top: 7px;
+    top: 6px;
     right: 7px;
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    background: var(--bad-edge);
+    background: var(--text-2);
     box-shadow: 0 0 0 2px var(--canvas);
   }
-  @media (prefers-reduced-motion: reduce) {
-    .nav-sub {
-      animation: none;
-    }
+  .nav-pip[data-firing] {
+    background: var(--bad-edge);
+  }
+  .nav-pip[data-warn] {
+    background: var(--warn-edge);
+  }
+  /* Something on that page isn't right: the count's place, a dot. */
+  .nav-dot {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn-edge);
+  }
+  .nav-gap {
+    flex: 1;
+    min-height: 12px;
   }
 
   /* The scope switcher: the app and its stage, as a card on the canvas. */
@@ -177,9 +224,9 @@
     width: 100%;
     min-width: 0;
     height: 46px;
-    padding: 0 8px 0 8px;
+    padding: 0 8px;
     border: 1px solid var(--divider);
-    border-radius: 10px;
+    border-radius: var(--radius-control);
     background: var(--surface);
     box-shadow: var(--shadow-control);
     color: var(--text);
@@ -187,88 +234,53 @@
     text-align: left;
     transition: border-color var(--motion-fast) var(--ease-responsive);
   }
-  .scope:hover {
+  .scope:is(:hover, [data-popup-open]) {
     border-color: var(--btn-border-hover);
-  }
-  .scope[aria-expanded='true'] {
-    border-color: var(--input-border);
   }
   .scope > .icon:last-child {
     color: var(--text-2);
   }
   .scope-text {
+    display: grid;
     flex: 1;
     min-width: 0;
-    display: grid;
     line-height: 1.25;
   }
   .scope-name {
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
     color: var(--heading);
     font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .scope-page {
+    color: var(--text-2);
+    font-weight: 400;
   }
   .scope-meta {
     display: flex;
     align-items: center;
     gap: 6px;
     min-width: 0;
-    /* A line's height whatever it holds: its shimmer, nothing (the apps' read failed, or none), or
-       words. Collapsed, the name re-centred and dropped. */
-    min-height: 1lh;
-    overflow: hidden;
     color: var(--text-2);
-    font-size: 12px;
+    font-size: var(--fs-2);
     white-space: nowrap;
   }
-  .scope-meta > .dot {
+  .scope-meta > .stage-dot {
     width: 6px;
     height: 6px;
   }
   .scope-meta > .mono {
     min-width: 0;
     overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: 11px;
     color: var(--text);
+    font-size: var(--fs-2);
+    text-overflow: ellipsis;
   }
-  .scope-kind {
-    color: var(--text-2);
-    font-size: 12px;
-    font-weight: 400;
-  }
-  .scope-mark {
-    display: inline-grid;
+  .scope-meta > .icon {
     flex: none;
-    place-items: center;
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
-    background: var(--heading);
-    color: var(--surface);
-  }
-  .scope[data-look='rail'] {
-    justify-content: center;
-    width: 40px;
-    height: 40px;
-    padding: 0;
-  }
-  .scope[data-look='bar'] {
-    gap: 8px;
-    height: 40px;
-    width: auto;
-    max-width: 100%;
-    padding: 0 6px 0 4px;
-    border-color: transparent;
-    background: transparent;
-    box-shadow: none;
-  }
-  .scope[data-look='bar']:active {
-    background: var(--hover);
   }
 
-  /* Search: a field-like button with its shortcut. */
   .nav-search {
     display: flex;
     align-items: center;
@@ -290,32 +302,14 @@
     border-color: var(--btn-border-hover);
     color: var(--text);
   }
-  .nav-search > .kbd {
-    background: var(--surface);
-  }
-  /* A key's hint means nothing on a device with only touch: no Ctrl+K on Search, no Esc in the
-     palette or the switcher, no Help (its list of keys is what it's for), and no page's own
-     `.key-hint`. A sentence built around a key has a `.touch-hint` wording beside it, shown in its
-     place. */
-  .touch-hint {
-    display: none;
-  }
-  @media (hover: none) and (pointer: coarse) {
-    .nav-search > .kbd,
-    .palette-input > .kbd,
-    .scope-filter > .kbd,
-    .btn.topbar-help,
-    .key-hint {
-      display: none;
-    }
-    .touch-hint {
-      display: revert;
-    }
+  .nav-search > span {
+    flex: 1;
   }
 
   /* The foot: the way out to every app, and the account. */
   .nav-foot {
     display: flex;
+    flex: none;
     flex-direction: column;
     gap: 1px;
     padding-top: 8px;
@@ -337,94 +331,94 @@
     text-align: left;
     transition: background var(--motion-fast) var(--ease-responsive);
   }
-  .nav-account:hover,
-  .nav-account[aria-expanded='true'] {
+  button.nav-account:is(:hover, [data-popup-open]) {
     background: var(--hover);
   }
-  /* The session couldn't be read: a warning in the avatar's place, amber as the top bar's notice. */
-  .nav-account > .avatar[data-tone='warn'] {
-    background: var(--warn-chip);
-    color: var(--warn);
+  .nav-account > .icon {
+    color: var(--text-2);
   }
   .nav-account-who {
+    display: grid;
     flex: 1;
     min-width: 0;
-    display: grid;
     line-height: 1.25;
   }
-  .nav-account-name {
+  .nav-account-who > span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .nav-account-who > span:first-child {
     color: var(--heading);
     font-weight: 500;
   }
+  .nav-account-who > span:last-child {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .nav-account > .member-avatar {
+    width: 28px;
+    height: 28px;
+    font-size: 11px;
+  }
+  /* The session couldn't be read: a warning in the avatar's place, amber as the top bar's notice. */
+  .nav-account > .member-avatar[data-tone='warn'] {
+    background: var(--warn-chip);
+    color: var(--warn);
+  }
 
   /* Folded: a rail of icons; names are tooltips, sections open as flyouts. */
-  .shell[data-nav='folded'] .nav {
+  .nav[data-rail] {
     align-items: center;
+    padding: 8px 6px;
   }
-  .shell[data-nav='folded'] .nav-head,
-  .shell[data-nav='folded'] .nav-list,
-  .shell[data-nav='folded'] .nav-foot {
+  .nav[data-rail] .nav-head {
     justify-items: center;
+    gap: 6px;
+  }
+  .nav[data-rail] .scope {
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+  }
+  .nav[data-rail] .nav-list {
+    align-items: center;
+    width: 100%;
+    margin: 0;
+    padding: 4px 0 8px;
+  }
+  .nav[data-rail] .nav-item {
+    justify-content: center;
+    width: 36px;
+    height: 34px;
+    padding: 0;
+  }
+  .nav[data-rail] .nav-foot {
     align-items: center;
     width: 100%;
   }
-  .shell[data-nav='folded'] .nav-label,
-  .shell[data-nav='folded'] .nav-placeholder-label,
-  .shell[data-nav='folded'] .nav-caret,
-  .shell[data-nav='folded'] .nav-search > .kbd,
-  .shell[data-nav='folded'] .nav-account-who,
-  .shell[data-nav='folded'] .nav-item > .badge {
-    display: none;
-  }
-  .shell[data-nav='folded'] .nav-item,
-  .shell[data-nav='folded'] .nav-search {
+  .nav[data-rail] .nav-account {
     justify-content: center;
-    width: 40px;
+    width: 44px;
     padding: 0;
   }
-  .shell[data-nav='folded'] .nav-item[data-here] {
-    background: var(--nav-current);
+  .pop.nav-flyout {
+    width: 220px;
   }
-  .shell[data-nav='folded'] .nav-account {
-    justify-content: center;
-    width: 40px;
-    padding: 0;
+  @media (min-width: 768px) {
+    .pop.account-pop {
+      width: 280px;
+    }
   }
-
-  /* The sidebar's edge: drag it, or focus it and use the arrow keys. */
-  .nav-edge {
-    position: absolute;
-    z-index: 5;
-    top: 0;
-    bottom: 0;
-    left: calc(var(--nav-width) - 4px);
-    width: 8px;
-    cursor: col-resize;
-    touch-action: none;
-  }
-  .nav-edge::after {
-    content: '';
-    position: absolute;
-    top: 8px;
-    bottom: 8px;
-    left: 3px;
-    width: 2px;
-    border-radius: 1px;
-    background: transparent;
-    transition: background var(--motion-fast) var(--ease-responsive);
-  }
-  .nav-edge:hover::after,
-  .shell[data-resizing] .nav-edge::after {
-    background: var(--input-border);
-  }
-  .nav-edge:focus-visible {
-    outline: none;
-  }
-  .nav-edge:focus-visible::after {
-    background: var(--focus);
+  @media (hover: none), (max-width: 767px) {
+    .kbd,
+    .kbd-in,
+    .palette-keys,
+    .palette-foot,
+    .key-hint {
+      display: none !important;
+    }
   }
 
   /* ── The page's panel: the top bar and the content ──────────────────── */
@@ -444,20 +438,17 @@
     box-shadow: var(--shadow-container);
     overflow: hidden;
   }
-  .topbar-wrap {
+  .topbar {
+    container: topbar / inline-size;
     position: relative;
     z-index: 6;
-    min-width: 0;
-    border-bottom: 1px solid var(--divider);
-    background: var(--surface);
-  }
-  .topbar {
     display: flex;
     align-items: center;
     gap: 4px;
     min-width: 0;
     height: var(--topbar-height);
     padding: 0 10px 0 8px;
+    border-bottom: 1px solid var(--divider);
   }
   .topbar .btn {
     flex: none;
@@ -469,117 +460,133 @@
     margin: 0 4px;
     background: var(--divider);
   }
-  /* Two classes: they outrank a part's own display (`.btn`, `.tabs`). */
-  .topbar-wrap .topbar-phone {
-    display: none;
-  }
   .crumbs {
     min-width: 0;
+    padding: 4px 0 4px 4px;
     overflow: hidden;
-    white-space: nowrap;
     font-weight: 500;
+    white-space: nowrap;
   }
   .crumbs ol {
     display: flex;
     align-items: center;
-    min-width: 0;
     margin: 0;
-    padding: 0 0 0 4px;
+    padding: 0;
     list-style: none;
   }
   .crumbs li {
     display: flex;
+    flex: none;
     align-items: center;
+  }
+  /* In a narrow bar the page's own name gives way; the ones above it stay whole. */
+  .crumbs li:last-child {
+    flex: 0 1 auto;
     min-width: 0;
-    color: var(--text-2);
   }
   .crumbs li + li::before {
     content: '/';
     margin: 0 8px;
     color: var(--input-border);
-    font-weight: 300;
+    font-weight: 400;
   }
-  .crumbs a,
-  .crumbs span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .crumb-link {
+  .crumbs li > a,
+  .crumbs li > span {
     color: var(--text-2);
     text-decoration: none;
+  }
+  .crumbs .mono {
+    font-size: 13px;
+  }
+  .crumbs li > a {
     border-radius: 4px;
     transition: color var(--motion-fast) var(--ease-responsive);
   }
-  .crumb-link:hover {
+  .crumbs li > a:hover {
     color: var(--heading);
   }
-  .crumbs [aria-current='page'] {
+  .crumbs li > [aria-current='page'] {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--heading);
+    text-overflow: ellipsis;
+  }
+  /* The others of the same list, beside the one this page is about. */
+  .crumb-switch {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 22px;
+    height: 24px;
+    margin-left: 2px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: none;
+    color: var(--text-2);
+  }
+  .crumb-switch:is(:hover, [data-popup-open]) {
+    background: var(--hover);
     color: var(--heading);
   }
-  /* Reads failed (`ReadsNotice`): an amber control in the bar's row, which lists them. Its root is
-     the bar's spacer and the control sits at its right end, so it appears in free room and moves
-     nothing; its own width is the spacer's least, so crowded, the crumbs give way, not the controls. */
+  .crumb-switch:focus-visible {
+    outline-offset: -1px;
+  }
+  /* The window and Copy link fold to their icons, keeping their names. */
+  @container topbar (max-width: 600px) {
+    .tb-label {
+      display: none;
+    }
+  }
+
+  /* Reads failed (`ReadsNotice`): amber, in the bar's own free room. Its root is the bar's spacer. */
   .reads-notice {
     display: flex;
-    flex: 1 1 0;
+    flex: 1;
     justify-content: flex-end;
+    min-width: 0;
   }
-  /* Two classes, and `.btn`'s own states named: they outrank the plain button's grey, which comes
-     later. */
-  .btn.reads-notice-trigger {
-    padding: 0 10px;
-    border-color: var(--warn-flash-border);
-    background: var(--warn-flash);
-    color: var(--flash-text);
-    font-size: 12px;
-  }
-  .btn.reads-notice-trigger:hover:not(:disabled),
-  .btn.reads-notice-trigger:active:not(:disabled),
-  .btn.reads-notice-trigger[data-popup-open] {
-    border-color: var(--warn);
-    background: var(--warn-flash);
-    color: var(--flash-text);
+  .btn.reads-notice-trigger,
+  .btn.reads-notice-trigger:hover:not(:disabled) {
+    color: var(--warn);
   }
   .btn.reads-notice-trigger > .icon,
   .btn.reads-notice-trigger:hover:not(:disabled) > .icon {
     color: var(--warn);
   }
   .pop.reads-pop {
-    width: 260px;
-    padding: 12px;
-  }
-  .reads-pop-title {
-    margin: 0;
-    color: var(--heading);
-    font-size: 13px;
-    font-weight: 500;
-  }
-  .reads-pop-note {
-    margin: 2px 0 0;
-    color: var(--text-2);
-    font-size: 12px;
+    width: 300px;
   }
   .reads-pop-list {
-    display: grid;
-    gap: 6px;
-    margin: 10px 0 0;
+    margin: 0;
     padding: 0;
     list-style: none;
   }
   .reads-pop-list > li {
+    display: grid;
+    gap: 1px;
+    padding: 6px 8px;
+  }
+  .reads-pop-list > li > span:first-child {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .reads-pop-list > li > span:last-child {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .reads-pop-foot {
     display: flex;
     align-items: center;
-    gap: 8px;
-    color: var(--text);
+    gap: 10px;
+    padding: 4px 4px 4px 8px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
   }
-  .reads-pop-list .icon {
-    color: var(--warn);
+  .reads-pop-foot > .btn {
+    margin-left: auto;
   }
-  .reads-pop-actions {
-    display: flex;
-    justify-content: flex-end;
-    margin-top: 12px;
-  }
+
   .content {
     position: relative;
     display: grid;
@@ -588,26 +595,88 @@
     min-width: 0;
     overflow: hidden;
   }
-  /* A page's heading takes focus that a navigation dropped (`settleFocus` in AppShell.ts): a
-     screen reader says where you are, and Tab goes on from there. It isn't a control: no ring. */
-  .content h1[tabindex='-1']:focus {
+  /* A page's heading takes focus as you arrive (`settleFocus` in settle.ts), and an inspector's
+     title as it opens: a screen reader says where you are, and Tab goes on from there. Neither is a
+     control: no ring. */
+  .content:focus,
+  .content :is(h1, h2, h3)[tabindex='-1']:focus {
     outline: none;
   }
 
-  /* A page: its scrolling body, and the inspector when a row is open. */
+  /* A page (`ui/Page.ts`): what stays above its views, their bar, and beside the scrolling body the
+     inspector of the open row. */
   .frame {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    min-height: 0;
+  }
+  .frame > .sr-only + .frame-rest,
+  .frame > .frame-rest:first-child {
+    grid-row: 1 / -1;
+  }
+  .frame-head {
+    padding: 24px var(--gutter) 14px;
+  }
+  /* The inspector stands beside the bar as well as the body, so the body's own box (`frame-work`, an
+     open tab's component) gives its two parts to this grid. */
+  .frame-rest {
     position: relative;
     display: grid;
-    grid-template-rows: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
     grid-template-columns: minmax(0, 1fr) auto;
-    min-height: 0;
     min-width: 0;
+    min-height: 0;
+  }
+  .frame-work {
+    display: contents;
   }
   .frame-body {
-    min-height: 0;
+    grid-area: 2 / 1;
+    container: page / inline-size;
     min-width: 0;
+    min-height: 0;
     overflow: auto;
-    scrollbar-gutter: stable;
+  }
+  .page {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+    align-content: start;
+    width: 100%;
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 24px var(--gutter) 48px;
+    animation: page-in var(--motion-slow) var(--ease-expand);
+  }
+  /* A list's filter sits close to its table, and under a bar of tabs close to that. */
+  .page:has(> .index-tools, > .page-part > .index-tools) {
+    gap: 16px;
+  }
+  .subbar + .frame-work > .frame-body > .page:has(> .index-tools, > .page-part > .index-tools) {
+    padding-top: 16px;
+  }
+  .page[data-bleed] {
+    max-width: none;
+    padding: 0 0 48px;
+  }
+  .page[data-fill] {
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 16px;
+    height: 100%;
+    padding-bottom: 16px;
+  }
+  .page[data-fill][data-bleed] {
+    gap: 0;
+    padding-bottom: 0;
+  }
+  /* A page that fills the frame scrolls in its own parts. */
+  .frame-body:has(> .page[data-fill]) {
+    overflow: hidden;
+  }
+  .page[data-in-place] {
+    animation: none;
   }
   /* A page whose code is still loading (`ui/PageLoading.ts`) shows its header's place only after a
      moment, so a quick load never shows one skeleton and then the page's own. */
@@ -615,56 +684,84 @@
     animation: fade-in var(--motion-slow) var(--ease-responsive) 300ms both;
   }
   @media (prefers-reduced-motion: reduce) {
+    .page {
+      animation: none;
+    }
     .page-loading {
       animation-duration: 1ms;
     }
   }
-  .page {
-    display: grid;
-    gap: 20px;
-    align-content: start;
-    /* Full width up to the cap, also in a grid (a page still loading sits in the content's grid,
-       where auto margins alone would shrink it to its widest skeleton). */
-    width: 100%;
-    max-width: 1400px;
-    margin: 0 auto;
-    padding: 24px 28px 48px;
-    animation: page-in var(--motion-slow) var(--ease-expand);
+
+  /* The bar of a page's views. Tab text starts on the gutter (tabs pad 10px), controls end on it. */
+  .subbar {
+    display: flex;
+    flex: none;
+    align-items: stretch;
+    gap: 8px;
+    min-height: 44px;
+    padding: 0 var(--gutter) 0 calc(var(--gutter) - 10px);
+    border-bottom: 1px solid var(--divider);
   }
-  .page[data-fill] {
-    height: 100%;
-    grid-template-rows: auto minmax(0, 1fr);
-    gap: 16px;
-    padding-bottom: 16px;
+  .subbar > .tabs {
+    min-width: 0;
   }
-  /* A page that fills the frame scrolls in its own parts: no gutter is kept for a scrollbar the
-     frame never shows. */
-  .frame-body:has(> .page[data-fill]) {
-    overflow: hidden;
-    scrollbar-gutter: auto;
+  /* Settings' pages are in the open sidebar: their bar stands in for it where it's folded, and on a phone. */
+  .shell[data-layout='open'] .subbar-folded {
+    display: none;
   }
-  .page[data-in-place] {
-    animation: none;
+  /* Filters that don't fit beside each other wrap: none is ever out of reach. */
+  .subbar-filters {
+    display: flex;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 6px 4px;
   }
-  @media (prefers-reduced-motion: reduce) {
-    .page {
-      animation: none;
-    }
+  .subbar-filters:empty {
+    display: none;
+  }
+  .subbar-filters > .filter-chip {
+    flex: 0 1 auto;
+    min-width: 72px;
+  }
+  .subbar-filters > .btn {
+    flex: none;
+  }
+  /* A page of one view: its filters start where the page's text does. */
+  .subbar:not(:has(> .tabs)) {
+    padding-left: var(--gutter);
+  }
+  .subbar:not(:has(> .tabs)) > .subbar-filters {
+    padding-inline: 0;
+  }
+  .subbar-end {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
   }
 
   /* ── Inspector ──────────────────────────────────────────────────────── */
-  .split {
+  .inspector {
     position: relative;
+    grid-area: 1 / 2 / 3 / 3;
     display: grid;
-    grid-template-rows: 46px minmax(0, 1fr);
-    width: var(--split-size, 440px);
-    min-height: 0;
+    grid-template-rows: 46px minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
+    width: var(--inspector);
     min-width: 0;
+    min-height: 0;
     border-left: 1px solid var(--divider);
     background: var(--surface);
     animation: inspector-in var(--motion-slow) var(--ease-expand);
   }
-  .split-header {
+  .inspector[data-placeholder] {
+    animation: none;
+  }
+  .insp-head {
     display: flex;
     align-items: center;
     gap: 6px;
@@ -672,499 +769,595 @@
     padding: 0 8px 0 16px;
     border-bottom: 1px solid var(--divider);
   }
-  .split-title {
+  .insp-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--heading);
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 18px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .insp-title[data-mono] {
+    font-family: var(--font-code);
+  }
+  /* A name of its own, whole, over the body. */
+  .insp-title[data-lead] {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    margin-bottom: 4px;
+    font-size: var(--fs-title);
+    line-height: 28px;
+    letter-spacing: -0.01em;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .insp-body {
+    min-height: 0;
+    padding: 14px 16px 20px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scroll-padding-block: 8px;
+  }
+  .insp-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px 10px 16px;
+    border-top: 1px solid var(--divider);
+    background: var(--subtle);
+  }
+  .insp-foot:empty:not([data-held]) {
+    display: none;
+  }
+  /* A part of what an inspector says, under a hairline of its own. */
+  .insp-section {
+    margin-top: 20px;
+    padding-top: 14px;
+    border-top: 1px solid var(--divider-2);
+  }
+  .insp-section > :is(h3, h4) {
+    margin-bottom: 8px;
+    font-size: var(--fs-2);
+    font-weight: 600;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .inspector {
+      animation: none;
+    }
+  }
+  /* Too narrow for both: it lies over the list's right side. */
+  @media (max-width: 1099px) {
+    .inspector {
+      position: absolute;
+      grid-area: auto;
+      z-index: 8;
+      inset: 0 0 0 auto;
+      width: min(var(--inspector), calc(100% - 40px));
+      box-shadow: var(--shadow-inspector);
+    }
+    /* Over the list, a stand-in for a picked row would only hide it. */
+    .inspector[data-placeholder] {
+      display: none;
+    }
+  }
+
+  /* ── ⌘K ─────────────────────────────────────────────────────────────── */
+  .dlg-viewport.palette-viewport {
+    align-items: start;
+    padding-top: 12vh;
+  }
+  .palette {
+    width: min(640px, 100%);
+    border: 1px solid var(--popover-border);
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow-modal);
+    overflow: hidden;
+    transition:
+      opacity var(--motion-slow) var(--ease-expand),
+      scale var(--motion-slow) var(--ease-expand);
+  }
+  .palette:is([data-starting-style], [data-ending-style]) {
+    opacity: 0;
+    scale: 0.98;
+  }
+  .palette[data-ending-style] {
+    transition-duration: 160ms;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .palette {
+      transition: none;
+    }
+  }
+  .palette-input {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 52px;
+    padding: 0 14px;
+    border-bottom: 1px solid var(--divider);
+  }
+  .palette-input > .icon {
+    color: var(--text-2);
+  }
+  .palette-input > input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--heading);
+    font: inherit;
+    font-size: 14px;
+    text-overflow: ellipsis;
+  }
+  .palette-input > input::placeholder {
+    color: var(--placeholder);
+  }
+  .palette-list {
+    max-height: 380px;
+    padding: 4px 6px 8px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scroll-padding-block: 28px 8px;
+  }
+  .menu-item.palette-item {
+    min-height: 36px;
+  }
+  .palette-name {
     flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 14px;
-    line-height: 20px;
-    font-weight: 600;
-    color: var(--heading);
   }
-  .split-body {
-    min-height: 0;
-    overflow: auto;
-    padding: 14px 16px 20px;
-  }
-  .split-handle {
-    position: absolute;
-    z-index: 2;
-    inset: 0 auto 0 -4px;
-    width: 8px;
-    cursor: col-resize;
-    touch-action: none;
-  }
-  .split-handle::after {
-    content: '';
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: 3px;
-    width: 2px;
-    background: transparent;
-    transition: background var(--motion-fast) var(--ease-responsive);
-  }
-  .split-handle:hover::after {
-    background: var(--input-border);
-  }
-  .split-handle:focus-visible {
-    outline: none;
-  }
-  .split-handle:focus-visible::after {
-    background: var(--focus);
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .split {
-      animation: none;
-    }
-  }
-
-  /* ── Drawer: a glass sheet over the page's right side, under the top bar ─
-     It sits in the top layer (a dialog without a backdrop), so the page keeps its layout under it,
-     and the top bar's buttons that toggle it stay in reach. */
-  .drawer {
-    position: fixed;
-    inset: calc(var(--topbar-height) + 16px) 16px auto auto;
-    display: flex;
-    flex-direction: column;
-    width: min(360px, calc(100vw - 32px));
-    max-height: calc(100dvh - var(--topbar-height) - 32px);
-    margin: 0;
-    border: 1px solid var(--popover-border);
-    border-radius: var(--radius-container);
-    background: var(--popover);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    color: var(--text);
-    box-shadow: var(--shadow-popover);
+  .palette-hint {
+    max-width: 45%;
     overflow: hidden;
-    translate: var(--drawer-swipe-movement-x, 0px) 0;
-    transition: translate 220ms var(--ease-drawer);
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  .drawer[data-starting-style],
-  .drawer[data-ending-style] {
-    translate: calc(100% + 24px) 0;
+  .palette-keys {
+    display: inline-flex;
+    gap: 3px;
   }
-  .drawer[data-ending-style] {
-    transition-timing-function: var(--ease-settle);
+  .palette-keys > .kbd {
+    justify-content: center;
+    min-width: 18px;
   }
-  /* Without motion it's there at once: glass fading in would show the page's text through its own. */
-  @media (prefers-reduced-motion: reduce) {
-    .drawer {
-      transition: none;
-    }
+  .palette-empty {
+    padding: 20px 12px;
+    color: var(--text-2);
+    overflow-wrap: anywhere;
   }
-  .drawer-header {
+  .palette-foot {
     display: flex;
-    flex: none;
     align-items: center;
-    height: 48px;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 0 8px 0 16px;
-    border-bottom: 1px solid var(--divider);
+    gap: 14px;
+    height: 36px;
+    padding: 0 14px;
+    border-top: 1px solid var(--divider);
+    color: var(--text-2);
+    font-size: var(--fs-2);
   }
-  .drawer-title {
-    font-size: 14px;
-    line-height: 20px;
-    font-weight: 600;
+  .palette-foot .kbd {
+    height: 16px;
+    margin-right: 3px;
+  }
+  .palette-help {
+    margin-left: auto;
+    padding: 2px 4px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: inherit;
+    font: inherit;
+  }
+  .palette-help:hover {
     color: var(--heading);
   }
-  .drawer-body {
-    flex: 0 1 auto;
-    min-height: 0;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
-  .drawer-row {
-    display: grid;
-    gap: 6px;
-    padding: 14px 16px;
-    border-bottom: 1px solid var(--divider-2);
-  }
 
-  /* ── The time picker on a phone: a sheet from the bottom ───────────────
-     The body scrolls between a fixed header and Apply, and the whole sheet rides above the
-     software keyboard (`--drawer-keyboard-inset`), so the field being typed in and Apply stay
-     in view. */
-  .time-sheet-viewport {
-    position: fixed;
-    inset: 0;
-    z-index: 51;
-    display: flex;
-    flex-direction: column;
-    justify-content: flex-end;
-    padding: 48px 0 var(--drawer-keyboard-inset, 0px);
-  }
-  .time-sheet {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    border-top: 1px solid var(--popover-border);
-    border-radius: 16px 16px 0 0;
-    background: var(--surface);
-    color: var(--text);
-    box-shadow: var(--shadow-modal);
-    translate: 0 var(--drawer-swipe-movement-y, 0px);
-    transition: translate var(--motion-expand) var(--ease-drawer);
-  }
-  .time-sheet[data-starting-style],
-  .time-sheet[data-ending-style] {
-    translate: 0 100%;
-  }
-  .time-sheet[data-ending-style] {
-    transition-timing-function: var(--ease-settle);
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .time-sheet {
-      transition: opacity var(--motion-slow) var(--ease-responsive);
-    }
-    .time-sheet[data-starting-style],
-    .time-sheet[data-ending-style] {
-      translate: none;
-      opacity: 0;
-    }
-  }
-  .time-sheet-form {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-  }
-  .time-sheet-header {
-    display: flex;
-    flex: none;
-    align-items: center;
-    justify-content: space-between;
-    height: 48px;
-    padding: 0 8px 0 16px;
-    border-bottom: 1px solid var(--divider);
-  }
-  .time-sheet-body {
+  /* ── Help ───────────────────────────────────────────────────────────── */
+  /* General beside a two-column Go to, so the columns end together. */
+  .help[data-pages] {
     display: grid;
-    flex: 0 1 auto;
-    align-content: start;
-    gap: 16px;
-    min-height: 0;
-    padding: 12px 16px 16px;
-    overflow-y: auto;
-    overscroll-behavior: contain;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 8fr);
+    gap: 32px;
   }
-  /* With a window of its own, over the presets: the window on the left, Zoom out from it on the right. */
-  .time-sheet-back {
+  .help-heading {
+    margin-bottom: 6px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-weight: 500;
+  }
+  .help-pages {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 32px;
+  }
+  .help-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    min-height: 30px;
+    padding-block: 4px;
   }
-  .time-presets {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 2px 8px;
+  .help-row + .help-row {
+    box-shadow: inset 0 1px 0 var(--divider-2);
   }
-  /* The ring inside the row: outside, a row's ring at the grid's edge lay on the popover's border. */
-  .time-presets > .menu-item:focus-visible {
-    outline-offset: -2px;
+  .help-pages > .help-row:nth-child(2) {
+    box-shadow: none;
   }
-  /* Rows a finger can hit. */
-  .time-sheet .time-presets > .menu-item {
-    min-height: 40px;
+  .help-keys {
+    display: inline-flex;
+    gap: 3px;
   }
-  /* The popover: the sheet's layout at a pointer's density, tall enough not to scroll. */
-  .pop.time-pop {
-    width: 352px;
-    max-height: min(560px, calc(var(--available-height, 100dvh) - 8px));
-    padding: 0;
-  }
-  .time-pop .time-presets {
-    gap: 1px 4px;
-    padding: 4px;
-  }
-  .time-sheet-footer {
-    flex: none;
-    padding: 12px 16px max(12px, env(safe-area-inset-bottom));
+  .help-agents {
+    padding: 14px 20px 18px;
     border-top: 1px solid var(--divider);
   }
 
-  /* ── The scope switcher's popup: apps on the left, stages on the right ─ */
-  .scope-pop {
+  /* ── The time window ────────────────────────────────────────────────── */
+  .pop.range-pop {
+    width: 264px;
+  }
+  .range-custom {
+    display: grid;
+    gap: 6px;
+    padding: 0 4px 4px;
+  }
+  .range-custom > .menu-label {
+    padding-left: 4px;
+  }
+  .range-row {
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr) 64px;
+    align-items: center;
+    gap: 6px;
+    padding-left: 4px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .range-row > .ctl {
+    min-width: 0;
+    padding-inline: 8px;
+    font-size: var(--fs-2);
+  }
+  .range-problem {
+    grid-column: 2 / -1;
+  }
+  .range-apply {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    padding-top: 2px;
+  }
+  .range-prefs {
+    display: grid;
+    gap: 2px;
+    padding: 0 4px 2px 8px;
+  }
+  .range-pref {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 30px;
+  }
+  .range-pref .seg-item {
+    height: 20px;
+    padding: 0 6px;
+    font-size: var(--fs-micro);
+  }
+
+  /* ── Sheets: what a phone opens from the bottom ─────────────────────── */
+  /* Above the software keyboard, so the field being typed in stays in view. */
+  .sheet-viewport {
+    position: fixed;
+    z-index: 51;
+    inset: 0;
     display: flex;
     flex-direction: column;
-    width: 500px;
-    max-width: calc(100vw - 16px);
-    max-height: min(520px, calc(100dvh - 16px));
-    padding: 0;
-    overflow: hidden;
-  }
-  .scope-filter {
-    display: flex;
-    flex: none;
+    justify-content: flex-end;
     align-items: center;
-    gap: 8px;
-    height: 42px;
-    padding: 0 12px;
-    border-bottom: 1px solid var(--divider);
-    color: var(--text-2);
+    padding: 48px 0 var(--drawer-keyboard-inset, 0px);
   }
-  .scope-filter > input {
-    flex: 1;
-    min-width: 0;
-    border: 0;
-    background: transparent;
-    color: var(--heading);
-    font: inherit;
-    font-size: 13px;
-    outline: none;
-  }
-  .scope-filter > input::placeholder {
-    color: var(--placeholder);
-  }
-  .scope-panes {
+  .psheet {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    min-height: 0;
-    overflow: hidden;
-  }
-  .scope-panes[data-single] {
+    grid-template-rows: auto minmax(0, 1fr);
     grid-template-columns: minmax(0, 1fr);
-  }
-  .scope-pane {
-    min-width: 0;
-    max-height: 380px;
-    padding: 6px;
-    overflow-y: auto;
-  }
-  .scope-pane + .scope-pane {
-    border-left: 1px solid var(--divider);
-  }
-  .scope-group {
-    padding: 8px 8px 4px;
-    color: var(--text-2);
-    font-size: 12px;
-    font-weight: 500;
-  }
-  .scope-opt {
-    display: flex;
-    align-items: center;
-    gap: 9px;
+    gap: 16px;
     width: 100%;
-    height: 32px;
-    padding: 0 8px;
-    border-radius: var(--radius-row);
+    max-width: 520px;
+    min-height: 0;
+    padding: 10px 16px calc(20px + env(safe-area-inset-bottom));
+    border: 1px solid var(--popover-border);
+    border-bottom: 0;
+    border-radius: 12px 12px 0 0;
+    background: var(--surface);
+    box-shadow: var(--shadow-modal);
     color: var(--text);
-    text-decoration: none;
-    transition: background var(--motion-fast) var(--ease-responsive);
+    translate: 0 var(--drawer-swipe-movement-y, 0px);
+    transition: translate var(--motion-expand) var(--ease-drawer);
   }
-  .scope-opt:hover,
-  .scope-opt:focus-visible,
-  .scope-opt[data-peeked] {
-    background: var(--active);
-    color: var(--heading);
+  .psheet:is([data-starting-style], [data-ending-style]) {
+    translate: 0 100%;
   }
-  .scope-opt:focus-visible {
-    outline-offset: -2px;
+  .psheet[data-swiping] {
+    transition: none;
   }
-  .scope-opt[aria-current='true'] {
-    color: var(--heading);
-    font-weight: 500;
-  }
-  .scope-opt > .icon {
-    color: var(--text-2);
-  }
-  .scope-opt[aria-current='true'] > .icon:last-child {
-    color: var(--heading);
-  }
-  .scope-opt > .dot {
-    width: 7px;
-    height: 7px;
-  }
-  .scope-opt-label {
-    display: flex;
-    align-items: baseline;
-    gap: 6px;
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .scope-opt-label > .mono {
-    font-size: 12px;
-  }
-  .scope-empty {
-    padding: 10px 8px;
-    color: var(--text-2);
-  }
-  .scope-foot {
-    flex: none;
-    padding: 6px;
-    border-top: 1px solid var(--divider);
-  }
-
-  /* ── Narrow: the inspector slides over the list ─────────────────────── */
-  @media (max-width: 1023px) {
-    .frame > .split {
-      position: absolute;
-      z-index: 8;
-      inset: 0 0 0 auto;
-      width: min(var(--split-size, 440px), calc(100% - 40px));
-      box-shadow: var(--shadow-inspector);
+  @media (prefers-reduced-motion: reduce) {
+    .psheet {
+      transition: opacity var(--motion-slow) var(--ease-responsive);
     }
-    /* Over the list, a stand-in for a picked row would only hide it. */
-    .frame > .split[data-placeholder] {
-      display: none;
+    .psheet:is([data-starting-style], [data-ending-style]) {
+      translate: none;
+      opacity: 0;
     }
+  }
+  .psheet-grip {
+    justify-self: center;
+    width: 36px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--input-border);
+  }
+  .psheet-nav,
+  .psheet-body {
+    display: grid;
+    gap: 1px;
+    max-height: 70vh;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+  .psheet-nav {
+    padding-bottom: 16px;
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent);
+  }
+  .psheet:has(> .psheet-body) {
+    gap: 8px;
+    padding-inline: 8px;
   }
 
   /* ── Phone ──────────────────────────────────────────────────────────── */
-  .nav-sheet-backdrop,
-  .bottom-bar {
-    display: none;
-  }
   @media (max-width: 767px) {
     .shell,
-    .shell[data-nav='folded'] {
-      --nav-width: 0px;
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .shell > .nav {
-      position: fixed;
-      z-index: 40;
-      inset: 0 auto 0 0;
-      width: min(300px, 86vw);
-      padding: max(8px, env(safe-area-inset-top)) 8px max(8px, env(safe-area-inset-bottom));
-      border-right: 1px solid var(--divider);
-      background: var(--canvas);
-      box-shadow: var(--shadow-modal);
-      translate: -105% 0;
-      transition: translate var(--motion-expand) var(--ease-drawer);
-    }
-    .shell[data-sheet='nav'] > .nav {
-      translate: 0 0;
-    }
-    /* With reduced motion the sheet is there or not, without the slide; the backdrop still fades. */
-    @media (prefers-reduced-motion: reduce) {
-      .shell > .nav {
-        transition: none;
-      }
-    }
-    /* The dimming fades in with the sheet and out as it slides away, over the slide's time; closed,
-       it lets taps through. */
-    .nav-sheet-backdrop {
+    .shell[data-layout] {
       display: block;
-      position: fixed;
-      z-index: 39;
-      inset: 0;
-      background: var(--overlay);
-      opacity: 0;
-      pointer-events: none;
-      transition: opacity var(--motion-expand) var(--ease-drawer);
-    }
-    .shell[data-sheet='nav'] > .nav-sheet-backdrop {
-      opacity: 1;
-      pointer-events: auto;
+      height: auto;
+      min-height: 100dvh;
+      background: var(--surface);
     }
     .main {
+      display: block;
+      min-height: 100dvh;
       margin: 0;
       border: 0;
       border-radius: 0;
       box-shadow: none;
+      overflow: visible;
     }
-    .topbar {
+    .content {
+      display: block;
+      overflow: visible;
+    }
+    .phone-bar {
+      position: sticky;
+      z-index: 30;
+      top: 0;
+      background: color-mix(in srgb, var(--surface) 86%, transparent);
+      -webkit-backdrop-filter: var(--glass-blur);
+      backdrop-filter: var(--glass-blur);
+      padding-top: env(safe-area-inset-top);
+    }
+    .phone-top {
+      display: flex;
+      align-items: center;
+      gap: 4px;
       height: 52px;
       padding: 0 6px 0 8px;
+      border-bottom: 1px solid var(--divider);
     }
-    .topbar-wrap .topbar-desk {
-      display: none;
+    .phone-top > .btn[data-variant='icon'] {
+      width: 40px;
+      height: 40px;
     }
-    .topbar-wrap .topbar-phone {
-      display: inline-flex;
-    }
-    .topbar-scope {
+    .phone-scope {
+      display: flex;
+      align-items: center;
+      gap: 9px;
       min-width: 0;
-      flex: 0 1 auto;
+      height: 40px;
+      padding: 0 6px 0 2px;
+      border: 0;
+      border-radius: var(--radius-control);
+      background: none;
+      color: var(--text);
+      font: inherit;
+      text-align: left;
     }
-    /* Tighter than a pointer's bar: a window of its own ("02:30–20:30") takes room the app's name
-       would otherwise give up. */
-    .topbar .time-trigger {
-      gap: 5px;
-      padding: 0 8px;
+    .phone-scope .scope-text {
+      line-height: 1.2;
     }
-    .topbar-sep {
-      margin: 0 2px;
-    }
-    /* Beside the app, the window and the drawers, the notice is its amber icon: its list says the rest. */
-    .btn.reads-notice-trigger {
+    .phone-scope > .icon {
       flex: none;
-      width: var(--control-height);
-      height: var(--control-height);
+    }
+    .phone-sub {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      height: 44px;
+      padding: 0 8px 0 4px;
+      border-bottom: 1px solid var(--divider);
+    }
+    .phone-back {
+      display: inline-flex;
+      flex: none;
+      align-items: center;
+      gap: 2px;
+      height: 40px;
+      padding: 0 8px 0 2px;
+      border-radius: var(--radius-control);
+      color: var(--text-2);
+      font-size: 14px;
+      text-decoration: none;
+      white-space: nowrap;
+    }
+    /* The item's name and the others: at the row's right edge, as wide as it was while the name is read. */
+    .phone-item {
+      display: flex;
+      justify-content: flex-end;
+      min-width: 0;
+      max-width: 60%;
+      margin-left: auto;
+    }
+    .phone-item[data-reading] .phone-switch {
+      flex: 1;
+      justify-content: space-between;
+    }
+    .phone-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      height: 40px;
+      padding: 0 8px 0 10px;
+      border: 1px solid var(--divider);
+      border-radius: var(--radius-control);
+      background: var(--surface);
+      color: var(--heading);
+      font: inherit;
+      font-weight: 500;
+    }
+    .phone-switch > span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .phone-switch > .icon {
+      flex: none;
+    }
+    .btn.reads-notice-trigger {
+      width: 40px;
+      height: 40px;
       padding: 0;
-      justify-content: center;
     }
     .reads-notice-label {
       display: none;
     }
-    .topbar-wrap .section-tabs {
-      display: flex;
-      padding: 0 8px;
-      border-bottom: 0;
+
+    .frame,
+    .frame-rest,
+    .frame-work {
+      display: block;
+    }
+    .frame-body {
+      overflow: visible;
+    }
+    .frame-head {
+      padding: 16px var(--gutter) 12px;
     }
     .page {
-      gap: 16px;
-      padding: 16px 16px 104px;
+      gap: 20px;
+      padding: 16px var(--gutter) calc(96px + env(safe-area-inset-bottom));
     }
+    .page[data-bleed] {
+      padding: 0 0 calc(96px + env(safe-area-inset-bottom));
+    }
+    /* What scrolls inside itself takes the screen between the two bars. */
     .page[data-fill] {
-      padding-bottom: 88px;
+      height: calc(100dvh - 116px - env(safe-area-inset-bottom) - env(safe-area-inset-top));
+      padding-bottom: 12px;
     }
-    /* A phone's drawer covers the screen; its close button is the way back. Solid, as the page
-       showing through a whole screen of glass reads as clutter, not depth. */
-    .drawer {
-      inset: 0;
-      width: auto;
-      max-height: none;
-      padding-top: env(safe-area-inset-top);
-      border: 0;
-      border-radius: 0;
-      background: var(--canvas);
-      -webkit-backdrop-filter: none;
-      backdrop-filter: none;
-      box-shadow: none;
+    .subbar {
+      padding: 0 var(--gutter) 0 calc(var(--gutter) - 10px);
+      overflow-x: auto;
+      scrollbar-width: none;
     }
-    .frame > .split {
+    /* The filters get a row of their own under the tabs, and wrap. */
+    .subbar:has(> .subbar-filters:not(:empty)) {
+      flex-wrap: wrap;
+      height: auto;
+    }
+    .subbar:has(> .subbar-filters:not(:empty)) > .tabs {
+      height: 44px;
+    }
+    .subbar-filters {
+      flex: 1 0 100%;
+      flex-wrap: wrap;
+      order: 3;
+      padding: 0 0 8px 10px;
+      overflow: visible;
+    }
+    .subbar:not(:has(> .tabs)) {
+      min-height: 44px;
+      padding: 8px var(--gutter);
+    }
+
+    /* The inspector is a sheet from the bottom, over the bars. */
+    .inspector,
+    .inspector[data-leaving] {
       position: fixed;
       z-index: 45;
-      inset: 64px 0 0 0;
+      inset: auto 0 0;
       width: auto;
-      border: 0;
-      border-top: 1px solid var(--divider);
-      border-radius: 16px 16px 0 0;
-      box-shadow: var(--shadow-popover);
+      max-height: calc(100dvh - 64px);
+      padding-bottom: env(safe-area-inset-bottom);
+      border: 1px solid var(--popover-border);
+      border-bottom: 0;
+      border-radius: 12px 12px 0 0;
+      /* The page behind it dims, as behind any sheet. */
+      box-shadow: 0 0 0 100vmax var(--overlay);
       animation: sheet-in var(--motion-expand) var(--ease-drawer);
     }
-    .split-handle {
-      display: none;
+    /* The dimmed page above the sheet is the sheet's to be tapped: it closes it (`HoldInspector`). */
+    .inspector::before {
+      content: '';
+      position: absolute;
+      right: 0;
+      bottom: 100%;
+      left: 0;
+      height: 100dvh;
     }
+    /* As tall as it last was; one never opened before takes the whole sheet. */
+    .insp-body[data-reading] {
+      min-height: min(var(--room, 100dvh), 100dvh - 110px);
+    }
+    .inspector[data-leaving] {
+      animation: sheet-out 170ms var(--ease-responsive) forwards;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .inspector {
+        animation-name: fade-in;
+      }
+    }
+
+    /* Docked to the bottom edge, so nothing shows beneath it; the page keeps its height free. */
     .bottom-bar {
-      display: flex;
       position: fixed;
       z-index: 30;
-      left: 50%;
-      bottom: calc(12px + env(safe-area-inset-bottom));
-      translate: -50% 0;
+      right: 0;
+      bottom: 0;
+      left: 0;
+      display: flex;
       gap: 2px;
-      width: calc(100% - 24px);
-      max-width: 420px;
-      height: 58px;
-      padding: 5px;
-      border: 1px solid var(--popover-border);
-      border-radius: 18px;
-      background: var(--popover);
+      height: calc(64px + env(safe-area-inset-bottom));
+      padding: 4px 8px env(safe-area-inset-bottom);
+      border-top: 1px solid var(--divider);
+      background: color-mix(in srgb, var(--surface) 88%, transparent);
       -webkit-backdrop-filter: var(--glass-blur);
       backdrop-filter: var(--glass-blur);
-      box-shadow: var(--shadow-popover);
     }
     .bottom-item {
+      position: relative;
       display: flex;
       flex: 1;
       flex-direction: column;
@@ -1174,40 +1367,63 @@
       min-width: 0;
       padding: 0;
       border: 0;
-      border-radius: 13px;
+      border-radius: 12px;
       background: none;
       color: var(--text-2);
       font: inherit;
-      font-size: 11px;
+      font-size: var(--fs-micro);
       font-weight: 500;
       text-decoration: none;
-      transition:
-        background var(--motion-fast) var(--ease-responsive),
-        color var(--motion-fast) var(--ease-responsive),
-        scale var(--motion-fast) var(--ease-responsive);
     }
     .bottom-item > .icon {
       width: 19px;
       height: 19px;
     }
-    .bottom-item:active {
-      scale: 0.95;
-    }
-    .bottom-item[aria-current='page'],
-    .bottom-item[aria-expanded='true'] {
+    .bottom-item:is([aria-current='page'], [data-popup-open]) {
       background: var(--active);
       color: var(--heading);
     }
-    .scope-panes {
+    /* A count is neutral; it turns red only while an alert fires. */
+    .bottom-item > .badge[data-count] {
+      position: absolute;
+      top: 4px;
+      left: calc(50% + 6px);
+      box-shadow: 0 0 0 2px var(--surface);
+    }
+    .bottom-item > .nav-pip {
+      top: 7px;
+      right: auto;
+      left: calc(50% + 8px);
+      box-shadow: 0 0 0 2px var(--surface);
+    }
+    .bottom-item > .badge[data-count]:not([data-firing]) {
+      background: var(--heading);
+      color: var(--surface);
+    }
+
+    /* Rows a finger can hit. */
+    .psheet :is(.nav-item, .menu-item) {
+      height: auto;
+      min-height: 44px;
+    }
+    .psheet .nav-subitem {
+      min-height: 40px;
+    }
+    .psheet .nav-gap {
+      display: none;
+    }
+    .dlg-viewport.palette-viewport {
+      padding: 12px;
+    }
+    .palette-list {
+      max-height: min(380px, 50dvh);
+    }
+    .help[data-pages],
+    .help-pages {
       grid-template-columns: minmax(0, 1fr);
-      overflow-y: auto;
     }
-    .scope-pane {
-      max-height: none;
-    }
-    .scope-pane + .scope-pane {
-      border-left: 0;
-      border-top: 1px solid var(--divider);
+    .help-pages > .help-row:nth-child(2) {
+      box-shadow: inset 0 1px 0 var(--divider-2);
     }
   }
 }
@@ -1228,6 +1444,12 @@
   from {
     opacity: 0.6;
     translate: 0 24px;
+  }
+}
+@keyframes sheet-out {
+  to {
+    opacity: 0;
+    translate: 0 32px;
   }
 }
 @keyframes fade-in {

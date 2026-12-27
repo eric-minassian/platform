@@ -8,7 +8,7 @@ import { fmtSpan, shortId, type Tone } from '#domain/format';
 import { statusTone } from '#domain/status';
 import { Icon } from '../../ui/Icon.ts';
 import { MemberAvatar } from '../../ui/members.ts';
-import { StatusChip } from '../../ui/parts.ts';
+import { Status } from '../../ui/parts.ts';
 
 export const inProgress: ReadonlySet<DeploymentStatus> = new Set(['queued', 'running', 'awaiting_upload']);
 
@@ -29,7 +29,14 @@ export const STAGE_LABEL: Record<StageRecord['status'], string> = {
   destroyed: 'Destroyed',
 };
 
-export const COMPUTE_LABEL = { request: 'Request mode', instance: 'Instance mode' } as const;
+/** Prod first, then the others, newest first; destroyed ones last. */
+export const stagesInOrder = (stages: ReadonlyArray<StageRecord>): ReadonlyArray<StageRecord> =>
+  stages.toSorted(
+    (a, b) =>
+      Number(a.stage !== 'prod') - Number(b.stage !== 'prod') ||
+      Number(a.status === 'destroyed') - Number(b.status === 'destroyed') ||
+      b.createdAt.localeCompare(a.createdAt),
+  );
 
 /** The member who started a deployment: its actor, or who ran the workflow (`ci:<repo>@<login>`). */
 export const deployerOf = (actor: string): string | undefined => {
@@ -39,7 +46,7 @@ export const deployerOf = (actor: string): string | undefined => {
   return login === '' ? undefined : login;
 };
 
-/** Who deployed, in full: "eric", "eric via CI (example/atlas)", "CI (example/atlas)", "Platform". */
+/** Who deployed, in full: "demo", "demo via CI (example/atlas)", "CI (example/atlas)", "Platform". */
 export const actorLabel = (actor: string) => {
   if (actor === 'platform') return 'Platform';
   if (!actor.startsWith('ci:')) return actor;
@@ -52,18 +59,33 @@ export const actorLabel = (actor: string) => {
 export const actorShort = (actor: string) => deployerOf(actor) ?? (actor === 'platform' ? 'Platform' : 'CI');
 
 /**
- * Who deployed, as a face: the member's photo, else in the photo's box the word "CI" or the
+ * Who did it, as a face: the member's photo, a branch in the photo's disc for a workflow, or the
  * platform's mark, plain rather than squeezed into a circle. Decorative.
  */
 export const ActorMark = <M>(h: Html.H<M>, actor: string, key: string) => {
   const login = deployerOf(actor);
-  return login === undefined
-    ? h.span
-        .class('actor-mark')
-        .attrs({ 'aria-hidden': 'true', title: actorLabel(actor) })
-        .children(actor === 'platform' ? Icon(h, 'mark') : 'CI')
-    : MemberAvatar(h, login, { key: `actor:${key}`, title: actorLabel(actor) });
+  const title = actorLabel(actor);
+  if (login !== undefined) return MemberAvatar(h, login, { key: `actor:${key}`, title });
+  return actor === 'platform'
+    ? h.span.class('actor-mark').attrs({ 'aria-hidden': 'true', title }).children(Icon(h, 'mark'))
+    : h.span
+        .class('member-avatar')
+        .attrs({ 'aria-hidden': 'true', title })
+        .children(Icon(h, 'git-branch', 's'));
 };
+
+/** Who did it: their mark and name ("demo", "CI", "Platform"). */
+export const ActorName = <M>(h: Html.H<M>, actor: string, key: string) =>
+  h.span
+    .class('actor-name')
+    .attr('title', actorLabel(actor))
+    .children(ActorMark(h, actor, key), h.span.class('truncate').children(actorShort(actor)));
+
+/** Its state as a dot and a word, in a list and its page's facts. */
+export const DeploymentStatusMark = <M>(h: Html.H<M>, d: DeploymentRecord) =>
+  inProgress.has(d.status)
+    ? Status(h, 'info', STATUS_LABEL[d.status], { live: true })
+    : Status(h, deploymentTone(d), STATUS_LABEL[d.status], { muted: d.status === 'rolled_back' });
 
 /** A deployment by the id every list shows (not its commit, which several deployments can share). */
 export const deploymentName = (d: DeploymentRecord) => shortId(d.id);
@@ -78,80 +100,16 @@ export const tookOf = (d: DeploymentRecord): string | undefined => {
 export const deploymentTone = (d: DeploymentRecord): Tone =>
   d.status === 'succeeded' ? 'ok' : statusTone(d.status);
 
-/** The deployment's state as a chip, with its build time beside it. */
-export const DeploymentState = <M>(
-  h: Html.H<M>,
-  d: DeploymentRecord,
-  options: { readonly buildTime?: boolean } = {},
-) => {
-  const took = options.buildTime === false ? undefined : tookOf(d);
-  return h.span
-    .class('inline-flex flex-wrap items-center gap-x-2 whitespace-nowrap')
-    .children(
-      StatusChip(h, inProgress.has(d.status) ? 'loading' : deploymentTone(d), STATUS_LABEL[d.status]),
-      took === undefined ? null : h.span.class('t-secondary tabular').children(`built in ${took}`),
-    );
-};
-
-/** Where a deployment came from, in a word: its pull request (`#41`) or its branch. `chip` outlines it. */
-export const RefMark = <M>(
-  h: Html.H<M>,
-  d: DeploymentRecord | undefined,
-  options: { readonly chip?: boolean | undefined } = {},
-) => {
+/** Where a deployment came from, in a word: its pull request (`#41`) or its branch. */
+export const RefMark = <M>(h: Html.H<M>, d: DeploymentRecord | undefined) => {
   const pr = d?.ref?.match(/^refs\/pull\/(\d+)\//)?.[1];
   const branch = d?.ref?.replace(/^refs\/heads\//, '');
   if (pr === undefined && branch === undefined) return null;
   return h.span
     .class('ref-mark')
-    .attrs({
-      'data-chip': options.chip ? '' : undefined,
-      title: pr === undefined ? branch : `Pull request #${pr}`,
-    })
+    .attr('title', pr === undefined ? branch : `Pull request #${pr}`)
     .children(
       Icon(h, pr === undefined ? 'git-branch' : 'git-pull-request', 's'),
       h.span.class('truncate').children(pr === undefined ? branch : `#${pr}`),
     );
-};
-
-/** Where a deployment came from: its branch or pull request, and its commit (and message). */
-export const DeploymentSource = <M>(
-  h: Html.H<M>,
-  d: DeploymentRecord,
-  options: { readonly repo?: string | undefined; readonly message?: boolean | undefined } = {},
-) => {
-  const pr = d.ref?.match(/^refs\/pull\/(\d+)\//)?.[1];
-  const branch = d.ref?.replace(/^refs\/heads\//, '');
-  return h.span.class('flex min-w-0 items-center gap-x-3').children(
-    pr !== undefined
-      ? h.span
-          .class('inline-flex shrink-0 items-center gap-1.5')
-          .children(Icon(h, 'git-pull-request', 's'), `#${pr}`)
-      : branch !== undefined
-        ? h.span
-            .class('inline-flex min-w-0 shrink-0 items-center gap-1.5')
-            .children(Icon(h, 'git-branch', 's'), h.span.class('max-w-40 truncate').children(branch))
-        : null,
-    d.commit === undefined
-      ? null
-      : h.span.class('inline-flex min-w-0 items-center gap-1.5').children(
-          Icon(h, 'git-commit', 's'),
-          options.repo === undefined
-            ? h.span.class('mono shrink-0').children(d.commit.slice(0, 7))
-            : h.a
-                .class('link mono shrink-0')
-                .attrs({
-                  href: `https://github.com/${options.repo}/commit/${d.commit}`,
-                  target: '_blank',
-                  rel: 'noreferrer',
-                })
-                .children(d.commit.slice(0, 7)),
-          options.message === false || d.message === undefined
-            ? null
-            : h.span
-                .class('t-secondary min-w-0 truncate')
-                .attr('title', d.message)
-                .children(d.message.split('\n')[0] ?? ''),
-        ),
-  );
 };

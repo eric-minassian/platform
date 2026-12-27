@@ -3,6 +3,9 @@ import {
   APP_CONFIG_FILE,
   contentTypeFor,
   DEV_STORAGE_PATH,
+  OBJECT_REV_META,
+  OBJECT_WRITER_META,
+  objectWriter,
   storagePath,
   uploadLengthError,
 } from '@ericminassian/platform-core';
@@ -10,6 +13,7 @@ import { Duration, Effect, Option } from 'effect';
 import type { StoreName } from '../register.ts';
 import { Bindings, PlatformEnv } from './bindings.ts';
 import { AwsClients, aws, orDieAws } from './clients.ts';
+import { nodeOf, RequestContext } from './context.ts';
 import { sdkSpan } from './tracer.ts';
 
 export interface StoredObject {
@@ -132,6 +136,15 @@ export const makeStorage = Effect.gen(function* () {
   const forBrowser = (signed: string) =>
     env.storageRelay ? `${b.url}${DEV_STORAGE_PATH}?to=${encodeURIComponent(signed)}` : signed;
 
+  /** The metadata of a file put now (core's `OBJECT_WRITER_META`). */
+  const written = Effect.map(RequestContext, (ctx) => {
+    const by = nodeOf(ctx);
+    return {
+      ...(by === undefined ? {} : { [OBJECT_WRITER_META]: objectWriter(by) }),
+      [OBJECT_REV_META]: b.revision,
+    };
+  });
+
   // A key that would leave the store is a defect, as `objectKey` says.
   const keyIn = (prefix: string, key: string) => Effect.sync(() => objectKey(prefix, key));
   const seconds = (expiresIn: Duration.Input | undefined) =>
@@ -165,6 +178,7 @@ export const makeStorage = Effect.gen(function* () {
           const { bucket, prefix } = yield* location(name);
           const [c, m] = yield* s3;
           const Key = yield* keyIn(prefix, key);
+          const Metadata = yield* written;
           yield* aws((signal) =>
             c.send(
               new m.PutObjectCommand({
@@ -173,6 +187,7 @@ export const makeStorage = Effect.gen(function* () {
                 Body: typeof body === 'string' ? Buffer.from(body) : body,
                 ContentType: options?.contentType ?? contentTypeFor(key),
                 ...(options?.cacheControl ? { CacheControl: options.cacheControl } : {}),
+                Metadata,
               }),
               { abortSignal: signal },
             ),
@@ -226,7 +241,9 @@ export const makeStorage = Effect.gen(function* () {
           // body's real length (scripts can't set it), so a body of another size doesn't match the
           // signature: S3 answers 403 SignatureDoesNotMatch. `content-type` it signs only when told
           // to: signed, a file can't arrive as another type (a public store's `text/javascript`, which
-          // `nosniff` would let run as a script on the app's origin).
+          // `nosniff` would let run as a script on the app's origin). Its metadata (`written`) stays off:
+          // signed as headers, every client would have to send it, and in the URL's query nothing says
+          // S3 keeps it.
           const command = new m.PutObjectCommand({
             Bucket: bucket,
             Key: yield* keyIn(prefix, key),

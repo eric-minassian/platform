@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { builtinModules, isBuiltin } from 'node:module';
 import { delimiter, join, resolve } from 'node:path';
-import type { ArtifactFile, ResolvedManifest } from '@ericminassian/platform-core';
+import type { ArtifactFile, BuildStep, ResolvedManifest } from '@ericminassian/platform-core';
 import {
   BUNDLE_MAIN,
   RUNTIME_CACHE_DIR,
@@ -11,8 +11,8 @@ import {
 import { type BuildOptions as EsbuildOptions, build as esbuild, type Metafile, type Plugin } from 'esbuild';
 import { cliVersion, loadProject, type Project } from './project.ts';
 import { buildFailureList } from './util/esbuild.ts';
-import { CliError, EXIT, step } from './util/output.ts';
-import { dirExists, zipDirectory } from './util/zip.ts';
+import { CliError, EXIT, formatBytes, step } from './util/output.ts';
+import { dirExists, listFiles, zipDirectory } from './util/zip.ts';
 
 export const SDK_SERVER = '@ericminassian/platform/server';
 export const SDK_WORKER = '@ericminassian/platform/worker';
@@ -44,6 +44,8 @@ export interface BuildResult {
   manifest: ResolvedManifest;
   /** Absolute paths of the produced artifacts. */
   files: Partial<Record<ArtifactFile, string>>;
+  /** What each part took and made. They run at once, so their times overlap. */
+  steps: BuildStep[];
 }
 
 /**
@@ -70,11 +72,23 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   mkdirSync(outDir, { recursive: true });
 
   const files: BuildResult['files'] = {};
+  const steps: BuildStep[] = [];
+  /** Ends `part`, which began at `start` and leaves `data` as its artifact. */
+  const finish = (part: BuildPart, start: number, data: Uint8Array, note: string) => {
+    const name = `${part}.zip` as const;
+    files[name] = writeZip(outDir, name, data);
+    steps.push({
+      name: part,
+      ms: Math.round(performance.now() - start),
+      note: `${note}, ${formatBytes(data.byteLength)} zipped`.slice(0, 200),
+    });
+  };
   const plugins = opts.resolveOverrides ? [overridePlugin(opts.resolveOverrides)] : [];
   const minify = opts.minify ?? true;
 
   const server = async () => {
     if (!manifest.web?.server || !want('server')) return;
+    const start = performance.now();
     log('bundling server');
     const entry = resolve(root, manifest.web.server);
     // One bundle for both compute modes: a Web Function runs the module (which listens), a
@@ -90,18 +104,20 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       minify,
       log,
     });
-    files['server.zip'] = writeZip(outDir, 'server.zip', zipDirectory(dir));
+    finish('server', start, zipDirectory(dir), `${formatBytes(sourceBytes(dir))} of code`);
   };
 
   const worker = async () => {
     if (!manifest.worker || !want('worker')) return;
+    const start = performance.now();
     log('bundling worker');
     const dir = await bundleWorker(root, manifest, join(outDir, 'worker'), { plugins, minify, log });
-    files['worker.zip'] = writeZip(outDir, 'worker.zip', zipDirectory(dir));
+    finish('worker', start, zipDirectory(dir), `${formatBytes(sourceBytes(dir))} of code`);
   };
 
   const frontend = async () => {
     if (!manifest.web?.static || !want('static')) return;
+    const start = performance.now();
     if (manifest.web.build && !opts.skipWebBuild) {
       log(`building frontend: ${manifest.web.build}`);
       await runCommand(manifest.web.build, root);
@@ -120,7 +136,8 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
         exitCode: EXIT.usage,
       });
     }
-    files['static.zip'] = writeZip(outDir, 'static.zip', zipDirectory(staticDir));
+    const count = listFiles(staticDir).length;
+    finish('static', start, zipDirectory(staticDir), `${count} ${count === 1 ? 'file' : 'files'}`);
   };
 
   // Every part finishes (or fails) before the build does, so a failed one never leaves another
@@ -150,8 +167,11 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   return {
     manifest,
     files: Object.fromEntries(ARTIFACT_ORDER.flatMap((f) => (files[f] ? [[f, files[f]]] : []))),
+    steps: BUILD_PARTS.flatMap((part) => steps.filter((s) => s.name === part)),
   };
 }
+
+const BUILD_PARTS: readonly BuildPart[] = ['server', 'worker', 'static'];
 
 /** The order artifacts are listed in, whichever finished building first. */
 const ARTIFACT_ORDER: readonly ArtifactFile[] = ['server.zip', 'worker.zip', 'static.zip', 'manifest.json'];
@@ -174,6 +194,12 @@ export async function bundleWorker(
     ...(opts.log ? { log: opts.log } : {}),
   });
 }
+
+/** The code a bundled directory holds, without its source maps. */
+const sourceBytes = (dir: string): number =>
+  listFiles(dir)
+    .filter((f) => f.zipPath.endsWith('.mjs'))
+    .reduce((sum, f) => sum + statSync(f.absPath).size, 0);
 
 /** Zip of a bundled directory, for UpdateFunctionCode. */
 export function zipBundle(dir: string): Uint8Array {

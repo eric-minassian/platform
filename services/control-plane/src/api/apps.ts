@@ -40,8 +40,12 @@ import {
   vaultUnchanged,
 } from '../authz.ts';
 import { Settings } from '../config.ts';
+import { changesBetween } from '../diff.ts';
 import { Dns } from '../dns.ts';
+import { Issues } from '../issues.ts';
 import type { AppItem, OrgItem } from '../records.ts';
+import { Removal } from '../removal.ts';
+import { Activity } from '../repos/activity.ts';
 import { AlertRules } from '../repos/alert-rules.ts';
 import { Apps } from '../repos/apps.ts';
 import { Deployments } from '../repos/deployments.ts';
@@ -49,7 +53,7 @@ import { Orgs } from '../repos/orgs.ts';
 import { Stages } from '../repos/stages.ts';
 import type { Patch } from '../repos/state.ts';
 import { TelemetryQuery } from '../telemetry/query.ts';
-import { Access, appRecordOf, publicStage, publicSummary } from './access.ts';
+import { Access, appRecordOf, publicLive, publicStage, publicSummary } from './access.ts';
 import { newOrg } from './orgs.ts';
 
 /** Telemetry a view shows if it can read it; the view is still useful without. */
@@ -78,9 +82,12 @@ export const AppsLive = HttpApiBuilder.group(
   'apps',
   Effect.fn(function* (handlers) {
     const access = yield* Access;
+    const activity = yield* Activity;
     const stageAccess = yield* StageAccess;
     const alerts = yield* AlertRules;
     const dns = yield* Dns;
+    const issues = yield* Issues;
+    const removal = yield* Removal;
     const settings = yield* Settings;
     const appRepo = yield* Apps;
     const deploymentRepo = yield* Deployments;
@@ -92,7 +99,8 @@ export const AppsLive = HttpApiBuilder.group(
     /**
      * `alerts`: the app's counts, when the rules could be read. `everyStage`: read every live
      * stage's deployment for its parts (one app's page), not prod's alone (the list of apps).
-     * What doesn't depend on the stages is read with them: two rounds of reads in all.
+     * What doesn't depend on the stages is read with them; the rest, its issues' parts among them,
+     * in a second round.
      */
     const summarize = Effect.fn('summarize')(function* (
       app: AppRecord,
@@ -114,12 +122,13 @@ export const AppsLive = HttpApiBuilder.group(
       const others = everyStage
         ? stages.filter((s) => s !== prod && s.status === 'active' && s.currentDeployment)
         : [];
-      const [health, live, lives] = yield* Effect.all(
+      const [health, live, attention, lives] = yield* Effect.all(
         [
           prod ? ifAvailable('health', telemetry.health(app.name, prod.up ?? null)) : Effect.succeedNone,
           prod?.currentDeployment
             ? deploymentRepo.getWithManifest(app.name, prod.currentDeployment)
             : Effect.succeedNone,
+          ifAvailable('issues', issues.count(app.name, stages)),
           Effect.forEach(
             others,
             (s) =>
@@ -146,11 +155,14 @@ export const AppsLive = HttpApiBuilder.group(
         health: Option.getOrNull(health),
         ...(Option.isSome(cost) ? { costMonthToDateUsd: cost.value.monthToDateUsd } : {}),
         ...(lastDeployment ? { lastDeployment: publicSummary(lastDeployment) } : {}),
+        ...(Option.isSome(live) ? { liveDeployment: publicLive(live.value) } : {}),
         ...(Option.isSome(traffic) ? { traffic: traffic.value } : {}),
         ...(Option.isSome(appAlerts) ? { alerts: appAlerts.value } : {}),
+        ...(Option.isSome(attention) ? { issues: attention.value } : {}),
         ...(Option.isSome(live) ? { listed: live.value.manifest?.listed ?? true } : {}),
         ...(Object.keys(features).length ? { features } : {}),
         ...(hosts.length ? { hosts } : {}),
+        prodHost: stageHost(app.name, PROD_STAGE, settings.platform.domain),
       } satisfies AppSummary;
     });
 
@@ -264,6 +276,11 @@ export const AppsLive = HttpApiBuilder.group(
             OrgGone: () => Effect.fail(NotFound.of(`org ${org.name}`)),
           }),
         );
+        yield* activity.record(name, {
+          actor: me.github,
+          kind: 'app.create',
+          ...(adopt ? { note: 'Adopted: the name keeps answering where it did until it moves' } : {}),
+        });
         return appRecordOf(record, Option.some(org));
       }),
 
@@ -280,6 +297,7 @@ export const AppsLive = HttpApiBuilder.group(
         const found = yield* access.memberApp(params.app);
         const { member } = found;
         let { app, org } = found;
+        const settable = (a: AppItem) => ({ org: a.org, repo: a.repo, description: a.description });
         if (payload.org !== undefined && payload.org !== app.org) {
           yield* vaultUnchanged(app.name, 'move');
           const to = yield* orgRepo.get(payload.org);
@@ -311,6 +329,9 @@ export const AppsLive = HttpApiBuilder.group(
             : {}),
         };
         if (Object.keys(patch).length) app = yield* appRepo.update(app.name, patch);
+        const changes = changesBetween(settable(found.app), settable(app));
+        if (changes.length)
+          yield* activity.record(app.name, { actor: member.github, kind: 'app.update', changes });
         return appRecordOf(app, org);
       }),
 
@@ -323,7 +344,7 @@ export const AppsLive = HttpApiBuilder.group(
           });
         }
         yield* vaultUnchanged(params.app, 'protect');
-        const { app } = yield* access.memberApp(params.app);
+        const { app, member: me } = yield* access.memberApp(params.app);
         const members: string[] = [];
         for (const login of payload.members) {
           const member = findMember(settings.platform, login);
@@ -345,6 +366,12 @@ export const AppsLive = HttpApiBuilder.group(
           ? app
           : yield* appRepo.update(app.name, { access: next, accessEpoch: (app.accessEpoch ?? 0) + 1 });
         yield* stageAccess.converge(updated).pipe(Effect.orDie);
+        if (!same)
+          yield* activity.record(app.name, {
+            actor: me.github,
+            kind: 'access.update',
+            changes: changesBetween(before, next),
+          });
         return next;
       }),
 
@@ -354,22 +381,29 @@ export const AppsLive = HttpApiBuilder.group(
         yield* Effect.logInfo('access keys rotated').pipe(
           Effect.annotateLogs({ app: app.name, by: member.github }),
         );
+        yield* activity.record(app.name, { actor: member.github, kind: 'access.rotate' });
       }),
 
-      remove: Effect.fn('apps.remove')(function* ({ params }) {
+      remove: Effect.fn('apps.remove')(function* ({ params, query }) {
         yield* vaultUnchanged(params.app, 'delete');
-        const { app } = yield* access.memberApp(params.app);
-        const live = (yield* stageRepo.list(app.name)).filter((s) => s.status !== 'destroyed');
-        if (live.length) {
-          return yield* new Conflict({
-            code: 'has_stages',
-            message: `destroy stages first: ${live.map((s) => s.stage).join(', ')}`,
+        const { app, member } = yield* access.memberApp(params.app);
+        if (app.name === platformNames.controlPlaneApp)
+          return yield* new Forbidden({
+            code: 'console',
+            message: `${app.name} is the console, the platform's own app: it goes with the platform`,
           });
-        }
-        // Its rules first: an app registered again under the name starts without them,
-        // and removing them again is harmless where orphans aren't.
-        yield* alerts.removeAll(app.name);
-        return yield* appRepo.delete(app);
+        if (query.confirm === undefined) {
+          // Consistent: past this, any stage it has is destroyed with it.
+          const live = (yield* stageRepo.list(app.name, true)).filter((s) => s.status !== 'destroyed');
+          if (live.length)
+            return yield* new Conflict({
+              code: 'has_stages',
+              message: `destroy stages first: ${live.map((s) => s.stage).join(', ')}`,
+            });
+        } else if (query.confirm !== app.name)
+          return yield* BadRequest.of(`deleting ${app.name} with its stages needs ?confirm=${app.name}`);
+        const status = yield* removal.deleteApp(app, member.github);
+        return status === 'deleting' ? { status } : undefined;
       }),
     });
   }),

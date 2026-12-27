@@ -10,7 +10,9 @@ import {
   Logs,
   occurrencesPlan,
   occurrenceWindow,
+  seenOf,
   type TimedEvent,
+  toLogLine,
   type WindowReader,
 } from '../src/logs.ts';
 import { TelemetryTable } from '../src/repos/telemetry.ts';
@@ -78,6 +80,16 @@ const settle = <A, E>(effect: Effect.Effect<A, E>, step: Duration.Input = '1 sec
 
 const insightsTime = (ms: number) => new Date(ms).toISOString().replace('T', ' ').replace('Z', '');
 const awsError = (name: string, message: string) => Object.assign(new Error(message), { name });
+
+describe('a log line', () => {
+  it('leaves off an event that older CLIs refuse, and says what it was', () => {
+    const line = (e: object) => toLogLine('web', T0, JSON.stringify({ ...base, ts: T0, src: 'web', ...e }));
+    const coll = line({ t: 'coll', def: { name: 'notes', partition: ['id'], sort: [], indexes: [] } });
+    assert.strictEqual(coll.message, 'collection notes in use');
+    assert.notProperty(coll, 'event');
+    assert.property(line({ t: 'log', level: 'info', msg: 'hi' }), 'event');
+  });
+});
 
 describe('filtered log search', () => {
   const line = (ms: number, stream: string, event: Record<string, unknown>) => ({
@@ -864,6 +876,15 @@ describe('error occurrences', () => {
           ),
         ),
       );
+
+    it('leaves a group whose times don’t read to be anywhere in the range', () => {
+      const row = { firstSeen: '2026-11-15T09:00:00.000Z', lastSeen: '2026-11-15T10:00:00.000Z' };
+      assert.deepStrictEqual(seenOf(row), {
+        first: Date.parse(row.firstSeen),
+        last: Date.parse(row.lastSeen),
+      });
+      assert.isUndefined(seenOf({ ...row, lastSeen: 'garbled' }));
+    });
 
     it.effect('answers every group from one query over where their lines can be', () =>
       Effect.gen(function* () {

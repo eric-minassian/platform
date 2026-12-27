@@ -13,6 +13,7 @@ import { AdminLive } from './admin.ts';
 import { AlertsLive } from './alerts.ts';
 import { AnalyticsLive } from './analytics.ts';
 import { AppsLive } from './apps.ts';
+import { ChangesLive } from './changes.ts';
 import { DeploymentsLive, StagesLive } from './deployments.ts';
 import { RequestValidationLive, RouterErrorsLive } from './errors.ts';
 import { FlagsLive } from './flags.ts';
@@ -37,6 +38,7 @@ export const ApiHandlers = Layer.mergeAll(
   DeploymentsLive,
   ObserveLive,
   AlertsLive,
+  ChangesLive,
   ManageLive,
   AnalyticsLive,
   FlagsLive,

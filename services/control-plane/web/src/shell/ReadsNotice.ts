@@ -6,17 +6,17 @@
  * root is the bar's spacer, so the control takes free room and moves nothing in
  * the bar either.
  */
-import { Effect, Schema, Stream } from 'effect';
+import { Schema, Stream } from 'effect';
 import { Command, Subscription, UiSchema } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { Popover } from 'effect/ui/kit';
 import { timeFormat } from '#domain/time';
 import { ApiStatus } from '../api/ApiActivity.ts';
-import { RetryReads } from '../queries/refresh.ts';
+import { HoldsKeys } from '../ui/HoldsKeys.ts';
 import { Icon } from '../ui/Icon.ts';
 import { Button } from '../ui/parts.ts';
+import { FocusPage, RetryKey, RetryMessage } from '../ui/Retry.ts';
 import { ConsoleKey } from './ConsoleKey.ts';
-import { focusBack } from './focus.ts';
 
 export const ReadsNoticeMessage = UiSchema.TaggedEnum({
   RequestedOpen: {},
@@ -35,11 +35,17 @@ export const ReadsNoticeMessage = UiSchema.TaggedEnum({
   FailedAgain: {},
 });
 
-/** What failed, as the control says it: its visible label on a desktop, its name everywhere. */
-export const noticeLabel = (status: ApiStatus): string => {
-  if (status.failing === 'offline') return "Can't reach the platform";
-  const n = status.reads.length;
-  return n === 0 ? 'Some reads failed' : `${n} ${n === 1 ? 'read' : 'reads'} failed`;
+/** What failed, as the control says it: its label on a desktop, its name everywhere. */
+const noticeLabel = (status: ApiStatus): string =>
+  status.failing === 'offline' ? 'Can’t reach the platform' : 'Some reads failed';
+
+/** The same as a screen reader hears it, with which: what's still failing after a Retry is news. */
+const noticeSaid = (status: ApiStatus): string =>
+  `Couldn’t load ${status.reads.map(({ name }) => name).join(', ')}`;
+
+const WHY: Record<ApiStatus['reads'][number]['why'], string> = {
+  offline: 'No answer',
+  server: 'The platform had an error',
 };
 
 /** What a screen reader hears once Retry has loaded every read. */
@@ -47,28 +53,8 @@ export const RECOVERED = 'Reads loaded';
 
 const POPUP_ID = 'reads-notice-list';
 
-/**
- * The page's heading takes focus once the control has gone (Retry loaded everything), as it does
- * after a navigation (focusable by script only, drawn with no ring), when focus was on the control
- * or in its list. Without it focus would fall to the body with them, and Tab would start over.
- */
-export const FocusPage = Command.make('FocusPageAfterRetry', {}, () =>
-  Effect.suspend(() => {
-    const document = globalThis.document;
-    if (document === undefined) return Effect.void;
-    return focusBack(
-      document,
-      () => {
-        const main = document.getElementById('main');
-        const heading = main?.querySelector('h1');
-        if (heading === null || heading === undefined) return main;
-        heading.setAttribute('tabindex', '-1');
-        return heading;
-      },
-      document.getElementById(POPUP_ID) ?? undefined,
-    );
-  }),
-);
+/** The page takes focus once the control has gone (Retry loaded everything), from it or from its list. */
+const focusPage = FocusPage.make({ from: POPUP_ID }).pipe(Command.asNoop);
 
 /** Retry: asking the reads again, with all of them answered, or neither. */
 const RetryPhase = Schema.Literals(['idle', 'asking', 'answered']);
@@ -98,7 +84,13 @@ export const ReadsNotice = Html.component({
     shown: Schema.Boolean,
   }),
   message: ReadsNoticeMessage,
-  reads: { prefs: ConsoleKey },
+  reads: {
+    prefs: ConsoleKey,
+    retrying: {
+      owner: RetryKey,
+      onChange: (retrying) => (retrying ? undefined : ReadsNoticeMessage.AnsweredRetry()),
+    },
+  },
   restore: false,
 }).make({
   init: () => ({ open: false, retry: 'idle', retried: null, recovered: false, shown: false }),
@@ -118,15 +110,14 @@ export const ReadsNotice = Html.component({
     // The list stays open while the reads go again, so focus stays on Retry and what's still
     // failing is read in place.
     ClickedRetry: ($) =>
-      $.model.retry !== 'idle'
+      $.model.retry !== 'idle' || $.reads.retrying
         ? $.model
-        : $.evolve({ retry: 'asking', retried: $.props.status, recovered: false }).run(
-            RetryReads.make().pipe(
-              Command.map(() => ReadsNoticeMessage.AnsweredRetry()),
-              Command.afterRefetch('20 seconds'),
-            ),
+        : $.evolve({ retry: 'asking', retried: $.props.status, recovered: false }).send(
+            RetryKey,
+            RetryMessage.Pressed(),
           ),
-    AnsweredRetry: ($) => $.evolve({ retry: 'answered' }),
+    // One pressed on a row of the page isn't this list's to say how it went.
+    AnsweredRetry: ($) => ($.model.retry === 'asking' ? $.evolve({ retry: 'answered' }) : $.model),
     SettledRetry: ($) =>
       $.props.status.failing !== null
         ? $.evolve({ retry: 'idle', retried: null })
@@ -137,22 +128,22 @@ export const ReadsNotice = Html.component({
             open: false,
             recovered: true,
             retried: $.model.open ? $.model.retried : null,
-          }).run(FocusPage.make().pipe(Command.asNoop)),
+          }).run(focusPage),
     SettledPopover: ($, { open }) => (open ? $.model : $.evolve({ retried: null })),
     Showed: ($) => $.evolve({ shown: true }),
     // A list left open as the reads answered by themselves (a refresh) is closed, not reopened by the
     // next failure.
-    Cleared: ($) => $.evolve({ shown: false, open: false }).run(FocusPage.make().pipe(Command.asNoop)),
+    Cleared: ($) => $.evolve({ shown: false, open: false }).run(focusPage),
     FailedAgain: ($) => $.evolve({ recovered: false }),
   },
   view: (h, model) => {
     const failing = h.props.status.failing !== null;
     // The failure drawn: what's failing now, or what was while the list fades out.
     const status = failing ? h.props.status : model.retried;
-    const retrying = model.retry !== 'idle';
+    const retrying = model.retry !== 'idle' || h.reads.retrying;
     // Emptied while Retry runs, so the same words after it are said again. A polite live region,
     // not a `status`: it's in the bar on every page, and a toast is the page's status.
-    const said = retrying ? '' : failing ? noticeLabel(h.props.status) : model.recovered ? RECOVERED : '';
+    const said = retrying ? '' : failing ? noticeSaid(h.props.status) : model.recovered ? RECOVERED : '';
     const live = h.span
       .key('said')
       .class('sr-only')
@@ -160,11 +151,7 @@ export const ReadsNotice = Html.component({
       .children(said);
     if (status === null) return h.span.class('reads-notice').children(live);
     const label = noticeLabel(status);
-    const asOf =
-      status.dataFrom === null
-        ? null
-        : `as of ${timeFormat(h.reads.prefs.utc, { hour: '2-digit', minute: '2-digit' })(status.dataFrom)}`;
-    const named = asOf === null ? label : `${label}, ${asOf}`;
+    const from = status.dataFrom;
     return h.span.class('reads-notice').children(
       live,
       Popover(h, {
@@ -189,41 +176,38 @@ export const ReadsNotice = Html.component({
           h.span.class('contents').children(
             popover
               .trigger({
-                element: h.button.class('btn reads-notice-trigger').attrs({
-                  type: 'button',
-                  'aria-label': named,
-                  title: named,
-                }),
+                element: Button(h, { size: 's', variant: 'link' })
+                  .class('reads-notice-trigger')
+                  .attrs({ 'aria-label': label, title: label }),
               })
               .children(
-                Icon(h, 'status-warning', 's'),
-                h.span
-                  .class('reads-notice-label')
-                  .attr('aria-hidden', 'true')
-                  .children(label, asOf === null ? null : ` · ${asOf}`),
+                Icon(h, 'triangle-exclamation-point'),
+                h.span.class('reads-notice-label').attr('aria-hidden', 'true').children(label),
               ),
             popover.portal(h.div)?.children(
-              popover.positioner(h.div).children(
-                popover.popup(h.div.class('pop reads-pop')).children(
-                  popover.title(h.h2.class('reads-pop-title')).children(label),
-                  asOf === null
-                    ? null
-                    : popover.description(h.p.class('reads-pop-note')).children(`What's shown is ${asOf}.`),
-                  status.reads.length === 0
-                    ? null
-                    : h.ul
-                        .class('reads-pop-list')
-                        .attr('aria-label', "Couldn't load")
-                        .children(
-                          status.reads.map((name) =>
-                            h.li.key(name).children(Icon(h, 'status-warning', 's'), h.span.children(name)),
+              popover.positioner(h.div.class('menu-positioner')).children(
+                popover.popup(h.div.class('pop reads-pop').onMount(HoldsKeys())).children(
+                  popover.title(h.h2.class('menu-label')).children('Couldn’t load'),
+                  h.ul
+                    .class('reads-pop-list')
+                    .children(
+                      status.reads.map(({ name, why }) =>
+                        h.li.key(name).children(h.span.children(name), h.span.children(WHY[why])),
+                      ),
+                    ),
+                  h.div.class('menu-sep'),
+                  h.div.class('reads-pop-foot').children(
+                    from === null
+                      ? null
+                      : popover
+                          .description(h.p)
+                          .children(
+                            `What’s shown is from ${timeFormat(h.reads.prefs.utc, { hour: '2-digit', minute: '2-digit' })(from)}.`,
                           ),
-                        ),
-                  h.div.class('reads-pop-actions').children(
                     // Busy, not disabled: a disabled button would drop the focus it has.
                     popover
                       .initialFocus(
-                        Button(h, { size: 's', icon: 'refresh', spinning: retrying, disabled: retrying }),
+                        Button(h, { size: 'xs', icon: 'refresh-cw', spinning: retrying, disabled: retrying }),
                       )
                       .attr('aria-busy', retrying ? 'true' : undefined)
                       .on('click', ReadsNoticeMessage.ClickedRetry())

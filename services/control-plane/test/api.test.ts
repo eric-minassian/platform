@@ -6,17 +6,21 @@ import {
   MIN_SDK_VERSION,
   type ResolvedManifest,
 } from '@ericminassian/platform-core';
-import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
-import { AppName, type CiPrincipal, Conflict, StageName } from '@ericminassian/platform-core/platform-api';
+import { AppName, BadRequest, Conflict, StageName } from '@ericminassian/platform-core/platform-api';
 import { Effect, Redacted, Ref } from 'effect';
+import { TestClock } from 'effect/testing';
 import { WorkerJobFailed } from '../src/jobs/call.ts';
-import type { DeploymentItem, StageItem } from '../src/records.ts';
 import {
   apiTest,
+  ciRun,
+  configuredDeployment,
+  liveDeployment,
   memoryState,
   platform,
+  prodStage,
   refusal,
   type SeedApp,
+  shop,
   type TestServices,
   testServices,
 } from './support.ts';
@@ -25,87 +29,11 @@ import {
 // own runtime (`apiTest`), called through its typed client. What only the wire shows (signing in,
 // error bodies, headers, streams, the request schemas' own messages) is server.test.ts's.
 
-const shop: SeedApp = {
-  name: 'shop',
-  repo: 'bob/shop',
-  owners: ['bob'],
-  createdBy: 'bob',
-  createdAt: '2026-11-01T00:00:00.000Z',
-};
-
-const prodStage = (over: Partial<StageItem> = {}): StageItem => ({
-  app: 'shop',
-  stage: 'prod',
-  host: 'shop.example.com',
-  url: 'https://shop.example.com',
-  status: 'active',
-  preview: false,
-  currentDeployment: 'd1',
-  createdAt: '2026-11-01T00:00:00.000Z',
-  updatedAt: '2026-11-01T00:00:00.000Z',
-  route: { v: 1, app: 'shop', stage: 'prod', d: 'd1', o: 'internal.lambda-url.example' },
-  up: true,
-  ...over,
-});
-
-/** The deployment live on shop's prod, with `manifest` fields over an app that declares nothing. */
-const liveDeployment = (manifest: Partial<ResolvedManifest> = {}): DeploymentItem => ({
-  id: 'd1',
-  app: 'shop',
-  stage: 'prod',
-  status: 'succeeded',
-  actor: 'bob',
-  events: [],
-  createdAt: '2026-11-01T00:00:00.000Z',
-  manifest: {
-    name: 'shop',
-    listed: true,
-    auth: { enabled: false, required: false, account: false, native: [] },
-    flags: {},
-    db: false,
-    queues: {},
-    events: [],
-    eventOptions: {},
-    crons: {},
-    storage: [],
-    storageOptions: {},
-    secrets: [],
-    env: {},
-    e2ee: false,
-    ...manifest,
-  },
-});
-
-/** A succeeded deployment of shop whose plat.config.ts is `config`. */
-const configuredDeployment = (
-  id: string,
-  config: Record<string, unknown>,
-  stage = 'prod',
-): DeploymentItem => ({
-  id,
-  app: 'shop',
-  stage,
-  status: 'succeeded',
-  actor: 'bob',
-  events: [],
-  createdAt: '2026-11-01T00:00:00.000Z',
-  manifest: parseManifestSync({ name: 'shop', ...config }),
-});
-
 /** The API's handlers on test services: `as(caller)` is a client whose calls are the caller's. */
 const setup = (options: TestServices = {}) => Effect.map(apiTest(testServices(options)), ({ as }) => as);
 
 /** A CLI that sends the SDK version every deployment needs. */
 const SDK = MIN_SDK_VERSION;
-
-/** A GitHub Actions run of `repository`'s main branch. */
-const ciRun = (repository: string): CiPrincipal => ({
-  kind: 'ci',
-  repository,
-  repositoryOwner: repository.split('/')[0]!,
-  ref: 'refs/heads/main',
-  eventName: 'push',
-});
 
 const shopParams = { params: { app: AppName.make('shop') } };
 
@@ -290,7 +218,7 @@ describe('apps', () => {
       const changed = yield* bob.apps.update({ ...shopParams, payload: { description: 'Shop' } });
       assert.deepStrictEqual([changed.description, changed.org], ['Shop', 'bob']);
 
-      yield* bob.apps.remove(shopParams);
+      yield* bob.apps.remove({ ...shopParams, query: {} });
       assert.deepStrictEqual(yield* bob.apps.list(), []);
     }),
   );
@@ -337,14 +265,78 @@ describe('apps', () => {
     }),
   );
 
+  it.effect('starts an app registered again under a name without what the one before it kept', () =>
+    Effect.gen(function* () {
+      const bob = (yield* setup({ telemetry: { cost: () => Effect.die(new Error('none')) } }))('bob');
+      const register = bob.apps.create({ payload: { name: 'shop', repo: 'bob/shop' } });
+      const changes = Effect.map(bob.changes.activity({ ...shopParams, query: {} }), ({ events }) =>
+        events.map((e) => e.kind),
+      );
+      yield* TestClock.setTime(Date.parse('2026-12-01T00:00:00.000Z'));
+      yield* register;
+      yield* bob.observe.saveBoard({ ...shopParams, payload: { charts: [] } });
+      yield* bob.apps.update({ ...shopParams, payload: { description: 'Shop' } });
+      // Nothing changed, nothing to say.
+      yield* bob.apps.update({ ...shopParams, payload: { description: 'Shop' } });
+      assert.sameMembers(yield* changes, ['app.update', 'app.update', 'app.create']);
+      yield* bob.apps.remove({ ...shopParams, query: {} });
+
+      yield* TestClock.adjust('1 minute');
+      yield* register;
+      assert.isFalse((yield* bob.observe.board({ ...shopParams, query: {} })).saved);
+      assert.deepStrictEqual(yield* changes, ['app.create']);
+    }),
+  );
+
   it.effect('refuses to remove an app that still has stages', () =>
     Effect.gen(function* () {
       const bob = (yield* setup({ store: memoryState({ apps: [shop], stages: [prodStage()] }) }))('bob');
-      const refused = yield* Effect.flip(bob.apps.remove(shopParams));
+      const refused = yield* Effect.flip(bob.apps.remove({ ...shopParams, query: {} }));
       assert.deepStrictEqual(
         refused,
         new Conflict({ code: 'has_stages', message: 'destroy stages first: prod' }),
       );
+    }),
+  );
+
+  it.effect('deletes one with its stages when it’s confirmed, and takes no deploy meanwhile', () =>
+    Effect.gen(function* () {
+      const jobs = yield* Ref.make<ReadonlyArray<{ name: string; payload: unknown }>>([]);
+      const as = yield* setup({
+        store: memoryState({
+          apps: [shop, { ...shop, name: 'platform' }],
+          stages: [prodStage()],
+          deployments: [{ ...configuredDeployment('d2', {}), status: 'awaiting_upload' as const }],
+        }),
+        artifacts: { locate: () => Effect.succeedSome({ bucket: 'artifacts', key: 'manifest.json' }) },
+        telemetry: { cost: () => Effect.die(new Error('none')) },
+        jobs,
+      });
+      const bob = as('bob');
+      const remove = (app: string, confirm: string) =>
+        bob.apps.remove({ params: { app: AppName.make(app) }, query: { confirm } });
+      assert.deepStrictEqual(yield* refusal(remove('shop', 'shoes')), ['BadRequest', 'bad_request']);
+      assert.deepStrictEqual(yield* refusal(remove('platform', 'platform')), ['Forbidden', 'console']);
+      assert.deepStrictEqual(yield* remove('shop', 'shop'), { status: 'deleting' });
+      assert.deepStrictEqual(yield* Ref.get(jobs), [
+        { name: 'destroy', payload: { app: 'shop', stage: 'prod' } },
+      ]);
+      const summary = (yield* bob.apps.list()).find((s) => s.app.name === 'shop');
+      assert.strictEqual(summary?.app.deleting?.by, 'bob');
+      assert.deepStrictEqual(
+        summary?.stages.map((s) => s.status),
+        ['destroying'],
+      );
+
+      const refused = BadRequest.of(
+        "shop is being deleted: register it again once it's gone to deploy to it",
+      );
+      const create = bob.deployments.create({
+        ...shopParams,
+        payload: { stage: StageName.make('prod'), manifest: { name: 'shop' }, sdk: SDK },
+      });
+      assert.deepStrictEqual(yield* Effect.flip(create), refused);
+      assert.deepStrictEqual(yield* Effect.flip(bob.deployments.start({ params: { id: 'd2' } })), refused);
     }),
   );
 });
@@ -467,7 +459,10 @@ describe('stages and deployments', () => {
       );
       yield* deploy({ dailyLimit: 2000 });
       // `email: true` takes the default limit.
-      assert.deepStrictEqual((yield* deploy(true)).deployment.manifest?.email, { dailyLimit: 200 });
+      assert.deepStrictEqual((yield* deploy(true)).deployment.manifest?.email, {
+        dailyLimit: 200,
+        keepBodies: false,
+      });
     }),
   );
 
@@ -570,13 +565,16 @@ describe('stages and deployments', () => {
         yield* Effect.flip(bob.stages.rollback({ ...prod, payload: { deploymentId: 'd1' } })),
         new Conflict({ code: 'rollback_failed', message: 'd1 is already live' }),
       );
-      assert.deepStrictEqual(calls[0], ['rollback', { app: 'shop', stage: 'prod', deploymentId: 'd0' }]);
+      assert.deepStrictEqual(calls[0], [
+        'rollback',
+        { app: 'shop', stage: 'prod', deploymentId: 'd0', by: 'bob' },
+      ]);
       // No deployment named rolls back to the previous one.
       assert.deepStrictEqual(yield* bob.stages.rollback({ ...prod, payload: {} }), {
         currentDeployment: 'd0',
         url: 'https://shop.example.com',
       });
-      assert.deepStrictEqual(calls.at(-1), ['rollback', { app: 'shop', stage: 'prod' }]);
+      assert.deepStrictEqual(calls.at(-1), ['rollback', { app: 'shop', stage: 'prod', by: 'bob' }]);
     }),
   );
 });
@@ -621,7 +619,7 @@ describe('the vault', () => {
             'Forbidden',
             'platform_owned',
           ]);
-        assert.deepStrictEqual(yield* refusal(ada.apps.remove({ params: app })), [
+        assert.deepStrictEqual(yield* refusal(ada.apps.remove({ params: app, query: {} })), [
           'Forbidden',
           'platform_owned',
         ]);
@@ -775,7 +773,7 @@ describe('observability', () => {
         store: memoryState({
           apps: [shop],
           stages: [prodStage()],
-          deployments: [liveDeployment({ email: { name: 'Shop', dailyLimit: 300 } })],
+          deployments: [liveDeployment({ email: { name: 'Shop', dailyLimit: 300, keepBodies: false } })],
         }),
         email: {
           stats: (app, stage, email, range) =>
@@ -800,7 +798,7 @@ describe('observability', () => {
         false,
       );
       assert.deepStrictEqual(seen, [
-        { stage: 'prod', email: { name: 'Shop', dailyLimit: 300 }, res: '1h' },
+        { stage: 'prod', email: { name: 'Shop', dailyLimit: 300, keepBodies: false }, res: '1h' },
         { stage: 'pr-2', email: undefined, res: '1h' },
       ]);
     }),
@@ -845,7 +843,7 @@ describe('observability', () => {
     }),
   );
 
-  it.effect('lists and triages error groups', () =>
+  it.effect('lists error groups by their status', () =>
     Effect.gen(function* () {
       const group = {
         fingerprint: 'fp1',
@@ -863,21 +861,12 @@ describe('observability', () => {
         store: memoryState({ apps: [shop] }),
         telemetry: {
           errors: () => Effect.succeed([group, { ...group, fingerprint: 'fp2', status: 'ignored' as const }]),
-          setErrorStatus: (_app, _stage, fingerprint) => Effect.succeed(fingerprint === 'fp1'),
         },
       }))('bob');
       assert.deepStrictEqual(
         (yield* bob.observe.errors({ ...shopParams, query: { status: 'open' } })).map((g) => g.fingerprint),
         ['fp1'],
       );
-      const triage = (fingerprint: string) =>
-        bob.observe.updateError({
-          params: { app: AppName.make('shop'), fingerprint },
-          query: {},
-          payload: { status: 'resolved' },
-        });
-      assert.deepStrictEqual(yield* triage('fp1'), { status: 'resolved' });
-      assert.deepStrictEqual(yield* refusal(triage('nope')), ['NotFound', 'not_found']);
     }),
   );
 });
@@ -1001,56 +990,6 @@ describe('logs, traces and Logs Insights', () => {
         { filters: { outcome: 'error', minMs: 500 }, limit: 50, span: 3_600_000 },
         { fingerprint: '0a1b2c3d', span: 7 * 86_400_000 },
       ]);
-    }),
-  );
-});
-
-describe('every error group’s occurrences', () => {
-  it.effect('reads where the stage’s groups were seen, over a week unless asked', () =>
-    Effect.gen(function* () {
-      const group = {
-        fingerprint: '0a1b2c3d',
-        stage: 'prod',
-        name: 'TypeError',
-        message: 'x is undefined',
-        source: 'http',
-        count: 3,
-        firstSeen: '2026-11-15T09:00:00.000Z',
-        lastSeen: '2026-11-15T10:00:00.000Z',
-        status: 'open' as const,
-        sample: {},
-      };
-      const seen: unknown[] = [];
-      const bob = (yield* setup({
-        store: memoryState({ apps: [shop] }),
-        telemetry: {
-          errors: (_app, stage) =>
-            Effect.succeed(
-              stage === 'prod' ? [group, { ...group, fingerprint: 'ffff0000', lastSeen: 'garbled' }] : [],
-            ),
-        },
-        logs: {
-          errorsOccurrences: ({ stage, from, to, res, seen: sightings }) =>
-            Effect.sync(
-              () => (
-                seen.push({ stage, span: to - from, res, sightings }),
-                { res: '1h' as const, timestamps: [], groups: [] }
-              ),
-            ),
-        },
-      }))('bob');
-      yield* bob.observe.errorsOccurrences({ ...shopParams, query: {} });
-      yield* bob.observe.errorsOccurrences({ ...shopParams, query: { range: '24h', res: '30m' } });
-      // A group whose times don't read could be anywhere in the range.
-      const sightings = [{ first: Date.parse(group.firstSeen), last: Date.parse(group.lastSeen) }, undefined];
-      assert.deepStrictEqual(seen, [
-        { stage: 'prod', span: 7 * 86_400_000, res: undefined, sightings },
-        { stage: 'prod', span: 86_400_000, res: '30m', sightings },
-      ]);
-      assert.deepStrictEqual(
-        yield* refusal(bob.observe.errorsOccurrences({ params: { app: AppName.make('ops') }, query: {} })),
-        ['NotFound', 'not_found'],
-      );
     }),
   );
 });
@@ -1220,7 +1159,7 @@ describe('manage', () => {
         ],
       );
 
-      const bob = (yield* setup(options({ email: { dailyLimit: 200 } })))('bob');
+      const bob = (yield* setup(options({ email: { dailyLimit: 200, keepBodies: false } })))('bob');
       assert.deepStrictEqual(yield* bob.manage.suppressed({ ...shopParams, query: { next: 'tok-1' } }), {
         items: [{ address: 'a@x.com', reason: 'bounce', since: '2026-11-14T00:00:00.000Z' }],
         next: 'tok-2',
@@ -1255,7 +1194,7 @@ describe('manage', () => {
         store: memoryState({
           apps: [shop],
           stages: [prodStage()],
-          deployments: [liveDeployment({ email: { dailyLimit: 200 } })],
+          deployments: [liveDeployment({ email: { dailyLimit: 200, keepBodies: false } })],
         }),
         email: {
           resume: () => Effect.fail(new Conflict({ code: 'paused_by_aws', message: 'AWS paused sending' })),
@@ -1279,14 +1218,14 @@ describe('manage', () => {
             configuredDeployment('d1', { storage: { uploads: {}, snapshots: { public: true } } }),
           ],
         }),
-        data: {
-          storage: (o) =>
+        files: {
+          list: (at) =>
             Effect.sync(() => {
-              asked.push({ store: o.store, public: o.public });
+              asked.push({ store: at.store, public: at.public });
               return { objects: [] };
             }),
-          downloadUrl: (o) =>
-            Effect.succeed(`https://s3.example/${o.public ? 'public' : 'private'}/${o.key}`),
+          downloadUrl: (at, key) =>
+            Effect.succeed(`https://s3.example/${at.public ? 'public' : 'private'}/${key}`),
         },
       }))('bob');
       assert.deepStrictEqual(yield* bob.manage.storage({ ...shopParams, query: {} }), {
@@ -1333,6 +1272,31 @@ describe('app summary', () => {
       }))('bob');
       assert.deepStrictEqual((yield* bob.apps.get(shopParams)).features, { prod: ['db'], 'pr-1': ['jobs'] });
       assert.deepStrictEqual((yield* bob.apps.list())[0]?.features, { prod: ['db'] });
+    }),
+  );
+
+  it.effect('names prod’s address before anything is deployed, and what’s live once something is', () =>
+    Effect.gen(function* () {
+      const fresh = (yield* setup({ store: memoryState({ apps: [shop] }) }))('bob');
+      const [undeployed] = yield* fresh.apps.list();
+      assert.strictEqual(undeployed?.prodHost, 'shop.example.com');
+      assert.isUndefined(undeployed?.liveDeployment);
+
+      const bob = (yield* setup({
+        store: memoryState({
+          apps: [shop],
+          stages: [prodStage()],
+          // A later deploy that failed is the last one, not the live one.
+          deployments: [
+            liveDeployment(),
+            { ...liveDeployment(), id: 'd2', status: 'failed', createdAt: '2026-11-02T00:00:00.000Z' },
+          ],
+        }),
+      }))('bob');
+      const [deployed] = yield* bob.apps.list();
+      assert.strictEqual(deployed?.lastDeployment?.id, 'd2');
+      assert.strictEqual(deployed?.liveDeployment?.id, 'd1');
+      assert.notProperty(deployed?.liveDeployment, 'manifest');
     }),
   );
 });

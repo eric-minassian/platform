@@ -1,11 +1,20 @@
 import { resolve } from 'node:path';
-import { describe, expect, it } from '@effect/vitest';
+import { assert, describe, expect, it } from '@effect/vitest';
 import { CSRF_HEADER } from '@ericminassian/platform-core/platform-api';
 import { Effect } from 'effect';
 import { Router } from 'effect/ui';
 import { HtmlLocator } from 'effect/ui/html/testing';
 import { Locator, TestHost } from 'effect/ui/testing';
-import { resetDemo, signInAs, unnamedControls, withConsole } from '../../../testing/console.ts';
+import {
+  confirmButton,
+  currentRoute,
+  emptyFirstPage,
+  requested,
+  resetDemo,
+  signInAs,
+  unnamedControls,
+  withConsole,
+} from '../../../testing/console.ts';
 
 // The demo API the console runs over, called directly to read back what a save stored. Server code: a
 // computed path, so this project doesn't type-check it.
@@ -32,25 +41,19 @@ const putAccess = (app: string, body: unknown) =>
   api(`/v1/apps/${app}/access`, { method: 'PUT', body: JSON.stringify(body) });
 
 const button = (name: string | RegExp) => HtmlLocator.role('button', { name });
-const card = HtmlLocator.role('form', { name: 'Access' });
+const card = HtmlLocator.role('region', { name: /^Who can open/ });
 const inCard = (locator: Locator.Locator) => locator.pipe(Locator.inside(card));
 const radio = (name: string) => inCard(HtmlLocator.role('radio', { name }));
 const picker = inCard(HtmlLocator.role('combobox', { name: 'Platform members' }));
-const emailField = inCard(HtmlLocator.role('textbox', { name: 'Email addresses' }));
-const save = button('Save access');
+const emailField = inCard(HtmlLocator.role('textbox', { name: 'Email address or domain' }));
+const save = inCard(button('Save'));
+const review = HtmlLocator.role('alertdialog', { name: /^Change who can open/ });
 const addButton = button('Add address');
-/** Opens a Settings page from the sidebar, as its link would: the test host doesn't follow links. */
-const openPage = (root: Locator.Node, name: string) =>
-  Effect.flatMap(Router.Router, (router) => {
-    const tab = Locator.get(
-      root,
-      HtmlLocator.role('link', { name }).pipe(
-        Locator.inside(HtmlLocator.role('navigation', { name: 'Navigation' })),
-      ),
-    );
-    return router.navigate(tab.attrs?.href ?? '');
-  });
 const ADDRESS_ERROR = 'Enter an address like name@example.com, or a domain like @example.com.';
+
+/** Saves what's drafted: the review, then its confirm. */
+const saveAccess = (play: { readonly click: (target: Locator.Locator) => Effect.Effect<void, unknown> }) =>
+  Effect.andThen(play.click(save), play.click(confirmButton(/^Save access/)));
 
 /** The entries of one of the card's lists, as text (a member's row starts with their avatar's initials). */
 const listed = (root: Locator.Node, name: string) =>
@@ -60,55 +63,39 @@ const listed = (root: Locator.Node, name: string) =>
   ).map((item) => Locator.textOf(item));
 
 describe('access', () => {
-  it.live('the card shows the saved policy, and a saved change reaches General', () =>
+  it.live('the saved policy, and a change to it reviewed with who it reaches before it’s saved', () =>
     withConsole('/apps/notes/settings?tab=access', (play) =>
       Effect.gen(function* () {
-        yield* play.expect(card).toExist();
-        expect(unnamedControls(play.root.container)).toEqual([]);
-        // No picker: every other platform member is in kestrel or let in (see below).
-        for (const [role, name] of [
-          ['button', 'Remove jo-marsh'],
-          ['textbox', 'Email addresses'],
-          ['button', 'Add address'],
-          ['button', 'Remove @example.org'],
-          ['button', 'Save access'],
-          ['radio', 'Public'],
-          ['radio', 'Previews protected'],
-          ['radio', 'All stages protected'],
-        ] as const) {
-          yield* play.expect(inCard(HtmlLocator.role(role, { name }))).toExist();
-        }
-        yield* play.expect(card).toHaveText(/Members of kestrel and platform admins always get in\./);
-        yield* play
-          .expect(card)
-          .toHaveText(/Saving signs everyone out of protected stages until they sign in again\./);
         yield* play.expect(radio('All stages protected')).toBeChecked();
         const root = play.root.container;
-        expect(listed(root, 'Platform members let in')).toEqual([expect.stringMatching(/jo-marsh$/)]);
-        expect(listed(root, 'Email addresses let in')).toEqual([
+        expect(unnamedControls(root)).toEqual([]);
+        expect(listed(root, 'Platform members')).toEqual([expect.stringMatching(/jo-marsh/)]);
+        expect(listed(root, 'Email addresses')).toEqual([
           'lena@example.net',
           '@example.orgevery address at example.org',
         ]);
-        // A protected prod is left out of the directory, on General.
-        const directory = HtmlLocator.role('region', { name: 'Public directory' });
-        yield* openPage(root, 'General');
-        yield* play.expect(directory).toHaveText(/Not listed: prod is protected/);
-        yield* openPage(root, 'Access');
-
+        expect(listed(root, 'Stages')).toEqual([expect.stringMatching(/^prodProtected/)]);
         yield* play.expect(save).toHaveAttribute('aria-disabled', 'true');
         yield* play.click(radio('Previews protected'));
-        yield* play.expect(save).toHaveAttribute('aria-disabled', false);
+        // The stages say what the draft does to them.
+        expect(listed(root, 'Stages')).toEqual([expect.stringMatching(/^prodPublic/)]);
         yield* play.click(save);
-        yield* play.expect(Locator.text('Access saved')).toExist();
+        yield* play
+          .expect(review)
+          .toHaveText(/^Access · Previews protected · everyone on a protected stage signs in again/);
+        yield* play.expect(review).toHaveText(/All stages protected.*Previews protected/);
+        // Nothing is written until it's agreed to.
+        expect(yield* accessOf('notes')).toMatchObject({ protect: 'all' });
+        yield* play.click(button('Cancel').pipe(Locator.inside(review)));
+        yield* play.expect(radio('Previews protected')).toBeChecked();
+        yield* saveAccess(play);
+        yield* play.expect(Locator.text('Saved access')).toExist();
         yield* play.expect(save).toHaveAttribute('aria-disabled', 'true');
         expect(yield* accessOf('notes')).toEqual({
           protect: 'previews',
           members: ['jo-marsh'],
           emails: ['lena@example.net', '@example.org'],
         });
-        // The app's record is read again: prod is public now, so the directory may list it.
-        yield* openPage(root, 'General');
-        yield* play.expect(directory).toHaveText(/Listed: anyone can read prod's description/);
       }),
     ),
   );
@@ -126,35 +113,90 @@ describe('access', () => {
         yield* play.keydown(emailField, 'Enter');
         yield* play.expect(inCard(Locator.text(ADDRESS_ERROR))).toExist();
         yield* play.expect(emailField).toHaveAttribute('aria-invalid', 'true');
-        yield* play.expect(HtmlLocator.role('list', { name: 'Email addresses let in' })).toBeAbsent();
+        yield* play.expect(HtmlLocator.role('list', { name: 'Email addresses' })).toBeAbsent();
         yield* play.type(emailField, ' Lena@Example.NET ');
         yield* play.expect(inCard(Locator.text(ADDRESS_ERROR))).toBeAbsent();
         yield* play.expect(addButton).toHaveAttribute('aria-disabled', false);
         yield* play.keydown(emailField, 'Enter');
-        expect(listed(play.root.container, 'Email addresses let in')).toEqual(['lena@example.net']);
+        expect(listed(play.root.container, 'Email addresses')).toEqual(['lena@example.net']);
         yield* play.expect(emailField).toHaveValue('');
         // One typed but not added is saved with the rest.
         yield* play.type(emailField, '@Example.org');
-        yield* play.click(save);
-        yield* play.expect(Locator.text('Access saved')).toExist();
+        yield* saveAccess(play);
+        yield* play.expect(Locator.text('Saved access')).toExist();
         expect(yield* accessOf('atlas')).toEqual({
           protect: 'previews',
           members: [],
           emails: ['lena@example.net', '@example.org'],
         });
-        expect(listed(play.root.container, 'Email addresses let in')).toEqual([
+        expect(listed(play.root.container, 'Email addresses')).toEqual([
           'lena@example.net',
           '@example.orgevery address at example.org',
         ]);
         // Removing one is a change to save, and Discard puts it back. Focus goes on to the one beside it,
         // and to the address field once none is left.
         yield* play.click(button('Remove lena@example.net'));
-        expect(listed(play.root.container, 'Email addresses let in')).toHaveLength(1);
+        expect(listed(play.root.container, 'Email addresses')).toHaveLength(1);
         yield* play.expect(button('Remove @example.org')).toBeFocused();
         yield* play.click(button('Remove @example.org'));
         yield* play.expect(emailField).toBeFocused();
-        yield* play.click(button('Discard access changes'));
-        expect(listed(play.root.container, 'Email addresses let in')).toHaveLength(2);
+        yield* play.click(button('Reset'));
+        expect(listed(play.root.container, 'Email addresses')).toHaveLength(2);
+      }),
+    ),
+  );
+
+  it.live('a change not saved is still there after another page, and after a reload', () =>
+    Effect.gen(function* () {
+      const drafted = (play: { readonly root: { readonly container: Locator.Node } }) =>
+        listed(play.root.container, 'Email addresses');
+      yield* withConsole('/apps/atlas/settings?tab=access', (play) =>
+        Effect.gen(function* () {
+          const router = yield* Router.Router;
+          yield* play.click(radio('All stages protected'));
+          yield* play.type(emailField, 'lena@example.net');
+          yield* play.keydown(emailField, 'Enter');
+          for (const elsewhere of ['/apps/atlas/settings', '/apps/notes/settings?tab=access']) {
+            yield* router.navigate(elsewhere);
+            yield* play.expect(save.pipe(Locator.and(Locator.attr('aria-disabled', 'false')))).toBeAbsent();
+            yield* router.navigate('/apps/atlas/settings?tab=access');
+            yield* play.expect(radio('All stages protected')).toBeChecked();
+            expect(drafted(play)).toEqual(['lena@example.net']);
+          }
+        }),
+      );
+      yield* withConsole(
+        '/apps/atlas/settings?tab=access',
+        (play) =>
+          Effect.gen(function* () {
+            yield* play.expect(radio('All stages protected')).toBeChecked();
+            expect(drafted(play)).toEqual(['lena@example.net']);
+            yield* play.click(button('Reset'));
+            yield* play.expect(radio('Previews protected')).toBeChecked();
+            yield* play.expect(save).toHaveAttribute('aria-disabled', 'true');
+          }),
+        { again: true },
+      );
+    }),
+  );
+
+  it.live('a save changes what was changed here, and keeps what someone else saved meanwhile', () =>
+    withConsole('/apps/notes/settings?tab=access', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(button('Remove lena@example.net'));
+        yield* play.type(emailField, 'mira@example.com');
+        yield* putAccess('notes', {
+          protect: 'previews',
+          members: [],
+          emails: ['lena@example.net', '@example.org', 'theirs@example.com'],
+        });
+        yield* saveAccess(play);
+        yield* play.expect(Locator.text('Saved access')).toExist();
+        expect(yield* accessOf('notes')).toEqual({
+          protect: 'previews',
+          members: [],
+          emails: ['@example.org', 'theirs@example.com', 'mira@example.com'],
+        });
       }),
     ),
   );
@@ -181,7 +223,7 @@ describe('access', () => {
         yield* play.blur(emailField);
         yield* play.expect(inCard(Locator.text(ADDRESS_ERROR))).toExist();
         yield* play.click(save);
-        yield* play.expect(Locator.text('Access saved')).toBeAbsent();
+        yield* play.expect(Locator.text('Saved access')).toBeAbsent();
         expect(yield* accessOf('atlas')).toMatchObject({ protect: 'previews' });
       }),
     ),
@@ -195,9 +237,7 @@ describe('access', () => {
         yield* play.expect(picker).toHaveText('Add a platform member');
         yield* play.click(picker);
         yield* play.click(HtmlLocator.role('option', { name: 'rin-okada' }));
-        expect(listed(play.root.container, 'Platform members let in')).toEqual([
-          expect.stringMatching(/rin-okada$/),
-        ]);
+        expect(listed(play.root.container, 'Platform members')).toEqual([expect.stringMatching(/rin-okada/)]);
         // The pick went to the list: the field is empty again, and closed.
         yield* play.expect(picker).toHaveText('Add a platform member');
         yield* play.expect(picker).toHaveAttribute('aria-expanded', 'false');
@@ -213,8 +253,8 @@ describe('access', () => {
           'Escape',
         );
         yield* play.expect(picker).toHaveAttribute('aria-expanded', 'false');
-        yield* play.click(save);
-        yield* play.expect(Locator.text('Access saved')).toExist();
+        yield* saveAccess(play);
+        yield* play.expect(Locator.text('Saved access')).toExist();
         expect(yield* accessOf('atlas')).toMatchObject({ members: ['rin-okada'] });
       }),
     ),
@@ -224,7 +264,7 @@ describe('access', () => {
     withConsole('/apps/notes/settings?tab=access', (play) =>
       Effect.gen(function* () {
         // A line says so, rather than a picker with nothing in it.
-        yield* play.expect(inCard(Locator.text('No other platform members to add.'))).toExist();
+        yield* play.expect(inCard(Locator.text('No other platform members'))).toExist();
         yield* play.expect(picker).toBeAbsent();
       }),
     ),
@@ -237,12 +277,10 @@ describe('access', () => {
         '/apps/atlas/settings?tab=access',
         (play) =>
           Effect.gen(function* () {
-            // Past the read's one retry, half a second on.
-            yield* Effect.sleep('700 millis');
             yield* TestHost.settle;
             yield* play
               .expect(inCard(HtmlLocator.role('alert')))
-              .toHaveText(/^Couldn't load the platform's members/);
+              .toHaveText(/^Couldn’t load the platform’s members/);
             yield* play.expect(inCard(button('Retry'))).toExist();
             yield* play.expect(picker).toBeAbsent();
           }),
@@ -258,8 +296,76 @@ describe('access', () => {
         yield* play.expect(emailField).toBeAbsent();
         yield* play.expect(save).toHaveAttribute('aria-disabled', false);
         yield* play.click(radio('All stages protected'));
-        expect(listed(play.root.container, 'Email addresses let in')).toHaveLength(2);
+        expect(listed(play.root.container, 'Email addresses')).toHaveLength(2);
         yield* play.expect(save).toHaveAttribute('aria-disabled', 'true');
+      }),
+    ),
+  );
+
+  it.live('a log whose newest changes minted none says so, and looks further back', () =>
+    withConsole(
+      '/apps/atlas/settings?tab=access',
+      (play) =>
+        Effect.gen(function* () {
+          yield* play.expect(Locator.text('No recent tokens')).toExist();
+          yield* play.click(button('Look further back'));
+          yield* play.expect(HtmlLocator.role('table', { name: 'Recent tokens' })).toExist();
+          yield* play.expect(Locator.text('No recent tokens')).toBeAbsent();
+        }),
+      { amended: emptyFirstPage('access') },
+    ),
+  );
+
+  it.live('a token is minted after a review, shown once and kept out of the address', () =>
+    withConsole('/apps/atlas/settings?tab=access', (play) =>
+      Effect.gen(function* () {
+        yield* play.click(button('7 days'));
+        yield* play.click(button('Mint token'));
+        const mint = HtmlLocator.role('alertdialog', { name: 'Mint an access token for pr-41' });
+        yield* play.expect(mint).toHaveText(/^Access · pr-41 · anyone with this token can open it until /);
+        yield* play.click(confirmButton('Mint token'));
+        const token = HtmlLocator.role('textbox', { name: 'Access token for pr-41' });
+        yield* play.expect(token).toExist();
+        const value: unknown = Locator.get(play.root.container, token).props?.['value'];
+        assert(typeof value === 'string');
+        expect(value.length).toBeGreaterThan(20);
+        expect(requested.some((url) => url.includes(value))).toBe(false);
+        // The list has it by who and until when, never by its value.
+        const recent = HtmlLocator.role('table', { name: 'Recent tokens' });
+        yield* play.expect(recent).toHaveText(/demo.*pr-41.*7 days.*Valid/);
+        expect(Locator.textOf(Locator.get(play.root.container, recent))).not.toContain(value);
+        yield* play.click(button('Done'));
+        yield* play.expect(token).toBeAbsent();
+        yield* play.expect(button('Mint token')).toExist();
+      }),
+    ),
+  );
+
+  it.live('⌘K’s link opens the keys’ review, and rotating them ends every token', () =>
+    withConsole('/apps/atlas/settings?tab=access&ask=rotate', (play) =>
+      Effect.gen(function* () {
+        const rotate = HtmlLocator.role('alertdialog', { name: /^Rotate/ });
+        yield* play.expect(rotate).toExist();
+        const recent = HtmlLocator.role('table', { name: 'Recent tokens' });
+        yield* play.expect(recent).toHaveText(/Valid/);
+        yield* play.click(confirmButton(/^Rotate/));
+        yield* play.expect(rotate).toBeAbsent();
+        expect((yield* currentRoute).search).toEqual({ tab: 'access' });
+        expect(Locator.textOf(Locator.get(play.root.container, recent))).not.toContain('Valid');
+      }),
+    ),
+  );
+
+  it.live('with every stage open there’s no token to mint, and it says so', () =>
+    withConsole('/apps/shortlinks/settings?tab=access', (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(button('Mint token')).toHaveAttribute('aria-disabled', 'true');
+        yield* play
+          .expect(button('Mint token'))
+          .toHaveAttribute('aria-description', /^Every stage is open to anyone/);
+        yield* play.click(button('Mint token'));
+        yield* play.expectIgnored();
+        yield* play.expect(HtmlLocator.role('alertdialog')).toBeAbsent();
       }),
     ),
   );
@@ -293,7 +399,7 @@ describe('access', () => {
   it.live('protected stages carry a lock where they appear', () =>
     withConsole('/apps/atlas/deployments', (play) =>
       Effect.gen(function* () {
-        const stages = HtmlLocator.role('list', { name: 'Stages' });
+        const stages = HtmlLocator.role('region', { name: /^Deployments by stage/ });
         yield* play.expect(stages).toExist();
         const rows = Locator.all(
           play.root.container,
@@ -307,41 +413,24 @@ describe('access', () => {
             Locator.inside(HtmlLocator.role('navigation', { name: 'Navigation' })),
           ),
         );
-        const dialog = HtmlLocator.role('dialog', { name: 'Switch app and stage' });
-        yield* play
-          .expect(HtmlLocator.role('link', { name: /^pr-41, .*protected$/ }).pipe(Locator.inside(dialog)))
-          .toExist();
-        yield* play
-          .expect(HtmlLocator.role('link', { name: /^prod, .*live$/ }).pipe(Locator.inside(dialog)))
-          .toExist();
+        const entry = (name: RegExp) =>
+          HtmlLocator.role('menuitem', { name }).pipe(Locator.inside(Locator.className('switcher')));
+        yield* play.expect(entry(/^pr-41/)).toHaveText(/Protected/);
+        yield* play.expect(Locator.text('Protected').pipe(Locator.inside(entry(/^prod/)))).toBeAbsent();
       }),
     ),
   );
 
-  it.live('the apps list marks apps whose prod is protected', () =>
-    withConsole('/', (play) =>
-      Effect.gen(function* () {
-        yield* play.expect(HtmlLocator.role('link', { name: 'notes' })).toExist();
-        const rows = Locator.all(play.root.container, HtmlLocator.role('row')).map((row) =>
-          Locator.textOf(row),
-        );
-        expect(rows.find((row) => row.startsWith('notes'))).toContain('Prod is protected');
-        // atlas protects only its previews.
-        expect(rows.find((row) => row.startsWith('atlas'))).not.toContain('Prod is protected');
-      }),
-    ),
-  );
-
-  it.live('a protected stage is marked beside its domain on the Overview', () =>
+  it.live('the Overview says who a protected stage lets in, with a link to change it', () =>
     withConsole('/apps/notes', (play) =>
       Effect.gen(function* () {
         yield* play
-          .expect(Locator.text('notes.example.com').pipe(Locator.inside(HtmlLocator.role('definition'))))
-          .toExist();
-        const domain = Locator.all(play.root.container, HtmlLocator.role('definition')).find((dd) =>
-          Locator.textOf(dd).includes('notes.example.com'),
-        );
-        expect(domain === undefined ? '' : Locator.textOf(domain)).toContain('Protected');
+          .expect(
+            HtmlLocator.role('link', { name: /^Protected · / }).pipe(
+              Locator.inside(HtmlLocator.role('definition')),
+            ),
+          )
+          .toHaveAttribute('href', /^\/apps\/notes\/settings.*access/);
         yield* play
           .expect(
             button('Switch app and stage: notes, prod (protected)').pipe(

@@ -143,7 +143,7 @@ const ensureLocalRealtime = Effect.fnUntraced(function* (tags: Record<string, st
             { authType: 'AWS_IAM' },
             { authType: 'AWS_LAMBDA', lambdaAuthorizerConfig: { authorizerUri: authorizerArn } },
           ],
-          connectionAuthModes: [{ authType: 'API_KEY' }, { authType: 'AWS_LAMBDA' }],
+          connectionAuthModes: [{ authType: 'API_KEY' }, { authType: 'AWS_IAM' }, { authType: 'AWS_LAMBDA' }],
           defaultPublishAuthModes: [{ authType: 'AWS_IAM' }],
           defaultSubscribeAuthModes: [{ authType: 'AWS_LAMBDA' }],
         },

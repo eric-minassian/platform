@@ -1,13 +1,13 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, assert, beforeAll, describe, it } from '@effect/vitest';
+import { afterAll, assert, beforeAll, describe, it, vi } from '@effect/vitest';
 import type {
   CapturedEmail,
   EmailBindings,
   EmailMessage,
   TelemetryEvent,
 } from '@ericminassian/platform-core';
-import { Cause, Effect, Exit, Layer, Option } from 'effect';
+import { Cause, Effect, Exit, Fiber, Layer, Option } from 'effect';
 import { TestClock } from 'effect/testing';
 import { Email, EmailNotSent, Platform } from '../src/index.ts';
 import { observability } from '../src/observability.ts';
@@ -38,6 +38,7 @@ interface Options {
   readonly stage?: string;
   readonly ddb?: Fakes['ddb'];
   readonly send?: Fakes['sesv2'];
+  readonly s3?: Fakes['s3'];
   readonly localMailUrl?: string;
 }
 
@@ -46,6 +47,7 @@ function harness(options: Options = {}) {
   const tel = captureTelemetry({ bindings: { app: 'todo', stage: options.stage ?? 'prod' } });
   const ddb = recorder(options.ddb);
   const sesv2 = recorder(options.send ?? (() => ({ MessageId: '0100018c-ses-id' })));
+  const s3 = recorder(options.s3);
   const layer = Email.layer.pipe(
     Layer.provide(
       stage({
@@ -54,23 +56,24 @@ function harness(options: Options = {}) {
           stage: options.stage ?? 'prod',
           ...('email' in options ? (options.email ? { email: options.email } : {}) : { email: ses }),
         },
-        aws: { ddb: ddb.fake, sesv2: sesv2.fake },
+        aws: { ddb: ddb.fake, sesv2: sesv2.fake, s3: s3.fake },
         env: options.localMailUrl ? { localMailUrl: options.localMailUrl } : {},
       }),
     ),
     Layer.merge(Layer.merge(observability, tel.layer)),
   );
-  /** Sends `m`, inside a request with trace `trace` when given, as the server wrapper runs it. */
+  /** Sends `m`, inside a job with trace `trace` when given, as the worker runs it. */
   const send = (m: EmailMessage, trace?: string) => {
     const sent = Effect.flatMap(Email, (email) => email.send(m));
-    const ctx = trace === undefined ? undefined : newContext(tel.sink, 0n, trace);
+    const ctx =
+      trace === undefined ? undefined : { ...newContext(tel.sink, 0n, trace), job: 'queue:invites' };
     return (
       ctx ? sent.pipe(Effect.provideService(RequestContext, ctx), Effect.withParentSpan(rootSpan(ctx))) : sent
     ).pipe(Effect.provide(layer), Effect.exit);
   };
   const lines = <K extends TelemetryEvent['t']>(t: K) =>
     tel.events.filter((e): e is Extract<TelemetryEvent, { t: K }> => e.t === t);
-  return { tel, ddb, ses: sesv2, send, lines };
+  return { tel, ddb, s3, ses: sesv2, send, lines };
 }
 
 /** The `EmailNotSent` a send failed with. */
@@ -94,6 +97,8 @@ describe('Email.send: checks', () => {
         [{ ...message, subject: '  ' }, /needs a subject/],
         [{ ...message, subject: 'two\nlines' }, /one line/],
         [{ ...message, text: '' }, /needs a `text` body/],
+        [{ ...message, tag: '' }, /`tag` must be one line of 1-64 characters/],
+        [{ ...message, tag: 'x'.repeat(65) }, /`tag` must be/],
       ];
       for (const [m, why] of cases) {
         const err = refusal(yield* h.send(m));
@@ -126,6 +131,7 @@ describe('Email.send: SES', () => {
           text: 'Join us',
           html: '<p>Join us</p>',
           replyTo: 'owner@gmail.com',
+          tag: 'invite',
         },
         TRACE,
       );
@@ -171,7 +177,14 @@ describe('Email.send: SES', () => {
               },
               ConfigurationSetName: 'todo--prod',
               TenantName: 'todo--prod',
-              EmailTags: [{ Name: 'trace', Value: TRACE }],
+              EmailTags: [
+                { Name: 'plat-app', Value: 'todo' },
+                { Name: 'plat-stage', Value: 'prod' },
+                { Name: 'plat-tag', Value: 'invite' },
+                { Name: 'plat-by', Value: 'queue_3Ainvites' },
+                { Name: 'trace', Value: TRACE },
+                { Name: 'plat-bytes', Value: '32' },
+              ],
             },
           ],
         ],
@@ -179,18 +192,65 @@ describe('Email.send: SES', () => {
     }),
   );
 
-  it.effect('sends a bare address without a display name, and tags only traced sends', () =>
+  it.effect('sends a bare address without a display name, and tags a send outside any request or job', () =>
     Effect.gen(function* () {
       const h = harness({ email: { ...ses, name: undefined } });
       yield* h.send({ ...message, text: '', html: '<b>hi</b>' });
       const input = h.ses.inputs()[0] as Record<string, unknown> & { Content: { Simple: { Body: object } } };
       assert.strictEqual(input.FromEmailAddress, 'todo@mail.platform.example.org');
       assert.deepStrictEqual(input.Content.Simple.Body, { Html: { Data: '<b>hi</b>', Charset: 'UTF-8' } });
-      assert.notProperty(input, 'EmailTags');
+      assert.deepStrictEqual(input.EmailTags, [
+        { Name: 'plat-app', Value: 'todo' },
+        { Name: 'plat-stage', Value: 'prod' },
+        { Name: 'plat-bytes', Value: '17' },
+      ]);
       assert.notProperty(input, 'ReplyToAddresses');
-      // A trace id SES can't carry as a tag value is left off.
-      yield* h.send(message, 'not a valid tag!');
-      assert.notProperty(h.ses.inputs()[1], 'EmailTags');
+    }),
+  );
+
+  it.effect('keeps the body when the app asks for it, and sends all the same when it can’t', () =>
+    Effect.gen(function* () {
+      const email = { ...ses, bodies: 'platform-storage' };
+      const h = harness({ email });
+      yield* h.send({ ...message, html: '<b>Buy milk</b>' });
+      assert.deepInclude(h.ses.inputs()[0]!.EmailTags, { Name: 'plat-kept', Value: '1' });
+      assert.deepStrictEqual(h.s3.inputs('PutObjectCommand'), [
+        {
+          Bucket: 'platform-storage',
+          Key: '_email/todo/prod/0100018c-ses-id.json',
+          Body: '{"text":"Buy milk","html":"<b>Buy milk</b>"}',
+          ContentType: 'application/json; charset=utf-8',
+        },
+      ]);
+
+      const denied = harness({
+        email,
+        s3: () => {
+          throw awsError('AccessDenied', 'no');
+        },
+      });
+      assert.deepStrictEqual(yield* denied.send(message), Exit.succeed({ id: '0100018c-ses-id' }));
+      assert.deepStrictEqual(
+        denied.lines('log').map((l) => l.level),
+        ['warn'],
+      );
+    }),
+  );
+
+  it.effect('doesn’t wait on a bucket that never answers: a job that ran out of time would send again', () =>
+    Effect.gen(function* () {
+      const h = harness({
+        email: { ...ses, bodies: 'platform-storage' },
+        s3: () => new Promise(() => {}),
+      });
+      const sending = yield* Effect.forkChild(h.send(message));
+      yield* Effect.promise(() => vi.waitFor(() => assert.lengthOf(h.s3.inputs('PutObjectCommand'), 1)));
+      yield* TestClock.adjust('2 seconds');
+      assert.deepStrictEqual(yield* Fiber.join(sending), Exit.succeed({ id: '0100018c-ses-id' }));
+      assert.deepStrictEqual(
+        h.lines('log').map((l) => l.level),
+        ['warn'],
+      );
     }),
   );
 

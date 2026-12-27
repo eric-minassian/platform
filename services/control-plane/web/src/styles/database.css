@@ -1,0 +1,1320 @@
+/* Database: the collections, and one collection's documents, structure and activity. */
+@layer pages {
+  /* ── Database: a collection's documents ─────────────────────────────── */
+  /* The query and its cost stay; the documents under them scroll both ways. */
+  .page:has(> .db-main) {
+    position: relative;
+    grid-template-rows: minmax(0, 1fr);
+    padding-bottom: 0;
+  }
+  .db-main {
+    position: relative;
+    display: grid;
+    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    min-height: 0;
+    timeline-scope: --db-across;
+  }
+
+  /* The query's parts and the page's tools. */
+  .db-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-height: 48px;
+    padding: 8px var(--gutter);
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .db-tools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+  }
+  .db-query {
+    display: flex;
+    flex: 0 1 auto;
+    align-items: stretch;
+    min-width: 0;
+    height: 30px;
+    border: 1px solid var(--input-border);
+    border-radius: var(--radius-control);
+    background: var(--input);
+    box-shadow: var(--shadow-control);
+    overflow: hidden;
+  }
+  .db-query :focus-visible {
+    outline-offset: -2px;
+  }
+  .db-query :is(.btn, .db-part) {
+    display: inline-flex;
+    flex: 0 1 auto;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    height: auto;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+    color: var(--text);
+    font-size: var(--fs-2);
+    font-weight: 400;
+    white-space: nowrap;
+  }
+  /* What it's read by keeps its size; the values are what's cut. */
+  .db-query .btn {
+    flex: none;
+    color: var(--heading);
+  }
+  .db-query .btn > .icon {
+    width: 14px;
+    height: 14px;
+    color: var(--text-2);
+  }
+  .db-query > .db-part {
+    border-left: 1px solid var(--divider);
+  }
+  .db-query button:is(:hover, [aria-expanded='true']) {
+    background: var(--hover);
+  }
+  .db-part > span {
+    flex: none;
+  }
+  .db-part > .db-part-value,
+  .db-part-all {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .db-query > .db-part-all,
+  .db-part-empty {
+    color: var(--text-2);
+  }
+  .db-part-field,
+  .db-part-sign {
+    color: var(--text-2);
+    font-family: var(--font-code);
+  }
+  .db-part-value {
+    color: var(--heading);
+    font-family: var(--font-code);
+  }
+  .db-value-short {
+    display: none;
+  }
+
+  /*
+   * A bar narrower than its query (`FitsBar`), in order: the mode as its icon (1), dates as "Dec 1" too
+   * (2); then the conditions on rows of their own with the mode named (3), as its icon (4), and with
+   * short dates (5).
+   */
+  .db-toolbar:is([data-fit='1'], [data-fit='2'], [data-fit='4'], [data-fit='5']) .db-query .btn > span {
+    display: none;
+  }
+  .db-toolbar:is([data-fit='2'], [data-fit='5']) .db-value-long {
+    display: none;
+  }
+  .db-toolbar:is([data-fit='2'], [data-fit='5']) .db-value-short {
+    display: inline;
+  }
+  .db-toolbar:is([data-fit='3'], [data-fit='4'], [data-fit='5']) .db-query {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    height: auto;
+  }
+  .db-toolbar:is([data-fit='3'], [data-fit='4'], [data-fit='5']) .db-query > .db-part {
+    flex: 1 1 auto;
+    height: 28px;
+  }
+  .db-toolbar:is([data-fit='3'], [data-fit='4'], [data-fit='5']) .db-query .btn {
+    height: 28px;
+  }
+  /* The rows' dividers never double at an edge: the bar's own clip hides those at its left and top. */
+  .db-toolbar:is([data-fit='3'], [data-fit='4'], [data-fit='5']) .db-query > .db-part {
+    border-left: 0;
+    box-shadow:
+      -1px 0 0 var(--divider),
+      0 -1px 0 var(--divider);
+  }
+
+  .db-filter,
+  .db-filter-add {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    background: var(--subtle);
+    color: var(--text);
+    font-size: var(--fs-2);
+    white-space: nowrap;
+  }
+  .db-filter {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    padding-right: 4px;
+  }
+  .db-filter > .db-part-field:first-child {
+    padding-left: 9px;
+  }
+  .db-filter-edit {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: stretch;
+    min-width: 0;
+    padding: 0 0 0 9px;
+    border-radius: inherit;
+  }
+  .db-filter .db-part-value {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .db-filter:has(.db-filter-edit:is(:hover, [aria-expanded='true'])) {
+    border-color: var(--input-border);
+  }
+  .db-filter-add {
+    padding: 0 9px 0 7px;
+    border-style: dashed;
+    background: transparent;
+    color: var(--text-2);
+  }
+  .db-filter-add:is(:hover, [aria-expanded='true']) {
+    border-color: var(--input-border);
+    color: var(--heading);
+  }
+  .db-readonly {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    white-space: nowrap;
+  }
+
+  /* Beside an open document the tools' names go, then the tools fold into one menu, then Filter does. */
+  .db-narrow,
+  .db-tools > .db-unfold {
+    display: none;
+  }
+  @container page (max-width: 980px) {
+    .db-wide {
+      display: none;
+    }
+    .db-narrow {
+      display: inline;
+    }
+  }
+  @container page (max-width: 760px) {
+    .db-tools > .db-fold {
+      display: none;
+    }
+    .db-tools > .db-unfold {
+      display: block;
+    }
+  }
+  @container page (max-width: 620px) {
+    .db-toolbar > .db-fold-filter {
+      display: none;
+    }
+  }
+
+  /* What a part of the query opens. */
+  .db-pop {
+    width: 280px;
+  }
+  .db-pop[data-panel='sort'] {
+    width: 384px;
+  }
+  .db-pop-form {
+    display: grid;
+    gap: 12px;
+    padding: 6px;
+  }
+  .db-pop-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .db-pop-foot > :first-child:not(:last-child) {
+    margin-right: auto;
+  }
+  .db-pop > .db-pop-foot,
+  .db-pop > .contents > .db-pop-foot {
+    justify-content: flex-start;
+    padding: 6px 10px 4px;
+  }
+  .db-offered {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+  }
+  .db-offered > .link {
+    max-width: 100%;
+    overflow: hidden;
+    font-size: var(--fs-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .db-between {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .db-column-pick {
+    cursor: pointer;
+  }
+  .db-column-pick[data-disabled] {
+    cursor: default;
+  }
+
+  /* What the read took. */
+  .db-plan {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 34px;
+    padding: 3px calc(var(--gutter) - 8px) 3px var(--gutter);
+    border-bottom: 1px solid var(--divider);
+    background: var(--subtle);
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .db-plan > .icon {
+    flex: none;
+    color: var(--text-2);
+  }
+  .db-plan[data-tone='warn'] > .icon {
+    color: var(--warn);
+  }
+  .db-plan b {
+    color: var(--heading);
+    font-weight: 600;
+  }
+  .db-plan .mono {
+    color: var(--text);
+    font-size: var(--fs-2);
+  }
+  .db-plan > .btn {
+    flex: none;
+  }
+  .db-plan-parts {
+    display: flex;
+    flex: 1;
+    gap: 8px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .db-plan-part {
+    flex: none;
+  }
+  .db-plan-part:first-child {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .db-plan-part + .db-plan-part::before {
+    content: '·';
+    margin-right: 8px;
+    color: var(--placeholder);
+  }
+
+  /* ── The grid ──────────────────────────────────────────────────────────── */
+  .db-main > :is(.db-grid-wrap, .db-body) {
+    grid-area: 3 / 1;
+  }
+  .db-grid-wrap {
+    min-height: 0;
+    overflow: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--input-border) transparent;
+    scroll-timeline: --db-across x;
+    /* What stands over its cells: the header, the pinned columns and, with changes queued, their bar.
+       Focus and the cursor's reveal (`revealCell`) keep cells clear of them. */
+    scroll-padding: 34px 0 0 var(--db-pin-w, 0px);
+    transition: opacity var(--motion-fast) var(--ease-responsive);
+  }
+  .db-main:has(+ .db-dock .changebar) > .db-grid-wrap {
+    padding-bottom: 88px;
+    scroll-padding-bottom: 88px;
+  }
+  .db-main:has(+ .db-dock > .changebar + * .changebar) > .db-grid-wrap {
+    padding-bottom: 132px;
+    scroll-padding-bottom: 132px;
+  }
+  /* Another query's documents while this one's are read. */
+  .db-grid-wrap[data-stale] .db-grid {
+    opacity: 0.55;
+  }
+  /* More columns past the right edge: it fades, and stops as you get to them. */
+  @supports (scroll-timeline: --db-across x) {
+    .db-main:has(> .db-grid-wrap)::after {
+      content: '';
+      grid-area: 3 / 1;
+      justify-self: end;
+      width: 48px;
+      z-index: 6;
+      background: linear-gradient(to right, transparent, var(--surface) 85%);
+      opacity: 0;
+      pointer-events: none;
+      animation: db-more-across linear both;
+      animation-timeline: --db-across;
+    }
+  }
+  @keyframes db-more-across {
+    from,
+    98% {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
+  }
+  .db-grid {
+    border-collapse: separate;
+    border-spacing: 0;
+    table-layout: fixed;
+    font-size: 13px;
+  }
+  .db-grid :is(th, td) {
+    --row-tint: transparent;
+    --cell-tint: transparent;
+    position: relative;
+    height: 32px;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--divider-2);
+    background:
+      linear-gradient(var(--row-tint), var(--row-tint)), linear-gradient(var(--cell-tint), var(--cell-tint)),
+      var(--surface);
+    text-align: left;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .db-grid[data-density='comfortable'] td {
+    height: 40px;
+  }
+  .db-grid th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    height: 34px;
+    border-bottom-color: var(--divider);
+    background: var(--subtle);
+    color: var(--text);
+    font-size: var(--fs-2);
+    font-weight: 500;
+  }
+  .db-grid th[data-sorts] {
+    cursor: pointer;
+  }
+  .db-grid th[data-sorts]:hover {
+    background: linear-gradient(var(--hover), var(--hover)), var(--subtle);
+  }
+  .db-grid th[data-number] .db-th {
+    justify-content: flex-end;
+  }
+  .db-grid .db-pin {
+    position: sticky;
+    left: 0;
+  }
+  .db-grid td.db-pin {
+    z-index: 1;
+  }
+  .db-grid th.db-pin {
+    z-index: 4;
+  }
+  .db-grid .db-pin-last {
+    border-right: 1px solid var(--divider);
+  }
+  .db-grid td {
+    cursor: default;
+  }
+  .db-grid .db-check {
+    padding: 0 0 0 var(--gutter);
+  }
+  .db-lead {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .db-row-open {
+    display: inline-grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    color: var(--text-2);
+    opacity: 0;
+    transition:
+      opacity var(--motion-fast) var(--ease-responsive),
+      background var(--motion-fast) var(--ease-responsive);
+  }
+  .db-row-open:hover {
+    background: var(--active);
+    color: var(--heading);
+  }
+  .db-grid tr:is(:hover, [data-cur], [data-open]) .db-row-open {
+    opacity: 1;
+  }
+  .db-grid tbody tr:hover > td {
+    --row-tint: var(--hover);
+  }
+  .db-grid tbody tr:is([data-cur], [data-open], [aria-selected='true']) > td {
+    --row-tint: var(--selected);
+  }
+  .db-grid tbody tr[data-open] > td:first-child {
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .db-th {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .db-th-name {
+    overflow: hidden;
+    color: var(--heading);
+    font-family: var(--font-code);
+    font-size: var(--fs-2);
+    text-overflow: ellipsis;
+  }
+  .db-th-key,
+  .db-th-sort {
+    display: inline-flex;
+    flex: none;
+    color: var(--text-2);
+  }
+  .db-th-resize {
+    position: absolute;
+    top: -9px;
+    right: -14px;
+    bottom: -9px;
+    z-index: 2;
+    width: 9px;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  .db-th-resize::after {
+    content: '';
+    position: absolute;
+    top: 8px;
+    bottom: 8px;
+    left: 3px;
+    width: 3px;
+    border-radius: 2px;
+    transition: background var(--motion-fast) var(--ease-responsive);
+  }
+  .db-grid th:hover .db-th-resize::after {
+    background: var(--input-border);
+  }
+  .db-grid th .db-th-resize:is(:hover, [data-drag])::after {
+    background: var(--accent);
+  }
+
+  /* A value by its kind. */
+  .db-grid td[data-look='key'] {
+    color: var(--heading);
+    font: 400 12px/18px var(--font-code);
+  }
+  .db-grid td[data-look='raw'] {
+    color: var(--text-2);
+    font: 400 12px/18px var(--font-code);
+  }
+  .db-grid td:is([data-look='number'], [data-look='moment']) {
+    font-variant-numeric: tabular-nums;
+  }
+  .db-grid td:is([data-look='number'], [data-number]) {
+    text-align: right;
+  }
+  .db-grid td[data-look='heading'] {
+    color: var(--heading);
+  }
+  .db-grid td:is([data-look='quiet'], [data-look='none'], [data-look='missing'], [data-look='sealed']) {
+    color: var(--text-2);
+  }
+  .db-grid td[data-look='missing'] > .icon {
+    display: inline-block;
+    margin-right: 4px;
+    color: var(--bad);
+    vertical-align: -2px;
+  }
+  .db-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  /* The cursor's ring is the grid's focus ring: they're one cell, and an outline would be under its
+     neighbours. What's queued has an edge of its own beside it. */
+  .db-grid :is(th, td):focus-visible {
+    border-radius: 0;
+    outline: none;
+  }
+  .db-grid :is(th, td)[data-active] {
+    box-shadow: inset 0 0 0 2px var(--accent);
+  }
+  .db-grid td[data-changed] {
+    --cell-tint: var(--warn-flash);
+    box-shadow: inset 2px 0 0 var(--warn-edge);
+  }
+  .db-grid td[data-changed][data-active] {
+    box-shadow:
+      inset 2px 0 0 var(--warn-edge),
+      inset 0 0 0 2px var(--accent);
+  }
+  .db-grid tr[data-change='insert'] > td {
+    --cell-tint: var(--ok-flash);
+  }
+  .db-grid tbody tr[data-change='insert'] > td:first-child {
+    box-shadow: inset 2px 0 0 var(--ok-edge);
+  }
+  .db-grid tr[data-change='delete'] > td {
+    color: var(--text-2);
+  }
+  .db-grid tbody tr[data-change='delete'] > td:first-child {
+    box-shadow: inset 2px 0 0 var(--bad-edge);
+  }
+  .db-grid tbody tr[data-change='insert'] > td:first-child[data-active] {
+    box-shadow:
+      inset 2px 0 0 var(--ok-edge),
+      inset 0 0 0 2px var(--accent);
+  }
+  .db-grid tbody tr[data-change='delete'] > td:first-child[data-active] {
+    box-shadow:
+      inset 2px 0 0 var(--bad-edge),
+      inset 0 0 0 2px var(--accent);
+  }
+  .db-mark {
+    display: inline-grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    font: 600 12px/1 var(--font-code);
+  }
+  .db-mark[data-kind='insert'] {
+    background: var(--ok-chip);
+    color: var(--ok);
+  }
+  .db-mark[data-kind='delete'] {
+    background: var(--bad-chip);
+    color: var(--bad);
+  }
+
+  /* A cell being edited. */
+  .db-grid td.db-cell-edit {
+    z-index: 5;
+    padding: 0;
+    overflow: visible;
+  }
+  .db-cell-input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    min-width: 220px;
+    height: 100%;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 2px;
+    outline: none;
+    background: var(--surface);
+    box-shadow:
+      inset 0 0 0 2px var(--accent),
+      0 8px 24px -8px rgb(0 0 0 / 0.25);
+    color: var(--heading);
+    font: 400 12px/18px var(--font-code);
+  }
+  .db-cell-edit[data-prose] > .db-cell-input {
+    font: 400 13px/20px var(--font-ui);
+  }
+  .db-cell-input[aria-invalid='true'] {
+    box-shadow:
+      inset 0 0 0 2px var(--bad-edge),
+      0 8px 24px -8px rgb(0 0 0 / 0.25);
+  }
+  .db-cell-note,
+  .db-cell-choices {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 6;
+  }
+  .db-cell-edit[data-up] > :is(.db-cell-note, .db-cell-choices) {
+    top: auto;
+    bottom: calc(100% + 4px);
+  }
+  .db-cell-note {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border: 1px solid var(--popover-border);
+    border-radius: var(--radius-control);
+    background: var(--popover);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    box-shadow: var(--shadow-popover);
+    color: var(--text);
+    font-size: var(--fs-2);
+    white-space: nowrap;
+  }
+  .db-cell-note > .icon {
+    color: var(--bad);
+  }
+  .db-cell-choices {
+    min-width: 160px;
+    max-height: 260px;
+    overflow: auto;
+  }
+
+  .db-more {
+    position: sticky;
+    left: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    width: fit-content;
+    max-width: 100cqw;
+    padding: 12px var(--gutter);
+  }
+  .db-more > .show-more {
+    display: contents;
+  }
+
+  /* Instead of documents: why there are none, or what a scan would cost. */
+  .db-body {
+    min-height: 0;
+    overflow: auto;
+  }
+  .db-none {
+    padding: 0 var(--gutter);
+  }
+  .db-choice {
+    display: grid;
+    align-content: start;
+    gap: 16px;
+    max-width: 760px;
+    padding: 32px var(--gutter);
+  }
+  .db-choice-head > h2 {
+    font-size: 14px;
+    line-height: 20px;
+  }
+  .db-choice-head > p {
+    margin-top: 2px;
+    color: var(--text-2);
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .db-choice .mono {
+    color: var(--text);
+    font-size: var(--fs-2);
+  }
+  .db-choice-options {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .db-option {
+    display: grid;
+    align-content: start;
+    gap: 10px;
+    padding: 14px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+  }
+  .db-option-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--heading);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .db-option-title > .icon {
+    color: var(--text-2);
+  }
+  .db-option-query {
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--code);
+    overflow-wrap: anywhere;
+  }
+  .db-option-figures {
+    display: grid;
+    grid-template-columns: repeat(4, auto);
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .db-option-figures:has(> :only-child) {
+    justify-content: start;
+  }
+  .db-option-figures dt {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .db-option-figures dd {
+    margin-top: 2px;
+    color: var(--heading);
+    font-size: 13px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .db-option > p {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    line-height: 17px;
+  }
+  .db-option > .btn {
+    justify-self: start;
+  }
+
+  /* ── The index ──────────────────────────────────────────────────────────── */
+  .db-notes {
+    display: grid;
+    align-content: center;
+    gap: 2px;
+  }
+  .db-notes:empty {
+    display: none;
+  }
+  .db-note {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    min-width: 0;
+    font-size: var(--fs-2);
+    line-height: 16px;
+    text-wrap: pretty;
+    white-space: normal;
+  }
+  .db-note > .dot {
+    flex: none;
+    align-self: center;
+  }
+
+  /* What's selected, over what's queued. */
+  .db-dock {
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+  /* The index has a bar for each collection with changes: room for the ones past the first. */
+  .page:has(> .db-dock > :nth-child(2) .changebar) {
+    --db-more-bars: 1;
+  }
+  .page:has(> .db-dock > :nth-child(3) .changebar) {
+    --db-more-bars: 2;
+  }
+  .page:has(> .db-dock > :nth-child(4) .changebar) {
+    --db-more-bars: 3;
+  }
+  .page:not(:has(> .db-main)):has(> .db-dock > :nth-child(2) .changebar) {
+    padding-bottom: calc(96px + var(--db-more-bars) * 50px);
+  }
+
+  /* ── The review: someone else's change beside yours ───────────────────── */
+  .tbl.db-conflict-table {
+    min-width: 460px;
+    table-layout: fixed;
+  }
+  .tbl.db-conflict-table :is(th, td) {
+    height: auto;
+    padding: 6px 12px;
+    vertical-align: top;
+    white-space: normal;
+  }
+  .db-conflict-table tbody th {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-weight: 400;
+    overflow-wrap: anywhere;
+  }
+  .db-conflict-value {
+    color: var(--text-2);
+    font: 400 12px/18px var(--font-code);
+    overflow-wrap: anywhere;
+  }
+  .db-conflict-table td[data-differs] .db-conflict-value {
+    color: var(--heading);
+  }
+  .db-conflict-choice {
+    display: flex;
+    padding: 8px 12px;
+    border-top: 1px solid var(--divider-2);
+  }
+
+  /* ── The open document ────────────────────────────────────────────────── */
+  .db-panel-actions {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .db-panel-actions > .seg {
+    margin-right: auto;
+  }
+  .db-document {
+    display: grid;
+    gap: 16px;
+  }
+  .db-document-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .db-panel-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+  }
+  .db-panel-why {
+    display: flex;
+    gap: 8px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    line-height: 17px;
+  }
+  .db-panel-why > .icon {
+    flex: none;
+    margin-top: 2px;
+  }
+  .db-read {
+    display: grid;
+    gap: 14px;
+  }
+  .db-read dt {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .db-read dd {
+    margin-top: 2px;
+    color: var(--heading);
+    font-size: 13px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .db-read dd:is(.mono, .db-read-json) {
+    font: 400 12px/18px var(--font-code);
+  }
+  .db-history {
+    display: grid;
+    gap: 4px;
+    padding-top: 16px;
+    border-top: 1px solid var(--divider);
+  }
+  .db-history > h3 {
+    display: flex;
+    gap: 6px;
+  }
+
+  /* ── A collection's structure ─────────────────────────────────────────── */
+  .db-structure {
+    display: grid;
+    gap: 24px;
+    min-width: 0;
+  }
+  .db-structure-facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .db-structure-facts .mono {
+    color: var(--text);
+    font-size: var(--fs-2);
+  }
+  .db-structure-cols {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 360px;
+    gap: 32px;
+    align-items: start;
+  }
+  .db-structure-main,
+  .db-structure-side {
+    display: grid;
+    gap: 32px;
+    min-width: 0;
+  }
+  .db-paths {
+    display: grid;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .db-path {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    font-size: var(--fs-2);
+  }
+  .db-path > i {
+    flex: none;
+    width: 20px;
+    height: 1px;
+    background: var(--input-border);
+  }
+  .db-path > i[data-arrow] {
+    position: relative;
+    width: 24px;
+  }
+  .db-path > i[data-arrow]::after {
+    content: '';
+    position: absolute;
+    top: -3px;
+    right: -1px;
+    border: 3.5px solid transparent;
+    border-right: 0;
+    border-left: 5px solid var(--input-border);
+  }
+  .db-path-name {
+    flex: none;
+    width: 76px;
+    overflow: hidden;
+    color: var(--text-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .db-node {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+    color: var(--heading);
+    font: 500 12px/1 var(--font-code);
+    white-space: nowrap;
+  }
+  .db-node[data-part]::before {
+    content: attr(data-part);
+    color: var(--text-2);
+    font: 500 11px/1 var(--font-ui);
+    text-transform: uppercase;
+  }
+  .db-node[data-document] {
+    background: var(--subtle);
+    font-family: var(--font-ui);
+  }
+  .db-attributes :is(th, td),
+  .db-fields :is(th, td) {
+    height: auto;
+    padding-top: 9px;
+    padding-bottom: 9px;
+    vertical-align: top;
+  }
+  .db-attributes :is(th, td).mono,
+  .db-attributes :is(th, td) .mono,
+  .db-fields :is(th, td) .mono,
+  .db-fields td.mono {
+    font-size: var(--fs-2);
+  }
+  .db-attributes tbody th,
+  .db-fields tbody th {
+    color: var(--heading);
+    font-weight: 400;
+    text-align: left;
+  }
+  .db-attributes td {
+    color: var(--heading);
+    white-space: nowrap;
+  }
+  .db-attributes td.db-attribute-example {
+    color: var(--text);
+  }
+  .db-attribute-role {
+    display: block;
+    margin-top: 1px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .db-field-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .db-field-values {
+    display: block;
+    margin-top: 2px;
+    color: var(--text-2);
+    white-space: normal;
+  }
+  .db-fields td.db-field-says {
+    color: var(--text-2);
+    white-space: normal;
+  }
+  .db-slots {
+    display: grid;
+    gap: 6px;
+  }
+  .db-slot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 34px;
+    padding: 0 10px;
+    border: 1px dashed var(--divider);
+    border-radius: var(--radius-control);
+    font-size: var(--fs-2);
+  }
+  .db-slot[data-used] {
+    border-style: solid;
+  }
+  .db-slot .mono {
+    font-size: var(--fs-2);
+  }
+  .db-slot .mono:not(.t-secondary) {
+    color: var(--heading);
+  }
+  .db-slot-n {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 6px;
+    background: var(--neutral-chip);
+    color: var(--text-2);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  @container page (max-width: 1100px) {
+    .db-structure-cols {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .db-structure-side {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      align-items: start;
+    }
+  }
+  @container page (max-width: 599px) {
+    .db-structure-side {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    /* A path wraps under its name; what it leads to is implied. */
+    .db-path {
+      flex-wrap: wrap;
+      row-gap: 6px;
+    }
+    .db-path-name {
+      flex-basis: 100%;
+    }
+    .db-path > i {
+      width: 12px;
+    }
+    .db-path > :is(i[data-arrow], [data-document]) {
+      display: none;
+    }
+    /* An attribute's name and role at the left, how it's built over its example at the right. */
+    .db-attributes,
+    .db-attributes > :is(thead, tbody) {
+      display: block;
+    }
+    .db-attributes tr {
+      display: grid;
+      grid-template-columns: 92px minmax(0, 1fr);
+      gap: 2px 12px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--divider-2);
+    }
+    .db-attributes > thead > tr {
+      padding-block: 8px;
+      border-bottom-color: var(--divider);
+    }
+    .db-attributes > tbody > tr:last-child {
+      border-bottom: 0;
+    }
+    .tbl.db-attributes :is(th, td) {
+      display: block;
+      padding: 0;
+      border: 0;
+      line-height: 18px;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .db-attributes :is(th, td):first-child {
+      grid-row: span 2;
+    }
+    .db-attributes :is(th, td):nth-child(3) {
+      grid-column: 2;
+    }
+  }
+
+  /* ── On a phone ───────────────────────────────────────────────────────── */
+  .db-phone-query {
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .db-phone-query > .min-w-0 {
+    display: grid;
+    gap: 2px;
+    padding: 8px 10px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    background: var(--subtle);
+    font-size: var(--fs-2);
+  }
+  .db-phone-query .mono {
+    color: var(--heading);
+    font-size: var(--fs-2);
+  }
+  .db-phone-query > .btn {
+    height: auto;
+  }
+  .db-phone-query > .flex {
+    align-items: center;
+  }
+  .db-sheet {
+    display: grid;
+    gap: 16px;
+  }
+  .db-sheet .seg {
+    justify-self: start;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .db-sheet-title {
+    font-size: 14px;
+    line-height: 20px;
+  }
+  .db-sheet-title .mono {
+    font-size: 13px;
+  }
+  .db-sheet-foot {
+    display: grid;
+    grid-template-columns: 1fr 2fr;
+    gap: 8px;
+  }
+  .db-cards {
+    display: grid;
+    gap: 8px;
+  }
+  .db-dcard {
+    display: grid;
+    gap: 4px;
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+    text-align: left;
+  }
+  .db-dcard:active {
+    background: var(--hover);
+  }
+  .db-dcard[data-change] {
+    border-color: var(--warn-flash-border);
+  }
+  .db-dcard[aria-current='true'] {
+    border-color: var(--accent);
+  }
+  .db-dcard-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .db-dcard-top > .mono {
+    font-size: var(--fs-2);
+  }
+  .db-dcard-change {
+    flex: none;
+    color: var(--warn);
+  }
+  .db-dcard-end {
+    flex: none;
+    margin-left: auto;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  .db-dcard-title {
+    overflow: hidden;
+    color: var(--heading);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 20px;
+    text-overflow: ellipsis;
+  }
+  .db-dcard-detail {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .db-dcard-detail[data-tone='bad'] {
+    color: var(--bad);
+  }
+  @media (max-width: 767px) {
+    .db-fields tbody th {
+      white-space: normal;
+    }
+    .page:has(> .db-main) {
+      padding: 12px var(--gutter) calc(96px + env(safe-area-inset-bottom));
+    }
+    .page:has(> .db-main):has(.changebar) {
+      padding-bottom: calc(164px + env(safe-area-inset-bottom));
+    }
+    .page:not(:has(> .db-main)):has(> .db-dock > :nth-child(2) .changebar) {
+      padding-bottom: calc(164px + var(--db-more-bars) * 67px + env(safe-area-inset-bottom));
+    }
+    .db-main {
+      grid-template-rows: none;
+      gap: 12px;
+    }
+    .db-main > * {
+      grid-area: auto;
+      min-width: 0;
+    }
+    .db-none {
+      padding: 0;
+    }
+    .db-more {
+      position: static;
+      width: auto;
+      padding: 4px 0 0;
+    }
+    .db-choice {
+      padding: 4px 0 0;
+    }
+    .db-choice-options {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+}

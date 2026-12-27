@@ -108,8 +108,10 @@ export const StepSelect = <M>(
     readonly value: AnalyticsStep | undefined;
     readonly options: StepOptions;
     readonly anyLabel?: string | undefined;
-    /** A new number moves focus to it (`SelectField.focus`). */
-    readonly focus?: number | null | undefined;
+    /** What it says with nothing picked: `Pick a step`, unless it picks something else. */
+    readonly placeholder?: string | undefined;
+    /** Its dialog opens with focus here (`SelectField.first`). */
+    readonly first?: boolean | undefined;
     readonly onPick: (step: AnalyticsStep | undefined) => M;
   },
 ) =>
@@ -121,9 +123,9 @@ export const StepSelect = <M>(
       // With no step and no "any" choice, nothing is chosen, so the placeholder shows.
       value:
         options.value !== undefined ? stepKey(options.value) : options.anyLabel !== undefined ? ANY : null,
-      placeholder: 'Pick a step',
+      placeholder: options.placeholder ?? 'Pick a step',
       size: 's',
-      ...(options.focus === undefined ? {} : { focus: options.focus }),
+      ...(options.first === undefined ? {} : { first: options.first }),
     },
     onEmit: {
       Picked: ({ value }) => {

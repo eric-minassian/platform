@@ -14,6 +14,8 @@
  *   APP#<name>      ALERT#<id>        ALERTS                <name>#<id>      AlertRule (repos/alert-rules.ts)
  *   APP#<name>      FLAG#<stage>#<f>  -                     -                FlagItem (a flag's rules on a stage)
  *   APP#<name>      EXP#<stage>#<id>  -                     -                ExperimentItem
+ *   APP#<name>      MUTE#<stage>#<id> -                     -                MuteItem (an issue someone muted)
+ *   APP#<name>      BOARD             -                     -                BoardItem (its metrics board)
  *   PLATFORM        EDGE_FLOOR        -                     -                EdgeFloorItem
  *   PLATFORM        LAYOUT            -                     -                which layout every item is in
  *
@@ -25,7 +27,7 @@
  * on `LOG` first, and writes only those that fit.
  * Deployments recorded before that kept both on their own item, with `gsi1`
  * `DEP#<id>`/`DEP`; the store reads them as they are until
- * `migrateDeployments` has moved them, which `LAYOUT` records.
+ * `Deployments.migrate` has moved them, which `LAYOUT` records.
  *
  * An app's `org` names the org whose members manage it, and the org's
  * `apps` (a string set, absent when empty) names it back; the two change
@@ -38,9 +40,11 @@
 import {
   type AlertRule,
   AppRecord,
+  Board,
   DeploymentRecord,
   Experiment,
   FlagState,
+  IssueMute,
   OrgRecord,
   personalOrgName,
   RouteRecordSchema,
@@ -151,6 +155,23 @@ export type FlagItem = typeof FlagItem.Type;
 export const ExperimentItem = Schema.Struct({ app: Schema.String, ...Experiment.fields });
 export type ExperimentItem = typeof ExperimentItem.Type;
 
+/** An issue someone muted (issues.ts): the only thing kept about one. */
+export const MuteItem = Schema.Struct({
+  app: Schema.String,
+  stage: Schema.String,
+  issue: Schema.String,
+  ...IssueMute.fields,
+});
+export type MuteItem = typeof MuteItem.Type;
+
+/** An app's metrics board as someone saved it. */
+export const BoardItem = Schema.Struct({
+  charts: Board.fields.charts,
+  updatedAt: Schema.String,
+  updatedBy: Schema.String,
+});
+export type BoardItem = typeof BoardItem.Type;
+
 /**
  * How a stage's server runs. Stages deployed before servers had modes
  * recorded none: their route tells (only request-mode routes carry `c`).
@@ -197,6 +218,12 @@ export const experimentKey = (app: string, stage: string, id: string) => ({
   sk: `EXP#${stage}#${id}`,
 });
 export const experimentPrefix = (stage: string) => `EXP#${stage}#`;
+export const mutePrefix = (stage?: string) => (stage === undefined ? 'MUTE#' : `MUTE#${stage}#`);
+export const muteKey = (app: string, stage: string, issue: string) => ({
+  pk: `APP#${app}`,
+  sk: `${mutePrefix(stage)}${issue}`,
+});
+export const boardKey = (app: string) => ({ pk: `APP#${app}`, sk: 'BOARD' });
 
 export function appItem(app: AppItem) {
   return { ...appKey(app.name), gsi1pk: 'APPS', gsi1sk: app.name, ...app };

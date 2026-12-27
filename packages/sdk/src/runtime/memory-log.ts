@@ -31,6 +31,7 @@ export interface SentEmail {
   readonly subject: string;
   readonly text: string;
   readonly html?: string;
+  readonly tag?: string;
 }
 
 export interface InvokedJob {

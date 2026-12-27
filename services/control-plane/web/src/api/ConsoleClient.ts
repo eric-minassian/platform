@@ -5,7 +5,7 @@
  * `ApiFailure` they can carry as data.
  */
 import { CSRF_HEADER, PlatformApi } from '@ericminassian/platform-core/platform-api';
-import { Cause, Console, Context, Deferred, Effect, Exit, Layer, Schedule, Schema } from 'effect';
+import { Cause, Console, Context, Deferred, Duration, Effect, Exit, Layer, Schedule, Schema } from 'effect';
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { HttpApi, HttpApiClient } from 'effect/http-api';
 import { Router } from 'effect/ui';
@@ -124,6 +124,14 @@ const missingApps = (client: HttpClient.HttpClient): HttpClient.HttpClient => {
 };
 
 /**
+ * How long a read waits before it's asked again, long enough to ride out a blip. Tests ask at once, so
+ * none of them depends on how fast the machine is.
+ */
+export const RetryAfter = Context.Reference<Duration.Duration>('console/api/RetryAfter', {
+  defaultValue: () => Duration.millis(500),
+});
+
+/**
  * The console's HTTP pipeline, on whatever client the entry provides (fetch in the browser, the
  * demo API in tests and screenshots).
  */
@@ -131,6 +139,7 @@ const consoleHttp = (
   client: HttpClient.HttpClient,
   activity: ApiActivity['Service'],
   router: Router.Router,
+  retryAfter: Duration.Duration,
 ) =>
   client.pipe(
     // The console exports no spans: a `traceparent` would hand the server a parent span that doesn't exist.
@@ -171,14 +180,14 @@ const consoleHttp = (
             ),
       ),
     ),
-    // Every read retries a network failure or 5xx once, half a second on, to ride out a blip; past
-    // that it fails, so the page says so (with Retry) in about two round trips rather than sitting
-    // on skeletons through a backoff. Writes never repeat.
+    // Every read retries a network failure or 5xx once, a moment on (`RetryAfter`); past that it
+    // fails, so the page says so (with Retry) in about two round trips rather than sitting on
+    // skeletons through a backoff. Writes never repeat.
     HttpClient.transform((effect, request) =>
       request.method === 'GET'
         ? Effect.retry(effect, {
             while: HttpClient.isTransientError,
-            schedule: Schedule.spaced('500 millis'),
+            schedule: Schedule.spaced(retryAfter),
             times: 1,
           })
         : effect,
@@ -214,7 +223,7 @@ export const isUnreadable = (failure: ApiFailure | undefined): boolean =>
  */
 const unreadable = (effect: Effect.Effect<unknown, unknown, unknown>) =>
   Effect.catchIf(effect, Schema.isSchemaError, (error) =>
-    Console.error("The platform's response doesn't match this console's contract.", error).pipe(
+    Console.error('The platform’s response doesn’t match this console’s contract.', error).pipe(
       Effect.andThen(
         Effect.fail(
           new ApiFailure({
@@ -249,7 +258,7 @@ export class ConsoleClient extends Context.Service<
     Effect.gen(function* () {
       const activity = yield* ApiActivity;
       const router = yield* Router.Router;
-      const http = consoleHttp(yield* HttpClient.HttpClient, activity, router);
+      const http = consoleHttp(yield* HttpClient.HttpClient, activity, router, yield* RetryAfter);
       const api = yield* makeClient(http);
       return ConsoleClient.of({
         api,

@@ -7,8 +7,8 @@ import { type Patch, setExpression, StateTable } from './state.ts';
 export class Stages extends Context.Service<
   Stages,
   {
-    get(app: string, stage: string): Effect.Effect<Option.Option<StageItem>>;
-    list(app: string): Effect.Effect<ReadonlyArray<StageItem>>;
+    get(app: string, stage: string, consistent?: boolean): Effect.Effect<Option.Option<StageItem>>;
+    list(app: string, consistent?: boolean): Effect.Effect<ReadonlyArray<StageItem>>;
     readonly listAll: Effect.Effect<ReadonlyArray<StageItem>>;
     put(stage: StageItem): Effect.Effect<void>;
     /** Also sets `updatedAt`. */
@@ -34,14 +34,15 @@ export class Stages extends Context.Service<
       const decode = Schema.decodeUnknownEffect(StageItem);
       const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
-      const get = Effect.fn('Stages.get')(function* (app: string, stage: string) {
-        const item = yield* table.get(stageKey(app, stage));
+      const get = Effect.fn('Stages.get')(function* (app: string, stage: string, consistent?: boolean) {
+        const item = yield* table.get(stageKey(app, stage), { consistent: consistent ?? false });
         return Option.isSome(item) ? Option.some(yield* decode(item.value)) : Option.none();
       }, Effect.orDie);
 
-      const list = Effect.fn('Stages.list')(function* (app: string) {
+      const list = Effect.fn('Stages.list')(function* (app: string, consistent?: boolean) {
         return yield* table
           .query({
+            ...(consistent ? { ConsistentRead: true } : {}),
             KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
             ExpressionAttributeValues: { ':p': `APP#${app}`, ':s': 'STAGE#' },
           })

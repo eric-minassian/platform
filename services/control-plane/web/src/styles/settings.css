@@ -1,0 +1,722 @@
+/* Settings: one column of sections, whatever the window's width. */
+@reference 'tailwindcss';
+
+/* Secrets as cards: in a narrow column, and with more stages than fit side by side. */
+@custom-variant cards {
+  &:is([data-cards], :has(> [data-cards])) {
+    @slot;
+  }
+  @container settings (max-width: 599px) {
+    @slot;
+  }
+}
+
+@layer pages {
+  /* ── Settings: one column of sections, whatever the window's width ───── */
+  .settings {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 40px;
+    max-width: 720px;
+    container: settings / inline-size;
+  }
+  .set-section {
+    gap: 8px;
+  }
+  .set-section > .section-head {
+    min-height: 28px;
+  }
+  .set-section
+    > :is(.table-frame, .set-rows, .set-foot, .set-lead, .set-minted, .error-row)
+    + :is(.table-frame, .set-box) {
+    margin-top: 4px;
+  }
+  .set-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 400;
+  }
+  .set-meta > [data-slot] {
+    display: inline-flex;
+    align-items: center;
+  }
+  .set-meta .help-tip {
+    margin: -2px 0;
+  }
+  .set-lead {
+    max-width: 560px;
+    margin: 0 0 4px;
+    color: var(--text-2);
+    line-height: 20px;
+  }
+  .set-lead .term {
+    color: var(--heading);
+  }
+
+  /* What a thing is on the left, what it's set to on the right. */
+  .set-rows {
+    display: grid;
+    border-top: 1px solid var(--divider);
+  }
+  .set-row {
+    display: grid;
+    grid-template-columns: 200px minmax(0, 1fr);
+    align-items: start;
+    gap: 24px;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .set-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    min-height: 28px;
+    color: var(--text);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .set-value {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    min-width: 0;
+    min-height: 28px;
+    color: var(--heading);
+  }
+  .set-value > * {
+    min-width: 0;
+  }
+  .set-value > .field-error {
+    flex-basis: 100%;
+  }
+  /* Under the controls it saves. */
+  .set-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0 0 224px;
+  }
+  .set-inline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    max-width: 480px;
+    min-width: 0;
+  }
+  .set-inline > :is(.ctl, .ctl-wrap, .ctl-affix) {
+    flex: 1;
+  }
+  .set-inline > .btn {
+    flex: none;
+  }
+  .set-org {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--heading);
+  }
+  :is(.set-org:hover, .set-config:hover, .set-host[href]:hover) {
+    text-decoration: underline;
+    text-decoration-color: var(--link-line);
+    text-underline-offset: 0.22em;
+  }
+  .set-aside {
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .set-config {
+    color: var(--heading);
+    overflow-wrap: anywhere;
+  }
+  .set-value .mono {
+    font-size: 12px;
+  }
+  .set-warn {
+    color: var(--warn);
+  }
+  .set-nowrap {
+    white-space: nowrap;
+  }
+
+  /* What acts on the whole app: its words, then its button. */
+  .set-box {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    padding: 16px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+  }
+  .set-box-text {
+    flex: 1;
+    min-width: 0;
+  }
+  .set-box-text > p {
+    margin-top: 4px;
+    color: var(--text-2);
+    line-height: 20px;
+  }
+  .set-box > .btn {
+    flex: none;
+  }
+  .set-first {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 14px 16px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+  }
+  .set-first > p {
+    flex: 1;
+    min-width: 0;
+    color: var(--text);
+    line-height: 20px;
+  }
+
+  /* Tables in the column: a card per row where it's narrower than the 640px they need. */
+  .set-table .tbl {
+    table-layout: fixed;
+  }
+  .set-table .tbl th {
+    position: static;
+  }
+  .set-table .tbl td {
+    padding-block: 10px;
+    vertical-align: middle;
+  }
+  .set-host {
+    color: var(--heading);
+    overflow-wrap: anywhere;
+  }
+  .tbl.domains th:nth-child(2) {
+    width: 84px;
+  }
+  .tbl.domains td {
+    height: 56px;
+  }
+  .tbl.dns th:first-child {
+    width: 72px;
+  }
+  /* What answers there now is read whole, clear of why it's needed. */
+  .tbl.dns th:nth-child(4) {
+    width: 136px;
+  }
+  .tbl.dns td:nth-child(4) {
+    overflow-wrap: anywhere;
+  }
+  .set-table .tbl.dns td {
+    vertical-align: top;
+  }
+  .tbl.dns .mono {
+    font-size: 12px;
+  }
+  .dns-text {
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+  }
+  .dns-text > .mono {
+    min-width: 0;
+  }
+  .dns-text > .btn {
+    flex: none;
+    margin-top: -3px;
+  }
+  @container settings (max-width: 599px) {
+    .set-table:has(> :is(.domains, .dns, .tokens)) {
+      border: 0;
+      border-radius: 0;
+      background: none;
+      box-shadow: none;
+      overflow: visible;
+    }
+    .set-table > .tbl:is(.domains, .dns, .tokens) {
+      &,
+      & > tbody,
+      & > tbody > tr {
+        display: grid;
+        gap: 8px;
+      }
+      & > thead {
+        @apply sr-only;
+      }
+      & > tbody > tr {
+        align-items: center;
+        gap: 8px 12px;
+        padding: 12px 14px;
+        border: 1px solid var(--divider);
+        border-radius: var(--radius-container);
+        background: var(--surface);
+      }
+      & > tbody > tr > td {
+        height: auto;
+        padding: 0;
+        border: 0;
+      }
+    }
+    .set-table > .tbl.domains > tbody > tr {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .set-table > .tbl.domains > tbody > tr > td[data-label] {
+      display: grid;
+      grid-column: 1 / -1;
+      grid-template-columns: 88px minmax(0, 1fr);
+      column-gap: 12px;
+    }
+    .set-table > .tbl.domains > tbody > tr > td[data-label]::before {
+      content: attr(data-label);
+      grid-row: 1 / 3;
+      color: var(--text-2);
+      font-size: 12px;
+      line-height: 20px;
+    }
+    .set-table > .tbl.domains > tbody > tr > td[data-label] > * {
+      grid-column: 2;
+    }
+    .set-table > .tbl.dns > tbody > tr {
+      grid-template-columns: auto minmax(0, 1fr);
+    }
+    .set-table > .tbl.dns > tbody > tr > td:is(:nth-child(3), :nth-child(4)) {
+      grid-column: 1 / -1;
+    }
+    .set-table > .tbl.dns > tbody > tr > td:nth-child(5) {
+      display: none;
+    }
+    /* Who minted it and how it stands, then its stage, how long it lasts and when it was minted. */
+    .set-table > .tbl.tokens > tbody > tr {
+      grid-template-columns: auto auto minmax(0, 1fr);
+      gap: 6px 12px;
+    }
+    .set-table > .tbl.tokens .tokens-by {
+      grid-row: 1;
+      grid-column: 1 / -1;
+    }
+    .set-table > .tbl.tokens .tokens-at {
+      grid-row: 2;
+      grid-column: 3;
+      text-align: right;
+    }
+    .set-table > .tbl.tokens .tokens-state {
+      grid-row: 3;
+      grid-column: 1 / -1;
+      white-space: normal;
+    }
+  }
+
+  /* ── Settings › Access ───────────────────────────────────────────────── */
+  .set-modes {
+    display: grid;
+    gap: 2px;
+  }
+  .set-mode {
+    display: flex;
+    gap: 10px;
+    padding: 5px 0;
+    cursor: pointer;
+  }
+  .set-mode:has(> input:disabled) {
+    cursor: default;
+  }
+  .set-mode > .check {
+    flex: none;
+    margin-top: 1px;
+  }
+  .set-mode-text {
+    display: grid;
+    gap: 1px;
+  }
+  .set-mode-label {
+    color: var(--heading);
+    font-weight: 500;
+    line-height: 18px;
+  }
+  .set-mode-detail {
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 18px;
+  }
+  .set-stages {
+    display: grid;
+    gap: 6px;
+    width: 100%;
+    padding: 4px 0;
+  }
+  .set-stage {
+    display: grid;
+    grid-template-columns: fit-content(40%) 96px minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+  }
+  .set-stage-name {
+    min-width: 64px;
+  }
+  .set-stage-who {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .set-stage-who > .icon {
+    color: var(--text-2);
+  }
+  .set-stage-host {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .set-people {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    width: 100%;
+    max-width: 480px;
+  }
+  .set-people:focus {
+    outline: none;
+  }
+  .set-people .picker {
+    height: var(--control-height-s);
+    padding-block: 2px;
+  }
+  .set-list {
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+  }
+  .set-person {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 40px;
+    padding: 0 6px 0 10px;
+  }
+  .set-person + .set-person {
+    border-top: 1px solid var(--divider-2);
+  }
+  /* The person or address keeps its width; the note takes what's left, and is cut first. */
+  .set-person-name {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .set-person-note {
+    flex: 0 10 auto;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .set-person:not(:has(> .btn)) {
+    padding-right: 12px;
+  }
+  .set-none {
+    display: flex;
+    align-items: center;
+    min-height: 28px;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+
+  .set-mint {
+    display: grid;
+    gap: 8px;
+  }
+  /* A token, once: the one time it's on screen. */
+  .set-minted {
+    display: grid;
+    gap: 10px;
+    padding: 14px 16px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+    box-shadow: var(--shadow-container);
+  }
+  .set-minted-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+  }
+  .set-minted-head > .icon {
+    color: var(--text-2);
+  }
+  .set-minted > p {
+    color: var(--heading);
+  }
+  .set-minted > .set-inline {
+    max-width: none;
+  }
+  .set-minted-use {
+    display: grid;
+    gap: 6px;
+  }
+  .set-minted-use > .code {
+    padding: 8px 12px;
+    border-radius: var(--radius-control);
+    background: var(--subtle);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .set-minted-use > .set-sub .mono {
+    white-space: nowrap;
+  }
+  .set-minted-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .set-minted-foot > .set-sub {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .set-recent {
+    display: grid;
+    gap: 8px;
+    margin: 20px 0 12px;
+  }
+  .set-recent-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+  }
+  .set-tokens .set-box .section-title {
+    font-size: 13px;
+  }
+  .set-tokens .set-box-text > p {
+    margin-top: 2px;
+  }
+  .tbl.tokens .actor-name {
+    vertical-align: middle;
+  }
+  .tbl.tokens th:nth-child(1) {
+    width: 104px;
+  }
+  .tbl.tokens th:nth-child(3) {
+    width: 84px;
+  }
+  .tbl.tokens th:nth-child(4) {
+    width: 74px;
+  }
+  .tbl.tokens th:nth-child(5) {
+    width: 236px;
+  }
+  .set-table .tbl.tokens td {
+    padding-block: 6px;
+  }
+  .tokens-at {
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .tokens-state {
+    white-space: nowrap;
+  }
+
+  /* ── Settings › Secrets: a row per secret, a column per stage ─────────── */
+  .tbl.secrets th:first-child {
+    width: 30%;
+  }
+  .secrets-by {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
+  }
+  .secrets-name > .mono {
+    overflow-wrap: anywhere;
+  }
+  .secrets-stage {
+    display: none;
+  }
+  .secrets-cell {
+    position: relative;
+  }
+  .tbl.secrets tbody > tr > td {
+    vertical-align: top;
+  }
+  /*
+   * On the state's own line, whose words are short: the line under it is as long as a time and a
+   * name. Replace shows on hover; a value to set keeps its button in view.
+   */
+  .secrets-cell > .btn {
+    position: absolute;
+    top: 6px;
+    right: 8px;
+  }
+  .secrets-cell:not([data-unset], [data-open]) > .btn {
+    opacity: 0;
+    transition: opacity var(--motion-fast);
+  }
+  .tbl.secrets tr:is(:hover, :focus-within) > .secrets-cell > .btn {
+    opacity: 1;
+  }
+  .tbl.secrets tbody > tr > .secrets-cell[data-open] {
+    background: var(--selected);
+  }
+  @media (hover: none) {
+    .secrets-cell > .btn {
+      opacity: 1 !important;
+    }
+  }
+  .secrets-edit > td,
+  .set-adding {
+    background: var(--selected);
+  }
+  .set-table .tbl.secrets .secrets-edit > td {
+    padding: 0;
+  }
+  .set-editor {
+    display: grid;
+    gap: 10px;
+    padding: 14px 16px;
+  }
+  .set-editor-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .set-editor-fields {
+    max-width: none;
+  }
+  .set-editor-fields > .set-editor-name {
+    flex: 0 1 200px;
+  }
+  .set-editor-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 24px;
+  }
+  .set-editor-foot > .set-sub {
+    margin-top: 0;
+    overflow-wrap: anywhere;
+  }
+  .btn.set-editor-delete {
+    flex: none;
+    color: var(--bad);
+  }
+  @container settings (max-width: 599px) {
+    .set-editor-fields {
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .set-editor-fields > :is(.ctl, .ctl-wrap) {
+      flex: 1 0 100%;
+    }
+  }
+
+  @media (max-width: 767px) {
+    .settings {
+      gap: 32px;
+    }
+    .set-row {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 6px;
+    }
+    /* Read-only rows stay side by side: short values, and ten of them. */
+    .set-rows[data-read] > .set-row {
+      grid-template-columns: 104px minmax(0, 1fr);
+      gap: 12px;
+    }
+    .set-rows:not([data-read]) .set-label {
+      min-height: 20px;
+    }
+    .set-foot {
+      padding-left: 0;
+    }
+    .set-section > .section-head {
+      flex-wrap: wrap;
+    }
+  }
+  @container settings (max-width: 480px) {
+    .set-box,
+    .set-first,
+    .set-minted-foot {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 12px;
+    }
+    .set-stage {
+      grid-template-columns: fit-content(40%) minmax(0, 1fr);
+      row-gap: 0;
+    }
+    .set-stage-host {
+      grid-column: 1 / -1;
+    }
+  }
+  /* Each secret a card with a line per stage. */
+  .set-table:has(> .secrets) {
+    @variant cards {
+      border: 0;
+      border-radius: 0;
+      background: none;
+      box-shadow: none;
+      overflow: visible;
+    }
+  }
+  .set-table > .tbl.secrets {
+    @variant cards {
+      &,
+      & > tbody,
+      & > tbody > tr {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+      }
+      & > tbody {
+        gap: 12px;
+      }
+      & > thead {
+        display: none;
+      }
+      & > tbody > tr {
+        border: 1px solid var(--divider);
+        border-radius: var(--radius-container);
+        background: var(--surface);
+        overflow: clip;
+      }
+      & > tbody > tr > td {
+        height: auto;
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--divider-2);
+      }
+      & > tbody > tr > td:last-child {
+        border-bottom: 0;
+      }
+      & > tbody > tr > .secrets-cell {
+        display: grid;
+        grid-template-columns: minmax(72px, auto) minmax(0, 1fr) auto;
+        align-items: center;
+        gap: 10px;
+      }
+      & > tbody > tr > .secrets-cell > div {
+        padding-right: 0;
+      }
+      & > tbody > tr > .secrets-cell > .btn {
+        position: static;
+        translate: none;
+        background: none;
+        box-shadow: none;
+        opacity: 1;
+      }
+      & .secrets-stage {
+        display: block;
+      }
+    }
+  }
+}

@@ -9,6 +9,7 @@ import {
   AUTH_COOKIES,
   BEACON_PATH,
   fingerprint,
+  JOB_PAYLOAD_PREVIEW_CHARS,
   JobKind,
   listKeys,
   platformNames,
@@ -183,7 +184,8 @@ const readerOf = (t: ReturnType<typeof table>): ListReader => ({
 
 type Token =
   | { readonly k: 'punct' | 'word' | 'str'; readonly v: string }
-  | { readonly k: 'num'; readonly v: number };
+  | { readonly k: 'num'; readonly v: number }
+  | { readonly k: 'regex'; readonly v: string };
 
 function tokens(src: string): Token[] {
   const out: Token[] = [];
@@ -198,6 +200,10 @@ function tokens(src: string): Token[] {
     } else if (/^(>=|<=|!=)/.test(rest)) {
       out.push({ k: 'punct', v: rest.slice(0, 2) });
       i += 2;
+    } else if (c === '/') {
+      const m = /^\/((?:\\.|[^/\\])*)\//.exec(rest)!;
+      out.push({ k: 'regex', v: m[1]! });
+      i += m[0].length;
     } else if ('()[],=<>'.includes(c)) {
       out.push({ k: 'punct', v: c });
       i++;
@@ -219,7 +225,9 @@ interface Logged {
   readonly fields: Readonly<Record<string, unknown>>;
 }
 
-/** A `filter` stage as a predicate: `and`, `or`, `not`, parentheses, comparisons, `in`, `ispresent`. */
+/**
+ * A `filter` stage as a predicate: `and`, `or`, `not`, parentheses, comparisons, `in`, `like`, `ispresent`.
+ */
 function predicate(src: string): (r: Logged) => boolean {
   const ts = tokens(src);
   let i = 0;
@@ -238,6 +246,22 @@ function predicate(src: string): (r: Logged) => boolean {
       take(')');
       return (r) => r.timestamp;
     }
+    if (t.v === 'concat' || t.v === 'substr') {
+      take('(');
+      const args = [value()];
+      while (peek()?.v === ',') {
+        take(',');
+        args.push(value());
+      }
+      take(')');
+      return (r) => {
+        const read = args.map((a) => a(r));
+        if (read.some((v) => v === undefined)) return undefined;
+        return t.v === 'concat'
+          ? read.join('')
+          : String(read[0]).slice(Number(read[1]), Number(read[1]) + Number(read[2]));
+      };
+    }
     return (r) => r.fields[t.v];
   };
   const same = (a: unknown, b: unknown) => a !== undefined && typeof a === typeof b && a === b;
@@ -253,6 +277,15 @@ function predicate(src: string): (r: Logged) => boolean {
       }
       take(']');
       return (r) => options.some((o) => same(left(r), o(r)));
+    }
+    if (op === 'like') {
+      const t = take();
+      if (t.k !== 'regex') throw new Error(`like takes a regex in ${src}`);
+      const regex = new RegExp(t.v);
+      return (r) => {
+        const a = left(r);
+        return (typeof a === 'string' || typeof a === 'number') && regex.test(String(a));
+      };
     }
     const right = value();
     return (r) => {
@@ -449,7 +482,12 @@ function rootLines() {
           logged(
             '/platform/apps/shop/prod/worker',
             at,
-            job(ts, { status: i % 3 ? 'ok' : 'error', dur: 1_500 }),
+            job(ts, {
+              status: i % 3 ? 'ok' : 'error',
+              dur: 1_500,
+              said: i % 3 ? 'sent' : 'TimeoutError: too late',
+              payload: JSON.stringify({ to: `list-${i}` }),
+            }),
           ),
         );
         break;
@@ -549,6 +587,33 @@ describe('trace list rows', () => {
         ?.ttl,
       Math.floor(t / 1000) + 7 * 86_400,
     );
+  });
+
+  it('say what a job’s run was given, what it said and what comes of it, for the runs list', () => {
+    const row = (over: Partial<Extract<TelemetryEvent, { t: 'job' }>>) =>
+      traceListItems(
+        '/platform/apps/shop/prod/worker',
+        [{ id: '1', timestamp: NOW, event: job(NOW, over) }],
+        platform,
+      )[0]!;
+    const failed = row({
+      status: 'error',
+      attempt: 2,
+      next: 'retry',
+      said: 'TypeError: no such item',
+      payload: JSON.stringify({ item: 'x'.repeat(500) }),
+      payloadCut: true,
+      uses: [{ op: 'db.get', name: 'items', n: 1, ms: 2 }],
+    });
+    assert.deepInclude(failed, { attempt: 2, next: 'retry', said: 'TypeError: no such item' });
+    // The start of its payload alone, and none of its tallies: a row stays under a write unit.
+    assert.strictEqual('payload' in failed && failed.payload?.length, JOB_PAYLOAD_PREVIEW_CHARS);
+    assert.isBelow(JSON.stringify(failed).length, 1024);
+    assert.notProperty(failed, 'uses');
+    const { pk: _pk, sk: _sk, ttl: _ttl, ...root } = failed;
+    assert.deepStrictEqual(traceRootOfItem(failed), root);
+    // A first run that worked and said nothing has none of them; nor does a line of an older SDK.
+    for (const key of ['attempt', 'next', 'said', 'payload']) assert.notProperty(row({}), key);
   });
 
   it('are only of a stage’s web, worker and browser groups, in the stage the group is', () => {
@@ -806,7 +871,14 @@ describe('the trace list', () => {
     return {
       table: t,
       started: cwl.started,
-      traces: (q: { from: number; to: number; filters?: TraceFilters; limit?: number; app?: string }) =>
+      traces: (q: {
+        from: number;
+        to: number;
+        filters?: TraceFilters;
+        q?: string;
+        limit?: number;
+        app?: string;
+      }) =>
         settle(Logs.use((l) => l.traces({ app: 'shop', stage: 'prod', ...q })).pipe(Effect.provide(layer))),
     };
   };
@@ -835,7 +907,15 @@ describe('the trace list', () => {
     { jobs: ['queue:send'], outcome: 'error', minMs: 1_000 },
     { kind: 'req', jobs: ['queue:send'] },
     { kind: 'job', routes: ['GET /api/items/:id'], recorded: true },
+    { routes: ['/api/items/:id'] },
+    { routes: ['/api/items'], status: ['2xx'] },
+    { status: ['5xx'] },
+    { status: ['2xx', '4xx'], outcome: 'ok' },
+    { kind: 'job', status: ['2xx'] },
+    { revs: ['nope'] },
+    { revs: ['d0', 'd1'] },
   ];
+  const TEXTS = ['api', 'GET /api', 'queue send', 'view /board', 'too late', 'list-', 'nothing says this'];
 
   it.effect('answers what Logs Insights does: the same rows, filters, order, limit and truncation', () =>
     Effect.gen(function* () {
@@ -855,8 +935,31 @@ describe('the trace list', () => {
           if (b.traces.length) answered++;
         }
       // Every filter but those that select nothing (a page view by its outcome or duration, a
-      // request by a job's name, a job by a route) has rows.
-      assert.strictEqual(answered, (FILTERS.length - 4) * 4);
+      // request by a job's name, a job by a route or a status, a deployment there isn't) has rows.
+      assert.strictEqual(answered, (FILTERS.length - 6) * 4);
+    }),
+  );
+
+  it.effect('finds text in a row’s name, trace id, payload and last words, as Logs Insights does', () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const from = NOW - 30 * HOUR;
+      const found: Record<string, number> = {};
+      for (const text of TEXTS)
+        for (const filters of [undefined, { outcome: 'error' } as const]) {
+          const q = { from, to: NOW - HOUR, limit: 50, q: text, ...(filters ? { filters } : {}) };
+          const listed = service({ since: from - DAY });
+          const a = yield* listed.traces(q);
+          assert.deepStrictEqual(a, yield* service().traces(q), JSON.stringify(q));
+          assert.deepStrictEqual(listed.started, [], 'the list answered');
+          if (!filters) found[text] = a.traces.length;
+        }
+      assert.deepStrictEqual(
+        TEXTS.filter((t) => found[t] === 0),
+        ['nothing says this'],
+      );
+      const refused = yield* Effect.flip(service().traces({ from, to: NOW, q: '{ $.status >= 500 }' }));
+      assert.match(refused.message, /search for plain text/);
     }),
   );
 
@@ -1373,6 +1476,7 @@ describe('session list rows', () => {
       start: NOW - 3,
       pages: 2,
       routes: new Set([routeHash('/'), routeHash('/b')]),
+      path: [routeHash('/'), routeHash('/b')],
       partial: false,
     });
     assert.deepStrictEqual(sessionSummaryOf(found.sid, found.row, seen as SessionInRange, NOW + HOUR), {
@@ -1417,6 +1521,7 @@ describe('session list rows', () => {
       start: at(11, 55),
       pages: 1,
       routes: new Set([routeHash('/p1')]),
+      path: [routeHash('/p1')],
       partial: false,
     });
     // Its last line in the range, but no view there.
@@ -1427,6 +1532,7 @@ describe('session list rows', () => {
       start: at(11, 5),
       pages: 7,
       routes: new Set([routeHash('/p0'), routeHash('/p1')]),
+      path: [routeHash('/p0'), routeHash('/p1')],
       partial: true,
     });
     // Its kept views are before the range, but its later ones may be in it.
@@ -1707,6 +1813,32 @@ describe('the session list', () => {
       }),
   );
 
+  it.effect('says the pages a session saw in order, and none when one has no name', () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const run = yield* Effect.promise(fourSessions);
+      const rows = [...run.listed.values()];
+      const pathsWith = (names: (hashes: ReadonlySet<string>) => ReadonlyMap<string, string>) =>
+        listSessions(readerOf(table(rows, { since: { sessions: 0 } })), platform, {
+          app: 'shop',
+          stage: 'prod',
+          from: NOW - 21 * HOUR,
+          to: NOW,
+          limit: 10,
+          routes: (_entries, hashes) => Effect.succeed(names(hashes)),
+        }).pipe(Effect.map((found) => Option.getOrThrow(found).map((s) => s.path)));
+      const named = yield* pathsWith((hashes) => new Map([...hashes].map((hash) => [hash, `/${hash}`])));
+      assert.isTrue(named.every((path) => path !== undefined && path.length > 0));
+      const [first] = named.toSorted((a, b) => b!.length - a!.length);
+      assert.isAbove(new Set(first).size, 1);
+      // One page of the longest without a name.
+      const gap = yield* pathsWith(
+        (hashes) => new Map([...hashes].filter((h) => `/${h}` !== first![0]).map((h) => [h, `/${h}`])),
+      );
+      assert.isTrue(gap.some((path) => path === undefined));
+    }),
+  );
+
   it.effect('is what Analytics.sessions answers, and Logs Insights when the list can’t', () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);
@@ -1734,7 +1866,9 @@ describe('the session list', () => {
       };
       const listed = service(0);
       const res = yield* listed.sessions({ device: 'mobile' });
-      assert.deepStrictEqual(res, { sessions: [sessionsSummary(rows, run.sids.b, NOW - 21 * HOUR, NOW)] });
+      // The page it began on, by name: the row keeps only the pages' hashes.
+      const { entry, ...rest } = sessionsSummary(rows, run.sids.b, NOW - 21 * HOUR, NOW);
+      assert.deepStrictEqual(res, { sessions: [{ entry, ...rest, path: [entry] }] });
       assert.deepStrictEqual(listed.queries, []);
       const unlisted = service();
       assert.deepStrictEqual(yield* unlisted.sessions(), { sessions: [] });

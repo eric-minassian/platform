@@ -1,25 +1,10 @@
 import { afterEach, describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 import { spansKept } from '#domain/trace';
+import { forgetsLocal, keepsLocal } from '../../testing/storage.ts';
 import { guessSpans, readSeen, rememberSeen, SPANS_GUESS, seenKey, VIEW_SPANS_GUESS } from './remembered.ts';
 
-const stub = () => {
-  const items: Record<string, string> = {};
-  Object.defineProperty(globalThis, 'localStorage', {
-    value: {
-      getItem: (key: string) => items[key] ?? null,
-      setItem: (key: string, value: string) => {
-        items[key] = value;
-      },
-    },
-    configurable: true,
-    writable: true,
-  });
-};
-
-afterEach(() => {
-  Reflect.deleteProperty(globalThis, 'localStorage');
-});
+afterEach(forgetsLocal);
 
 const remember = (trace: string, seen: { title: string; kept: boolean; spans?: number }) =>
   rememberSeen([{ key: seenKey('atlas', 'prod', trace), trace: seen }]);
@@ -27,7 +12,7 @@ const remember = (trace: string, seen: { title: string; kept: boolean; spans?: n
 describe('what a browser remembers of traces', () => {
   it.effect("a trace not counted yet is guessed as long as its route's latest counted one", () =>
     Effect.gen(function* () {
-      stub();
+      keepsLocal();
       expect(guessSpans('atlas', 'prod', 'GET /api/items/:id')).toBe(SPANS_GUESS);
       yield* remember('a', { title: 'GET /api/items/:id', kept: true, spans: 3 });
       yield* remember('b', { title: 'GET /api/items/:id', kept: true, spans: 4 });
@@ -44,7 +29,7 @@ describe('what a browser remembers of traces', () => {
     "a page view known only by its link's kind is guessed as long as the stage's latest page view",
     () =>
       Effect.gen(function* () {
-        stub();
+        keepsLocal();
         expect(guessSpans('atlas', 'prod', undefined, true)).toBe(VIEW_SPANS_GUESS);
         yield* remember('v1', { title: 'view /search', kept: true, spans: 3 });
         yield* remember('v2', { title: 'view /', kept: true, spans: 4 });
@@ -56,7 +41,7 @@ describe('what a browser remembers of traces', () => {
 
   it.effect('the list naming a trace again keeps what its page counted', () =>
     Effect.gen(function* () {
-      stub();
+      keepsLocal();
       yield* remember('a', { title: 'GET /api/items/:id', kept: true, spans: 3 });
       yield* remember('a', { title: 'GET /api/items/:id', kept: true });
       expect(readSeen(seenKey('atlas', 'prod', 'a'))).toEqual({

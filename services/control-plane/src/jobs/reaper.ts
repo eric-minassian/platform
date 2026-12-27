@@ -3,8 +3,8 @@ import { isPreviewStage } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Layer } from 'effect';
 import { Settings } from '../config.ts';
 import type { StageItem } from '../records.ts';
+import { Removal } from '../removal.ts';
 import { Stages } from '../repos/stages.ts';
-import { WorkerJobs } from './call.ts';
 
 /** Live preview stages last updated before the TTL (pure). */
 export function stalePreviews(stages: ReadonlyArray<StageItem>, ttlDays: number, now: number): StageItem[] {
@@ -24,22 +24,25 @@ export class Reaper extends Context.Service<
     readonly run: Effect.Effect<{ readonly destroyed: ReadonlyArray<string> }>;
   }
 >()('@ericminassian/platform-control-plane/Reaper') {
-  static readonly layer: Layer.Layer<Reaper, never, Settings | Stages | WorkerJobs> = Layer.effect(
+  static readonly layer: Layer.Layer<Reaper, never, Removal | Settings | Stages> = Layer.effect(
     Reaper,
     Effect.gen(function* () {
+      const removal = yield* Removal;
       const settings = yield* Settings;
       const stageRepo = yield* Stages;
-      const jobs = yield* WorkerJobs;
 
       const run = Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
-        const stale = stalePreviews(yield* stageRepo.listAll, settings.platform.previewTtlDays, now);
+        const { previewTtlDays } = settings.platform;
+        const stale = stalePreviews(yield* stageRepo.listAll, previewTtlDays, now);
         for (const s of stale) {
           yield* Effect.logInfo('reaping stale preview').pipe(
             Effect.annotateLogs({ app: s.app, stage: s.stage, updatedAt: s.updatedAt }),
           );
-          yield* stageRepo.update(s.app, s.stage, { status: 'destroying' });
-          yield* jobs.start({ kind: 'destroy', app: s.app, stage: s.stage });
+          yield* removal.destroyStage(s.app, s.stage, {
+            actor: 'platform',
+            note: `No deploy for ${previewTtlDays} days`,
+          });
         }
         return { destroyed: stale.map((s) => `${s.app}/${s.stage}`) };
       }).pipe(Effect.withSpan('Reaper.run'));

@@ -1,8 +1,10 @@
 /**
  * Daily cost collector: Cost Explorer grouped by the `platform:app` cost
- * allocation tag, last 35 days, written as `cost#<app>` / `YYYY-MM-DD` items.
+ * allocation tag and by service, last 35 days, written as `cost#<app>` /
+ * `YYYY-MM-DD` items: the day's total and each service's part of it.
  * Untagged spend (the platform's shared resources) is recorded as `_platform`,
- * and the account total as `_total`. One Cost Explorer call ≈ $0.01.
+ * and the account total as `_total`. Each page of Cost Explorer's answer is a
+ * call, ≈ $0.01.
  */
 import type { ResultByTime } from '@aws-sdk/client-cost-explorer';
 import { TAGS } from '@ericminassian/platform-core';
@@ -15,30 +17,43 @@ import { costKey } from '../telemetry/query.ts';
 export const PLATFORM_COST_KEY = '_platform';
 export const TOTAL_COST_KEY = '_total';
 
-/** `{ app → { date → usd } }` from Cost Explorer results (pure). */
-export function parseCostResults(results: readonly ResultByTime[]): Map<string, Map<string, number>> {
-  const out = new Map<string, Map<string, number>>();
-  const add = (app: string, date: string, usd: number) => {
-    const m = out.get(app) ?? new Map<string, number>();
-    out.set(app, m);
-    m.set(date, (m.get(date) ?? 0) + usd);
+/** A day's cost, and each AWS service's part of it. */
+export interface DayCost {
+  readonly usd: number;
+  readonly services: Readonly<Record<string, number>>;
+}
+
+/** `{ app → { date → cost } }` from Cost Explorer results (pure). */
+export function parseCostResults(results: readonly ResultByTime[]): Map<string, Map<string, DayCost>> {
+  const out = new Map<string, Map<string, DayCost>>();
+  const add = (app: string, date: string, service: string, usd: number) => {
+    const days = out.get(app) ?? new Map<string, DayCost>();
+    out.set(app, days);
+    const { usd: total, services } = days.get(date) ?? { usd: 0, services: {} };
+    days.set(date, {
+      usd: total + usd,
+      services: { ...services, [service]: (services[service] ?? 0) + usd },
+    });
   };
   for (const r of results) {
     const date = r.TimePeriod?.Start;
     if (!date) continue;
     for (const g of r.Groups ?? []) {
-      const key = g.Keys?.[0] ?? '';
+      const [key = '', service = 'Other'] = g.Keys ?? [];
       // Tag group keys look like `platform:app$foo`; an empty value means untagged.
       const value = key.includes('$') ? key.slice(key.indexOf('$') + 1) : key;
       const usd = Number(g.Metrics?.UnblendedCost?.Amount ?? 0);
-      add(value || PLATFORM_COST_KEY, date, usd);
-      add(TOTAL_COST_KEY, date, usd);
+      add(value || PLATFORM_COST_KEY, date, service, usd);
+      add(TOTAL_COST_KEY, date, service, usd);
     }
   }
   return out;
 }
 
 // Loaded on the job's first run: the API server imports this module for the cost keys above.
+
+/** Dollars, to a hundredth of a cent. */
+const cents = (usd: number) => Math.round(usd * 10_000) / 10_000;
 
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
@@ -65,7 +80,10 @@ export class CostCollector extends Context.Service<
                   TimePeriod: { Start: day(now - days * 86_400_000), End: day(now) },
                   Granularity: 'DAILY',
                   Metrics: ['UnblendedCost'],
-                  GroupBy: [{ Type: 'TAG', Key: TAGS.app }],
+                  GroupBy: [
+                    { Type: 'TAG', Key: TAGS.app },
+                    { Type: 'DIMENSION', Key: 'SERVICE' },
+                  ],
                   NextPageToken,
                 }),
             ),
@@ -75,16 +93,21 @@ export class CostCollector extends Context.Service<
 
         const parsed = parseCostResults(results);
         const items = [...parsed].flatMap(([app, byDate]) =>
-          [...byDate].map(([date, usd]) => ({ app, date, usd })),
+          [...byDate].map(([date, cost]) => ({ app, date, cost })),
         );
         yield* Effect.forEach(
           items,
-          ({ app, date, usd }) =>
+          ({ app, date, cost }) =>
             telemetry.put({
               Item: {
                 pk: costKey(app),
                 sk: date,
-                usd: Math.round(usd * 10_000) / 10_000,
+                usd: cents(cost.usd),
+                services: Object.fromEntries(
+                  Object.entries(cost.services).flatMap(([service, usd]) =>
+                    cents(usd) ? [[service, cents(usd)]] : [],
+                  ),
+                ),
                 ttl: Math.floor(Date.parse(date) / 1000) + 400 * 86_400,
               },
             }),

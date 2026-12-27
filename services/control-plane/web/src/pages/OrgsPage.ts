@@ -1,419 +1,449 @@
 /**
- * The orgs you belong to (an admin sees every org): who's in each, your role
- * there and how many apps it has; and making a new one, which you own.
+ * The orgs you belong to (an admin sees every org): your role in each, how many people are in it and
+ * which apps it has. A new one is named in a row over the others and reviewed, since whoever is added
+ * to it later manages every app in it.
  */
+import '../styles/orgs.css';
 import { type MeResponse, type OrgRecord, validateOrgName } from '@ericminassian/platform-core';
-import { absurd, Schema } from 'effect';
+import { Schema, Stream } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Command, Head, Router, UiSchema } from 'effect/ui';
+import { Command, Component, Head, Router, Subscription, UiSchema, type View } from 'effect/ui';
 import { Html, HtmlCommand } from 'effect/ui/html';
 import { ToastProvider } from 'effect/ui/kit';
 import { failureMessage, failureOf } from '#domain/errors';
-import { orgBlurb, roleLabel } from '#domain/orgs';
-import { CreateOrg } from '../features/orgs/commands.ts';
-import { NoteShapes } from '../features/orgs/shape.ts';
+import { managesOrg, orgBlurb, roleLabel } from '#domain/orgs';
+import { CreateOrg, OrgCommandsLive } from '../features/orgs/commands.ts';
+import { RememberShapes } from '../features/orgs/shape.ts';
 import { hereOf, orgHref } from '../links.ts';
-import { ListOrgs } from '../queries/orgs.ts';
+import { ListOrgs, OrgsLive } from '../queries/orgs.ts';
 import { stageMemory } from '../queries/remembered.ts';
 import { GetMe } from '../queries/session.ts';
 import { AppRoute } from '../routes.ts';
+import { AppMark } from '../ui/AppMark.ts';
 import { ErrorState } from '../ui/ErrorState.ts';
-import { FormDialog } from '../ui/FormDialog.ts';
-import { MemberStack } from '../ui/members.ts';
+import { FilterField, NoMatches } from '../ui/Filters.ts';
+import { heldHeights, HeldWidth, HoldsHeights } from '../ui/held.ts';
+import { HelpTip } from '../ui/HelpTip.ts';
+import { Icon } from '../ui/Icon.ts';
+import { IndexTools } from '../ui/IndexTable.ts';
+import { OrgMark } from '../ui/OrgMark.ts';
 import { Page } from '../ui/Page.ts';
-import { Button, EmptyLoading, EmptyState, PageHeader, Panel, Skeleton, SkeletonText } from '../ui/parts.ts';
-import { Row, RowLink } from '../ui/rows.ts';
-import { nextSort, Sort, SortHeader, sortedBy } from '../ui/table.ts';
+import { Button, EmptyLoading, EmptyState, Skeleton, SkeletonText } from '../ui/parts.ts';
+import { ReviewDialog } from '../ui/Review.ts';
+import { LinkRow, RowName } from '../ui/rows.ts';
 
 const OrgsRoute = AppRoute.subset(['Orgs']);
 
 const NameField = Html.ref('NewOrgName', 'input');
+const NewOrgButton = Html.ref('NewOrg', 'button');
+/** The row of the org just made, which takes focus from its review. */
+const CreatedRow = Html.ref('CreatedOrg', 'a');
 
-/** The server cuts longer descriptions to this length. */
-export const DESCRIPTION_MAX = 200;
-
-/** How many orgs the list had last time (one entry, `ORGS_KEY`): its next load holds as many rows. */
+/** How many orgs the list had last time: its next load holds as many rows. */
 const rowsMemory = stageMemory('orgs-rows', Schema.Finite);
 const ORGS_KEY = 'orgs';
-
-const NO_ORGS = "Create one, or ask an org's owner to add you.";
-
 const RememberRows = Command.make('RememberOrgsRows', { args: { rows: Schema.Finite } }, ({ rows }) =>
   rowsMemory.write(ORGS_KEY, rows),
 );
 
+const NO_ORGS = 'Create one, or ask an org’s owner to add you.';
+
 const OrgsMessage = UiSchema.TaggedEnum({
   /** The orgs answered: how many there are is remembered. */
-  ChangedOrgs: {},
-  ClickedSort: { key: Schema.String, numeric: Schema.Boolean },
-  ClickedRow: { org: Schema.String },
-  ClickedNew: {},
+  ReadOrgs: {},
+  EditedFilter: { value: Schema.String },
+  ClickedClear: {},
+  /** "New org", its button's or the address's (⌘K). */
+  OpenedNew: {},
   ClosedNew: {},
   EditedName: { value: Schema.String },
-  LeftName: {},
-  EditedDescription: { value: Schema.String },
-  SubmittedNew: {},
-  /** Enter before the name is one an org can have: focus goes to it, saying what's wrong. */
-  SubmittedIncomplete: {},
-  CreatedOrg: { name: Schema.String },
-  FailedCreate: { reason: Schema.String },
-  /** The name is another org's. */
-  FoundNameTaken: { name: Schema.String },
+  SubmittedName: {},
+  ClosedReview: {},
+  Confirmed: {},
+  Created: { name: Schema.String },
+  FailedCreate: { reason: Schema.String, taken: Schema.Boolean },
 });
 type Msg = typeof OrgsMessage.Type;
+type H = Html.H<Msg>;
 
 export const OrgsPage = Html.component({
   name: 'OrgsPage',
   props: Schema.Struct({ route: OrgsRoute }),
   model: Schema.Struct({
-    sort: Schema.NullOr(Sort),
-    creating: Schema.Boolean,
-    name: Schema.String,
-    /** The name field was left once: from then on what's wrong with it shows as it's typed. */
-    nameLeft: Schema.Boolean,
-    description: Schema.String,
-    error: Schema.NullOr(Schema.String),
-    /** A name the API said another org has: it's wrong on the field while it's typed. */
+    /** What the new org is called, while its row is open. */
+    name: Schema.NullOr(Schema.String),
+    /** Enter was pressed on a name an org can't have: from then on the row says what's wrong. */
+    tried: Schema.Boolean,
+    /** A name the API said another org has. */
     taken: Schema.NullOr(Schema.String),
+    asking: Schema.Boolean,
+    error: Schema.NullOr(Schema.String),
+    created: Schema.NullOr(Schema.String),
     /** The orgs the list had last time; null on a first visit. */
     remembered: Schema.NullOr(Schema.Finite),
   }),
   message: OrgsMessage,
   queries: {
-    orgs: { query: ListOrgs, args: () => ({}), onChange: () => OrgsMessage.ChangedOrgs() },
+    orgs: { query: ListOrgs, args: () => ({}), onChange: () => OrgsMessage.ReadOrgs() },
     me: { query: GetMe, args: () => ({}) },
   },
-  restore: (model) => ({ ...model, creating: false, error: null, taken: null }),
-}).make({
-  // `new` in the URL (⌘K's "New org") opens the dialog.
-  init: ($) => ({
-    sort: null,
-    creating: $.props.route.search.new === true,
-    name: '',
-    nameLeft: false,
-    description: '',
-    error: null,
-    taken: null,
-    remembered: rowsMemory.read(ORGS_KEY),
-  }),
-  update: ($, message) => {
-    const time = $.props.route.search;
-    const open = (org: string) =>
-      Router.push(
-        AppRoute,
-        AppRoute.Org({ params: { org }, search: { range: time.range, from: time.from, to: time.to } }),
-      );
-    switch (message._tag) {
-      case 'ChangedOrgs': {
-        const orgs = $.queries.orgs;
+  restore: (model) => ({ ...model, asking: false, error: null, created: null }),
+})
+  .make({
+    init: () => ({
+      name: null,
+      tried: false,
+      taken: null,
+      asking: false,
+      error: null,
+      created: null,
+      remembered: rowsMemory.read(ORGS_KEY),
+    }),
+    // Asked for in the address, from this page or on the way to it.
+    subscriptions: ({ props }) =>
+      props.route.search.new === true
+        ? [Subscription.make('new', true, () => Stream.succeed(OrgsMessage.OpenedNew()))]
+        : [],
+    update: {
+      ReadOrgs: ($) => {
+        const { orgs, me } = $.queries;
         if (!AsyncResult.isSuccess(orgs)) return $.model;
-        // Each org's counts, for its page's first load: as many app and member rows as it will list.
-        const noted = NoteShapes.make({
-          shapes: orgs.value.map((o) => ({
-            org: o.name,
-            shape: { apps: o.apps.length, members: o.members.length },
-          })),
-        }).pipe(Command.asNoop);
-        return orgs.value.length === $.model.remembered
-          ? $.run(noted)
-          : $.evolve({ remembered: orgs.value.length }).run(
-              RememberRows.make({ rows: orgs.value.length }).pipe(Command.asNoop),
-              noted,
-            );
-      }
-      case 'ClickedSort':
-        return $.evolve({ sort: (sort) => nextSort(sort, message.key, message.numeric) });
-      case 'ClickedRow':
-        return $.run(open(message.org).pipe(Command.asNoop));
-      case 'ClickedNew':
-        // Each opening starts a blank form.
-        return $.evolve({
-          creating: true,
-          name: '',
-          nameLeft: false,
-          description: '',
-          error: null,
-          taken: null,
-        });
-      case 'ClosedNew':
-        return $.evolve({ creating: false, error: null }).run(
-          Router.patchSearch(OrgsRoute, $.props.route, { new: undefined }, { history: 'replace' }).pipe(
-            Command.asNoop,
-          ),
+        const rows = orgs.value.length;
+        return $.evolve({ remembered: rows }).run(
+          RememberRows.make({ rows }).pipe(Command.asNoop),
+          RememberShapes.make({
+            shapes: orgs.value.map((org) => ({
+              org: org.name,
+              shape: {
+                apps: org.apps.length,
+                members: org.members.length,
+                ...(AsyncResult.isSuccess(me) ? { manages: managesOrg(org, me.value) } : {}),
+              },
+            })),
+          }).pipe(Command.asNoop),
         );
-      case 'EditedName':
-        // Org names are lowercase: what's typed is kept as it will be.
-        return $.evolve({ name: message.value.trim().toLowerCase(), error: null });
-      case 'LeftName':
-        return $.evolve({ nameLeft: true });
-      case 'EditedDescription':
-        return $.evolve({ description: message.value });
-      case 'SubmittedIncomplete':
-        return $.evolve({ nameLeft: $.model.name !== '' }).run(
+      },
+      EditedFilter: ($, { value }) => $.run(patched($.props.route, { q: value === '' ? undefined : value })),
+      ClickedClear: ($) => $.run(patched($.props.route, { q: undefined })),
+      OpenedNew: ($) => {
+        const { route } = $.props;
+        return $.evolve({ name: $.model.name ?? '', created: null }).run(
           HtmlCommand.Focus.make({ ref: NameField }).pipe(Command.asNoop),
+          ...(route.search.new === undefined ? [] : [patched(route, { new: undefined })]),
         );
-      case 'SubmittedNew': {
-        const description = $.model.description.trim();
+      },
+      ClosedNew: ($) =>
+        $.evolve({ name: null, tried: false, taken: null }).run(
+          HtmlCommand.Focus.make({ ref: NewOrgButton }).pipe(Command.asNoop),
+        ),
+      // Org names are lowercase: what's typed is kept as it will be.
+      EditedName: ($, { value }) => $.evolve({ name: value.trim().toLowerCase() }),
+      SubmittedName: ($) => {
+        const { name, taken } = $.model;
+        const { orgs } = $.queries;
+        return name === null ||
+          whyNot(name, AsyncResult.isSuccess(orgs) ? orgs.value : [], taken) !== undefined
+          ? $.evolve({ tried: true })
+          : $.evolve({ asking: true, error: null });
+      },
+      ClosedReview: ($) => $.evolve({ asking: false, error: null }),
+      Confirmed: ($) => {
+        const { name } = $.model;
+        if (name === null) return $.model;
         return $.evolve({ error: null }).run(
-          CreateOrg.make({
-            payload: { name: $.model.name, ...(description === '' ? {} : { description }) },
-          }).pipe(
+          CreateOrg.make({ payload: { name } }).pipe(
             Command.match({
-              onSuccess: (org) => OrgsMessage.CreatedOrg({ name: org.name }),
+              onSuccess: (org) => OrgsMessage.Created({ name: org.name }),
               onFailure: (failure) =>
-                failure.code === 'exists'
-                  ? OrgsMessage.FoundNameTaken({ name: $.model.name })
-                  : OrgsMessage.FailedCreate({ reason: failureMessage(failure) }),
+                OrgsMessage.FailedCreate({
+                  reason: failure.code === 'exists' ? `${name} is taken.` : failureMessage(failure),
+                  taken: failure.code === 'exists',
+                }),
             }),
+            // Its row is there to take focus.
+            Command.afterRefetch('5 seconds'),
           ),
         );
-      }
-      case 'CreatedOrg':
-        return $.evolve({ creating: false })
+      },
+      Created: ($, { name }) =>
+        $.evolve({ asking: false, name: null, tried: false, created: name })
           .send(ToastProvider, {
             _tag: 'RequestedAdd',
-            toast: { id: `created:${message.name}`, title: `Created ${message.name}`, type: 'success' },
+            toast: { id: `created:${name}`, title: `Created ${name}`, type: 'success' },
           })
-          .run(open(message.name).pipe(Command.asNoop));
-      case 'FailedCreate':
-        return $.evolve({ error: message.reason });
-      // Said on the name, like a name it can't be, with focus there and the name selected to retype.
-      case 'FoundNameTaken':
-        return $.evolve({ taken: message.name })
-          .run(HtmlCommand.Focus.make({ ref: NameField }).pipe(Command.asNoop))
-          .run(HtmlCommand.Select.make({ ref: NameField }).pipe(Command.asNoop));
-      default:
-        return absurd<never>(message);
-    }
-  },
-  head: () => [Head.title('Orgs')],
-  view: (h, model) => {
-    const here = hereOf(h.props.route);
-    const result = h.queries.orgs;
-    const me = AsyncResult.isSuccess(h.queries.me) ? h.queries.me.value : undefined;
-    const problem = model.name === '' ? null : validateOrgName(model.name);
-    const taken = model.taken !== null && model.taken === model.name;
-    // A name half typed ("acme-") isn't wrong yet: it says so once the field is left, or at once
-    // when more typing can't fix it (a character it can't hold, a leading hyphen, too long).
-    const shown =
-      problem !== null && (model.nameLeft || /[^a-z0-9-]|^-/.test(model.name) || model.name.length > 39);
-    const nameId = h.id('name');
-    const descriptionId = h.id('description');
-    const hintId = h.id('name-hint');
-    return Page(h, {
-      children: [
-        PageHeader(h, {
-          title: 'Orgs',
-          description:
-            "Every app belongs to an org, and every member of the org manages it. Owners also manage the org's members.",
-          actions: [
-            Button(h, { variant: 'primary', icon: 'add-plus' })
-              .on('click', OrgsMessage.ClickedNew())
-              .children('New org'),
-          ],
-        }),
-        Panel(h, {
-          label: 'Orgs',
-          flush: true,
-          dimmed: AsyncResult.isSuccess(result) && result.waiting,
-          children: [
-            AsyncResult.isInitial(result)
+          .run(HtmlCommand.Focus.make({ ref: CreatedRow }).pipe(Command.asNoop)),
+      FailedCreate: ($, { reason, taken }) =>
+        $.evolve({ error: reason, taken: taken ? $.model.name : $.model.taken }),
+    },
+    head: () => [Head.title('Orgs')],
+    view: (h, model) => {
+      const { route } = h.props;
+      const { q = '' } = route.search;
+      const { orgs } = h.queries;
+      const me = AsyncResult.isSuccess(h.queries.me) ? h.queries.me.value : undefined;
+      const failure = failureOf(orgs);
+      const every = AsyncResult.isSuccess(orgs)
+        ? orgs.value.toSorted((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+        : [];
+      const needle = q.trim().toLowerCase();
+      const shown = every.filter(
+        (org) =>
+          needle === '' || [org.name, orgBlurb(org)].some((text) => text.toLowerCase().includes(needle)),
+      );
+      const none = AsyncResult.isSuccess(orgs) && every.length === 0;
+      const form = model.name === null ? null : newRow(h, model.name, model.tried, every, model.taken);
+      const newButton = (primary: boolean) =>
+        Button(h, { size: 's', icon: 'plus', variant: primary ? 'primary' : 'normal' })
+          .ref(NewOrgButton)
+          .on('click', OrgsMessage.OpenedNew())
+          .children('New org');
+      return Page(h, {
+        title: 'Orgs',
+        children: [
+          none
+            ? null
+            : IndexTools(h, {
+                children: [
+                  FilterField(h, {
+                    label: 'Filter orgs',
+                    value: q,
+                    onInput: (value) => OrgsMessage.EditedFilter({ value }),
+                  }),
+                ],
+                end: [newButton(true)],
+              }).class('apps-tools'),
+          failure !== undefined
+            ? frame(h, [
+                ErrorState(h, {
+                  key: 'failed',
+                  props: { title: 'Couldn’t load the orgs', failure, waiting: orgs.waiting, inline: true },
+                }),
+              ])
+            : !AsyncResult.isSuccess(orgs)
               ? model.remembered === 0
-                ? EmptyLoading(h, { body: NO_ORGS, action: true })
-                : orgsLoading(h, model.remembered ?? 3, model.sort)
-              : !AsyncResult.isSuccess(result)
-                ? ErrorState(h, {
-                    key: 'error',
-                    props: {
-                      title: "Couldn't load the orgs",
-                      waiting: result.waiting,
-                      ...(failureOf(result) === undefined ? {} : { failure: failureOf(result)! }),
-                    },
-                  })
-                : result.value.length === 0
-                  ? EmptyState(h, {
-                      icon: 'group',
-                      title: "You're in no org yet",
+                ? frame(h, [EmptyLoading(h, { body: NO_ORGS, action: true })])
+                : table(h, form, loadingRows(h, model.remembered ?? 3), false).attr('aria-busy', 'true')
+              : none && form === null
+                ? frame(h, [
+                    EmptyState(h, {
+                      icon: 'users',
+                      title: 'You’re in no org yet',
                       children: [NO_ORGS],
-                      action: [
-                        Button(h, { icon: 'add-plus' })
-                          .on('click', OrgsMessage.ClickedNew())
-                          .children('New org'),
-                      ],
-                    })
-                  : orgsTable(h, result.value, me, model.sort, here),
-          ],
-        }),
-        FormDialog(h, {
-          key: 'new-org',
-          open: model.creating || h.props.route.search.new === true,
-          title: 'New org',
-          description: "You'll be its owner. Add members and move apps into it once it's made.",
-          submitLabel: 'Create org',
-          runningLabel: 'Creating…',
-          running: h.isRunning(CreateOrg),
-          ready: model.name !== '' && problem === null && !taken,
-          error: model.error,
-          onSubmit: OrgsMessage.SubmittedNew(),
-          onIncomplete: OrgsMessage.SubmittedIncomplete(),
-          onClose: OrgsMessage.ClosedNew(),
-          body: [
-            h.div.class('field').children(
-              h.label.class('field-label').attr('for', nameId).children('Name'),
-              h.input
-                .id(nameId)
-                .ref(NameField)
-                .class('ctl mono')
-                .attrs({
-                  autocomplete: 'off',
-                  spellcheck: 'false',
-                  placeholder: 'e.g. acme',
-                  'aria-invalid': shown || taken ? 'true' : undefined,
-                  'aria-describedby': hintId,
-                })
-                .value(model.name)
-                .on('input', ({ value }) => OrgsMessage.EditedName({ value }))
-                .on('blur', OrgsMessage.LeftName()),
-              h.p
-                .id(hintId)
-                .class(shown || taken ? 'field-error' : 'field-hint')
-                .children(
-                  taken
-                    ? `There's already an org named ${model.name}.`
-                    : !shown
-                      ? "Lowercase letters, digits and hyphens. It can't be changed later."
-                      : 'Lowercase letters, digits and hyphens, starting and ending with a letter or digit; up to 39.',
-                ),
-            ),
-            h.div.class('field').children(
-              h.label
-                .class('field-label')
-                .attr('for', descriptionId)
-                .children('Description ', h.span.class('t-secondary font-normal').children('(optional)')),
-              h.input
-                .id(descriptionId)
-                .class('ctl')
-                .attrs({ maxlength: String(DESCRIPTION_MAX), placeholder: "Who it's for, in a line" })
-                .value(model.description)
-                .on('input', ({ value }) => OrgsMessage.EditedDescription({ value })),
-            ),
-          ],
-        }),
-      ],
-    });
-  },
-});
-
-const orgsTable = (
-  h: Html.H<Msg>,
-  orgs: ReadonlyArray<OrgRecord>,
-  me: MeResponse | undefined,
-  sort: Sort | null,
-  here: ReturnType<typeof hereOf>,
-) => {
-  const rows = sortedBy(
-    orgs.toSorted((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })),
-    sort,
-    (o, key) =>
-      key === 'role'
-        ? (roleLabel(o, me) ?? '')
-        : key === 'members'
-          ? o.members.length
-          : key === 'apps'
-            ? o.apps.length
-            : o.name,
-  );
-  return h.table.class('tbl orgs-table').children(
-    orgsHead(h, sort),
-    h.tbody.children(
-      rows.map((o) => {
-        const role = roleLabel(o, me) ?? '';
-        return Row(h, { open: OrgsMessage.ClickedRow({ org: o.name }) })
-          .key(o.name)
-          .children(
-            h.td
-              .class('w-full max-w-0 min-w-40')
-              .children(
-                RowLink(h, orgHref(here, o.name)).class('font-medium').children(o.name),
-                h.div
-                  .class('t-small t-secondary truncate')
-                  .attr('title', o.description)
-                  .children(orgBlurb(o)),
-              ),
-            h.td
-              .class(
-                role === 'Admin' ? 't-secondary whitespace-nowrap' : 'whitespace-nowrap',
-                'max-sm:hidden',
-              )
-              .children(role),
-            // Under its header, which is a number's: the faces, then the count at the edge.
-            h.td.attr('data-numeric', '').children(
-              h.div.class('flex items-center justify-end gap-2.5').children(
-                MemberStack(
-                  h,
-                  o.members.map((m) => m.github),
-                  `members:${o.name}`,
-                ),
-                h.span.class('t-small t-secondary tabular').children(String(o.members.length)),
-              ),
-            ),
-            h.td.attr('data-numeric', '').children(String(o.apps.length)),
-          );
-      }),
-    ),
-  );
-};
-
-const orgsHead = (h: Html.H<Msg>, sort: Sort | null) => {
-  const header = (label: string, key: string, numeric = false) =>
-    SortHeader(h, { label, key, sort, onSort: OrgsMessage.ClickedSort({ key, numeric }), numeric });
-  return h.thead.children(
-    h.tr.children(
-      header('Org', 'name'),
-      // A phone keeps who's in each org and drops your role in it: a header and its cells go together.
-      header('Your role', 'role').class('max-sm:hidden'),
-      header('Members', 'members', true),
-      header('Apps', 'apps', true),
-    ),
-  );
-};
-
-/**
- * The list while the orgs are read: as many rows as it had last time (three on a first visit), each
- * cell's words and faces in its element, so a row is as tall as it will be.
- */
-const orgsLoading = (h: Html.H<Msg>, rows: number, sort: Sort | null) =>
-  h.table
-    .class('tbl orgs-table')
-    .attr('aria-busy', 'true')
-    .children(
-      orgsHead(h, sort),
-      h.tbody.children(
-        Array.from({ length: rows }, (_, i) =>
-          h.tr
-            .key(String(i))
-            .children(
-              h.td
-                .class('w-full max-w-0 min-w-40')
-                .children(
-                  h.div.class('font-medium').children(SkeletonText(h, ['kestrel', 'demo'][i % 2]!)),
-                  h.div
-                    .class('t-small t-secondary truncate')
-                    .children(SkeletonText(h, 'Notes, shared with the group')),
-                ),
-              h.td.class('whitespace-nowrap max-sm:hidden').children(SkeletonText(h, 'Owner')),
-              h.td
-                .attr('data-numeric', '')
-                .children(
-                  h.div
-                    .class('flex items-center justify-end gap-2.5')
-                    .children(
-                      Skeleton(h, 'h-6 w-10 rounded-full'),
-                      h.span.class('t-small tabular').children(SkeletonText(h, '3')),
+                      action: [newButton(false)],
+                    }),
+                  ])
+                : shown.length === 0 && form === null
+                  ? frame(h, [
+                      NoMatches(h, {
+                        title: `No orgs match “${q.trim()}”`,
+                        onClear: OrgsMessage.ClickedClear(),
+                      }),
+                    ])
+                  : table(
+                      h,
+                      form,
+                      shown.map((org) => orgRow(h, org, me, orgHref(hereOf(route), org.name), model.created)),
+                      q.trim() === '',
                     ),
-                ),
-              h.td.attr('data-numeric', '').children(SkeletonText(h, '2')),
+          ReviewDialog(h, {
+            key: 'create',
+            open: model.asking,
+            title: `Create ${model.name ?? model.created ?? ''}`,
+            where: { org: model.name ?? model.created ?? '' },
+            target: ['new org · no apps'],
+            description: `You become its only owner. Anyone you add later can deploy and manage every app in ${model.name ?? model.created ?? 'it'}.`,
+            confirmLabel: 'Create org',
+            running: h.isRunning(CreateOrg),
+            error: model.error,
+            onConfirm: OrgsMessage.Confirmed(),
+            onClose: OrgsMessage.ClosedReview(),
+          }),
+        ],
+      });
+    },
+  })
+  .pipe(Component.provide([OrgCommandsLive, OrgsLive]));
+
+const patched = (route: typeof OrgsRoute.Type, search: Partial<(typeof OrgsRoute.Type)['search']>) =>
+  Router.patchSearch(OrgsRoute, route, search, { history: 'replace' }).pipe(Command.asNoop);
+
+/** Why no org can be made under a name; undefined when one can. */
+const whyNot = (name: string, orgs: ReadonlyArray<OrgRecord>, taken: string | null): string | undefined =>
+  name === ''
+    ? 'Name the org first'
+    : name === taken || orgs.some((org) => org.name === name)
+      ? `${name} is taken`
+      : validateOrgName(name) === null
+        ? undefined
+        : 'Lowercase letters, digits and hyphens, starting and ending with a letter or digit, up to 39';
+
+const frame = <C extends View.Children<Msg>>(h: H, children: C) =>
+  h.div.class('table-frame orgs').children(children);
+
+/** `whole` when its rows are every org: what the next load's rows are as tall as. */
+const table = <F extends View.Input<Msg>, R extends View.Children<Msg>>(
+  h: H,
+  form: F,
+  rows: R,
+  whole: boolean,
+) =>
+  frame(h, [
+    h.table.class('tbl orgs-table').children(
+      h.thead.children(
+        h.tr.children(
+          h.th.attr('scope', 'col').children('Org'),
+          h.th.attrs({ scope: 'col', 'data-fold': '' }).children(h.span.children('Your role')),
+          h.th
+            .attrs({ scope: 'col', 'data-fold': '', 'data-numeric': '' })
+            .children(h.span.children('Members')),
+          h.th.attr('scope', 'col').children(
+            h.span.class('orgs-help').children(
+              'Apps',
+              HelpTip(h, {
+                key: 'apps',
+                props: {
+                  label: 'About an org’s apps',
+                  text: 'An app belongs to one org. Every member of the org manages it.',
+                },
+              }),
             ),
+          ),
+          h.th.attr('scope', 'col').children(h.span.class('sr-only').children('Open')),
         ),
       ),
+      h.tbody
+        .onMount(HoldsHeights({ key: ORGS_KEY, parts: 'tr:not(.orgs-new)', reading: !whole }))
+        .children(form, rows),
+    ),
+  ]);
+
+/** The new org's row: its name, checked as it's typed. */
+const newRow = (h: H, name: string, tried: boolean, orgs: ReadonlyArray<OrgRecord>, taken: string | null) => {
+  const why = whyNot(name, orgs, taken);
+  // A name half typed ("field-") isn't wrong yet: it says so once it's submitted, or at once when more
+  // typing can't fix it.
+  const wrong =
+    why !== undefined &&
+    name !== '' &&
+    (tried || why.endsWith('taken') || /[^a-z0-9-]|^-/.test(name) || name.length > 39);
+  return h.tr
+    .key(':new')
+    .class('orgs-new')
+    .children(
+      h.td.attr('colspan', '5').children(
+        h.form
+          .class('row-form')
+          .attr('novalidate', '')
+          .on('submit', OrgsMessage.SubmittedName())
+          .on('keydown', ({ key }) => (key === 'Escape' ? OrgsMessage.ClosedNew() : undefined))
+          .children(
+            h.input
+              .ref(NameField)
+              .class('ctl')
+              .attrs({
+                'data-size': 's',
+                'aria-label': 'Org name',
+                'aria-invalid': wrong ? 'true' : undefined,
+                'aria-describedby': h.id('name-help'),
+                autocomplete: 'off',
+                spellcheck: 'false',
+                placeholder: 'Org name, e.g. field-notes',
+              })
+              .value(name)
+              .on('input', ({ value }) => OrgsMessage.EditedName({ value })),
+            Button(h, { size: 's', variant: 'primary', type: 'submit', disabled: why !== undefined })
+              .attr('title', why)
+              .children('Create org'),
+            Button(h, { size: 's', variant: 'link' }).on('click', OrgsMessage.ClosedNew()).children('Cancel'),
+            h.p
+              .id(h.id('name-help'))
+              .class(wrong ? 'field-error' : 'field-hint')
+              .children(wrong ? `${why}.` : 'Lowercase letters, digits and hyphens. You become its owner.'),
+          ),
+      ),
     );
+};
+
+/** The most marks drawn for an org's apps; the rest are a number. */
+const MARKS = 6;
+
+const orgRow = (h: H, org: OrgRecord, me: MeResponse | undefined, href: string, created: string | null) => {
+  const role = roleLabel(org, me);
+  const name = RowName(h, href).children(org.name);
+  return LinkRow(h)
+    .key(org.name)
+    .children(
+      h.td.children(
+        h.div.class('orgs-org').children(
+          OrgMark(h, org.name, 'm'),
+          h.div.class('app-id').children(
+            org.name === created ? name.ref(CreatedRow) : name,
+            h.div
+              .class('orgs-sub')
+              .attr('title', org.description)
+              .children(
+                me !== undefined && role === undefined
+                  ? null
+                  : h.span.class('orgs-role').children(
+                      HeldWidth(h, {
+                        key: `org-role:${org.name}`,
+                        reading: me === undefined,
+                        children: role === undefined ? SkeletonText(h, 'Admin') : h.span.children(role),
+                      }),
+                      ' · ',
+                    ),
+                orgBlurb(org),
+              ),
+          ),
+        ),
+      ),
+      h.td.attr('data-fold', '').children(role === undefined ? null : h.span.children(role)),
+      h.td
+        .attrs({ 'data-fold': '', 'data-numeric': '' })
+        .children(h.span.children(String(org.members.length))),
+      h.td.children(
+        org.apps.length === 0
+          ? h.span.class('t-secondary').children('None')
+          : h.div
+              .class('orgs-apps')
+              .attr('title', org.apps.join(', '))
+              .children(
+                h.span.class('sr-only').children(org.apps.join(', ')),
+                org.apps.slice(0, MARKS).map((app) => AppMark(h, app, 's')),
+                org.apps.length > MARKS
+                  ? h.span.attr('aria-hidden', 'true').children(`+${org.apps.length - MARKS}`)
+                  : null,
+              ),
+      ),
+      h.td.class('orgs-go').children(Icon(h, 'chevron-right', 's')),
+    );
+};
+
+/** The list while the orgs are read: as many rows as it had last time, each as tall as it was. */
+const loadingRows = (h: H, rows: number) => {
+  const heights = heldHeights(ORGS_KEY);
+  return Array.from({ length: rows }, (_, i) =>
+    h.tr
+      .key(String(i))
+      .style({ height: heights?.[i] === undefined ? undefined : `${heights[i]}px` })
+      .children(
+        h.td.children(
+          h.div
+            .class('orgs-org')
+            .children(
+              Skeleton(h, 'size-6 rounded-md'),
+              h.div
+                .class('app-id')
+                .children(
+                  h.div.class('row-name').children(SkeletonText(h, 'kestrel')),
+                  h.div.class('orgs-sub').children(SkeletonText(h, 'Notes, shared with the writing group')),
+                ),
+            ),
+        ),
+        h.td.attr('data-fold', '').children(SkeletonText(h, 'Owner')),
+        h.td.attrs({ 'data-fold': '', 'data-numeric': '' }).children(SkeletonText(h, '3')),
+        h.td.children(Skeleton(h, 'h-4.5 w-15')),
+        h.td.class('orgs-go').children(h.span.children('')),
+      ),
+  );
+};

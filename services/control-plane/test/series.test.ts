@@ -1,6 +1,6 @@
 import type { MetricDataResult } from '@aws-sdk/client-cloudwatch';
 import { assert, it as effect } from '@effect/vitest';
-import type { AlertRule, SeriesQuery } from '@ericminassian/platform-core';
+import { type AlertRule, alertWindow, type SeriesQuery, telemetryKeys } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
 import { Effect, Layer } from 'effect';
 import { TestClock } from 'effect/testing';
@@ -19,6 +19,7 @@ import {
   seriesPlan,
   statusCounts,
   toEdgeDays,
+  toRuleChecks,
   toSeriesResponse,
   windowValue,
   FAMILY_ROW,
@@ -29,8 +30,9 @@ import {
   apiTest,
   decodeRows,
   memoryState,
-  type SeedApp,
+  runtime,
   settingsLayer,
+  shop,
   type TestServices,
   testServices,
 } from './support.ts';
@@ -337,6 +339,53 @@ describe('series reads', () => {
   );
 });
 
+describe('counts over a range', () => {
+  effect.effect('start with it, not with the hour it starts in', () =>
+    Effect.gen(function* () {
+      const db = memoryDynamo();
+      const put = (family: 'route' | 'job' | 'metric' | 'limit', res: '1m' | '1h', time: string, n: number) =>
+        db.put(runtime.telemetryTable, {
+          pk: telemetryKeys[family]('shop', 'prod', res),
+          ...{
+            route: { sk: `${time}#GET /`, method: 'GET', route: '/', req: n },
+            job: { sk: `${time}#queue:digests`, kind: 'queue', name: 'digests', ok: n, error: 1 },
+            metric: { sk: `${time}#signups`, name: 'signups', count: n, sum: n },
+            limit: { sk: `${time}#search`, name: 'search', allowed: n, denied: 1 },
+          }[family],
+        });
+      for (const family of ['route', 'job', 'metric', 'limit'] as const) {
+        put(family, '1h', at(0), 60);
+        for (let minute = 0; minute < 30; minute++) put(family, '1m', at(minute), 2);
+      }
+      const layer = TelemetryQuery.layer.pipe(
+        Layer.provide(Layer.fresh(TelemetryTable.layer)),
+        Layer.provide([Aws.layerFake({ ddb: db.send }), settingsLayer()]),
+      );
+      const counted = (range: { from: number; to: number; res: '1m' | '1h' }) =>
+        TelemetryQuery.use((q) =>
+          Effect.all([
+            Effect.map(q.routes('shop', 'prod', range), ([r]) => r?.req),
+            Effect.map(q.jobs('shop', 'prod', range, []), ([j]) => [j?.ok, j?.error]),
+            Effect.map(q.customMetrics('shop', 'prod', range), ({ metrics: [m] }) => m?.sum),
+            Effect.map(q.limits('shop', 'prod', range), ({ limits: [l] }) => [l?.allowed, l?.denied]),
+          ]),
+        ).pipe(Effect.provide(layer));
+      assert.deepStrictEqual(yield* counted({ from: T0 + 15 * MIN, to: T0 + 30 * MIN, res: '1m' }), [
+        30,
+        [30, 15],
+        30,
+        [30, 15],
+      ]);
+      assert.deepStrictEqual(yield* counted({ from: T0, to: T0 + 60 * MIN, res: '1h' }), [
+        60,
+        [60, 1],
+        60,
+        [60, 1],
+      ]);
+    }),
+  );
+});
+
 describe('edge traffic', () => {
   const edgeRows = [
     { sk: at(0), req: 12, s2xx: 9, s3xx: 2, s4xx: 1, pages: 3 },
@@ -447,14 +496,6 @@ describe('series from CloudWatch', () => {
 
 // ------------------------------------------------------------------ the endpoints
 
-const shop: SeedApp = {
-  name: 'shop',
-  repo: 'bob/shop',
-  owners: ['bob'],
-  createdBy: 'bob',
-  createdAt: '2026-11-01T00:00:00.000Z',
-};
-
 const stage = (name: string, over: Partial<StageItem> = {}): StageItem => ({
   app: 'shop',
   stage: name,
@@ -486,6 +527,33 @@ const wire = (options: TestServices = {}) =>
 
 const seriesPath = (q: unknown, params: Record<string, string> = {}) =>
   `/v1/apps/shop/series?${new URLSearchParams({ q: JSON.stringify(q), ...params }).toString()}`;
+
+describe('a rule’s checks', () => {
+  it('are the query over the window that ends the lag before each minute, as the evaluator reads it', () => {
+    const query: SeriesQuery = { metric: 'requests', stat: 'percent', filter: { status: ['5xx'] } };
+    const rows = decodeRows(FAMILY_ROW.stage as RowSchema<SeriesRow>, [
+      { pk: 'm#shop#prod#1m', sk: at(0), req: 10, s2xx: 10 },
+      { pk: 'm#shop#prod#1m', sk: at(3), req: 10, s2xx: 5, s5xx: 5 },
+      { pk: 'm#shop#prod#1m', sk: at(5), req: 20, s2xx: 20 },
+    ]);
+    const checks = toRuleChecks(rows, query, 'stage', { minutes: 5, from: T0, to: T0 + 15 * MIN });
+    assert.strictEqual(checks.unit, 'percent');
+    assert.deepStrictEqual(
+      checks.timestamps,
+      Array.from({ length: 15 }, (_, i) => at(i)),
+    );
+    const [line] = checks.series;
+    checks.timestamps.forEach((t, i) => {
+      const { from, to } = alertWindow(Date.parse(t), 5);
+      assert.strictEqual(line?.values[i], windowValue(rows, query, 'stage', from, to));
+    });
+    // Five minutes of them have the errors, whatever minute they're counted from.
+    assert.deepStrictEqual(
+      line?.values.map((v) => (v ?? 0) > 0),
+      Array.from({ length: 15 }, (_, i) => i >= 7 && i < 12),
+    );
+  });
+});
 
 describe('series endpoint', () => {
   effect.effect('reads the query over the range, by default in about 150 buckets', () =>
@@ -519,6 +587,31 @@ describe('series endpoint', () => {
           ['shop', 'dev', 'status', '30m'],
         ],
       );
+    }),
+  );
+
+  effect.effect('reads a rule’s checks with `over`, for a day at most', () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(T0);
+      const asked: Array<unknown> = [];
+      const { request, bob } = yield* wire({
+        telemetry: {
+          ruleChecks: (app, stageName, _query, range) =>
+            Effect.sync(() => {
+              asked.push([app, stageName, range.minutes, range.to - range.from]);
+              return { res: '1m', timestamps: [], unit: 'count', series: [] };
+            }),
+        },
+      });
+      const get = (params: Record<string, string>) =>
+        request(seriesPath({ metric: 'jobs', stat: 'count' }, params), { headers: bob });
+      assert.strictEqual((yield* get({ range: '24h', over: '15' })).status, 200);
+      assert.deepStrictEqual(asked, [['shop', 'prod', 15, DAY]]);
+      for (const params of [
+        { range: '24h', over: '7' },
+        { range: '3d', over: '15' },
+      ])
+        assert.strictEqual((yield* get(params)).status, 400);
     }),
   );
 
@@ -625,7 +718,7 @@ describe('app summaries', () => {
       });
       const summary = yield* bob.apps.get({ params: { app: AppName.make('shop') } });
       assert.deepStrictEqual([summary.traffic, summary.alerts], [undefined, { total: 1, alarm: 0 }]);
-      yield* bob.apps.remove({ params: { app: AppName.make('shop') } });
+      yield* bob.apps.remove({ params: { app: AppName.make('shop') }, query: {} });
       const left = yield* AlertRules.use((r) => r.listAll).pipe(Effect.provide(memoryState({}, db)));
       assert.deepStrictEqual(
         left.map((r) => r.id),

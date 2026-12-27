@@ -1,7 +1,7 @@
 import type { CloudWatchClient, GetMetricDataCommand } from '@aws-sdk/client-cloudwatch';
 import type { CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
 import type { InvokeCommandInput, LambdaClient } from '@aws-sdk/client-lambda';
-import type { SchedulerClient } from '@aws-sdk/client-scheduler';
+import type { CreateScheduleCommandInput, SchedulerClient } from '@aws-sdk/client-scheduler';
 import type { PublishCommandInput, SNSClient } from '@aws-sdk/client-sns';
 import type { SQSClient } from '@aws-sdk/client-sqs';
 import { type DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
@@ -9,6 +9,7 @@ import { assert, it as effect } from '@effect/vitest';
 import {
   type EmailSending,
   invokePayload,
+  type JobPayload,
   type ManifestInput,
   type ResolvedManifest,
   telemetryKeys,
@@ -25,6 +26,7 @@ import { DeployFailed, StageEngine } from '../src/deploy.ts';
 import { Dns, type Resolver } from '../src/dns.ts';
 import { waitForEdge } from '../src/edge.ts';
 import { AppEmail } from '../src/email.ts';
+import { WorkerJobs } from '../src/jobs/call.ts';
 import { PLATFORM_COST_KEY, parseCostResults, TOTAL_COST_KEY } from '../src/jobs/cost.ts';
 import {
   describeResult,
@@ -44,7 +46,7 @@ import {
   realtimeQueries,
   toRealtimeSeries,
 } from '../src/jobs/realtime.ts';
-import { stalePreviews } from '../src/jobs/reaper.ts';
+import { Reaper, stalePreviews } from '../src/jobs/reaper.ts';
 import { liveStages, StorageExpiry } from '../src/jobs/storage.ts';
 import { STUCK_AFTER_MS, stuckDeployments, suspectStages } from '../src/jobs/watchdog.ts';
 import {
@@ -57,6 +59,8 @@ import {
   toLogLine,
 } from '../src/logs.ts';
 import type { DeploymentItem, StageItem } from '../src/records.ts';
+import { Removal } from '../src/removal.ts';
+import { Activity } from '../src/repos/activity.ts';
 import { Stages } from '../src/repos/stages.ts';
 import { TelemetryTable, UptimeRow } from '../src/repos/telemetry.ts';
 import { TelemetryQuery, toUptimePoint } from '../src/telemetry/query.ts';
@@ -65,8 +69,10 @@ import {
   decodeRows,
   dnsResolver,
   memoryState,
+  prodStage,
   runtime,
   settingsLayer,
+  shop as shopApp,
   type StateRepos,
 } from './support.ts';
 
@@ -90,8 +96,8 @@ describe('run cron now', () => {
       });
       yield* AppQueues.use((q) =>
         Effect.all([
-          q.runCron('atlas', 'prod', manifest, 'listen'),
-          q.runCron('atlas', 'prod', manifest, 'tick'),
+          q.runCron('atlas', 'prod', manifest, 'listen', 'a'.repeat(32)),
+          q.runCron('atlas', 'prod', manifest, 'tick', 'b'.repeat(32)),
         ]),
       ).pipe(
         Effect.provide(
@@ -105,9 +111,76 @@ describe('run cron now', () => {
           new TextDecoder().decode(i.Payload as Uint8Array),
         ]),
         [
-          ['atlas--prod--worker--cron-listen', 'Event', '{"__platform":"cron","name":"listen"}'],
-          ['atlas--prod--worker', 'Event', '{"__platform":"cron","name":"tick"}'],
+          [
+            'atlas--prod--worker--cron-listen',
+            'Event',
+            `{"__platform":"cron","name":"listen","trace":"${'a'.repeat(32)}"}`,
+          ],
+          ['atlas--prod--worker', 'Event', `{"__platform":"cron","name":"tick","trace":"${'b'.repeat(32)}"}`],
         ],
+      );
+    }),
+  );
+});
+
+describe('send a message now or later', () => {
+  effect.effect('as the SDK does: to the handler’s function, or by a schedule that goes once it ran', () =>
+    Effect.gen(function* () {
+      const invoked: InvokeCommandInput[] = [];
+      const schedules: CreateScheduleCommandInput[] = [];
+      const manifest = parseManifestSync({
+        name: 'atlas',
+        queues: { digests: {}, slow: { memoryMb: 2048 } },
+      });
+      const job = (name: string): JobPayload => ({
+        __platform: 'job',
+        kind: 'queue',
+        name,
+        id: 'j1',
+        attempt: 1,
+        sentAt: Date.parse('2026-12-10T12:00:00.000Z'),
+        body: { user: 'u1' },
+        trace: 'a'.repeat(32),
+      });
+      const layer = AppQueues.layer.pipe(
+        Layer.provide([
+          awsLayer({
+            lambda: () => ({
+              send: async (command: { input: InvokeCommandInput }) => (invoked.push(command.input), {}),
+            }),
+            scheduler: () => ({
+              send: async (command: { input: CreateScheduleCommandInput }) => (
+                schedules.push(command.input),
+                {}
+              ),
+            }),
+          }),
+          settingsLayer(),
+        ]),
+      );
+      yield* AppQueues.use((q) => q.send('atlas', 'prod', manifest, job('slow'))).pipe(Effect.provide(layer));
+      yield* AppQueues.use((q) => q.send('atlas', 'prod', manifest, job('digests'), 300)).pipe(
+        Effect.provide(layer),
+      );
+      assert.deepStrictEqual(
+        invoked.map((i) => [
+          i.FunctionName,
+          i.InvocationType,
+          JSON.parse(new TextDecoder().decode(i.Payload as Uint8Array)) as unknown,
+        ]),
+        [['atlas--prod--worker--queue-slow', 'Event', job('slow')]],
+      );
+      const [schedule] = schedules;
+      assert.deepInclude(schedule, {
+        GroupName: 'atlas--prod',
+        ScheduleExpression: 'at(2026-12-10T12:05:00)',
+        ActionAfterCompletion: 'DELETE',
+      });
+      assert.deepStrictEqual(JSON.parse(schedule?.Target?.Input ?? ''), job('digests'));
+      assert.match(schedule?.Target?.Arn ?? '', /:function:atlas--prod--worker$/);
+      assert.match(
+        schedule?.Target?.DeadLetterConfig?.Arn ?? '',
+        /^arn:aws:sqs:us-east-1:000000000000:atlas--prod/,
       );
     }),
   );
@@ -152,7 +225,7 @@ describe('invoke a handler now', () => {
  * timeout (0 leaves them visible), deletes and visibility changes act on
  * receipt handles.
  */
-function fakeQueue(bodies: ReadonlyArray<string>) {
+function fakeQueue(bodies: ReadonlyArray<string>, options: { readonly missesShortPolls?: boolean } = {}) {
   const messages = bodies.map((body, i) => ({ id: `m${i}`, body, hiddenUntil: 0 }));
   let receipts = 0;
   const handles = new Map<string, string>();
@@ -164,6 +237,7 @@ function fakeQueue(bodies: ReadonlyArray<string>) {
         case 'GetQueueAttributesCommand':
           return { Attributes: { ApproximateNumberOfMessages: String(messages.length) } };
         case 'ReceiveMessageCommand': {
+          if (options.missesShortPolls && !input.WaitTimeSeconds) return {};
           const visible = messages.filter((m) => m.hiddenUntil <= now).slice(0, 10);
           for (const m of visible) m.hiddenUntil = now + Number(input.VisibilityTimeout ?? 30) * 1000;
           return {
@@ -268,6 +342,14 @@ describe('dead letters', () => {
     }),
   );
 
+  effect.effect('looks again, waiting for every server, when a queue that has letters answers none', () =>
+    Effect.gen(function* () {
+      const queue = fakeQueue([job('cron', 'tick')], { missesShortPolls: true });
+      const { total, items } = yield* run((q) => q.deadLetters('atlas', 'prod'), { sqs: queue.client });
+      assert.deepStrictEqual([total, items.map((i) => i.name)], [1, ['tick']]);
+    }),
+  );
+
   effect.effect('redrives from the first attempt to the function the handler runs in now', () =>
     Effect.gen(function* () {
       const queue = fakeQueue([
@@ -287,13 +369,13 @@ describe('dead letters', () => {
         sqs: queue.client,
         lambda,
       });
-      assert.strictEqual(one, 1);
+      assert.deepStrictEqual(one, ['emails']);
       const all = yield* run((q) => q.redrive('atlas', 'prod', manifest, undefined), {
         sqs: queue.client,
         lambda,
       });
       // The letter for a queue that's gone and the one the platform didn't write stay.
-      assert.strictEqual(all, 1);
+      assert.deepStrictEqual(all, ['slow']);
       assert.deepStrictEqual(queue.left(), ['m2', 'm3']);
       assert.deepStrictEqual(
         invoked.map((i) => {
@@ -311,9 +393,15 @@ describe('dead letters', () => {
   effect.effect('discards the given letters, or all of them', () =>
     Effect.gen(function* () {
       const queue = fakeQueue([job('queue', 'emails'), job('cron', 'tick'), 'not ours']);
-      assert.strictEqual(yield* run((q) => q.discard('atlas', 'prod', ['m1']), { sqs: queue.client }), 1);
+      assert.deepStrictEqual(yield* run((q) => q.discard('atlas', 'prod', ['m1']), { sqs: queue.client }), [
+        'tick',
+      ]);
       assert.deepStrictEqual(queue.left(), ['m0', 'm2']);
-      assert.strictEqual(yield* run((q) => q.discard('atlas', 'prod', undefined), { sqs: queue.client }), 2);
+      // The one the platform didn't write says no job.
+      assert.deepStrictEqual(
+        yield* run((q) => q.discard('atlas', 'prod', undefined), { sqs: queue.client }),
+        ['emails', ''],
+      );
       assert.deepStrictEqual(queue.left(), []);
     }),
   );
@@ -371,19 +459,25 @@ describe('uptime state', () => {
 });
 
 describe('cost parsing', () => {
-  it('splits by app tag and totals', () => {
+  const usd = (amount: string) => ({ UnblendedCost: { Amount: amount, Unit: 'USD' } });
+
+  it('splits by app tag and by service, and totals', () => {
     const parsed = parseCostResults([
       {
         TimePeriod: { Start: '2026-11-01', End: '2026-11-02' },
         Groups: [
-          { Keys: ['platform:app$todo'], Metrics: { UnblendedCost: { Amount: '0.12', Unit: 'USD' } } },
-          { Keys: ['platform:app$'], Metrics: { UnblendedCost: { Amount: '0.50', Unit: 'USD' } } },
+          { Keys: ['platform:app$todo', 'AWS Lambda'], Metrics: usd('0.12') },
+          { Keys: ['platform:app$todo', 'Amazon DynamoDB'], Metrics: usd('0.25') },
+          { Keys: ['platform:app$', 'AWS Lambda'], Metrics: usd('0.50') },
         ],
       },
     ]);
-    expect(parsed.get('todo')?.get('2026-11-01')).toBeCloseTo(0.12);
-    expect(parsed.get(PLATFORM_COST_KEY)?.get('2026-11-01')).toBeCloseTo(0.5);
-    expect(parsed.get(TOTAL_COST_KEY)?.get('2026-11-01')).toBeCloseTo(0.62);
+    const day = (key: string) => parsed.get(key)?.get('2026-11-01');
+    expect(day('todo')?.usd).toBeCloseTo(0.37);
+    expect(day('todo')?.services).toEqual({ 'AWS Lambda': 0.12, 'Amazon DynamoDB': 0.25 });
+    expect(day(PLATFORM_COST_KEY)?.usd).toBeCloseTo(0.5);
+    expect(day(TOTAL_COST_KEY)?.usd).toBeCloseTo(0.87);
+    expect(day(TOTAL_COST_KEY)?.services['AWS Lambda']).toBeCloseTo(0.62);
   });
 });
 
@@ -412,6 +506,48 @@ describe('reaper', () => {
     );
     expect(out.map((s) => s.stage)).toEqual(['pr-1']);
   });
+});
+
+describe('reaping', () => {
+  effect.effect('destroys what nobody deploys to any more, and says so in the app’s activity', () =>
+    Effect.gen(function* () {
+      const now = Date.parse('2026-12-10T12:00:00.000Z');
+      yield* TestClock.setTime(now);
+      const daysAgo = (days: number) => new Date(now - days * 86_400_000).toISOString();
+      const started = yield* Ref.make<ReadonlyArray<unknown>>([]);
+      const preview = (stage: string, days: number) =>
+        prodStage({ stage, host: `shop-${stage}.example.com`, preview: true, updatedAt: daysAgo(days) });
+      yield* Effect.gen(function* () {
+        const { destroyed } = yield* Reaper.use((r) => r.run);
+        assert.deepStrictEqual(destroyed, ['shop/pr-1']);
+        assert.deepStrictEqual(yield* Ref.get(started), [{ kind: 'destroy', app: 'shop', stage: 'pr-1' }]);
+        const { events } = yield* Activity.use((a) => a.list('shop', { limit: 10 }));
+        assert.deepStrictEqual(
+          events.map((e) => [e.kind, e.stage, e.actor, e.note]),
+          [['stage.destroy', 'pr-1', 'platform', 'No deploy for 7 days']],
+        );
+      }).pipe(
+        Effect.provide(
+          Reaper.layer.pipe(
+            Layer.provide([
+              settingsLayer(),
+              Removal.layer.pipe(
+                Layer.provide(
+                  Layer.mock(WorkerJobs, { start: (job) => Ref.update(started, (all) => [...all, job]) }),
+                ),
+              ),
+            ]),
+            Layer.provideMerge(
+              memoryState({
+                apps: [shopApp],
+                stages: [prodStage({ updatedAt: daysAgo(90) }), preview('pr-1', 8), preview('pr-2', 1)],
+              }),
+            ),
+          ),
+        ),
+      );
+    }),
+  );
 });
 
 describe('dns conflicts', () => {
@@ -776,6 +912,7 @@ describe('pinger', () => {
     storage: [],
     storageOptions: {},
     secrets: [],
+    secretDescriptions: {},
     env: {},
     e2ee: false,
     ...(email ? { email } : {}),
@@ -808,7 +945,7 @@ describe('pinger', () => {
     memoryState({
       stages: [prod('shop'), prod('blog', { emailPaused: true })],
       deployments: [
-        deployment('shop', 'shop-d1', manifest({ dailyLimit: 200 })),
+        deployment('shop', 'shop-d1', manifest({ dailyLimit: 200, keepBodies: false })),
         // blog stopped sending email since its last pause.
         deployment('blog', 'blog-d1', manifest()),
       ],
@@ -891,7 +1028,7 @@ describe('pinger', () => {
         aws: fakeAws(published),
         store: memoryState({
           stages: [prod('shop', { failures: 1 })],
-          deployments: [deployment('shop', 'shop-d1', manifest({ dailyLimit: 200 }))],
+          deployments: [deployment('shop', 'shop-d1', manifest({ dailyLimit: 200, keepBodies: false }))],
         }),
         email: { sending: () => failures.shift() ?? Effect.succeedNone },
       });

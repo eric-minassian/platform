@@ -1,352 +1,391 @@
 /*
- * The log workspace fills the page's panel edge to edge: the facets in a
- * column at the left, and beside them the search row, the volume (or the live
- * bar) and a dense list of 28px rows; the open line is in the inspector.
+ * Logs fills the page from its tabs to the panel's edges: the bar that narrows the rows, the count of
+ * them over time, and the list, which scrolls under its columns' names. On a phone the page scrolls.
  */
 @layer pages {
-  /* The workspace takes the page's whole panel: no frame of padding and no cap on its width. */
   .page[data-fill]:has(> .logs) {
-    max-width: none;
-    padding: 0;
-    gap: 0;
     grid-template-rows: minmax(0, 1fr);
   }
   .logs {
-    display: grid;
-    grid-template-columns: 232px minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr);
-    grid-template-areas:
-      'facets toolbar'
-      'facets card';
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
     min-height: 0;
   }
-  .logs[data-mode='insights'] {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-areas:
-      'toolbar'
-      'card';
+  .logs-live-note {
+    color: var(--text-2);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
-  /* ── The search row ─────────────────────────────────────────────────── */
-  .logs-toolbar {
-    grid-area: toolbar;
+  /* ── The bar: the Filters menu, and the field with the conditions in force ──── */
+  .logs-bar {
     display: flex;
-    align-items: center;
+    flex: none;
+    align-items: flex-start;
     gap: 8px;
-    min-width: 0;
-    min-height: 53px;
-    padding: 10px 12px;
-    border-bottom: 1px solid var(--divider);
+    padding: 10px var(--gutter);
   }
-  .logs-toolbar-title {
+  .logs-bar > .btn,
+  .logs-bar > .contents > .btn {
+    flex: none;
+    margin-top: 2px;
+  }
+  .logs-filters > .icon:last-child {
+    margin-left: -2px;
+    color: var(--text-2);
+  }
+  .logs-field {
+    display: flex;
     flex: 1;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
     min-width: 0;
-    padding-left: 4px;
-    font-size: 14px;
-    line-height: 20px;
-    font-weight: 600;
+    min-height: 32px;
+    padding: 3px 4px 3px 10px;
+    border: 1px solid var(--input-border);
+    border-radius: var(--radius-control);
+    background: var(--input);
+    transition:
+      border-color var(--motion-fast) var(--ease-responsive),
+      box-shadow var(--motion-fast) var(--ease-responsive);
+  }
+  .logs-field:focus-within {
+    border-color: var(--input-focus);
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+  .logs-field-icon {
+    display: inline-flex;
+    margin-right: 2px;
+    color: var(--text-2);
+  }
+  .logs-field > input {
+    flex: 1;
+    min-width: 160px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
     color: var(--heading);
+    font: 400 12px/18px var(--font-code);
   }
-  .logs-search {
-    flex: 1;
-    min-width: 0;
-  }
-  .log-search {
-    font-size: 13px;
-  }
-  .log-search::placeholder {
+  .logs-field > input::placeholder {
+    color: var(--placeholder);
     font-family: var(--font-ui);
     font-size: 13px;
   }
-  .logs-modes {
-    flex: none;
+  .logs-field .filter-chip {
+    gap: 0;
+    height: 24px;
+    padding: 0;
+    border-color: var(--divider);
+    border-radius: var(--radius-badge);
+    background: var(--subtle);
+    font-size: 12px;
   }
-  .btn.logs-filters-toggle {
-    display: none;
-  }
-  .logs-filters-toggle > .badge {
-    height: 18px;
-    padding: 0 6px;
-    font-variant-numeric: tabular-nums;
-  }
-
-  /* ── Facets ─────────────────────────────────────────────────────────── */
-  .logs-facets {
-    grid-area: facets;
-    min-height: 0;
-    overflow-y: auto;
-    border-right: 1px solid var(--divider);
-    scrollbar-width: thin;
-  }
-  /* One column the rail's width, in the rail and in each group: a long route ellipsizes (its
-     option's title has it whole) rather than widening the column to the route's whole length and
-     pushing the counts out of view. */
-  .facets {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    align-content: start;
-    gap: 6px;
-    padding: 6px 8px 24px;
-  }
-  .facets-head {
+  .logs-field .filter-chip-field {
+    align-self: stretch;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    height: 40px;
-    padding: 0 6px;
+    padding: 0 6px 0 8px;
+    border-right: 1px solid var(--divider-2);
   }
-  .facets-title {
-    font-size: 12px;
-    line-height: 16px;
-    font-weight: 600;
-    color: var(--heading);
+  .logs-field .filter-chip-value {
+    padding-left: 6px;
+    font-family: var(--font-code);
   }
-  .facets-note {
-    padding: 2px 6px 6px;
-    font-size: 12px;
-    line-height: 16px;
-    color: var(--text-2);
-  }
-  .facet-group {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    min-width: 0;
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-  .facet-legend {
-    display: block;
-    width: 100%;
-    padding: 0;
-  }
-  .facet-toggle {
-    display: flex;
+  .logs-field-hint {
+    display: inline-flex;
+    flex: none;
     align-items: center;
     gap: 4px;
-    width: 100%;
-    height: 28px;
-    padding: 0 6px 0 2px;
-    border: 0;
-    border-radius: var(--radius-row);
-    background: none;
-    color: var(--text-2);
-    font: 500 12px/16px var(--font-ui);
-    text-align: left;
-    cursor: pointer;
-    transition: color var(--motion-fast) var(--ease-responsive);
-  }
-  .facet-toggle:hover {
-    color: var(--heading);
-  }
-  .facet-toggle > .icon {
-    width: 14px;
-    height: 14px;
-    transition: rotate var(--motion-moderate) var(--ease-responsive);
-  }
-  .facet-toggle[aria-expanded='false'] > .icon {
-    rotate: -90deg;
-  }
-  .facet-skeleton-title {
-    height: 28px;
-    padding-left: 20px;
+    padding-right: 4px;
     color: var(--text-2);
     font-size: 12px;
-    font-weight: 500;
-    line-height: 28px;
   }
-  .facet-option {
+
+  /* The menu's two columns, every value in view at once; a sheet of one on a phone. */
+  .pop.logs-pop {
+    width: 540px;
+    max-width: calc(100vw - 16px);
+    max-height: min(640px, calc(100dvh - 120px));
+  }
+  .logs-pop-head {
     display: flex;
     align-items: center;
     gap: 8px;
-    min-height: 27px;
-    padding: 0 6px;
-    border-radius: var(--radius-row);
+    min-height: 32px;
+    padding: 2px 4px 2px 8px;
+  }
+  .logs-pop-head h2 {
+    color: var(--heading);
     font-size: 13px;
+    font-weight: 600;
+    line-height: 20px;
+  }
+  .logs-pop-note {
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .logs-pop-columns {
+    display: grid;
+    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+    margin-top: 4px;
+    border-top: 1px solid var(--divider-2);
+    transition: opacity var(--motion-slow) var(--ease-responsive);
+  }
+  .logs-pop-columns[data-waiting] .logs-facet-count {
+    opacity: 0.5;
+  }
+  .logs-pop-columns > div {
+    min-width: 0;
+    padding: 0 2px;
+  }
+  .logs-pop-columns > div + div {
+    border-left: 1px solid var(--divider-2);
+  }
+  .logs-facet {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1px;
+    min-width: 0;
+    margin: 0;
+    padding: 8px 0;
+    border: 0;
+  }
+  .logs-facet + .logs-facet {
+    border-top: 1px solid var(--divider-2);
+  }
+  .logs-facet > legend {
+    float: left;
+    width: 100%;
+    padding: 2px 8px 4px;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
     line-height: 18px;
+  }
+  .logs-facet-value {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
     color: var(--text);
+    font-size: 13px;
     cursor: pointer;
-    transition: background var(--motion-fast) var(--ease-responsive);
   }
-  .facet-option:hover {
+  .logs-facet-value:hover {
     background: var(--hover);
+    color: var(--heading);
   }
-  .facet-option > .check {
+  .logs-facet-value:has(:checked) {
+    color: var(--heading);
+  }
+  .logs-facet-value[data-none] {
+    color: var(--text-disabled);
+    cursor: default;
+  }
+  .logs-facet-value[data-none]:hover {
+    background: none;
+  }
+  .logs-facet-value > .dot {
+    width: 6px;
+    height: 6px;
+  }
+  .logs-facet-value > .dot:not([data-tone]) {
+    background: var(--data);
+  }
+  .logs-facet-box {
+    flex: none;
     width: 14px;
     height: 14px;
-    margin: 0;
     border-radius: 4px;
   }
-  .facet-label {
+  .logs-facet-label {
     flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .facet-label.mono {
+  .logs-facet-label.mono {
     font-size: 12px;
   }
-  .facet-count {
+  .logs-facet-count {
     flex: none;
-    font-size: 12px;
     color: var(--text-2);
+    font-size: 12px;
     font-variant-numeric: tabular-nums;
   }
-  .skeleton.facet-skeleton-check {
-    flex: none;
-    width: 14px;
-    height: 14px;
-    border-radius: 4px;
+  .logs-facet-value[data-none] .logs-facet-count {
+    color: inherit;
   }
-
-  /* ── The card: the volume or the live bar, over the list ────────────── */
-  .logs-card {
-    grid-area: card;
+  .psheet.logs-sheet {
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
+  }
+  .logs-sheet .logs-facet-value {
+    height: 40px;
+    font-size: 14px;
+  }
+  .logs-sheet .logs-pop-head h2 {
+    font-size: 14px;
+  }
+  .btn.logs-sheet-show {
+    justify-content: center;
+    width: 100%;
+    height: 40px;
+  }
+  .logs-list,
+  .logs-lines {
+    flex: 1;
+    min-height: 0;
+  }
+  .logs-list {
+    overflow: auto;
+    transition: opacity var(--motion-slow) var(--ease-responsive);
+  }
+  .logs-lines {
     display: flex;
     flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
   }
-  .log-volume {
-    flex: none;
-    display: grid;
-    gap: 4px;
-    padding: 10px 16px 6px;
-    border-bottom: 1px solid var(--divider);
+  .logs-list[data-waiting] {
+    opacity: 0.55;
   }
-  p.log-volume {
-    padding-block: 12px;
-    font-size: 12px;
+  .logs-item > .logs-row {
+    scroll-margin-top: 33px;
   }
-  .log-volume-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 16px;
-    min-height: 20px;
+  .log-viewport:focus-visible .logs-row[data-active] {
+    outline: 1px solid var(--focus);
+    outline-offset: -1px;
   }
-  .log-volume-total {
-    color: var(--text-2);
-    font-size: 12px;
-  }
-  .log-volume-total > strong {
-    color: var(--heading);
-    font-size: 13px;
-    font-weight: 600;
-  }
-  .log-volume-head > .legend {
-    margin-left: auto;
-  }
-  .live-bar {
-    flex: none;
+  /* The rows under it are another day's; it holds under the columns' names until the next one's. */
+  .logs-day {
+    position: sticky;
+    top: 32px;
+    z-index: 2;
     display: flex;
     align-items: center;
-    gap: 10px;
-    height: 44px;
-    padding: 0 12px 0 16px;
-    border-bottom: 1px solid var(--divider);
-    color: var(--text-2);
-    font-size: 13px;
-  }
-  .live-dot {
-    flex: none;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--ok-mark);
-    animation: live-pulse 1.6s ease-in-out infinite;
-  }
-  .live-dot[data-paused] {
-    background: var(--text-2);
-    animation: none;
-  }
-  @keyframes live-pulse {
-    50% {
-      opacity: 0.35;
-    }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .live-dot {
-      animation: none;
-    }
-  }
-  .logs-tail-flash {
-    flex: none;
-    padding: 10px 12px;
-    border-bottom: 1px solid var(--divider);
-  }
-
-  /* ── The list ───────────────────────────────────────────────────────── */
-  .log-list {
-    --log-cols: 96px 64px 64px minmax(0, 1fr);
-    flex: 1;
-    display: grid;
-    grid-template-rows: auto minmax(0, 1fr);
-    min-height: 0;
-  }
-  .log-head,
-  .log-row {
-    display: grid;
-    grid-template-columns: var(--log-cols);
-    column-gap: 12px;
-    align-items: center;
-    padding: 0 16px;
-  }
-  .log-head {
-    height: 30px;
+    height: 28px;
+    padding: 0 var(--gutter);
     border-bottom: 1px solid var(--divider-2);
+    background: var(--surface);
+    color: var(--heading);
     font-size: 12px;
     font-weight: 500;
+  }
+  .logs-list > .show-more {
+    padding-block: 16px 24px;
+  }
+  .logs-empty {
+    margin: 16px var(--gutter);
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+  }
+  .logs-empty > .empty {
+    padding: 48px 16px;
+  }
+
+  /* ── Lines ───────────────────────────────────────────────────────────── */
+  .log-row {
+    position: relative;
+    display: grid;
+    grid-template-columns: 96px 40px 56px minmax(0, 1fr) 24px;
+    align-items: center;
+    gap: 12px;
+    height: 24px;
+    padding: 0 var(--gutter);
+    color: var(--heading);
+    font: 400 12px/18px var(--font-code);
+    cursor: pointer;
+  }
+  .log-row.logs-head {
+    height: 32px;
+    color: var(--text-2);
+    font: 500 12px/16px var(--font-ui);
+    cursor: default;
+  }
+  .log-row:not(.logs-head):hover {
+    background: var(--hover);
+  }
+  .log-row[data-loading]:hover {
+    background: none;
+  }
+  .logs-lines[data-tinted] .log-row[data-level='error'] {
+    box-shadow: inset 2px 0 0 var(--bad-edge);
+  }
+  .logs-lines[data-tinted] .log-row[data-level='warn'] {
+    box-shadow: inset 2px 0 0 var(--warn-edge);
+  }
+  .logs-lines .log-row[aria-selected='true'] {
+    background: var(--selected);
+    box-shadow: inset 2px 0 0 var(--selected-border);
+  }
+  .log-viewport:focus-visible .log-row[data-active] {
+    outline: 1px solid var(--focus);
+    outline-offset: -1px;
+  }
+  .log-row .logs-source {
+    font-family: var(--font-ui);
+  }
+  .log-level {
     color: var(--text-2);
   }
+  .log-level[data-level='error'] {
+    color: var(--bad);
+  }
+  .log-level[data-level='warn'] {
+    color: var(--warn);
+  }
+  .log-message {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .logs-lines[data-tinted] .log-message[data-level='error'] {
+    color: var(--bad);
+  }
+  .log-message:is([data-level='system'], [data-level='debug']) {
+    color: var(--text-2);
+  }
+  /* A pointer's way to the request the line is part of. */
+  .log-go {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 18px;
+    border-radius: 4px;
+    color: var(--text-2);
+    opacity: 0;
+  }
+  .log-row:hover .log-go {
+    opacity: 1;
+  }
+  .log-go:hover {
+    background: var(--active);
+    color: var(--heading);
+  }
   .log-viewport {
+    flex: 1;
     min-height: 0;
     overflow: auto;
     outline: none;
-    scrollbar-gutter: stable;
-    transition: opacity var(--motion-slow);
+    transition: opacity var(--motion-slow) var(--ease-responsive);
   }
-  /* A new search or range is on its way: the lines shown are the last answer's, faded as a panel's
-     are while it reads anew. */
+  /* A new search or range is on its way: the lines shown are the last answer's. */
   .log-viewport[aria-busy='true'] {
     opacity: 0.55;
-  }
-  .log-viewport:focus-visible {
-    box-shadow: inset 0 0 0 2px var(--focus);
   }
   .log-rows {
     position: relative;
   }
-  .log-row {
-    position: relative;
-    font: 400 12px/18px var(--font-code);
-    color: var(--text);
-    cursor: pointer;
-  }
-  .log-row:hover {
-    background: var(--hover);
-  }
-  .log-list[data-tinted] .log-row[data-level='error'] {
-    background: color-mix(in srgb, var(--bad-flash) 80%, transparent);
-  }
-  .log-list[data-tinted] .log-row[data-level='error']:hover {
-    background: var(--bad-flash);
-  }
-  .log-list .log-row[aria-selected='true'] {
-    background: var(--selected);
-  }
-  /* The open row: a bar in the accent at its left edge. */
-  .log-row[aria-selected='true']::before {
-    content: '';
-    position: absolute;
-    inset: 0 auto 0 0;
-    width: 2px;
-    background: var(--selected-border);
-  }
-  .log-viewport:focus-visible .log-row[data-active] {
-    box-shadow: inset 0 0 0 1px var(--focus);
+  .logs-lines > .log-rows {
+    overflow: hidden;
   }
   /* The day of the lines under it, where the loaded lines cross midnight or aren't today's. The
      held one stays under the column heads while its lines scroll, over the rows; the next day's row
@@ -356,115 +395,27 @@
     z-index: 2;
     display: flex;
     align-items: center;
-    padding: 0 16px;
-    border-block: 1px solid var(--divider-2);
+    box-sizing: border-box;
+    height: 26px;
+    padding: 0 var(--gutter);
+    border-bottom: 1px solid var(--divider-2);
     background: var(--surface);
+    color: var(--heading);
     font-size: 12px;
     font-weight: 500;
-    color: var(--heading);
-    font-variant-numeric: tabular-nums;
   }
   .log-day-held {
     position: sticky;
     top: 0;
     z-index: 3;
-    box-sizing: border-box;
-    height: 26px;
     margin-bottom: -26px;
-  }
-  .log-time {
-    color: var(--text-2);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-    overflow: hidden;
-  }
-  .log-level {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    color: var(--text-2);
-  }
-  .log-level[data-level='error'] {
-    color: var(--bad);
-  }
-  .log-level[data-level='warn'] {
-    color: var(--warn);
-  }
-  /* A level's mark: the square its bars have in the volume above. */
-  .log-swatch {
-    flex: none;
-    width: 7px;
-    height: 7px;
-    border-radius: 2px;
-  }
-  .log-stream {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text-2);
-  }
-  .log-head .log-stream {
-    color: inherit;
-  }
-  .log-message {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  /* Errors and warnings read in their colour, unless every line is one level. */
-  .log-list[data-tinted] .log-message[data-level='error'] {
-    color: var(--bad);
-  }
-  .log-list[data-tinted] .log-message[data-level='warn'] {
-    color: var(--warn);
-  }
-  .log-message[data-level='system'],
-  .log-message[data-level='debug'] {
-    color: var(--text-2);
-  }
-  .log-match {
-    border-radius: 2px;
-    background: var(--warn-chip);
-    box-shadow: 0 0 0 1px var(--warn-edge);
-    color: inherit;
-  }
-  .log-empty {
-    min-height: 0;
-    overflow: auto;
   }
   .log-more {
     display: grid;
     place-items: center;
-    height: 32px;
-    font: 400 12px/16px var(--font-ui);
+    min-height: 32px;
     color: var(--text-2);
-  }
-  .log-skeleton {
-    overflow: hidden;
-  }
-  .log-skeleton-row {
-    display: grid;
-    grid-template-columns: var(--log-cols);
-    column-gap: 12px;
-    align-items: center;
-    height: 28px;
-    padding: 0 16px;
-  }
-  .log-skeleton-row > .skeleton {
-    height: 10px;
-    border-radius: 3px;
-  }
-  .log-skeleton-row > .log-skeleton-time {
-    width: 84px;
-  }
-  .log-skeleton-row > .log-skeleton-level {
-    width: 36px;
-  }
-  .log-skeleton-row > .log-skeleton-stream {
-    width: 44px;
+    font-size: 12px;
   }
 
   /* ── The open line ──────────────────────────────────────────────────── */
@@ -559,148 +510,360 @@
   }
 
   /* ── Insights ───────────────────────────────────────────────────────── */
-  .logs-insights {
-    grid-area: card;
+  .insights {
     display: grid;
+    flex: 1;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
     align-content: start;
-    gap: 16px;
     min-height: 0;
-    overflow-y: auto;
-    padding: 20px 24px 32px;
+    overflow: auto;
+    padding: 20px var(--gutter) 32px;
+    container: insights / inline-size;
   }
-  /* The ring alone: beside a dark theme's `--shadow-container: none` the list would be invalid. */
-  .insights-editor:focus-within {
-    box-shadow: 0 0 0 2px var(--focus);
+  .insights-edit {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 240px;
+    gap: 16px;
+    align-items: start;
+  }
+  .insights-editor {
+    overflow: hidden;
+    border: 1px solid var(--input-border);
+    border-radius: var(--radius-control);
+    background: var(--input);
+    transition:
+      border-color var(--motion-fast) var(--ease-responsive),
+      box-shadow var(--motion-fast) var(--ease-responsive);
+  }
+  .insights-editor:has(.insights-query:focus) {
+    border-color: var(--input-focus);
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+  .insights-editor-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 40px;
+    padding: 0 8px 0 12px;
+    border-bottom: 1px solid var(--divider-2);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .insights-editor-head > .mono {
+    min-width: 0;
+    color: var(--heading);
+    font-size: 12px;
+  }
+  /* As wide running as not: what's before it stays where it is. */
+  .insights-run {
+    min-width: 84px;
+    justify-content: center;
   }
   .insights-query {
     display: block;
     width: 100%;
-    min-height: 120px;
-    padding: 14px 16px;
+    min-height: 152px;
+    padding: 10px 12px;
     border: 0;
-    border-radius: var(--radius-container) var(--radius-container) 0 0;
+    outline: none;
     background: transparent;
     color: var(--heading);
-    font: 400 12px/20px var(--font-code);
+    font: 400 12px/19px var(--font-code);
     resize: vertical;
-    outline: none;
+  }
+  .insights-templates {
+    display: grid;
+    gap: 2px;
+    align-content: start;
+    margin-right: -8px;
+  }
+  .insights-templates > h2 {
+    padding: 4px 8px 6px;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 16px;
+  }
+  .insights-template {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    min-height: 32px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .insights-template:hover {
+    background: var(--hover);
+    color: var(--heading);
+  }
+  .insights-template[aria-current] {
+    background: var(--nav-current);
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .insights-template > .icon {
+    flex: none;
+    color: var(--text-2);
+  }
+  .insights-results {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    transition: opacity var(--motion-slow) var(--ease-responsive);
+  }
+  .insights-reading {
+    overflow: hidden;
+    align-content: start;
+  }
+  .insights-results[data-waiting] {
+    opacity: 0.55;
+  }
+  .insights-results-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 28px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .insights-results-head > strong {
+    color: var(--heading);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .logs-empty.insights-empty {
+    margin: 0;
   }
   .insights-table {
-    max-height: 60vh;
-    overflow: auto;
-    border-top: 1px solid var(--divider-2);
+    overflow-x: auto;
   }
-  .insights-cell {
-    max-width: 48rem;
-    vertical-align: top;
+  .insights-table td {
+    font-size: 13px;
+  }
+  .insights-table td.mono {
+    color: var(--heading);
     font-size: 12px;
+  }
+  .insights-table :is(th, td):first-child {
+    padding-left: 0;
+  }
+  .insights-table :is(th, td):last-child {
+    padding-right: 0;
+  }
+  .insights-table [data-figure] {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .insights-table td.mono > .insights-cell {
+    display: -webkit-box;
+    max-width: 48rem;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
-
-  /* ── Narrow: the facets open from the Filters button, above the list ── */
-  @media (max-width: 1023px) {
-    .logs {
+  .insights-bar {
+    display: inline-block;
+    width: 120px;
+    height: 4px;
+    margin-right: 12px;
+    overflow: hidden;
+    border-radius: 2px;
+    background: var(--data-soft);
+    vertical-align: middle;
+  }
+  /* The figures as wide as each other, so the bars line up. */
+  .insights-bar + .insights-cell {
+    display: inline-block;
+    min-width: 44px;
+  }
+  .insights-bar > span {
+    display: block;
+    height: 100%;
+    border-radius: 2px;
+    background: var(--data);
+  }
+  .insights-chart {
+    display: grid;
+    gap: 8px;
+    padding: 12px 12px 8px 0;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+  }
+  .insights-chart > .legend {
+    padding-left: 52px;
+  }
+  .insights-loading-row {
+    display: flex;
+    align-items: center;
+    gap: 40px;
+    height: 40px;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  /* Insights goes by its own width (a phone, or a tablet with the sidebar open): the templates go under
+     the query and the figures' bars go; narrower still each row stacks, its figures named. */
+  @container insights (max-width: 639px) {
+    .insights-edit {
       grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: auto auto minmax(0, 1fr);
-      grid-template-areas:
-        'toolbar'
-        'facets'
-        'card';
     }
-    .logs-facets {
+    .insights-bar {
       display: none;
-      max-height: 44vh;
-      border-right: 0;
-      border-bottom: 1px solid var(--divider);
-      background: var(--subtle);
     }
-    .logs-facets[data-shown] {
+  }
+  @container insights (max-width: 559px) {
+    .insights-table :is(table, tbody) {
       display: block;
     }
-    /* Side by side when there's room: each facet a column. */
-    .facets {
-      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-      align-items: start;
-      gap: 4px 12px;
+    .insights-table thead {
+      display: none;
     }
-    .facets-head,
-    .facets > .facets-note {
-      grid-column: 1 / -1;
+    .insights-table tr {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 2px 16px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--divider-2);
     }
-    .btn.logs-filters-toggle {
+    .insights-table tr:last-child {
+      border-bottom: 0;
+    }
+    .insights-table td {
       display: inline-flex;
-      flex: none;
+      align-items: baseline;
+      gap: 6px;
+      height: auto;
+      padding: 0;
+      border: 0;
+      font-size: 12px;
+    }
+    .insights-bar + .insights-cell {
+      min-width: 0;
+    }
+    .insights-table td::before {
+      content: attr(data-label);
+      color: var(--text-2);
+      font: 400 12px/16px var(--font-ui);
     }
   }
 
-  /* ── Phone: two-line rows, and room for the bottom bar ──────────────── */
+  /* ── Phone: two-line rows, and the page scrolls ─────────────────────────── */
   @media (max-width: 767px) {
-    .logs-toolbar {
-      flex-wrap: wrap;
-      padding: 10px 12px;
+    .page[data-fill]:has(> .logs) {
+      display: block;
+      height: auto;
+      padding-bottom: calc(96px + env(safe-area-inset-bottom));
     }
-    .logs-search {
-      flex-basis: 100%;
+    .frame-body:has(> .page > .logs) {
+      overflow: visible;
     }
-    .logs[data-mode='insights'] .logs-toolbar-title {
-      flex-basis: auto;
+    .frame-rest:has(.logs) > .subbar {
+      position: sticky;
+      top: calc(52px + env(safe-area-inset-top));
+      z-index: 20;
+      background: var(--surface);
     }
-    .log-volume {
-      padding-inline: 12px;
+    .logs,
+    .logs-lines {
+      display: block;
     }
-    .log-head {
+    .logs-live-note {
       display: none;
     }
-    /* The time, the level and the stream on a line over the message, which wraps. */
-    .log-list .log-row {
-      grid-template-columns: auto auto minmax(0, 1fr);
-      grid-template-areas:
-        'time level stream'
-        'message message message';
-      row-gap: 3px;
-      align-items: center;
-      padding: 8px 14px;
-      border-bottom: 1px solid var(--divider-2);
+    .logs-bar {
+      padding: 12px var(--gutter) 8px;
     }
-    .log-row .log-time {
-      grid-area: time;
+    .logs-filters > .icon:last-child {
+      display: none;
     }
-    .log-row .log-level {
-      grid-area: level;
+    .logs-field > input {
+      min-width: 100px;
+      /* iOS zooms the page into a smaller field. */
+      font-size: 16px;
+    }
+    .logs-field .filter-chip-remove::after {
+      content: '';
+      position: absolute;
+      inset: -9px;
+    }
+    .logs-list,
+    .log-viewport,
+    .insights {
+      overflow: visible;
+    }
+    .logs-day {
+      position: static;
+    }
+    .logs-item > .logs-row {
+      scroll-margin: 104px 0 72px;
+    }
+    .log-row.logs-head {
+      display: none;
+    }
+    /* A line: its time over its message, which wraps. */
+    .log-row {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0;
+      height: auto;
+      padding: 6px var(--gutter);
+    }
+    .log-row .logs-time {
       font-size: 11px;
     }
-    .log-row .log-stream {
-      grid-area: stream;
-      justify-self: end;
-      font-size: 11px;
+    .log-row :is(.log-level, .logs-source, .log-go) {
+      display: none;
     }
-    .log-row .log-message {
-      grid-area: message;
+    .log-message {
       white-space: pre-wrap;
       overflow-wrap: anywhere;
     }
-    .log-day {
-      box-sizing: border-box;
-      min-height: 26px;
-      padding-inline: 14px;
+    .log-row[data-loading] {
+      gap: 8px;
+      min-height: 52px;
+      align-content: center;
     }
-    .log-skeleton-row {
-      grid-template-columns: auto auto minmax(0, 1fr);
-      height: 52px;
-      padding: 0 14px;
+    .insights {
+      padding: 16px var(--gutter) 24px;
     }
-    .log-skeleton-row > .log-skeleton-message {
-      grid-column: 1 / -1;
+    .insights-template {
+      min-height: 40px;
     }
-    /* The bottom bar floats over the list's end: its last rows scroll clear of it. */
-    .log-viewport,
-    .log-empty,
-    .logs-insights {
-      padding-bottom: 84px;
-    }
-    .logs-insights {
-      padding-inline: 16px;
-    }
+  }
+  /* What happened, in code type on a block of its own: tinted when it went wrong. */
+  .detail-message {
+    margin: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--code-border);
+    border-radius: var(--radius-control);
+    background: var(--code);
+    font: 400 12px/1.6 var(--font-code);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--heading);
+  }
+  .detail-message[data-tone='bad'] {
+    border-color: var(--bad-flash-border);
+    background: var(--bad-flash);
+  }
+  .detail-message[data-tone='warn'] {
+    border-color: var(--warn-flash-border);
+    background: var(--warn-flash);
+  }
+  .detail-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: -6px;
   }
 }

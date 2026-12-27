@@ -207,6 +207,26 @@ describe('--json documents', () => {
 `);
   });
 
+  it('plat secrets list, which says on stderr what is declared and not set', async () => {
+    const secrets = [{ name: 'STRIPE_KEY', scope: 'stage', stage: 'prod', updatedAt: AT }];
+    const answer = (more: object) => () =>
+      Response.json({ secrets, declared: ['STRIPE_KEY', 'MAIL_KEY'], missing: ['MAIL_KEY'], ...more });
+    const args = ['secrets', 'list', '--app', 'shop', '--stage', 'prod', '--api-url', 'https://api.test'];
+
+    const plain = fakePlat(answer({}));
+    await plain.run(...args, '--json');
+    expect(JSON.parse(plain.io.out)).toEqual(secrets);
+    expect(lines(plain.io.err)).toEqual(['! MAIL_KEY is declared but not set']);
+
+    const described = fakePlat(
+      answer({ descriptions: { STRIPE_KEY: 'Charges cards', MAIL_KEY: 'Sends the digest' } }),
+    );
+    await described.run(...args);
+    expect(lines(described.io.out)[0]).toMatch(/^name +scope +stage +updated +what for$/);
+    expect(lines(described.io.out)[1]).toMatch(/^STRIPE_KEY +stage +prod .*Charges cards$/);
+    expect(lines(described.io.err)).toEqual(['! MAIL_KEY is declared but not set (Sends the digest)']);
+  });
+
   it('a refusal, with its exit code', async () => {
     await plat.run('stages', '--app', 'gone', '--json', '--api-url', 'https://api.test');
     expect(plat.exitCode).toBe(4);
@@ -287,6 +307,12 @@ describe('--json documents', () => {
         'GET https://shop.example.com/index.html',
       ]),
     );
+    const { body } = deploy.sent.find((s) => s.url.pathname === '/v1/apps/shop/deployments')!;
+    expect(body).toMatchObject({
+      stage: 'prod',
+      files: ['static.zip'],
+      build: [{ name: 'static', ms: expect.any(Number) as unknown }],
+    });
     // The presigned uploads go to S3 without the platform token.
     for (const upload of deploy.sent.filter((s) => s.url.host !== 'api.test'))
       expect(upload.headers.get('authorization')).toBeNull();

@@ -1,0 +1,540 @@
+/* Email: the messages, one open beside them, the addresses mail isn't sent to, and the domain. */
+@reference 'tailwindcss';
+
+@layer pages {
+  .status-dot {
+    display: inline-block;
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--inactive);
+  }
+  .status-dot[data-tone='ok'] {
+    background: var(--ok-mark);
+  }
+  .status-dot[data-tone='warn'] {
+    background: var(--warn-mark);
+  }
+  .status-dot[data-tone='bad'] {
+    background: var(--bad-mark);
+  }
+  .status-dot[data-tone='info'] {
+    background: var(--info-mark);
+  }
+
+  /* ── Email: the day's limit, and a pause ─────────────────────────────── */
+  .mail-today {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--text);
+    font-size: 12px;
+    white-space: nowrap;
+
+    & > .meter {
+      width: 96px;
+    }
+    &[data-tone='warn'] > .meter > span {
+      background: var(--warn-edge);
+    }
+    &[data-tone='bad'] > .meter > span {
+      background: var(--bad-edge);
+    }
+  }
+
+  /* ── Email: messages ─────────────────────────────────────────────────── */
+  .page:has(> .mail-tools) {
+    gap: 0;
+  }
+  .mail-tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px var(--gutter);
+    border-bottom: 1px solid var(--divider);
+
+    & > .filter-field {
+      width: 240px;
+    }
+  }
+  .mail-kept {
+    margin-left: auto;
+    color: var(--text-2);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .mail-gutter {
+    padding: 16px var(--gutter);
+  }
+  .mail-list {
+    transition: opacity var(--motion-fast) var(--ease-responsive);
+  }
+  .mail-list[data-waiting] {
+    opacity: 0.6;
+  }
+  .mail-list > .logs-flash {
+    padding: 12px var(--gutter);
+  }
+  .mail-more {
+    padding: 0 var(--gutter);
+
+    & > .show-more {
+      padding-inline: 0;
+    }
+  }
+  .tbl.mail-table {
+    table-layout: fixed;
+  }
+  .tbl.mail-table :is(th, td) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tbl.mail-table :is(th, td):first-child {
+    padding-left: var(--gutter);
+  }
+  .tbl.mail-table :is(th, td):last-child {
+    padding-right: var(--gutter);
+  }
+  .tbl.mail-table tr:last-child td {
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .mail-c-to {
+    width: 26%;
+  }
+  td.mail-c-to {
+    color: var(--heading);
+  }
+  .mail-c-tag {
+    width: 132px;
+  }
+  td.mail-c-tag > .mono {
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .mail-c-delivery {
+    width: 144px;
+  }
+  .mail-c-sent {
+    width: 124px;
+  }
+  td.mail-c-sent {
+    color: var(--text-2);
+  }
+  .mail-delivery {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  /* A dot for each step, joined by the way between them: filled as far as it got. */
+  .mail-steps {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+
+    & > span {
+      display: inline-flex;
+      align-items: center;
+    }
+    & > span::after {
+      content: '';
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      box-shadow: inset 0 0 0 1.5px var(--muted-edge);
+    }
+    & > span + span::before {
+      content: '';
+      width: 8px;
+      height: 1.5px;
+      background: var(--muted-edge);
+    }
+    & > span[data-reached]::after {
+      background: var(--text-2);
+      box-shadow: none;
+    }
+    & > span[data-reached][data-tone='warn']::after {
+      background: var(--warn-edge);
+    }
+    & > span[data-reached][data-tone='bad']::after {
+      background: var(--bad-edge);
+    }
+  }
+  /* What a message is about stays whole ("New reply: “Re: the reading list for January”"): the template
+     gives it its room, beside an open message or in a narrow window; narrower, a message is two lines. */
+  @container page (max-width: 959px) {
+    .mail-table .mail-c-tag {
+      display: none;
+    }
+  }
+  @container page (max-width: 769px) {
+    .tbl.mail-table,
+    .tbl.mail-table > tbody {
+      display: block;
+    }
+    .tbl.mail-table > thead {
+      @apply sr-only;
+    }
+    .tbl.mail-table > tbody > tr {
+      display: grid;
+      grid-template-areas:
+        'to sent'
+        'subject delivery';
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 2px 12px;
+      align-items: center;
+      padding: 9px var(--gutter);
+      border-bottom: 1px solid var(--divider-2);
+    }
+    .tbl.mail-table > tbody > tr > :is(td, td:first-child, td:last-child) {
+      width: auto;
+      height: auto;
+      padding: 0;
+      border: 0;
+      background: none;
+      box-shadow: none;
+    }
+    .tbl.mail-table > tbody > tr[data-clickable]:hover {
+      background: var(--hover);
+    }
+    .tbl.mail-table > tbody > tr[data-clickable][aria-selected='true'] {
+      background: var(--selected);
+      box-shadow: inset 2px 0 0 var(--selected-border);
+    }
+    .mail-table td.mail-c-to {
+      grid-area: to;
+    }
+    .mail-table td.mail-c-sent {
+      grid-area: sent;
+      font-size: 12px;
+    }
+    .mail-table td.mail-c-subject {
+      grid-area: subject;
+      color: var(--text-2);
+    }
+    .mail-table td.mail-c-delivery {
+      grid-area: delivery;
+      font-size: 12px;
+    }
+    .mail-steps {
+      width: auto;
+    }
+  }
+
+  /* ── Email: a message, beside the list ───────────────────────────────── */
+  .mail-message {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+  .mail-to {
+    overflow-wrap: anywhere;
+  }
+  .mail-callout {
+    display: grid;
+    grid-template-columns: 7px minmax(0, 1fr);
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    background: var(--subtle);
+    line-height: 20px;
+    overflow-wrap: anywhere;
+
+    & > .status-dot {
+      margin-top: 7px;
+    }
+    & b {
+      color: var(--heading);
+      font-weight: 600;
+    }
+  }
+  .mail-callout-links {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .mail-timeline {
+    display: grid;
+
+    & > li {
+      position: relative;
+      display: grid;
+      grid-template-columns: 96px 72px minmax(0, 1fr);
+      align-items: center;
+      gap: 8px;
+      height: 26px;
+      padding-left: 22px;
+    }
+    & > li::after {
+      content: '';
+      position: absolute;
+      left: 0;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted-edge);
+    }
+    & > li:not(:last-child)::before {
+      content: '';
+      position: absolute;
+      top: 17px;
+      left: 3.5px;
+      width: 1px;
+      height: 18px;
+      background: var(--divider);
+    }
+    & > li[data-tone='warn']::after {
+      background: var(--warn-edge);
+    }
+    & > li[data-tone='bad']::after {
+      background: var(--bad-edge);
+    }
+  }
+  .mail-timeline-what {
+    color: var(--heading);
+  }
+  .mail-id,
+  .mail-value,
+  .mail-state {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+  .mail-by:hover .node-name-text {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .mail-preview {
+    display: grid;
+    gap: 10px;
+    padding-top: 16px;
+    border-top: 1px solid var(--divider-2);
+
+    & > h3 {
+      color: var(--heading);
+      font-size: 13px;
+      font-weight: 600;
+    }
+  }
+  .mail-figure {
+    overflow: hidden;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+
+    & > figcaption {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      height: 32px;
+      padding: 0 12px;
+      border-bottom: 1px solid var(--divider);
+      color: var(--text-2);
+      font-size: 12px;
+    }
+    & > figcaption b {
+      color: var(--text);
+      font-weight: 500;
+    }
+  }
+  .mail-blocked {
+    flex: none;
+    margin-left: auto;
+  }
+  /* How long the message is can't be known from out here (the frame is another origin), so it scrolls
+     in its own. A message is drawn light, as mail clients draw it. */
+  .mail-frame {
+    display: block;
+    width: 100%;
+    height: 440px;
+    border: 0;
+    background: #fff;
+    color-scheme: light;
+  }
+  div.mail-frame {
+    background: none;
+  }
+
+  /* ── Email: suppressed addresses, and the domain ─────────────────────── */
+  .mail-suppressed {
+    display: grid;
+    gap: 12px;
+
+    &:focus-visible {
+      border-radius: var(--radius-control);
+      outline-offset: 6px;
+    }
+  }
+  .mail-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    min-height: 28px;
+  }
+  .mail-head-count {
+    color: var(--text-2);
+  }
+  .mail-domain-head {
+    gap: 4px 12px;
+  }
+  .mail-domain-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+  }
+  /* The record's name over its value, where its own column has no room. */
+  .mail-under-name {
+    display: none;
+  }
+  .mail-sender {
+    min-width: 0;
+    color: var(--text-2);
+  }
+  .mail-domain-end {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-left: auto;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .tbl:is(.mail-addresses, .mail-records) :is(th, td):first-child {
+    padding-left: 16px;
+  }
+  .tbl:is(.mail-addresses, .mail-records) :is(th, td):last-child {
+    padding-right: 16px;
+  }
+  td.mail-c-address > a {
+    color: var(--heading);
+  }
+  td.mail-c-address > a:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .mail-c-detail {
+    width: 46%;
+  }
+  td:is(.mail-c-detail, .mail-c-added, .mail-c-why) {
+    color: var(--text-2);
+  }
+  td.mail-c-added {
+    white-space: nowrap;
+  }
+  .mail-c-act {
+    text-align: right;
+  }
+  .mail-note {
+    color: var(--text-2);
+    line-height: 20px;
+  }
+  .tbl.mail-records {
+    table-layout: fixed;
+
+    & .mono {
+      font-size: 12px;
+    }
+  }
+  .mail-c-type {
+    width: 76px;
+  }
+  .mail-c-name {
+    width: 27%;
+  }
+  .mail-c-name .mono {
+    color: var(--text-2);
+  }
+  .mail-records :is(.mail-value > .mono, .mail-found) {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .mail-own {
+    color: var(--heading);
+  }
+  .mail-c-state {
+    width: 144px;
+  }
+  .mail-c-why {
+    width: 20%;
+  }
+  .mail-value-wait {
+    min-height: 24px;
+    padding-right: 28px;
+  }
+  .mail-found {
+    display: block;
+    padding-bottom: 8px;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .mail-sending {
+    padding-left: 4px;
+  }
+  /* As tall with its button still to come. */
+  .section:has(> .mail-health) > .section-head {
+    min-height: 28px;
+  }
+  .mail-health {
+    overflow: hidden;
+  }
+  .mail-chart {
+    padding: 16px;
+    border-top: 1px solid var(--divider);
+  }
+  @container page (max-width: 1000px) {
+    .mail-records .mail-c-why {
+      display: none;
+    }
+    .mail-c-name {
+      width: 34%;
+    }
+  }
+  @media (max-width: 767px) {
+    /* The day's limit gets a line of its own under the tabs. */
+    .subbar:has(.mail-today) {
+      flex-wrap: wrap;
+      height: auto;
+
+      & > .tabs {
+        height: 44px;
+      }
+      & > .subbar-end {
+        flex: 1 0 100%;
+        height: 36px;
+        padding-left: 10px;
+      }
+    }
+    .mail-today {
+      flex: 1;
+    }
+    .mail-today > .meter {
+      flex: 1;
+    }
+    .mail-tools > .filter-field {
+      flex: 1;
+      width: auto;
+    }
+    .mail-kept,
+    .mail-addresses :is(.mail-c-detail, .mail-c-added),
+    .mail-records :is(.mail-c-type, .mail-c-name) {
+      display: none;
+    }
+    .mail-act-word {
+      display: none;
+    }
+    .mail-under-name {
+      display: block;
+      padding-block: 8px 6px;
+      color: var(--text-2);
+    }
+    .mail-c-state {
+      width: 128px;
+    }
+    .mail-domain-end {
+      width: 100%;
+      margin-left: 0;
+    }
+  }
+}

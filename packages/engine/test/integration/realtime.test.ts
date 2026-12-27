@@ -157,7 +157,7 @@ describe.skipIf(!hasEmulator)('realtime stages on the AWS Emulator', () => {
       channels: ['board', 'boards/*'],
     });
     const ns = await namespace();
-    expect(ns?.subscribeAuthModes).toEqual([{ authType: 'API_KEY' }]);
+    expect(ns?.subscribeAuthModes).toEqual([{ authType: 'API_KEY' }, { authType: 'AWS_IAM' }]);
     expect(ns?.publishAuthModes).toEqual([{ authType: 'AWS_IAM' }]);
 
     const policy = await awsOf(engine).clients.iam.send(
@@ -186,7 +186,10 @@ describe.skipIf(!hasEmulator)('realtime stages on the AWS Emulator', () => {
   it('switches subscribers to tokens when the stage turns signed-in', async () => {
     const result = await deploy(signedInManifest);
     expect(result.bindings.realtime?.subscribe).toBe('signed-in');
-    expect((await namespace())?.subscribeAuthModes).toEqual([{ authType: 'AWS_LAMBDA' }]);
+    expect((await namespace())?.subscribeAuthModes).toEqual([
+      { authType: 'AWS_LAMBDA' },
+      { authType: 'AWS_IAM' },
+    ]);
   });
 
   it('deletes the namespace when realtime leaves the config', async () => {

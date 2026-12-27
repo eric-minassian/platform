@@ -11,6 +11,7 @@ import { BrowserHost, BrowserRouter } from 'effect/ui/html';
 import { COLOR_SCHEME_KEY, PREFS_KEY, prefsFrom } from '#domain/prefs';
 import { App } from './App.ts';
 import { AppRoute } from './routes.ts';
+import { isTheirs } from './shell/session.ts';
 import { readRememberedPages } from './shell/stagePages.ts';
 import { viewportFrom } from './shell/viewport.ts';
 
@@ -32,6 +33,16 @@ const parsed = (text: string | null): unknown => {
 
 // A chunk the browser failed to fetch stays failed in its module map: a reload recovers.
 window.addEventListener('vite:preloadError', () => location.reload());
+
+// Back after signing out: what the page had read isn't drawn again, neither from its history entry nor
+// by a browser that kept the page itself, which leaves with nothing on it.
+if (!isTheirs()) history.replaceState(null, '');
+window.addEventListener('pagehide', () => {
+  if (!isTheirs()) document.body.hidden = true;
+});
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted && !isTheirs()) location.reload();
+});
 
 const Main = Layer.suspend(() =>
   BrowserHost.mount(

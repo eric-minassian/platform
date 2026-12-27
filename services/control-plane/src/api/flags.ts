@@ -8,6 +8,7 @@ import {
   BOOLEAN_VARIANTS,
   type Experiment,
   FLAG_NAME_PATTERN,
+  type FlagState,
   type FlagSummary,
   newId,
 } from '@ericminassian/platform-core';
@@ -26,27 +27,51 @@ import {
   updateFlag,
 } from '../flags.ts';
 import type { ExperimentItem, FlagItem } from '../records.ts';
+import { Activity } from '../repos/activity.ts';
 import { StageFlags } from '../repos/stage-flags.ts';
 import { Access, stageOf } from './access.ts';
+import { flagEvent } from './changes.ts';
 
 /** How far back a flag's exposures are counted on its row. */
-const EXPOSURES_MS = 24 * 3_600_000;
+const HOUR_MS = 3_600_000;
+const EXPOSURES_MS = 24 * HOUR_MS;
+
+/** A flag's exposures by variant, an hour at a time from `from`. */
+export interface Exposed {
+  readonly from: number;
+  readonly counts: Readonly<Record<string, ReadonlyArray<number>>>;
+}
 
 /** A flag as the API lists it (pure): its rules, or the defaults of a declared flag nobody set yet. */
 export function flagSummary(
   name: string,
   rule: FlagItem | undefined,
   declared: DeclaredFlags,
-  exposures: Readonly<Record<string, number>> | undefined,
+  exposed: Exposed | undefined,
 ): FlagSummary {
   const variants = declared[name]?.variants ?? rule?.state.variants;
+  const description = declared[name]?.description;
   return {
     name,
+    ...(description ? { description } : {}),
     ...(variants ? { variants: [...variants] } : {}),
     declared: name in declared,
     state: rule?.state ?? defaultRules(declared[name]?.variants),
     ...(rule ? { updatedAt: rule.updatedAt, updatedBy: rule.updatedBy } : {}),
-    exposures: { ...exposures },
+    exposures: Object.fromEntries(
+      Object.entries(exposed?.counts ?? {}).map(([variant, counts]) => [
+        variant,
+        counts.reduce((n, each) => n + each, 0),
+      ]),
+    ),
+    ...(exposed === undefined
+      ? {}
+      : {
+          exposureHours: {
+            from: new Date(exposed.from).toISOString(),
+            counts: Object.fromEntries(Object.entries(exposed.counts).map(([v, counts]) => [v, [...counts]])),
+          },
+        }),
   };
 }
 
@@ -54,6 +79,10 @@ const publicExperiment = ({ app: _, ...experiment }: ExperimentItem): Experiment
 
 const isBoolean = (variants: ReadonlyArray<string>) =>
   variants.length === BOOLEAN_VARIANTS.length && variants.every((v, i) => v === BOOLEAN_VARIANTS[i]);
+
+/** What starting or stopping an experiment changed in its flag's rules, its own part aside. */
+const rulesChanged = (flag: string, before: FlagState, after: FlagState) =>
+  flagEvent(flag, before, after).changes?.filter((c) => c.path !== 'experiment');
 
 const changedMeanwhile = (name: string) =>
   new Conflict({ code: 'changed', message: `flag ${name} changed meanwhile; read it again and retry` });
@@ -63,6 +92,7 @@ export const FlagsLive = HttpApiBuilder.group(
   'flags',
   Effect.fn(function* (handlers) {
     const access = yield* Access;
+    const activity = yield* Activity;
     const analytics = yield* Analytics;
     const flags = yield* Flags;
     const flagRepo = yield* StageFlags;
@@ -80,7 +110,12 @@ export const FlagsLive = HttpApiBuilder.group(
 
     const exposuresOf = Effect.fnUntraced(function* (app: string, stage: string) {
       const now = yield* Clock.currentTimeMillis;
-      return yield* analytics.exposures(app, stage, now - EXPOSURES_MS, now);
+      const from = now - EXPOSURES_MS;
+      const byFlag = yield* analytics.exposures(app, stage, from, now);
+      return (flag: string): Exposed | undefined => {
+        const counts = byFlag.get(flag);
+        return counts === undefined ? undefined : { from: Math.floor(from / HOUR_MS) * HOUR_MS, counts };
+      };
     });
 
     /** A flag's rules and declaration; not found when it has neither. */
@@ -121,7 +156,7 @@ export const FlagsLive = HttpApiBuilder.group(
         const names = [...new Set([...Object.keys(declared), ...byName.keys()])].toSorted();
         return {
           stage,
-          flags: names.map((name) => flagSummary(name, byName.get(name), declared, exposures.get(name))),
+          flags: names.map((name) => flagSummary(name, byName.get(name), declared, exposures(name))),
         };
       }),
 
@@ -148,8 +183,14 @@ export const FlagsLive = HttpApiBuilder.group(
         yield* flags
           .save(item, rule)
           .pipe(Effect.catchTag('FlagChanged', () => changedMeanwhile(params.flag)));
+        // One nobody had set was its declaration's defaults: that's what reverting goes back to.
+        yield* activity.record(app, {
+          stage,
+          actor: member.github,
+          ...flagEvent(params.flag, current, next),
+        });
         const exposures = yield* exposuresOf(app, stage);
-        return flagSummary(params.flag, item, declared, exposures.get(params.flag));
+        return flagSummary(params.flag, item, declared, exposures(params.flag));
       }),
 
       remove: Effect.fn('flags.remove')(function* ({ params, query }) {
@@ -173,7 +214,16 @@ export const FlagsLive = HttpApiBuilder.group(
             if (!('error' in stopped)) yield* flagRepo.putExperiment({ ...x.value, ...stopped.experiment });
           }
         }
-        return yield* flags.remove(app, stage, params.flag);
+        yield* flags.remove(app, stage, params.flag);
+        // Its experiment is over: rules that came back would name one that isn't running.
+        const { experiment: _over, ...rules } = rule.state;
+        return yield* Effect.asVoid(
+          activity.record(app, {
+            stage,
+            actor: member.github,
+            ...flagEvent(params.flag, rules, undefined),
+          }),
+        );
       }),
 
       experiments: Effect.fn('flags.experiments')(function* ({ params, query }) {
@@ -229,6 +279,13 @@ export const FlagsLive = HttpApiBuilder.group(
           .save(item, rule)
           .pipe(Effect.catchTag('FlagChanged', () => changedMeanwhile(params.flag)));
         yield* flagRepo.putExperiment({ app, ...started.experiment });
+        yield* activity.record(app, {
+          stage,
+          actor: member.github,
+          kind: 'experiment.start',
+          target: params.flag,
+          changes: rulesChanged(params.flag, current, started.state),
+        });
         return started.experiment;
       }),
 
@@ -253,6 +310,14 @@ export const FlagsLive = HttpApiBuilder.group(
             .pipe(Effect.catchTag('FlagChanged', () => changedMeanwhile(x.flag)));
         }
         yield* flagRepo.putExperiment({ app, ...stopped.experiment });
+        yield* activity.record(app, {
+          stage,
+          actor: member.github,
+          kind: 'experiment.stop',
+          target: x.flag,
+          changes: rulesChanged(x.flag, state, stopped.state),
+          ...(payload.ship === undefined ? {} : { note: `Shipped ${payload.ship}` }),
+        });
         return stopped.experiment;
       }),
 

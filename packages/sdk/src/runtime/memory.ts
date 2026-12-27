@@ -153,6 +153,7 @@ export const memoryEmail = (
           subject: message.subject,
           text: message.text,
           ...(message.html !== undefined ? { html: message.html } : {}),
+          ...(message.tag !== undefined ? { tag: message.tag } : {}),
         });
         return { id };
       }),

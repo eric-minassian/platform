@@ -1,15 +1,19 @@
 /**
- * Every 5 minutes: fail deployments whose deploy job died.
+ * Every 5 minutes: fail deployments and destroys whose job died.
  *
- * The deploy job runs in the worker, so a Lambda timeout, out-of-memory kill
- * or a lost async invoke leaves nothing to mark the deployment finished. The
- * stage would then show `deploying` forever and the CLI would poll until it
- * gave up. A job can't outlive the worker's 15-minute limit, so anything still
- * `queued`/`running` well past that is dead.
+ * The job runs in the worker, so a Lambda timeout, out-of-memory kill or a
+ * lost async invoke leaves nothing to mark the deployment finished. The stage
+ * would then show `deploying` (or `destroying`) forever and the CLI would poll
+ * until it gave up. A job can't outlive the worker's 15-minute limit, so
+ * anything still `queued`/`running` well past that is dead.
+ *
+ * An app being deleted whose last stage is gone goes too, where the job that
+ * destroyed that stage didn't get to it (removal.ts).
  */
 import type { DeploymentStatus } from '@ericminassian/platform-core';
 import { Clock, Context, Effect, Layer } from 'effect';
 import type { DeploymentSummary, StageItem } from '../records.ts';
+import { Removal } from '../removal.ts';
 import { Deployments } from '../repos/deployments.ts';
 import { Stages } from '../repos/stages.ts';
 
@@ -32,29 +36,38 @@ export function stuckDeployments(
   return deployments.filter((d) => d.stage === stage && IN_FLIGHT.has(d.status) && startedAt(d) < cutoff);
 }
 
-/** Stages left in `deploying` since before the cutoff (pure). */
-export function suspectStages(stages: ReadonlyArray<StageItem>, now: number): StageItem[] {
+/** Stages left in `status` since before the cutoff (pure). */
+export function suspectStages(
+  stages: ReadonlyArray<StageItem>,
+  now: number,
+  status: 'deploying' | 'destroying' = 'deploying',
+): StageItem[] {
   const cutoff = now - STUCK_AFTER_MS;
-  return stages.filter((s) => s.status === 'deploying' && Date.parse(s.updatedAt) < cutoff);
+  return stages.filter((s) => s.status === status && Date.parse(s.updatedAt) < cutoff);
 }
 
 export class Watchdog extends Context.Service<
   Watchdog,
   {
-    /** Fails stuck deployments and frees their stages; answers `app/stage/id` of each failed deployment. */
+    /**
+     * Fails stuck deployments and frees their stages, and those of stuck destroys, then removes the
+     * apps whose deletion that left unfinished; answers `app/stage/id` of each failed deployment.
+     */
     readonly run: Effect.Effect<{ readonly failed: ReadonlyArray<string> }>;
   }
 >()('@ericminassian/platform-control-plane/Watchdog') {
-  static readonly layer: Layer.Layer<Watchdog, never, Deployments | Stages> = Layer.effect(
+  static readonly layer: Layer.Layer<Watchdog, never, Deployments | Removal | Stages> = Layer.effect(
     Watchdog,
     Effect.gen(function* () {
       const deploymentRepo = yield* Deployments;
+      const removal = yield* Removal;
       const stageRepo = yield* Stages;
 
       const run = Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         const failed: string[] = [];
-        for (const stage of suspectStages(yield* stageRepo.listAll, now)) {
+        const stages = yield* stageRepo.listAll;
+        for (const stage of suspectStages(stages, now)) {
           const deployments = yield* deploymentRepo.list(stage.app, 50, stage.stage);
           // A newer deployment that is still within its time budget owns the stage.
           const fresh = deployments.some(
@@ -82,6 +95,16 @@ export class Watchdog extends Context.Service<
             Effect.annotateLogs({ app: stage.app, stage: stage.stage }),
           );
         }
+        for (const stage of suspectStages(stages, now, 'destroying')) {
+          yield* stageRepo.update(stage.app, stage.stage, {
+            status: 'failed',
+            destroyError: 'the destroy job stopped without finishing (worker timeout or crash)',
+          });
+          yield* Effect.logWarning('recovered a stuck destroy').pipe(
+            Effect.annotateLogs({ app: stage.app, stage: stage.stage }),
+          );
+        }
+        yield* removal.finishAll;
         return { failed };
       }).pipe(Effect.withSpan('Watchdog.run'));
 

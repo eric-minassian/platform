@@ -265,6 +265,20 @@ export function vaultUnchanged(app: string, change: VaultChange): Effect.Effect<
 }
 
 /**
+ * The control plane's jobs deploy, roll back and destroy any app's stage, and check nothing: the API
+ * did before it sent them. So nobody writes one by hand, whoever manages the control plane's app.
+ */
+export function ownJobsOnly(app: string): Effect.Effect<void, Forbidden> {
+  if (app !== platformNames.controlPlaneApp) return Effect.void;
+  return Effect.fail(
+    new Forbidden({
+      code: 'platform_owned',
+      message: `${app}'s jobs act on every app: only the platform sends them`,
+    }),
+  );
+}
+
+/**
  * Adopting a name (`CreateAppRequest.adopt`) takes one that `reservedAppNames`
  * holds or the root zone answers elsewhere, which only admins may: a member
  * could otherwise claim a name that serves something else.

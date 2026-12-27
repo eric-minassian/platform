@@ -10,7 +10,9 @@
  * most requests and jobs fold their spans into a count (`traceSampled`).
  */
 import { Schema } from 'effect';
+import { CollectionDefinition } from './collections.ts';
 import { fingerprint, fnv1a } from './fingerprint.ts';
+import { CallTally } from './uses.ts';
 
 export const TelemetryKind = Schema.Literals([
   'req',
@@ -27,6 +29,7 @@ export const TelemetryKind = Schema.Literals([
   'call',
   'exposure',
   'replay',
+  'coll',
 ]);
 export type TelemetryKind = typeof TelemetryKind.Type;
 
@@ -85,6 +88,20 @@ const unwrittenSpans = {
   callMs: Schema.optional(Schema.Finite),
 };
 
+/**
+ * On a `req` or `job` line: every call it made to a part of the stage or another host, and every
+ * flag it evaluated, tallied (`uses.ts`), whether or not its spans were written. The processor adds
+ * them up by hour.
+ */
+const callTallies = { uses: Schema.optional(Schema.Array(CallTally)) };
+
+/** Characters of a job's payload its line keeps, as JSON; a longer one is cut, and `payloadCut` says so. */
+export const JOB_PAYLOAD_LOG_CHARS = 2_000;
+/** Characters of it the runs list shows. */
+export const JOB_PAYLOAD_PREVIEW_CHARS = 120;
+/** Characters a `job` line's `said` keeps. */
+export const JOB_SAID_CHARS = 200;
+
 export const RequestEvent = Schema.Struct({
   ...base,
   t: Schema.Literal('req'),
@@ -104,6 +121,7 @@ export const RequestEvent = Schema.Struct({
   /** The browser session that made the call (`SESSION_HEADER`, sent by the analytics agent). */
   sid: Schema.optional(Schema.String),
   ...unwrittenSpans,
+  ...callTallies,
 });
 export type RequestEvent = typeof RequestEvent.Type;
 
@@ -136,7 +154,13 @@ export const JobEvent = Schema.Struct({
   attempt: Schema.optional(Schema.Finite),
   /** What happens after a failed run: tried again later, or moved to the dead-letter queue. */
   next: Schema.optional(Schema.Literals(['retry', 'dead'])),
+  /** The error a failed run ended with (`Name: message`), or the last line a run that worked logged. */
+  said: Schema.optional(Schema.String),
+  /** What it was given, as JSON (`JOB_PAYLOAD_LOG_CHARS`), unless its config says `logPayload: false`. */
+  payload: Schema.optional(Schema.String),
+  payloadCut: Schema.optional(Schema.Literal(true)),
   ...unwrittenSpans,
+  ...callTallies,
 });
 export type JobEvent = typeof JobEvent.Type;
 
@@ -304,6 +328,14 @@ export const ExposureEvent = Schema.Struct({
 });
 export type ExposureEvent = typeof ExposureEvent.Type;
 
+/** How the app defines a collection: written the first time a process uses it (`collections.ts`). */
+export const CollectionEvent = Schema.Struct({
+  ...base,
+  t: Schema.Literal('coll'),
+  def: CollectionDefinition,
+});
+export type CollectionEvent = typeof CollectionEvent.Type;
+
 /** A replay chunk was stored (`names.replayKey`). */
 export const ReplayEvent = Schema.Struct({
   ...base,
@@ -330,6 +362,7 @@ export const TelemetryEvent = Schema.Union([
   CallEvent,
   ExposureEvent,
   ReplayEvent,
+  CollectionEvent,
 ]);
 export type TelemetryEvent = typeof TelemetryEvent.Type;
 
@@ -353,7 +386,7 @@ export const TELEMETRY_BATCH_RETENTION_DAYS = 14;
 
 /** Account-level subscription filter: only aggregate-worthy kinds reach the processor. */
 export const TELEMETRY_FILTER_PATTERN =
-  '{ ($._p = 1) && (($.t = "req") || ($.t = "err") || ($.t = "job") || ($.t = "metric") || ($.t = "limit") || ($.t = "env") || ($.t = "view") || ($.t = "leave") || ($.t = "track") || ($.t = "call") || ($.t = "exposure")) }';
+  '{ ($._p = 1) && (($.t = "req") || ($.t = "err") || ($.t = "job") || ($.t = "metric") || ($.t = "limit") || ($.t = "env") || ($.t = "view") || ($.t = "leave") || ($.t = "track") || ($.t = "call") || ($.t = "exposure") || ($.t = "coll")) }';
 
 // ---------------------------------------------------------------------------
 // Span sampling
@@ -484,6 +517,33 @@ export function bucketStart(ts: number, res: Resolution): number {
   return Math.floor(ts / RESOLUTION_MS[res]) * RESOLUTION_MS[res];
 }
 
+/** How far back rows of a resolution reach. */
+export const storedHorizonMs = (res: Resolution): number => RESOLUTION_TTL_DAYS[res] * RESOLUTION_MS['1d'];
+
+/** The resolution that has a few hundred buckets at most over a range. */
+export const autoResolution = (from: number, to: number): Resolution =>
+  to - from <= 6 * RESOLUTION_MS['1h'] ? '1m' : to - from <= 14 * RESOLUTION_MS['1d'] ? '1h' : '1d';
+
+/** `res`, or the finest coarser one whose rows are still there since `from`. */
+export const keptResolution = (res: Resolution, from: number, now: number): Resolution => {
+  if (res === '1m' && from >= now - storedHorizonMs('1m')) return '1m';
+  return res !== '1d' && from >= now - storedHorizonMs('1h') ? '1h' : '1d';
+};
+
+/**
+ * What a count over a range covers: the whole buckets it touches of the rows that are added up, up to now
+ * where the last isn't over.
+ */
+export const countedRange = (
+  { from, to }: { readonly from: number; readonly to: number },
+  now: number,
+): { readonly from: number; readonly to: number; readonly res: Resolution } => {
+  const res = keptResolution(autoResolution(from, to), from, now);
+  const start = bucketStart(from, res);
+  const end = bucketStart(to - 1, res) + RESOLUTION_MS[res];
+  return { from: start, to: Math.max(start, Math.min(end, now)), res };
+};
+
 /**
  * Telemetry table keys. `pk` groups one series family for one stage at one
  * resolution; `sk` starts with the bucket time so a Query with `BETWEEN`
@@ -508,9 +568,28 @@ export function bucketStart(ts: number, res: Resolution): number {
  * - `v#<app>#<stage>#<res>`  sk `<iso>`           edge traffic from the router's access log, every
  *                                                  request to the stage's host (files, server,
  *                                                  stores) but health checks: req, s2xx, s3xx,
- *                                                  s4xx, s5xx, and pages (`isPageView`). Since
+ *                                                  s4xx, s5xx, pages (`isPageView`), and hits (answered
+ *                                                  from the edge's cache); per public store,
+ *                                                  `store:<name>` and `storehit:<name>`. Since
  *                                                  November 2026; written up to an hour late
  * - `e#<app>#<stage>`        sk `<fingerprint>`   error groups: count, firstSeen, lastSeen, sample, status
+ * - `x#<app>#<stage>`        sk `<iso hour>`      what called what (`uses.ts`), every pair in one row, so a
+ *                                                  busy stage writes one row a batch and not one per pair:
+ *                                                  `n|<from>|<mode>|<to>` calls, `e|…` errors, `m|…` ms, and
+ *                                                  for hosts `s|…|<status>`; and which flags were
+ *                                                  evaluated, `f|<from>|<flag>`; kept 35 days
+ * - `xm#<app>#<stage>`       sk `<iso minute>`    the same by the minute, for a range of a few hours; kept 3
+ *                                                  days
+ * - `xd#<app>#<stage>`       sk `<iso day>`       the same over a day that has ended, which the first read
+ *                                                  of a long range adds up from the hours; or `late`, put
+ *                                                  there when lines came in after that: add it up again
+ * - `coll#<app>#<stage>`     sk `<collection>`    the live deployment's `CollectionDefinition` and the
+ *                                                  newest other's (`said`: `def` as JSON, `rev`, `at`)
+ * - `ac#<app>`               sk `<iso>#<id>`      an `ActivityEvent` (activity.ts), kept `ACTIVITY_DAYS`
+ * - `ic#<app>`               sk `-`               how many issues need attention: open, firing, secrets, as
+ *                                                  counted `at`; `changed` when a change made it outdated
+ * - `em#<app>#<stage>`       sk `<iso>#<ses id>`  a sent message (`SentEmail`) and its delivery events,
+ *                                                  kept `EMAIL_MESSAGE_DAYS`; `emid#<ses id>` sk `-` finds it
  * - `u#<app>#<stage>`        sk `<iso>`           uptime: ok, source (`traffic`: req, s5xx; `check`, or none on
  *                                                  rows before traffic counted: status, ms)
  * - `a#<app>#<stage>`        sk `<iso>#<ruleId>`  alert rule state changes (`AlertEvent` fields but `ts`),
@@ -574,6 +653,14 @@ export const telemetryKeys = {
   edge: (app: string, stage: string, res: Resolution) => `v#${app}#${stage}#${res}`,
   errors: (app: string, stage: string) => `e#${app}#${stage}`,
   uptime: (app: string, stage: string) => `u#${app}#${stage}`,
+  uses: (app: string, stage: string) => `x#${app}#${stage}`,
+  usesMinute: (app: string, stage: string) => `xm#${app}#${stage}`,
+  usesDay: (app: string, stage: string) => `xd#${app}#${stage}`,
+  collections: (app: string, stage: string) => `coll#${app}#${stage}`,
+  activity: (app: string) => `ac#${app}`,
+  issueCounts: (app: string) => `ic#${app}`,
+  emailMessages: (app: string, stage: string) => `em#${app}#${stage}`,
+  emailMessage: (id: string) => `emid#${id}`,
   alerts: (app: string, stage: string) => `a#${app}#${stage}`,
   /**
    * Email usage: sk `YYYY-MM-DD` (UTC), `n` recipients sent. The SDK writes it
@@ -735,6 +822,7 @@ export const EDGE_LOG_FIELDS = [
   'cs-uri-stem',
   'sc-status',
   'sc-content-type',
+  'x-edge-result-type',
 ] as const;
 
 /** One access log record, as `EDGE_LOG_FIELDS` deliver it. */
@@ -745,6 +833,8 @@ export const EdgeLogRecord = Schema.Struct({
   'cs-uri-stem': Schema.String,
   'sc-status': Schema.String,
   'sc-content-type': Schema.optional(Schema.String),
+  /** `Hit`, `RefreshHit`, `Miss`, … Absent from records before the console showed cache hits. */
+  'x-edge-result-type': Schema.optional(Schema.String),
 });
 export type EdgeLogRecord = typeof EdgeLogRecord.Type;
 

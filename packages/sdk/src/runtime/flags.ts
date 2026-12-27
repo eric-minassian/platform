@@ -13,6 +13,7 @@ import { Cache, Duration, Effect, Option, Ref, Schema } from 'effect';
 import { Bindings } from './bindings.ts';
 import { AwsClients, aws } from './clients.ts';
 import { RequestContext } from './context.ts';
+import { evaluated } from './tallies.ts';
 import { line } from './telemetry.ts';
 import { sdkSpan } from './tracer.ts';
 
@@ -77,6 +78,8 @@ export const makeFlagRules = Effect.gen(function* () {
   const evaluate = Effect.fnUntraced(function* (name: string, unit: FlagUnit) {
     if (!b.flags)
       return yield* Effect.die(new Error(`This app declares no flags. Add \`flags\` to ${APP_CONFIG_FILE}.`));
+    const held = (yield* RequestContext)?.spans;
+    if (held && !held.ended) evaluated(held.flags, name);
     const local = b.flags.local;
     if (local && Object.hasOwn(local, name)) return fixed(local[name]!);
     const state = local ? undefined : (yield* Cache.get(rules, b.flags.table))?.flags[name];

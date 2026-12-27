@@ -1,0 +1,407 @@
+/* Realtime: the channels, and one with what's published to it as it happens. */
+@layer pages {
+  /* ── Realtime: a channel's messages, and the rail beside them ────────── */
+  .page:has(> .rt) {
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .rt {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) var(--inspector);
+    min-height: 0;
+  }
+  /* An open message takes the rail's place, in the frame's own column. */
+  .rt[data-open] {
+    grid-template-columns: minmax(0, 1fr);
+
+    & > .rt-rail {
+      display: none;
+    }
+  }
+  .rt-tap {
+    container: tap / inline-size;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    min-width: 0;
+    min-height: 0;
+  }
+  .rt-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    height: 44px;
+    padding: 0 12px 0 var(--gutter);
+    border-bottom: 1px solid var(--divider);
+
+    & > .status {
+      flex: none;
+      color: var(--heading);
+      font-weight: 500;
+    }
+    & > :is(.seg, .rt-types) {
+      margin-left: auto;
+    }
+  }
+  /* Whatever kinds there are, the controls end the bar. */
+  .rt-bar > :nth-last-child(2):not(.seg, .rt-types) {
+    margin-right: auto;
+  }
+  .rt-pause {
+    flex: none;
+  }
+  .rt-id {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .rt-narrow {
+    display: flex;
+    flex: 0 1 auto;
+    align-items: center;
+    min-width: 0;
+    color: var(--heading);
+    font-weight: 500;
+
+    & > input {
+      min-width: 2ch;
+      max-width: 26ch;
+      height: 28px;
+      padding: 0 2px;
+      border-radius: var(--radius-control);
+      outline: none;
+      background: transparent;
+      color: inherit;
+      font-weight: inherit;
+      field-sizing: content;
+    }
+    @supports not (field-sizing: content) {
+      & > input {
+        width: 15ch;
+      }
+    }
+    & > input::placeholder {
+      color: inherit;
+      opacity: 1;
+    }
+    & > input[aria-invalid] {
+      color: var(--bad);
+    }
+    & > .icon {
+      flex: none;
+      margin-left: 4px;
+      color: var(--text-2);
+    }
+    &:has(> input:focus-visible) {
+      border-radius: var(--radius-control);
+      box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+  }
+  /* Laid out from its end, so it stays at the newest message until it's scrolled up. */
+  .rt-log {
+    display: flex;
+    flex-direction: column-reverse;
+    min-height: 0;
+    overflow: auto;
+  }
+  .rt-log > * {
+    flex: none;
+    margin-bottom: auto;
+  }
+  .rt-none {
+    padding: 0 var(--gutter);
+  }
+  .tbl.rt-table {
+    table-layout: fixed;
+  }
+  .tbl.rt-table :is(th, td) {
+    height: 32px;
+    padding-block: 0;
+    overflow: hidden;
+    font-size: 12px;
+    line-height: 20px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tbl.rt-table th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--surface);
+  }
+  .tbl.rt-table :is(th, td):first-child {
+    padding-left: var(--gutter);
+  }
+  .tbl.rt-table :is(th, td):last-child {
+    padding-right: var(--gutter);
+  }
+  .rt-c-time {
+    width: 132px;
+  }
+  .rt-c-from {
+    width: 112px;
+  }
+  .rt-c-type {
+    width: 92px;
+  }
+  .rt-c-size {
+    width: 88px;
+  }
+  .rt-table td:is(.rt-c-time, .rt-c-payload, .rt-c-size) {
+    font-family: var(--font-code);
+  }
+  .rt-table td:is(.rt-c-time, .rt-c-type, .rt-c-size) {
+    color: var(--text-2);
+  }
+  .rt-table td.rt-c-from {
+    color: var(--heading);
+  }
+  .rt-table tr[data-fresh] {
+    animation: rt-in 900ms var(--ease-responsive);
+  }
+  @keyframes rt-in {
+    from {
+      background: var(--hover);
+    }
+  }
+  .tbl.rt-table .rt-gap > td {
+    color: var(--text-2);
+    text-align: center;
+  }
+  .rt-foot {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    height: 36px;
+    padding: 0 var(--gutter);
+    border-top: 1px solid var(--divider);
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .rt-unstored {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+  }
+  .rt-rail {
+    display: grid;
+    gap: 28px;
+    align-content: start;
+    min-height: 0;
+    overflow: auto;
+    padding: 16px 16px 24px;
+    border-left: 1px solid var(--divider);
+  }
+  .rt-section {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+  }
+  .rt-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 24px;
+
+    & > .t-secondary {
+      font-size: 12px;
+    }
+    & > :nth-child(2):is(button) {
+      margin-left: auto;
+    }
+  }
+  .rt-figures {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    color: var(--text-2);
+    font-size: 12px;
+
+    & b {
+      color: var(--heading);
+      font-weight: 500;
+    }
+  }
+  .rt-from {
+    display: grid;
+
+    & > li {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-width: 0;
+      min-height: 32px;
+      font-size: 12px;
+    }
+    & > li + li {
+      border-top: 1px solid var(--divider-2);
+    }
+    & > li > :last-child {
+      flex: none;
+    }
+  }
+  .rt-from-wait {
+    min-height: 32px;
+    font-size: 12px;
+    line-height: 32px;
+  }
+  .rt-from-name {
+    min-width: 0;
+  }
+  .rt-by {
+    display: flex;
+    gap: 6px;
+  }
+  .rt-from-name:hover .node-name-text {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .rt-to {
+    display: flex;
+    align-items: center;
+    border: 1px solid var(--input-border);
+    border-radius: var(--radius-control);
+    background: var(--input);
+
+    & > span {
+      padding-left: 10px;
+      color: var(--text-2);
+    }
+    & > input {
+      flex: 1;
+      min-width: 0;
+      height: 30px;
+      padding: 0 10px 0 0;
+      outline: none;
+      background: transparent;
+      color: var(--heading);
+    }
+    &:focus-within {
+      border-color: var(--input-focus);
+      box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+  }
+  .rt-publish {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+  }
+  .rt-message {
+    display: grid;
+    gap: 20px;
+  }
+  @media (max-width: 1279px) {
+    .rt {
+      grid-template-columns: minmax(0, 1fr) clamp(300px, 34vw, var(--inspector));
+    }
+  }
+  /* A narrow tap gives the payload the size's room. */
+  @container tap (max-width: 720px) {
+    .rt-c-size {
+      display: none;
+    }
+    .rt-c-time {
+      width: 120px;
+    }
+  }
+  @container tap (max-width: 560px) {
+    .rt-bar {
+      flex-wrap: wrap;
+      gap: 8px 10px;
+      height: auto;
+      padding: 8px var(--gutter);
+
+      & > :is(.seg, .rt-types) {
+        order: 5;
+        margin-left: 0;
+      }
+      & > .rt-pause {
+        margin-left: auto;
+      }
+      & > :nth-last-child(2):not(.seg, .rt-types) {
+        margin-right: 0;
+      }
+    }
+  }
+  /* One column: the messages, then what was beside them. The page scrolls, and the messages in it. */
+  @media (max-width: 1023px) {
+    .page[data-fill]:has(> .rt) {
+      height: auto;
+      min-height: 0;
+    }
+    .frame-body:has(> .page[data-fill] > .rt) {
+      overflow: auto;
+    }
+    .rt,
+    .rt[data-open] {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .rt[data-open] > .rt-rail {
+      display: grid;
+    }
+    .rt-tap {
+      grid-template-rows: auto auto auto;
+    }
+    .rt-log {
+      height: 56vh;
+    }
+    .rt-rail {
+      border-top: 1px solid var(--divider);
+      border-left: 0;
+      padding: 20px var(--gutter) 32px;
+    }
+  }
+  /* No room for a payload beside the rest of its line: it takes a line of its own. */
+  @container tap (max-width: 560px) {
+    .tbl.rt-table,
+    .tbl.rt-table > tbody {
+      display: block;
+    }
+    .tbl.rt-table > thead {
+      display: none;
+    }
+    .tbl.rt-table > tbody > tr {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      grid-template-areas: 'time from type' 'payload payload payload';
+      column-gap: 10px;
+      padding: 6px var(--gutter);
+      border-bottom: 1px solid var(--divider-2);
+    }
+    .tbl.rt-table > tbody > tr > :is(td, td:first-child, td:last-child) {
+      width: auto;
+      height: auto;
+      padding: 0;
+      border: 0;
+      background: none;
+      box-shadow: none;
+    }
+    .tbl.rt-table > tbody > tr[data-clickable]:hover {
+      background: var(--hover);
+    }
+    .tbl.rt-table > tbody > tr[data-clickable][aria-selected='true'] {
+      background: var(--selected);
+      box-shadow: inset 2px 0 0 var(--selected-border);
+    }
+    .rt-table td.rt-c-time {
+      grid-area: time;
+    }
+    .rt-table td.rt-c-from {
+      display: block;
+      grid-area: from;
+    }
+    .rt-table td.rt-c-type {
+      grid-area: type;
+    }
+    .rt-table td.rt-c-payload {
+      grid-area: payload;
+    }
+    .tbl.rt-table > tbody > tr.rt-gap {
+      display: block;
+    }
+  }
+}

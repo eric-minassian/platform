@@ -17,6 +17,7 @@
  */
 import { Context, Schema, SchemaGetter } from 'effect';
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiMiddleware, HttpApiSchema } from 'effect/http-api';
+import { ActivityGroup, ActivityResponse } from './activity.ts';
 import {
   AnalyticsDimension,
   AnalyticsFilters,
@@ -25,7 +26,10 @@ import {
   BreakdownResponse,
   EventPropNamesResponse,
   EventPropsResponse,
+  EventSeriesResponse,
   EventsResponse,
+  EventUsersResponse,
+  EventWhere,
   Experiment,
   ExperimentResults,
   ExperimentsResponse,
@@ -43,15 +47,19 @@ import {
   StopExperimentRequest,
   UpdateFlagRequest,
   VitalElementsResponse,
+  VitalName,
   VitalsResponse,
+  VitalVisitsResponse,
 } from './analytics-api.ts';
 import {
+  AppDeleting,
   AccessToken,
   AdminOverview,
   ApiErrorBody,
   AppAccess,
   AppRecord,
   AppSummary,
+  Board,
   CliLoginRequest,
   CliLoginResponse,
   CostResponse,
@@ -69,13 +77,22 @@ import {
   CustomMetricsResponse,
   DataCollections,
   DataPage,
+  DataQueryRequest,
+  DataQueryResponse,
+  DataWriteRequest,
+  DataWriteResponse,
+  DeploymentImpact,
   DeploymentRecord,
+  DomainsResponse,
+  EmailBodyResponse,
+  EmailDomainResponse,
+  EmailEventType,
+  SentEmailsResponse,
   EmailSending,
   EdgeFloorResponse,
   EmailStatsResponse,
   ErrorGroup,
   ErrorOccurrencesResponse,
-  ErrorsOccurrencesResponse,
   ErrorStatus,
   InsightsRequest,
   InsightsResponse,
@@ -92,30 +109,44 @@ import {
   PublicAppsResponse,
   PutSecretRequest,
   QueueStats,
+  RealtimeMessage,
+  RealtimePublishRequest,
   RealtimeStatsResponse,
   type RepoVisibility,
   RollbackRequest,
   RollbackResponse,
   RouteStats,
+  SaveBoardRequest,
   SecretsResponse,
+  SendJobRequest,
+  SendJobResponse,
   SeriesResponse,
   SetAppAccessRequest,
   SetOrgMemberRequest,
   StageDestroyed,
   StageDestroying,
   StageRecord,
+  StorageDeleteRequest,
+  StoredObject,
   StorageResponse,
+  StorageUploadedRequest,
+  StorageUploadRequest,
+  StorageUploadResponse,
+  StorageUsageResponse,
+  SuppressedAddress,
   SuppressedResponse,
+  SuppressRequest,
   TraceResponse,
   TracesResponse,
   UpdateAppRequest,
-  UpdateErrorRequest,
   UpdateOrgRequest,
   UptimePoint,
   UrlResponse,
 } from './api.ts';
 import type { MemberRole } from './config.ts';
 import {
+  ALERT_WINDOWS,
+  AlertCondition,
   AlertHistoryResponse,
   AlertRule,
   AlertRuleInput,
@@ -125,15 +156,22 @@ import {
   SeriesQuery,
   TraceFilters,
 } from './explore.ts';
+import { IssueDetail, IssuesResponse, UpdateIssueRequest } from './issues.ts';
 import { APP_NAME_PATTERN, validateAppName, validateStageName } from './naming.ts';
+import { UsesResponse } from './uses.ts';
 
 // ---------------------------------------------------------------------------
 // Errors: one class per status, each encoded as `{ error: { code, message } }`
 // ---------------------------------------------------------------------------
 
-type ErrorFields = { readonly code: string; readonly message: string };
+type ErrorFields = {
+  readonly code: string;
+  readonly message: string;
+  readonly current?: unknown;
+  readonly gone?: unknown;
+};
 
-/** The wire schema for an error class: its `code`/`message` nested under `error`, answered with `status`. */
+/** The wire schema for an error class: its fields nested under `error`, answered with `status`. */
 const onTheWire = <
   Tag extends string,
   S extends Schema.Codec<ErrorFields, ErrorFields & { readonly _tag: Tag }>,
@@ -146,7 +184,14 @@ const onTheWire = <
     Schema.decodeTo(error, {
       // The class decodes the code: one it doesn't name is a body this API never answers.
       decode: SchemaGetter.transform((body) => ({ _tag: tag, ...body.error })),
-      encode: SchemaGetter.transform(({ code, message }) => ({ error: { code, message } })),
+      encode: SchemaGetter.transform(({ code, message, current, gone }) => ({
+        error: {
+          code,
+          message,
+          ...(current === undefined ? {} : { current }),
+          ...(gone === undefined ? {} : { gone }),
+        },
+      })),
     }),
     HttpApiSchema.status(status),
   );
@@ -208,7 +253,9 @@ export class NotFound extends Schema.TaggedError<NotFound, { readonly brand: uni
  * 409: `exists`, `dns_conflict`, `has_stages`, `has_apps`, `last_owner`, `changed`, `already_started`,
  * `rollback_failed`, `redrive_failed`, `discard_failed`, `paused_by_aws`, `not_protected` (an
  * access token for an open stage), for flags `declared`, `undeclared`, `experiment_running` and
- * `stopped`, and `demo` (what the demo API doesn't do).
+ * `stopped`, and `demo` (what the demo API doesn't do). A document write's `changed` and `exists`
+ * carry `current`: the documents in the way as they are now (`DataDocument[]`), and `gone`: the keys
+ * of those deleted since (`DocumentKey[]`).
  */
 export class Conflict extends Schema.TaggedError<Conflict, { readonly brand: unique symbol }>()('Conflict', {
   code: Schema.Literals([
@@ -231,6 +278,8 @@ export class Conflict extends Schema.TaggedError<Conflict, { readonly brand: uni
     'demo',
   ]),
   message: Schema.String,
+  current: Schema.optional(Schema.Unknown),
+  gone: Schema.optional(Schema.Unknown),
 }) {}
 
 /** 422 `invalid_manifest`: the deployment's `plat.config.ts` doesn't validate. */
@@ -384,6 +433,13 @@ const ResParam = Schema.String.pipe(
   }),
 );
 
+/** `?over=`: the minutes an alert rule's window covers. */
+const OverParam = Schema.FiniteFromString.pipe(
+  Schema.decodeTo(
+    AlertCondition.fields.minutes.annotate({ message: `over is one of ${ALERT_WINDOWS.join(', ')}` }),
+  ),
+);
+
 const app = { app: AppName };
 const appStage = { app: AppName, stage: StageName };
 /** `?stage=` defaults to prod. */
@@ -462,10 +518,15 @@ export class AppsApi extends HttpApiGroup.make('apps')
       success: HttpApiSchema.NoContent,
       error: NotFoundError,
     }),
-    /** Refused (409 `has_stages`) while any stage exists. */
+    /**
+     * 204 when it's gone: it had no stage. With `?confirm=<app>`, 202 when it has some: they are being
+     * destroyed, and it goes after the last of them (`AppRecord.deleting`). 409 `has_stages` without
+     * it, and while one of them is being deployed.
+     */
     HttpApiEndpoint.delete('remove', '/apps/:app', {
       params: app,
-      success: HttpApiSchema.NoContent,
+      query: { confirm: Schema.optional(Schema.String) },
+      success: [AppDeleting.pipe(HttpApiSchema.status(202)), HttpApiSchema.NoContent],
       error: [NotFoundError, ConflictError],
     }),
   )
@@ -548,6 +609,14 @@ export class StagesApi extends HttpApiGroup.make('stages')
       error: [NotFoundError, ConflictError],
     }).middleware(MemberOnly),
     /**
+     * The hosts that serve the app, each checked now: its certificate, its DNS, whether it reaches the edge.
+     */
+    HttpApiEndpoint.get('domains', '/apps/:app/domains', {
+      params: app,
+      success: DomainsResponse,
+      error: NotFoundError,
+    }).middleware(MemberOnly),
+    /**
      * A protected stage's access cookie, for a script that can't sign in at the console
      * (`AccessToken`): for whoever may deploy the stage, CI runs included (their browser tests),
      * since what it serves is theirs to change anyway. 409 `not_protected` for a stage open to
@@ -584,6 +653,12 @@ export class DeploymentsApi extends HttpApiGroup.make('deployments')
       success: DeploymentRecord,
       error: NotFoundError,
     }),
+    /** Its stage's requests, 5xx and p95 before and after it went live, and the errors first seen since. */
+    HttpApiEndpoint.get('impact', '/deployments/:id/impact', {
+      params: { id: Schema.String },
+      success: DeploymentImpact,
+      error: NotFoundError,
+    }).middleware(MemberOnly),
     HttpApiEndpoint.post('start', '/deployments/:id/start', {
       params: { id: Schema.String },
       success: DeploymentRecord.pipe(HttpApiSchema.status(202)),
@@ -595,6 +670,16 @@ export class DeploymentsApi extends HttpApiGroup.make('deployments')
 /** A live log line, or the error that ended the tail. */
 export const TailEvent = Schema.Union([
   Schema.Struct({ event: Schema.Literal('line'), data: Schema.fromJsonString(LogLine) }),
+  Schema.Struct({ event: Schema.Literal('error'), data: Schema.String }),
+]);
+
+/**
+ * Listening to a channel: `listening` (its name) once what's published is heard, an event published
+ * from then on, or the error that ended it.
+ */
+export const RealtimeTailEvent = Schema.Union([
+  Schema.Struct({ event: Schema.Literal('listening'), data: Schema.String }),
+  Schema.Struct({ event: Schema.Literal('message'), data: Schema.fromJsonString(RealtimeMessage) }),
   Schema.Struct({ event: Schema.Literal('error'), data: Schema.String }),
 ]);
 
@@ -638,6 +723,16 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       success: RealtimeStatsResponse,
       error: NotFoundError,
     }),
+    /**
+     * The domain the stage sends from: whether SES takes mail from it, and its records as DNS answers them
+     * now.
+     */
+    HttpApiEndpoint.get('emailDomain', '/apps/:app/email/domain', {
+      params: app,
+      query: stageQuery,
+      success: EmailDomainResponse,
+      error: NotFoundError,
+    }),
     /** The stage's sender, SES sending status, today's usage, and SES counts for its tenant. */
     HttpApiEndpoint.get('email', '/apps/:app/email', {
       params: app,
@@ -663,13 +758,6 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       params: app,
       query: { ...stageQuery, status: Schema.optional(ErrorStatus) },
       success: Schema.Array(ErrorGroup),
-      error: NotFoundError,
-    }),
-    HttpApiEndpoint.patch('updateError', '/apps/:app/errors/:fingerprint', {
-      params: { ...app, fingerprint: Schema.String },
-      query: stageQuery,
-      payload: UpdateErrorRequest,
-      success: UpdateErrorRequest,
       error: NotFoundError,
     }),
     HttpApiEndpoint.get('uptime', '/apps/:app/uptime', {
@@ -723,20 +811,64 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       error: NotFoundError,
     }),
     /**
+     * What called what over the range (`uses.ts`): the map, and who reads and writes each resource.
+     * With `node` (`collection:items`), only the calls from and to it, and those to it over time;
+     * with `caller` too (`queue:refresh`), only that part's over time.
+     */
+    HttpApiEndpoint.get('uses', '/apps/:app/uses', {
+      params: app,
+      query: { ...rangeQuery, node: Schema.optional(Schema.String), caller: Schema.optional(Schema.String) },
+      success: UsesResponse,
+      error: NotFoundError,
+    }),
+    /** The app's charts: the ones saved for it, else the platform's choice for what `?stage=` declares. */
+    HttpApiEndpoint.get('board', '/apps/:app/board', {
+      params: app,
+      query: stageQuery,
+      success: Board,
+      error: NotFoundError,
+    }),
+    HttpApiEndpoint.put('saveBoard', '/apps/:app/board', {
+      params: app,
+      payload: SaveBoardRequest,
+      success: Board,
+      error: [NotFoundError, ConflictError],
+    }),
+    /**
+     * Server-sent events: `message` for each event published on `?channel=` (a channel, or a declared
+     * `prefix/*` pattern) from now on, `error` if listening fails. Kept open as `tail` is.
+     */
+    HttpApiEndpoint.get('realtimeTail', '/apps/:app/realtime/tail', {
+      params: app,
+      query: { ...stageQuery, channel: Schema.String },
+      success: HttpApiSchema.StreamSse({ events: RealtimeTailEvent, keepAlive: '20 seconds' }),
+      error: NotFoundError,
+    }),
+    /**
      * The explorer's query (`SeriesQuery`, as JSON in `q`) over the range. `res`
      * may also be `5m`, `10m`, `15m` or `30m` (sums of minute rollups); by
-     * default about 150 buckets.
+     * default about 150 buckets. With `over`, the query as an alert rule with
+     * a window of that many minutes checks it: a value for each minute of a
+     * range of 24 hours or less, `res` and `groupBy` ignored.
      */
     HttpApiEndpoint.get('series', '/apps/:app/series', {
       params: app,
-      query: { ...rangeQuery, q: Schema.fromJsonString(SeriesQuery) },
+      query: { ...rangeQuery, over: Schema.optional(OverParam), q: Schema.fromJsonString(SeriesQuery) },
       success: SeriesResponse,
       error: NotFoundError,
     }),
-    /** Requests and jobs that started traces, newest first (Logs Insights over their root lines). */
+    /**
+     * Requests, jobs and page views that started traces, newest first. `q` finds text in their
+     * names, their traces' ids, and what a job was given or said.
+     */
     HttpApiEndpoint.get('traces', '/apps/:app/traces', {
       params: app,
-      query: { ...rangeQuery, f: Schema.optional(Schema.fromJsonString(TraceFilters)), limit },
+      query: {
+        ...rangeQuery,
+        q: Schema.optional(Schema.String),
+        f: Schema.optional(Schema.fromJsonString(TraceFilters)),
+        limit,
+      },
       success: TracesResponse,
       error: NotFoundError,
     }),
@@ -782,16 +914,62 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       success: ErrorOccurrencesResponse,
       error: NotFoundError,
     }),
-    /**
-     * Every error group's events over the range, from one Logs Insights query: what a list of
-     * groups counts. In wider buckets than `res` (the answer's `res` says which) when every
-     * group's at `res` would be more rows than one query answers with.
-     */
-    HttpApiEndpoint.get('errorsOccurrences', '/apps/:app/errors/occurrences', {
+  )
+  .middleware(MemberOnly)
+  .middleware(Authenticated) {}
+
+/** What needs attention (`issues.ts`), and what changed and who changed it (`activity.ts`). */
+export class ChangesApi extends HttpApiGroup.make('changes')
+  .add(
+    /** Every stage's issues, or `?stage=`'s: firing first, then by when each was last seen. */
+    HttpApiEndpoint.get('issues', '/apps/:app/issues', {
       params: app,
-      query: rangeQuery,
-      success: ErrorsOccurrencesResponse,
+      query: {
+        stage: Schema.optional(StageName),
+        /** Default `open`: firing, open and muted. `closed`: resolved error groups. */
+        status: Schema.optional(Schema.Literals(['open', 'closed'])),
+      },
+      success: IssuesResponse,
       error: NotFoundError,
+    }),
+    HttpApiEndpoint.get('issue', '/apps/:app/issues/:id', {
+      params: { ...app, id: Schema.String },
+      query: stageQuery,
+      success: IssueDetail,
+      error: NotFoundError,
+    }),
+    /** 409 `changed` for an action its kind or status doesn't take. */
+    HttpApiEndpoint.patch('updateIssue', '/apps/:app/issues/:id', {
+      params: { ...app, id: Schema.String },
+      query: stageQuery,
+      payload: UpdateIssueRequest,
+      success: IssuesResponse,
+      error: [NotFoundError, ConflictError],
+    }),
+    /** Every stage's changes, or `?stage=`'s, newest first. */
+    HttpApiEndpoint.get('activity', '/apps/:app/activity', {
+      params: app,
+      query: {
+        stage: Schema.optional(StageName),
+        group: Schema.optional(ActivityGroup),
+        actor: Schema.optional(Schema.String),
+        /** What it changed: an exact target, or everything under one that ends in `/` (`items/`). */
+        target: Schema.optional(Schema.String),
+        cursor: Schema.optional(Schema.String),
+        limit,
+      },
+      success: ActivityResponse,
+      error: NotFoundError,
+    }),
+    /**
+     * Puts back what one change replaced (`ActivityEvent.revert`): documents, a flag's rules or an
+     * alert rule. 409 `changed` when they've changed again since, 429 when a rule put back would be
+     * one more than an app may have. Answers with the new event.
+     */
+    HttpApiEndpoint.post('revertActivity', '/apps/:app/activity/:id/revert', {
+      params: { ...app, id: Schema.String },
+      success: ActivityResponse,
+      error: [NotFoundError, ConflictError, LimitReachedError],
     }),
   )
   .middleware(MemberOnly)
@@ -859,12 +1037,44 @@ export class ManageApi extends HttpApiGroup.make('manage')
       success: DataPage,
       error: NotFoundError,
     }),
+    HttpApiEndpoint.post('queryData', '/apps/:app/data/query', {
+      params: app,
+      query: stageQuery,
+      payload: DataQueryRequest,
+      success: DataQueryResponse,
+      error: NotFoundError,
+    }),
+    /**
+     * Inserts, changes and deletes documents of one collection, all or none, as the app would: keys,
+     * indexes and expiry follow the collection's definition. 409 `changed` when a document no longer
+     * holds what the caller saw, `exists` for an insert whose key is taken, and `undeclared` for a
+     * collection whose definition isn't known.
+     */
+    HttpApiEndpoint.post('writeData', '/apps/:app/data/write', {
+      params: app,
+      query: stageQuery,
+      payload: DataWriteRequest,
+      success: DataWriteResponse,
+      error: [NotFoundError, ConflictError],
+    }),
     HttpApiEndpoint.get('storage', '/apps/:app/storage', {
       params: app,
       query: {
         ...stageQuery,
         store: Schema.optional(Schema.String),
         prefix: Schema.optional(Schema.String),
+        /** `1`: this level only, with the folders under it apart. */
+        folders: Schema.optional(Schema.Literal('1')),
+        /**
+         * With `folders`: its files in this order, or those with this in their name; either reads the
+         * folder whole. Without them a listing is in the order of the keys, read a page at a time.
+         */
+        sort: Schema.optional(Schema.Literals(['newest', 'largest'])),
+        find: Schema.optional(Schema.String),
+        /** `1`: with a link to each image small enough to draw. */
+        links: Schema.optional(Schema.Literal('1')),
+        /** `1`: with each file's type and what wrote it, which are asked of the files one by one. */
+        details: Schema.optional(Schema.Literal('1')),
         cursor: Schema.optional(Schema.String),
       },
       success: StorageResponse,
@@ -872,8 +1082,52 @@ export class ManageApi extends HttpApiGroup.make('manage')
     }),
     HttpApiEndpoint.get('storageUrl', '/apps/:app/storage/url', {
       params: app,
-      query: { ...stageQuery, store: Schema.String, key: Schema.String },
+      query: {
+        ...stageQuery,
+        store: Schema.String,
+        key: Schema.String,
+        /** `1`: a link a browser saves the file from, rather than showing it. */
+        download: Schema.optional(Schema.Literal('1')),
+      },
       success: UrlResponse,
+      error: NotFoundError,
+    }),
+    /** Every store's files and bytes, or `?store=`'s; `?prefix=` counts one folder of it. */
+    HttpApiEndpoint.get('storageUsage', '/apps/:app/storage/usage', {
+      params: app,
+      query: {
+        ...stageQuery,
+        store: Schema.optional(Schema.String),
+        prefix: Schema.optional(Schema.String),
+      },
+      success: StorageUsageResponse,
+      error: NotFoundError,
+    }),
+    HttpApiEndpoint.get('storageObject', '/apps/:app/storage/object', {
+      params: app,
+      query: { ...stageQuery, store: Schema.String, key: Schema.String },
+      success: StoredObject,
+      error: NotFoundError,
+    }),
+    HttpApiEndpoint.post('storageUpload', '/apps/:app/storage/upload', {
+      params: app,
+      query: stageQuery,
+      payload: StorageUploadRequest,
+      success: StorageUploadResponse,
+      error: [NotFoundError, ConflictError],
+    }),
+    HttpApiEndpoint.post('storageUploaded', '/apps/:app/storage/uploaded', {
+      params: app,
+      query: stageQuery,
+      payload: StorageUploadedRequest,
+      success: HttpApiSchema.NoContent,
+      error: NotFoundError,
+    }),
+    HttpApiEndpoint.post('storageDelete', '/apps/:app/storage/delete', {
+      params: app,
+      query: stageQuery,
+      payload: StorageDeleteRequest,
+      success: HttpApiSchema.NoContent,
       error: NotFoundError,
     }),
     HttpApiEndpoint.get('secrets', '/apps/:app/secrets', {
@@ -912,6 +1166,49 @@ export class ManageApi extends HttpApiGroup.make('manage')
       query: stageQuery,
       payload: InvokeJobRequest,
       success: InvokeJobResponse.pipe(HttpApiSchema.status(202)),
+      error: [NotFoundError, ForbiddenError],
+    }),
+    /** Puts a message on a queue, as `Queue.send` does from app code. */
+    HttpApiEndpoint.post('sendMessage', '/apps/:app/queues/:name/messages', {
+      params: { ...app, name: Schema.String },
+      query: stageQuery,
+      payload: SendJobRequest,
+      success: SendJobResponse.pipe(HttpApiSchema.status(202)),
+      error: [NotFoundError, ForbiddenError],
+    }),
+    /** Publishes an event the worker handles, as `Events.publish` does from app code. */
+    HttpApiEndpoint.post('publishEvent', '/apps/:app/events/:name/publish', {
+      params: { ...app, name: Schema.String },
+      query: stageQuery,
+      payload: SendJobRequest,
+      success: SendJobResponse.pipe(HttpApiSchema.status(202)),
+      error: [NotFoundError, ForbiddenError],
+    }),
+    /** Publishes one event on a channel, to every browser subscribed to it. */
+    HttpApiEndpoint.post('publishRealtime', '/apps/:app/realtime/publish', {
+      params: app,
+      query: stageQuery,
+      payload: RealtimePublishRequest,
+      success: HttpApiSchema.NoContent,
+      error: NotFoundError,
+    }),
+    /** What the stage sent (`EMAIL_MESSAGE_DAYS`), newest first; `?to=` matches part of the address. */
+    HttpApiEndpoint.get('emailMessages', '/apps/:app/email/messages', {
+      params: app,
+      query: {
+        ...stageQuery,
+        to: Schema.optional(Schema.String),
+        status: Schema.optional(EmailEventType),
+        cursor: Schema.optional(Schema.String),
+        limit,
+      },
+      success: SentEmailsResponse,
+      error: NotFoundError,
+    }),
+    HttpApiEndpoint.get('emailBody', '/apps/:app/email/messages/:id/body', {
+      params: { ...app, id: Schema.String },
+      query: stageQuery,
+      success: EmailBodyResponse,
       error: NotFoundError,
     }),
     /** The stage's suppression list (its SES tenant's), in SES's order; `next` pages on. */
@@ -921,11 +1218,26 @@ export class ManageApi extends HttpApiGroup.make('manage')
       success: SuppressedResponse,
       error: NotFoundError,
     }),
+    /** Puts an address on the list: SES no longer sends to it from this stage. */
+    HttpApiEndpoint.post('suppress', '/apps/:app/email/suppressed', {
+      params: app,
+      query: stageQuery,
+      payload: SuppressRequest,
+      success: SuppressedAddress,
+      error: NotFoundError,
+    }),
     /** Lets SES send to `address` from this stage again. */
     HttpApiEndpoint.delete('unsuppress', '/apps/:app/email/suppressed/:address', {
       params: { ...app, address: Schema.String },
       query: stageQuery,
       success: HttpApiSchema.NoContent,
+      error: NotFoundError,
+    }),
+    /** Stops the stage sending until someone resumes it: SES refuses what it sends meanwhile. */
+    HttpApiEndpoint.post('pauseEmail', '/apps/:app/email/pause', {
+      params: app,
+      query: stageQuery,
+      success: EmailSending,
       error: NotFoundError,
     }),
     /** Resumes sending after a pause by the reputation policy or by hand (not one by AWS). */
@@ -990,10 +1302,43 @@ export class AnalyticsApi extends HttpApiGroup.make('analytics')
       success: VitalElementsResponse,
       error: NotFoundError,
     }),
+    /** A page's slowest visits by `vital`, each session once (Logs Insights). */
+    HttpApiEndpoint.get('vitalVisits', '/apps/:app/vitals/visits', {
+      params: app,
+      query: {
+        ...rangeQuery,
+        vital: VitalName,
+        route: Schema.String,
+        f: Schema.optional(Schema.fromJsonString(AnalyticsFilters)),
+        limit,
+      },
+      success: VitalVisitsResponse,
+      error: NotFoundError,
+    }),
     HttpApiEndpoint.get('events', '/apps/:app/events', {
       params: app,
       query: rangeQuery,
       success: EventsResponse,
+      error: NotFoundError,
+    }),
+    /** How many did each event (Logs Insights: rollups count events, not who did them). */
+    HttpApiEndpoint.get('eventUsers', '/apps/:app/event-users', {
+      params: app,
+      query: rangeQuery,
+      success: EventUsersResponse,
+      error: NotFoundError,
+    }),
+    /**
+     * One event over time, with who did it, narrowed by a prop's value and split by a prop (Logs Insights).
+     */
+    HttpApiEndpoint.get('eventSeries', '/apps/:app/events/:name/series', {
+      params: { ...app, name: Schema.String },
+      query: {
+        ...rangeQuery,
+        by: Schema.optional(Schema.String),
+        where: Schema.optional(Schema.fromJsonString(EventWhere)),
+      },
+      success: EventSeriesResponse,
       error: NotFoundError,
     }),
     /** The props one event's latest lines carry, with how many carried each (Logs Insights). */
@@ -1126,6 +1471,7 @@ export class PlatformApi extends HttpApi.make('platform')
   .add(StagesApi)
   .add(DeploymentsApi)
   .add(ObserveApi)
+  .add(ChangesApi)
   .add(AlertsApi)
   .add(ManageApi)
   .add(AnalyticsApi)

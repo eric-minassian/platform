@@ -11,11 +11,12 @@ import {
   UpdateFlagRequest,
 } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Result, Schema } from 'effect';
 import { Command } from 'effect/ui';
-import { ApiFailure } from '#domain/errors';
+import { ApiFailure, failureMessage } from '#domain/errors';
 import { ConsoleClient } from '../../api/ConsoleClient.ts';
 import { FlagsTag } from '../../queries/flags.ts';
+import { ActivityTag, IssuesTag } from '../../queries/window.ts';
 
 const scope = { app: AppName, stage: StageName };
 
@@ -24,7 +25,7 @@ export class UpdateFlag extends Command.Service<UpdateFlag>()('console/flags/Upd
   args: { ...scope, flag: Schema.String, change: UpdateFlagRequest },
   success: FlagSummary,
   error: ApiFailure,
-  invalidates: () => [FlagsTag],
+  invalidates: () => [FlagsTag, ActivityTag, IssuesTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -36,12 +37,47 @@ export class UpdateFlag extends Command.Service<UpdateFlag>()('console/flags/Upd
   );
 }
 
+/** What came of several flags' changes: those made, and what stopped the rest. */
+const Updated = Schema.Struct({
+  done: Schema.Array(Schema.String),
+  failed: Schema.NullOr(Schema.Struct({ flag: Schema.String, reason: Schema.String })),
+});
+
+/**
+ * Changes several flags, one after another, as one review does. The API changes a flag at a time: a
+ * refusal stops there, and says which were changed before it.
+ */
+export class UpdateFlags extends Command.Service<UpdateFlags>()('console/flags/UpdateFlags', {
+  args: {
+    ...scope,
+    changes: Schema.Array(Schema.Struct({ flag: Schema.String, change: UpdateFlagRequest })),
+  },
+  success: Updated,
+  invalidates: () => [FlagsTag, ActivityTag, IssuesTag],
+}) {
+  static readonly layer = this.toLayer(
+    Effect.map(ConsoleClient, ({ api, call }) =>
+      Effect.fnUntraced(function* ({ app, stage, changes }) {
+        const done: string[] = [];
+        for (const { flag, change } of changes) {
+          const made = yield* Effect.result(
+            call(api.flags.update({ params: { app, flag }, query: { stage }, payload: change })),
+          );
+          if (Result.isFailure(made)) return { done, failed: { flag, reason: failureMessage(made.failure) } };
+          done.push(flag);
+        }
+        return { done, failed: null };
+      }),
+    ),
+  );
+}
+
 /** Deletes the kept rules of a flag the live deployment no longer declares. */
 export class RemoveFlag extends Command.Service<RemoveFlag>()('console/flags/RemoveFlag', {
   args: { ...scope, flag: Schema.String },
   success: Schema.Void,
   error: ApiFailure,
-  invalidates: () => [FlagsTag],
+  invalidates: () => [FlagsTag, ActivityTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -58,7 +94,7 @@ export class StartExperiment extends Command.Service<StartExperiment>()('console
   args: { ...scope, flag: Schema.String, request: StartExperimentRequest },
   success: Experiment,
   error: ApiFailure,
-  invalidates: () => [FlagsTag],
+  invalidates: () => [FlagsTag, ActivityTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -75,7 +111,7 @@ export class StopExperiment extends Command.Service<StopExperiment>()('console/f
   args: { ...scope, id: Schema.String, request: StopExperimentRequest },
   success: Experiment,
   error: ApiFailure,
-  invalidates: () => [FlagsTag],
+  invalidates: () => [FlagsTag, ActivityTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -86,3 +122,11 @@ export class StopExperiment extends Command.Service<StopExperiment>()('console/f
     ),
   );
 }
+
+export const FlagCommandsLive = Layer.mergeAll(
+  UpdateFlag.layer,
+  UpdateFlags.layer,
+  RemoveFlag.layer,
+  StartExperiment.layer,
+  StopExperiment.layer,
+);

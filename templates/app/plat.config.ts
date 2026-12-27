@@ -17,7 +17,9 @@ const app = defineApp({
   },
   auth: true,
   db: true,
-  queues: { emails: queue(EmailJob) },
+  // What a job is given is written to the worker's log, which everyone who manages the app can read:
+  // not an email, whose job has its recipient and its text.
+  queues: { emails: queue(EmailJob, { logPayload: false }) },
   events: { 'todo.created': event(TodoCreated) },
   crons: { cleanup: '0 3 * * *' },
   storage: ['uploads'],

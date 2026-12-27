@@ -11,9 +11,9 @@
  */
 import {
   type ErrorOccurrencesResponse,
-  type ErrorsOccurrencesResponse,
   type FacetCount,
   fingerprint,
+  JOB_PAYLOAD_PREVIEW_CHARS,
   JobKind,
   type JobEvent,
   type LogFilters,
@@ -27,6 +27,7 @@ import {
   type TelemetryEvent,
   type TraceFilters,
   type TraceSummary,
+  UNQUOTABLE,
   type ViewEvent,
 } from '@ericminassian/platform-core';
 import { absurd, Schema } from 'effect';
@@ -34,9 +35,6 @@ import { absurd, Schema } from 'effect';
 // ---------------------------------------------------------------------------
 // Values
 // ---------------------------------------------------------------------------
-
-/** What can't appear in a string literal: quotes, backslashes, control characters and line breaks. */
-const UNQUOTABLE = /["\\\p{Cc}\u2028\u2029]/u;
 
 /**
  * A string literal for a value that was validated first. Logs Insights'
@@ -119,6 +117,7 @@ export function telemetryLevel(e: TelemetryEvent): Exclude<LogLevelName, 'system
     case 'track':
     case 'exposure':
     case 'replay':
+    case 'coll':
       return 'info';
     default:
       return absurd(e);
@@ -126,7 +125,19 @@ export function telemetryLevel(e: TelemetryEvent): Exclude<LogLevelName, 'system
 }
 
 /** Kinds that are always `info`. */
-const INFO_KINDS = ['job', 'span', 'metric', 'limit', 'env', 'view', 'leave', 'track', 'exposure', 'replay'];
+const INFO_KINDS = [
+  'job',
+  'span',
+  'metric',
+  'limit',
+  'env',
+  'view',
+  'leave',
+  'track',
+  'exposure',
+  'replay',
+  'coll',
+];
 
 /**
  * Selects the lines `toLogLine` labels with each level:
@@ -146,8 +157,6 @@ export const LEVEL_CONDITIONS: Record<LogLevelName, string> = {
   info: `(${TELEMETRY} and ((t = "log" and level = "info") or (t = "req" and status < 500) or t in ${list(INFO_KINDS)}))`,
   debug: `(${TELEMETRY} and t = "log" and level = "debug")`,
 };
-
-export const LOG_LEVELS: ReadonlyArray<LogLevelName> = ['error', 'warn', 'info', 'debug', 'system'];
 
 /** The fields the stats query groups lines by to tell their level (`statsQueries`). */
 export interface LevelRow {
@@ -189,7 +198,9 @@ export function levelOfRow(r: LevelRow): LogLevelName | undefined {
 
 /** Whether the filters need Logs Insights: `streams` only picks log groups, which a filter pattern search does too. */
 export function hasStructuredFilters(f: LogFilters | undefined): boolean {
-  return Boolean(f?.levels?.length || f?.routes?.length || f?.status?.length || f?.revs?.length || f?.trace);
+  return Boolean(
+    f?.levels?.length || f?.routes?.length || f?.status?.length || f?.revs?.length || f?.trace || f?.error,
+  );
 }
 
 /** Why the filters can't be queried, or undefined. Stream names are checked against the stage's log groups. */
@@ -202,6 +213,7 @@ export function checkLogFilters(f: LogFilters | undefined): string | undefined {
     if (!REV_PATTERN.test(rev)) return `rev ${JSON.stringify(rev)} isn't a deployment id`;
   }
   if (f?.trace !== undefined && !TRACE_ID_PATTERN.test(f.trace)) return 'invalid trace id';
+  if (f?.error !== undefined && !FINGERPRINT_PATTERN.test(f.error)) return 'invalid error fingerprint';
   return undefined;
 }
 
@@ -219,6 +231,7 @@ export function filterConditions(f: LogFilters | undefined): string[] {
   if (f?.status?.length) conds.push(`(${[...new Set(f.status)].map(statusRange).join(' or ')})`);
   if (f?.revs?.length) conds.push(`rev in ${list([...new Set(f.revs)])}`);
   if (f?.trace) conds.push(`trace = ${str(f.trace)}`);
+  if (f?.error) conds.push(`t = "err" and fingerprint = ${str(f.error)}`);
   return conds;
 }
 
@@ -236,6 +249,7 @@ export function matchesLogFilters(line: LogLine, f: LogFilters | undefined): boo
   }
   if (f.revs?.length && !(typeof e.rev === 'string' && f.revs.includes(e.rev))) return false;
   if (f.trace && line.trace !== f.trace) return false;
+  if (f.error && !(e.t === 'err' && e.fingerprint === f.error)) return false;
   return true;
 }
 
@@ -263,7 +277,8 @@ export function searchTerms(
   return { error: 'quote each search term, or search for plain text' };
 }
 
-const timeBounds = (from: number, to: number) =>
+/** Lines from `from` to `to`, to the millisecond: a query's own range is in whole seconds. */
+export const timeBounds = (from: number, to: number) =>
   `toMillis(@timestamp) >= ${Math.floor(from)} and toMillis(@timestamp) <= ${Math.ceil(to)}`;
 
 /** The search's conditions: its time bounds, the structured filters and the text. */
@@ -547,8 +562,9 @@ const ROUTE_KEY = /^([A-Z]{1,16}) (\/.*)$/;
 export function checkTraceFilters(f: TraceFilters | undefined): string | undefined {
   for (const r of f?.routes ?? []) {
     const m = ROUTE_KEY.exec(r);
-    if (!m) return `route ${JSON.stringify(r)} must be METHOD /pattern, e.g. GET /api/items/:id`;
-    const problem = routeProblem(m[2]!);
+    if (!m && !r.startsWith('/'))
+      return `route ${JSON.stringify(r)} must be METHOD /pattern, e.g. GET /api/items/:id`;
+    const problem = routeProblem(m ? m[2]! : r);
     if (problem) return problem;
   }
   for (const j of f?.jobs ?? []) {
@@ -558,20 +574,46 @@ export function checkTraceFilters(f: TraceFilters | undefined): string | undefin
       return `job ${JSON.stringify(j)} must be kind:name, e.g. queue:refresh`;
     }
   }
+  for (const rev of f?.revs ?? []) {
+    if (!REV_PATTERN.test(rev)) return `rev ${JSON.stringify(rev)} isn't a deployment id`;
+  }
+  if (f?.trace !== undefined && !TRACE_ID_PATTERN.test(f.trace)) return 'invalid trace id';
   if (f?.minMs !== undefined && f.minMs < 0) return 'minMs can’t be negative';
   return undefined;
 }
 
 /** Whether trace filters pick requests and jobs by what they did (so page views can't match). */
 const narrowsCalls = (f: TraceFilters) =>
-  Boolean(f.routes?.length || f.jobs?.length || f.outcome || f.minMs !== undefined || f.recorded);
+  Boolean(
+    f.routes?.length ||
+    f.jobs?.length ||
+    f.status?.length ||
+    f.outcome ||
+    f.next ||
+    f.minMs !== undefined ||
+    f.recorded,
+  );
+
+/**
+ * A search term as a condition on a root line: its text in the name a trace list shows for it, its
+ * trace's id, or what a job was given (as much as a list has of it) or said.
+ */
+const termCondition = (term: string) => {
+  const like = `like ${literalRegex(term)}`;
+  return `(${[
+    `trace ${like}`,
+    `(t = "req" and concat(method, " ", route) ${like})`,
+    `(t = "view" and concat("view ", route) ${like})`,
+    `(t = "job" and (concat(kind, " ", name) ${like} or said ${like} or substr(payload, 0, ${JOB_PAYLOAD_PREVIEW_CHARS}) ${like}))`,
+  ].join(' or ')})`;
+};
 
 /**
  * Root lines of traces, newest first, one row each: page views (a page load's
  * calls share its trace), requests and jobs. A trace shows as each of its
  * root lines, as a request and the job it queued always have: a page load as
  * its view and its requests, which name the view as `parent`. Filters on
- * routes, jobs, outcome, duration or recorded spans select requests and jobs.
+ * routes, jobs, status, outcome, duration or recorded spans select requests and jobs.
  *
  * `recorded` keeps lines that name their own `span` id: the SDK writes it
  * exactly when the request or job kept its spans (it failed, took
@@ -581,6 +623,7 @@ const narrowsCalls = (f: TraceFilters) =>
  */
 export function tracesQuery(o: {
   readonly filters?: TraceFilters | undefined;
+  readonly terms?: ReadonlyArray<string> | undefined;
   readonly from: number;
   readonly to: number;
   readonly limit: number;
@@ -595,8 +638,10 @@ export function tracesQuery(o: {
   ];
   const which = [
     ...(f.routes ?? []).map((r) => {
-      const [, method, route] = ROUTE_KEY.exec(r)!;
-      return `(t = "req" and method = ${str(method!)} and route = ${str(route!)})`;
+      const [, method, route] = ROUTE_KEY.exec(r) ?? [];
+      return method === undefined
+        ? `(t = "req" and route = ${str(r)})`
+        : `(t = "req" and method = ${str(method)} and route = ${str(route!)})`;
     }),
     ...(f.jobs ?? []).map((j) => {
       const i = j.indexOf(':');
@@ -604,11 +649,17 @@ export function tracesQuery(o: {
     }),
   ];
   if (which.length) conds.push(`(${which.join(' or ')})`);
+  if (f.status?.length)
+    conds.push(`(t = "req" and (${[...new Set(f.status)].map(statusRange).join(' or ')}))`);
+  if (f.revs?.length) conds.push(`rev in ${list([...new Set(f.revs)])}`);
+  if (f.trace) conds.push(`trace = ${str(f.trace)}`);
   if (f.outcome === 'error')
     conds.push('((t = "req" and status >= 500) or (t = "job" and status = "error"))');
   if (f.outcome === 'ok') conds.push('((t = "req" and status < 500) or (t = "job" and status = "ok"))');
+  if (f.next) conds.push(`(t = "job" and next = ${str(f.next)})`);
   if (f.minMs !== undefined) conds.push(`dur >= ${num(f.minMs)}`);
   if (f.recorded) conds.push('ispresent(span)');
+  conds.push(...(o.terms ?? []).map(termCondition));
   return [
     `filter ${conds.join(' and ')}`,
     'fields @timestamp, @message',
@@ -623,7 +674,22 @@ export function tracesQuery(o: {
  */
 export type TraceRoot = { readonly trace: string } & (
   | Pick<RequestEvent, 't' | 'ts' | 'rev' | 'span' | 'method' | 'route' | 'status' | 'dur' | 'calls'>
-  | Pick<JobEvent, 't' | 'ts' | 'rev' | 'span' | 'kind' | 'name' | 'status' | 'dur' | 'calls'>
+  | Pick<
+      JobEvent,
+      | 't'
+      | 'ts'
+      | 'rev'
+      | 'span'
+      | 'kind'
+      | 'name'
+      | 'status'
+      | 'dur'
+      | 'calls'
+      | 'attempt'
+      | 'next'
+      | 'said'
+      | 'payload'
+    >
   | Pick<ViewEvent, 't' | 'ts' | 'rev' | 'span' | 'route' | 'fcp'>
 );
 
@@ -650,6 +716,11 @@ export function traceRoot(e: TelemetryEvent): TraceRoot | undefined {
       status: e.status,
       dur: e.dur,
       ...(e.calls !== undefined ? { calls: e.calls } : {}),
+      ...(e.attempt !== undefined ? { attempt: e.attempt } : {}),
+      ...(e.next !== undefined ? { next: e.next } : {}),
+      ...(e.said !== undefined ? { said: e.said } : {}),
+      // A list shows its start, and a row of one stays within a write unit.
+      ...(e.payload !== undefined ? { payload: e.payload.slice(0, JOB_PAYLOAD_PREVIEW_CHARS) } : {}),
     };
   if (e.t === 'view')
     return { ...common, t: 'view', route: e.route, ...(e.fcp !== undefined ? { fcp: e.fcp } : {}) };
@@ -660,12 +731,17 @@ export function traceRoot(e: TelemetryEvent): TraceRoot | undefined {
  * Whether a root line passes trace filters: `tracesQuery`'s conditions, for the trace list's rows.
  * Numbers compare with the literal the query would carry (`num`).
  */
-export function rootMatches(r: TraceRoot, filters: TraceFilters | undefined): boolean {
+export function rootMatches(
+  r: TraceRoot,
+  filters: TraceFilters | undefined,
+  terms: ReadonlyArray<string> = [],
+): boolean {
   const f = filters ?? {};
   const kinds = f.kind ? [f.kind] : narrowsCalls(f) ? ['req', 'job'] : ['view', 'req', 'job'];
   if (!kinds.includes(r.t)) return false;
   if (f.routes?.length || f.jobs?.length) {
-    const route = r.t === 'req' && (f.routes ?? []).includes(`${r.method} ${r.route}`);
+    const route =
+      r.t === 'req' && (f.routes ?? []).some((x) => x === r.route || x === `${r.method} ${r.route}`);
     const job = r.t === 'job' && (f.jobs ?? []).includes(`${r.kind}:${r.name}`);
     if (!route && !job) return false;
   }
@@ -676,9 +752,24 @@ export function rootMatches(r: TraceRoot, filters: TraceFilters | undefined): bo
     return false;
   if (f.outcome === 'ok' && !((r.t === 'req' && r.status < 500) || (r.t === 'job' && r.status === 'ok')))
     return false;
+  if (f.next && !(r.t === 'job' && r.next === f.next)) return false;
   if (f.minMs !== undefined && !(r.t !== 'view' && r.dur >= Number(num(f.minMs)))) return false;
   if (f.recorded && r.span === undefined) return false;
-  return true;
+  if (
+    f.status?.length &&
+    !(r.t === 'req' && f.status.some((c) => Math.floor(r.status / 100) === Number(c[0])))
+  )
+    return false;
+  if (f.revs?.length && !f.revs.includes(r.rev)) return false;
+  if (f.trace && r.trace !== f.trace) return false;
+  if (terms.length === 0) return true;
+  const texts =
+    r.t === 'req'
+      ? [`${r.method} ${r.route}`]
+      : r.t === 'view'
+        ? [`view ${r.route}`]
+        : [`${r.kind} ${r.name}`, r.said ?? '', (r.payload ?? '').slice(0, JOB_PAYLOAD_PREVIEW_CHARS)];
+  return terms.every((term) => [r.trace, ...texts].some((text) => text.includes(term)));
 }
 
 /**
@@ -708,7 +799,16 @@ export function rootSummary(r: TraceRoot): TraceSummary {
   };
   return r.t === 'req'
     ? { ...common, kind: 'req', name: `${r.method} ${r.route}`, status: r.status, failed: r.status >= 500 }
-    : { ...common, kind: 'job', name: `${r.kind} ${r.name}`, failed: r.status === 'error' };
+    : {
+        ...common,
+        kind: 'job',
+        name: `${r.kind} ${r.name}`,
+        failed: r.status === 'error',
+        ...(r.attempt !== undefined ? { attempt: r.attempt } : {}),
+        ...(r.next !== undefined ? { next: r.next } : {}),
+        ...(r.said !== undefined ? { said: r.said } : {}),
+        ...(r.payload !== undefined ? { payload: r.payload } : {}),
+      };
 }
 
 /** `rootSummary` of a line that is a root (a request, job or page view with a trace). */
@@ -778,6 +878,13 @@ export function errorsOccurrencesQuery(o: {
   ].join('\n| ');
 }
 
+/** Every error group's events per bucket: the groups that had any, each with a count per timestamp. */
+export interface ErrorsOccurrences {
+  readonly res: QueryResolution;
+  readonly timestamps: ReadonlyArray<string>;
+  readonly groups: ReadonlyArray<{ readonly fingerprint: string; readonly counts: ReadonlyArray<number> }>;
+}
+
 /**
  * Every error group's occurrences from the rows of its `errorsOccurrencesQuery` (one per part of
  * the range it was read in): the groups with any, by fingerprint. Undefined when a part's answer
@@ -788,7 +895,7 @@ export function errorsOccurrencesOf(o: {
   readonly from: number;
   readonly to: number;
   readonly parts: ReadonlyArray<ReadonlyArray<Row>>;
-}): ErrorsOccurrencesResponse | undefined {
+}): ErrorsOccurrences | undefined {
   if (o.parts.some((rows) => rows.length >= INSIGHTS_MAX_ROWS)) return undefined;
   const times = bucketTimes(o.from, o.to, o.res);
   const indexOf = bucketIndex(times, o.res);

@@ -1,0 +1,811 @@
+/* Flags: the list, one flag with its rules, and its experiments. */
+@layer pages {
+  /* ── Flags: each worked from its row, a stage a column ─────────────────── */
+  .flag-kind {
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .flag-none {
+    color: var(--text-2);
+    font-size: var(--fs-1);
+  }
+  .flag-cell {
+    display: grid;
+    justify-items: start;
+    gap: 2px;
+    min-width: 0;
+  }
+  /* A queued change tints its control, whose edge stands out a little: the words line up with the column's.
+     A queued change tints its control, whose edge stands out a little: the words line up with the column's. */
+  .flag-ctl {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 32px;
+    margin-left: -8px;
+    padding: 0 8px;
+    border-radius: var(--radius-control);
+    white-space: nowrap;
+  }
+  .flag-ctl[data-queued] {
+    background: var(--accent-soft);
+  }
+  .flag-ctl .picker {
+    border-radius: var(--radius-badge);
+    font-variant-numeric: tabular-nums;
+  }
+  .flag-off,
+  .flag-held {
+    color: var(--text-2);
+    font-size: var(--fs-1);
+  }
+  .flag-held {
+    color: var(--text);
+    line-height: 18px;
+  }
+  .flag-was {
+    max-width: 100%;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    line-height: 16px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* How much of what production read got something else than the default. */
+  .flag-share {
+    display: grid;
+    gap: 6px;
+    width: 160px;
+    max-width: 100%;
+  }
+  .flag-share > .meter > span {
+    background: var(--data-strong);
+  }
+  .flag-share-words {
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+    line-height: 16px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .flag-share-words b {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  @media (max-width: 767px) {
+    .tbl.index-table > tbody > tr > td[data-card='line']:has(> .flag-nowhere) {
+      display: none;
+    }
+    .index-table .flag-cell {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0 8px;
+    }
+    .index-table .flag-ctl {
+      height: 40px;
+      margin-left: 0;
+      padding: 0 8px 0 0;
+    }
+    .index-table .flag-ctl[data-queued] {
+      margin-left: -8px;
+      padding-left: 8px;
+    }
+    .index-table .flag-ctl .picker {
+      height: 40px;
+      padding: 0 10px 0 12px;
+      border-radius: var(--radius-control);
+      font-size: var(--fs-section);
+    }
+  }
+
+  /* ── What changed lately on any flag ───────────────────────────────────── */
+  .flag-mark {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--neutral-chip);
+    color: var(--text-2);
+  }
+  .flag-recent .member-avatar,
+  .flag-history .member-avatar {
+    width: 20px;
+    height: 20px;
+    font-size: 9px;
+  }
+  .page > .section:has(> .flag-recent) {
+    margin-top: 12px;
+  }
+  .flag-recent > li {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 40px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--divider-2);
+    font-size: var(--fs-1);
+  }
+  .flag-recent > li:last-child {
+    border-bottom: 0;
+  }
+  /* The failure's row has its own inset. */
+  .flag-recent > li:has(> .error-row) {
+    padding: 0;
+  }
+  .flag-recent-who {
+    flex: none;
+    width: 72px;
+    overflow: hidden;
+    color: var(--heading);
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .flag-recent-what {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .flag-recent-what > a {
+    /* A long name gives way before what changed does. */
+    flex: 0 1000 auto;
+    min-width: 80px;
+    overflow: hidden;
+    color: var(--heading);
+    text-overflow: ellipsis;
+    font-size: var(--fs-2);
+  }
+  .flag-recent-what > a:hover,
+  .flag-source:hover {
+    text-decoration: underline;
+    text-decoration-color: var(--link-line);
+    text-underline-offset: 0.22em;
+  }
+  .flag-words {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text);
+    text-overflow: ellipsis;
+  }
+  .flag-recent .flag-words {
+    margin-left: 6px;
+  }
+  .flag-words .mono {
+    font-size: var(--fs-2);
+  }
+  .flag-recent-when {
+    flex: none;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  @media (max-width: 767px) {
+    .flag-recent > li {
+      align-items: flex-start;
+      padding: 10px 12px;
+    }
+    .flag-recent-who {
+      display: none;
+    }
+    .flag-recent-what {
+      flex-wrap: wrap;
+      row-gap: 2px;
+      white-space: normal;
+    }
+    .flag-recent-what > a {
+      max-width: calc(100% - 88px);
+      white-space: nowrap;
+    }
+    .flag-recent .flag-words {
+      flex: 1 1 100%;
+      margin-left: 0;
+    }
+  }
+
+  /* ── One flag: what decides it, what it did, and who changed it beside ─── */
+  .flag-source {
+    color: inherit;
+  }
+  .flag-cols {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 300px;
+    align-items: start;
+    gap: 48px;
+  }
+  .flag-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 36px;
+    min-width: 0;
+  }
+  .flag-side {
+    min-width: 0;
+  }
+  @container page (max-width: 940px) {
+    .flag-cols {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 36px;
+    }
+  }
+  .flag-master {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-2);
+    font-size: var(--fs-1);
+  }
+  .flag-rules {
+    margin-top: -4px;
+    border-top: 1px solid var(--divider);
+  }
+  .flag-rule {
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr);
+    gap: 10px;
+    padding: 14px 0;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .flag-rule-n {
+    display: inline-grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-badge);
+    background: var(--neutral-chip);
+    color: var(--text-2);
+    font-size: var(--fs-micro);
+    font-weight: 600;
+  }
+  .flag-rule-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    min-width: 0;
+  }
+  .flag-rule-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 8px;
+    min-height: 24px;
+    font-size: var(--fs-1);
+  }
+  .flag-rule-head b {
+    color: var(--heading);
+    font-weight: 600;
+  }
+  .flag-rule-head .picker {
+    height: 26px;
+    border-radius: var(--radius-badge);
+  }
+  .flag-share-big {
+    margin-left: auto;
+    color: var(--heading);
+    font-size: var(--fs-title);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    line-height: 24px;
+  }
+  .flag-pins {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-1);
+  }
+  .flag-pin {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    height: 26px;
+    padding: 0 2px 0 9px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-badge);
+    background: var(--subtle);
+    color: var(--heading);
+  }
+  .flag-pin:not(:has(> button)) {
+    padding-right: 9px;
+  }
+  .flag-pin > .mono {
+    font-size: var(--fs-2);
+  }
+  .flag-pin-to {
+    flex: none;
+    margin-left: 2px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .flag-pin > button {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    color: var(--text-2);
+  }
+  .flag-pin > button:hover {
+    background: var(--active);
+    color: var(--heading);
+  }
+  .flag-pin-form,
+  .flag-pin-add {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .flag-pin-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    width: 200px;
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid var(--input-border);
+    border-radius: var(--radius-badge);
+    background: var(--input);
+    color: var(--text-2);
+    cursor: text;
+  }
+  .flag-pin-field:focus-within {
+    border-color: var(--input-focus);
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+  .flag-pin-field:has([aria-invalid]) {
+    border-color: var(--bad);
+  }
+  .flag-pin-field > input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: none;
+    color: var(--heading);
+    font-size: var(--fs-2);
+    outline: none;
+  }
+  .flag-pin-field > input::placeholder {
+    color: var(--placeholder);
+  }
+  .flag-pin-add .picker {
+    height: 26px;
+    border-radius: var(--radius-badge);
+  }
+  .flag-pin-problem {
+    margin: 0;
+    color: var(--bad);
+    font-size: var(--fs-2);
+    line-height: 16px;
+  }
+
+  /* The rollout: a rail filled as far as it goes, its marks under it, each a press away. */
+  .flag-slider {
+    position: relative;
+    padding-bottom: 22px;
+  }
+  .flag-slider[data-off] {
+    opacity: 0.5;
+  }
+  .flag-range {
+    appearance: none;
+    display: block;
+    width: 100%;
+    height: 20px;
+    margin: 0;
+    background: transparent;
+    cursor: pointer;
+  }
+  .flag-range:disabled {
+    cursor: default;
+  }
+  @media (pointer: coarse) {
+    .flag-range {
+      height: 36px;
+      margin-block: -8px;
+    }
+  }
+  .flag-range::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, var(--text) var(--at), var(--progress-track) var(--at));
+  }
+  .flag-range::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, var(--text) var(--at), var(--progress-track) var(--at));
+  }
+  .flag-range::-webkit-slider-thumb {
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    margin-top: -6px;
+    border: 1px solid var(--control-border);
+    border-radius: 50%;
+    background: var(--control-knob);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  }
+  .flag-range::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border: 1px solid var(--control-border);
+    border-radius: 50%;
+    background: var(--control-knob);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  }
+  .flag-range:focus-visible {
+    outline: none;
+  }
+  /* Focus rings the knob as it does any control, not the whole rail. */
+  .flag-range:focus-visible::-webkit-slider-thumb {
+    box-shadow:
+      0 0 0 2px var(--surface),
+      0 0 0 4px var(--focus);
+  }
+  .flag-range:focus-visible::-moz-range-thumb {
+    box-shadow:
+      0 0 0 2px var(--surface),
+      0 0 0 4px var(--focus);
+  }
+  .flag-marks {
+    position: absolute;
+    right: 8px;
+    bottom: 0;
+    left: 8px;
+    height: 18px;
+  }
+  .flag-marks > button {
+    position: absolute;
+    top: 0;
+    height: 18px;
+    padding: 0 4px;
+    border-radius: 4px;
+    color: var(--text-2);
+    font-size: var(--fs-micro);
+    font-variant-numeric: tabular-nums;
+    translate: -50% 0;
+  }
+  .flag-marks > button:first-child {
+    translate: -8px 0;
+  }
+  .flag-marks > button:last-child {
+    translate: calc(-100% + 8px) 0;
+  }
+  .flag-marks > button:hover:not([aria-disabled='true']) {
+    background: var(--hover);
+    color: var(--heading);
+  }
+  .flag-waiting {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 16px;
+    font-size: var(--fs-1);
+  }
+  .flag-waiting > span {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .flag-waiting > span:has(b)::before {
+    content: '';
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--info-edge);
+  }
+  .flag-waiting > span > .t-secondary {
+    flex: none;
+  }
+  .flag-waiting b {
+    color: var(--heading);
+    font-weight: 600;
+  }
+  @media (max-width: 767px) {
+    .flag-pin-form {
+      flex-wrap: wrap;
+      width: 100%;
+    }
+    .flag-pin-field {
+      width: 100%;
+      height: 40px;
+      border-radius: var(--radius-control);
+    }
+    .flag-pin-field > input {
+      font-size: 16px;
+    }
+    .flag-rule-head .picker,
+    .flag-pin-add .picker {
+      height: 40px;
+      border-radius: var(--radius-control);
+    }
+    /* A mark's press reaches past its words, mostly below the rail. */
+    .flag-marks > button::before {
+      content: '';
+      position: absolute;
+      inset: -8px min(0px, calc(50% - 20px)) -14px;
+    }
+  }
+
+  /* ── Experiments ───────────────────────────────────────────────────────── */
+  .flag-exp-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 16px;
+    margin: 0;
+    color: var(--text-2);
+    font-size: var(--fs-1);
+  }
+  .flag-exp-line .mono,
+  .flag-past-row .mono {
+    color: var(--text);
+    font-size: var(--fs-2);
+  }
+  .flag-results :is(th, td) {
+    white-space: nowrap;
+  }
+  .flag-results :is(th, td):first-child {
+    padding-left: 16px;
+  }
+  .flag-results :is(th, td):last-child {
+    padding-right: 16px;
+  }
+  .flag-variant {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .flag-variant > .t-secondary {
+    font-size: var(--fs-2);
+    font-weight: 400;
+  }
+  .flag-interval {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .flag-interval b {
+    min-width: 58px;
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .flag-interval-track {
+    position: relative;
+    flex: 1;
+    min-width: 80px;
+    max-width: 180px;
+    height: 16px;
+  }
+  .flag-interval-track > i {
+    position: absolute;
+  }
+  .flag-interval-zero {
+    inset: 0 auto;
+    width: 1px;
+    background: var(--muted-edge);
+  }
+  .flag-interval-bar {
+    top: 50%;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--data-strong);
+    opacity: 0.35;
+    translate: 0 -50%;
+  }
+  .flag-interval-at {
+    top: 50%;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--data-strong);
+    translate: -50% -50%;
+  }
+  .flag-verdict {
+    display: grid;
+    gap: 2px;
+    color: var(--text-2);
+    font-size: var(--fs-1);
+    line-height: 20px;
+  }
+  .flag-verdict > p {
+    margin: 0;
+  }
+  .flag-verdict b {
+    color: var(--heading);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .flag-past-title {
+    margin-bottom: 4px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-weight: 500;
+  }
+  .flag-past > ul {
+    border-top: 1px solid var(--divider);
+  }
+  .flag-past > ul > li {
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .flag-past-row {
+    display: flex;
+    align-items: center;
+    gap: 4px 16px;
+    width: 100%;
+    min-height: 40px;
+    padding: 6px 0;
+    font-size: var(--fs-1);
+    text-align: left;
+  }
+  .flag-past-row:hover {
+    color: var(--heading);
+  }
+  .flag-past-row > time {
+    margin-left: auto;
+    white-space: nowrap;
+  }
+  .flag-past-row > .icon {
+    color: var(--text-2);
+    transition: rotate var(--motion-moderate) var(--ease-responsive);
+  }
+  .flag-past-row[aria-expanded='true'] > .icon {
+    rotate: 180deg;
+  }
+  .flag-past-open {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    padding: 4px 0 16px;
+  }
+  /* Under where its columns are named. */
+  .flag-past-loading {
+    padding: 34px 16px 0;
+  }
+  /* One opened by its link, the first time: about as tall as its results. */
+  .flag-exp-wait[data-open] {
+    min-height: 296px;
+  }
+  @media (max-width: 767px) {
+    .flag-past-loading {
+      padding-top: 59px;
+    }
+    .flag-exp-wait[data-open] {
+      min-height: 375px;
+    }
+  }
+  .flag-past-loading > div {
+    display: flex;
+    align-items: center;
+    height: 40px;
+  }
+  .flag-split {
+    display: grid;
+    gap: 6px;
+  }
+  .flag-split > legend {
+    margin-bottom: 6px;
+  }
+  .flag-split > label {
+    display: grid;
+    grid-template-columns: minmax(0, 200px) 80px auto;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--fs-1);
+  }
+  /* Beside the history the table narrows: how many were exposed goes first (each rate says it),
+     then a rate's counts go under it, then the drawn interval. The chance to win always shows. */
+  .flag-results-frame {
+    container: results / inline-size;
+  }
+  @container results (max-width: 739px) {
+    .flag-results [data-cell='exposed'] {
+      display: none;
+    }
+  }
+  @container results (max-width: 669px) {
+    .flag-results th {
+      white-space: normal;
+    }
+    .flag-results-of {
+      display: block;
+      font-size: var(--fs-2);
+      line-height: 16px;
+    }
+    .flag-results-dot {
+      display: none;
+    }
+  }
+  @container results (max-width: 519px) {
+    .flag-interval-track {
+      display: none;
+    }
+  }
+  @media (max-width: 767px) {
+    .flag-results-of {
+      display: none;
+    }
+    .flag-results :is(th, td) {
+      padding-inline: 8px;
+    }
+    .flag-interval {
+      display: grid;
+      gap: 0;
+    }
+    .flag-past-row {
+      flex-wrap: wrap;
+    }
+  }
+
+  /* ── A flag's history ──────────────────────────────────────────────────── */
+  .flag-history {
+    margin-top: -4px;
+    border-top: 1px solid var(--divider);
+  }
+  .flag-history > li {
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr);
+    gap: 10px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .flag-history-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 22px;
+    font-size: var(--fs-1);
+  }
+  .flag-history-head b {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .flag-history-head time {
+    flex: none;
+    margin-left: auto;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .flag-history-what {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: var(--fs-2);
+    line-height: 18px;
+  }
+  .flag-history-what > .flag-words {
+    color: var(--text-2);
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  /* Someone's email wraps to a line of its own before it breaks. */
+  .flag-history-what .mono {
+    display: inline-block;
+    max-width: 100%;
+    color: var(--text);
+    vertical-align: bottom;
+  }
+  .flag-history-what > .btn {
+    height: 18px;
+    padding: 0;
+  }
+}

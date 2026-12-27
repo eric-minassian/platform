@@ -4,10 +4,13 @@ import {
   DEFAULT_RESPONSE_HEADERS,
   EDGE_FLOOR_JOB,
   EDGE_LOG_FIELDS,
+  EMAIL_EVENT_JOB,
+  EMAIL_MESSAGE_DAYS,
   emailDomain,
   emailMailFromDomain,
   NOT_FOUND_PATH,
   type PlatformConfig,
+  names,
   platformNames,
   REALTIME_TOKEN_PATTERN,
   REPLAY_RETENTION_DAYS,
@@ -23,6 +26,7 @@ import { describe, expect, it } from 'vitest';
 import config from '../../platform.config.ts';
 import {
   ANALYTICS_URL_OUTPUT,
+  EMAIL_EVENTS_OUTPUT,
   FOUNDATION_STACK,
   FoundationStack,
   headersFunctionName,
@@ -109,7 +113,7 @@ describe('foundation stack', () => {
     const authorizer = () =>
       logicalId('AWS::Lambda::Function', { FunctionName: platformNames.realtimeAuthorizer });
 
-    it('lets only IAM publish and subscribers in with the API key or a checked token', () => {
+    it('lets only IAM publish, and subscribers in with the API key, a checked token or IAM', () => {
       template.hasResourceProperties('AWS::AppSync::Api', {
         Name: platformNames.realtimeApi,
         EventConfig: {
@@ -125,7 +129,7 @@ describe('foundation stack', () => {
               },
             },
           ],
-          ConnectionAuthModes: [{ AuthType: 'API_KEY' }, { AuthType: 'AWS_LAMBDA' }],
+          ConnectionAuthModes: [{ AuthType: 'API_KEY' }, { AuthType: 'AWS_IAM' }, { AuthType: 'AWS_LAMBDA' }],
           DefaultPublishAuthModes: [{ AuthType: 'AWS_IAM' }],
           DefaultSubscribeAuthModes: [{ AuthType: 'AWS_LAMBDA' }],
         },
@@ -479,6 +483,57 @@ describe('foundation stack', () => {
         expect.arrayContaining(Object.keys(template.findResources('AWS::SES::EmailIdentity'))),
       );
     });
+
+    it('hands SES’s events about messages, whole, to the worker the deploy lets the rule invoke', () => {
+      const rule = logicalId('AWS::Events::Rule', { Name: platformNames.emailEventsRule });
+      template.hasResourceProperties('AWS::Events::Rule', {
+        Name: platformNames.emailEventsRule,
+        // The default bus: the only one SES publishes to.
+        EventBusName: Match.absent(),
+        EventPattern: {
+          source: ['aws.ses'],
+          'detail-type': [
+            'Email Sent',
+            'Email Delivered',
+            'Email Delivery Delayed',
+            'Email Bounced',
+            'Email Complaint Received',
+            'Email Rejected',
+          ],
+        },
+        Targets: [
+          Match.objectLike({
+            Arn: `arn:aws:lambda:${config.region}:${account}:function:platform--prod--worker`,
+            InputTransformer: {
+              InputPathsMap: { detail: '$.detail' },
+              InputTemplate: `{"__platform":"invoke","name":"${EMAIL_EVENT_JOB}","payload":<detail>}`,
+            },
+            RetryPolicy: { MaximumEventAgeInSeconds: 86_400, MaximumRetryAttempts: 185 },
+          }),
+        ],
+      });
+      const outputs = template.toJSON().Outputs as Record<string, { Value: unknown }>;
+      expect(outputs[EMAIL_EVENTS_OUTPUT]!.Value).toEqual({ 'Fn::GetAtt': [rule, 'Arn'] });
+    });
+
+    it('drops the kept bodies of messages when the console stops listing them, and nothing else', () => {
+      const prefix = '_email/';
+      expect(names.emailBodyKey('guestbook', 'prod', 'id')).toMatch(new RegExp(`^${prefix}`));
+      template.hasResourceProperties('AWS::S3::Bucket', {
+        BucketName: platformNames.storageBucket(account, config.region),
+        LifecycleConfiguration: {
+          Rules: [
+            Match.objectLike({ Id: 'abort-multipart', ExpirationInDays: Match.absent() }),
+            Match.objectLike({
+              Id: 'expire-email-bodies',
+              Prefix: prefix,
+              ExpirationInDays: EMAIL_MESSAGE_DAYS,
+              Status: 'Enabled',
+            }),
+          ],
+        },
+      });
+    });
   });
 
   describe('identity', () => {
@@ -825,6 +880,10 @@ describe('foundation stack', () => {
           StrictTransportSecurity: { AccessControlMaxAgeSec: 63072000, Override: true },
         },
         CustomHeadersConfig: { Items: [{ Header: 'Cache-Control', Value: 'no-cache', Override: false }] },
+        // What wrote a file, and its deployment, are the console's to say.
+        RemoveHeadersConfig: {
+          Items: [{ Header: 'x-amz-meta-plat-by' }, { Header: 'x-amz-meta-plat-rev' }],
+        },
       }),
     });
 
@@ -1128,12 +1187,14 @@ describe('foundation stack', () => {
       const { edgeRequestsPerMinute: _, edgeFloorAt: __, ...limits } = config.limits;
       const bare = synth({ config: { ...config, limits } });
       bare.resourceCountIs('AWS::CloudWatch::Alarm', 0);
-      // The telemetry buffers' trigger is the only rule left.
-      expect(Object.keys(bare.findResources('AWS::Events::Rule'))).toEqual(
-        Object.keys(
-          bare.findResources('AWS::Events::Rule', { Properties: { Name: platformNames.telemetryStream } }),
-        ),
-      );
+      // The telemetry buffers' trigger and SES's events' are the only rules left.
+      const rules = Object.values(bare.findResources('AWS::Events::Rule')) as Array<{
+        Properties: { Name: string };
+      }>;
+      expect(rules.map((r) => r.Properties.Name).toSorted()).toEqual([
+        platformNames.emailEventsRule,
+        platformNames.telemetryStream,
+      ]);
       expect(JSON.stringify(bare.toJSON())).not.toContain('"edgeFloor\\"');
       bare.hasResourceProperties('AWS::IAM::Role', {
         RoleName: platformNames.controlPlaneRole,

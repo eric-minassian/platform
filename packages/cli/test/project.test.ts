@@ -1,6 +1,8 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { assert, describe, expect, it } from '@effect/vitest';
+import { PAYLOAD_SCHEMAS_MAX_CHARS } from '@ericminassian/platform-core';
 import { Effect } from 'effect';
 import { loadProject } from '../src/project.ts';
 import { givenStage, Project, targetApp, targetStage } from '../src/runtime/project.ts';
@@ -70,6 +72,58 @@ describe('loadProject', () => {
     );
     await expect(invalid).rejects.toBeInstanceOf(CliError);
     await expect(invalid).rejects.toThrow(/Invalid plat\.config\.ts:[\s\S]*name[\s\S]*crons\.a/);
+  });
+});
+
+describe('payload schemas', () => {
+  /** An app with the CLI's packages installed, whose config declares `fields` with the SDK. */
+  const withPackages = (fields: string) => {
+    const root = app({
+      'plat.config.ts': [
+        "import { channel, defineApp, event, queue } from '@ericminassian/platform/config';",
+        "import { Schema } from 'effect';",
+        `export default defineApp({ name: 'shop', ${fields} });`,
+      ].join('\n'),
+    });
+    symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), join(root, 'node_modules'));
+    return loadProject(root);
+  };
+  const id = { type: 'object', properties: { id: { type: 'string' } }, additionalProperties: true };
+
+  it('travel with the config as JSON Schema, in both of its forms', async () => {
+    const { raw, manifest } = await withPackages(`
+      queues: { mail: queue(Schema.Struct({ id: Schema.String }), { maxAttempts: 2 }), plain: {} },
+      events: { signup: event(Schema.Struct({ id: Schema.optionalKey(Schema.String) })) },
+      realtime: { channels: { 'boards/*': channel(Schema.Struct({ id: Schema.String })) } },
+    `);
+    const schemas = {
+      queues: { mail: { ...id, required: ['id'] } },
+      events: { signup: id },
+      channels: { 'boards/*': { ...id, required: ['id'] } },
+    };
+    expect(raw.schemas).toEqual(schemas);
+    expect(raw.queues).toEqual({ mail: { maxAttempts: 2 }, plain: {} });
+    expect(manifest.schemas).toEqual(schemas);
+  });
+
+  it('leave out what has no JSON form, and the largest past the limit', async () => {
+    const wide = (chars: number) =>
+      `Schema.Struct({ id: Schema.String.annotate({ description: 'x'.repeat(${chars}) }) })`;
+    const { raw } = await withPackages(`
+      queues: {
+        big: queue(${wide(PAYLOAD_SCHEMAS_MAX_CHARS / 2)}),
+        bigger: queue(${wide(PAYLOAD_SCHEMAS_MAX_CHARS / 2 + 1)}),
+        small: queue(Schema.Struct({ id: Schema.String })),
+      },
+      events: { odd: event(Schema.Struct({ [Symbol.for('kind')]: Schema.String })) },
+    `);
+    const { queues, events } = raw.schemas as Record<string, Record<string, unknown>>;
+    expect(Object.keys(queues!)).toEqual(['big', 'small']);
+    expect(events).toEqual({});
+  });
+
+  it('are absent when no payload has one', async () => {
+    expect((await withPackages('queues: { mail: {} }')).raw).toEqual({ name: 'shop', queues: { mail: {} } });
   });
 });
 

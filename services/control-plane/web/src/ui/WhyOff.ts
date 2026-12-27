@@ -12,7 +12,7 @@ import { Tooltip } from 'effect/ui/kit';
 import { Icon, type IconName } from './Icon.ts';
 import { ICONS } from './icons.ts';
 
-const IconNameSchema = Schema.Literals(Object.keys(ICONS) as [IconName, ...Array<IconName>]);
+export const IconNameSchema = Schema.Literals(Object.keys(ICONS) as [IconName, ...Array<IconName>]);
 
 const WhyOffMessage = UiSchema.TaggedEnum({ RequestedOpen: {}, RequestedClose: {}, ClickedButton: {} });
 
@@ -22,8 +22,7 @@ export const WhyOff = Html.component({
     label: Schema.String,
     why: Schema.String,
     icon: Schema.optional(IconNameSchema),
-    size: Schema.optional(Schema.Literal('s')),
-    variant: Schema.optional(Schema.Literals(['normal', 'primary'])),
+    variant: Schema.optional(Schema.Literals(['normal', 'primary', 'link'])),
   }),
   model: Schema.Struct({
     open: Schema.Boolean,
@@ -45,7 +44,7 @@ export const WhyOff = Html.component({
         : $.evolve({ open: true, pressed: true }),
   },
   view: (h, model) => {
-    const { label, why, icon, size, variant } = h.props;
+    const { label, why, icon, variant } = h.props;
     return Tooltip(h, {
       props: {
         open: model.open,
@@ -67,8 +66,8 @@ export const WhyOff = Html.component({
               h.button.class('btn').attrs({
                 type: 'button',
                 'aria-disabled': 'true',
-                'data-size': size,
-                'data-variant': variant === 'primary' ? 'primary' : undefined,
+                'data-size': 's',
+                'data-variant': variant === 'normal' ? undefined : variant,
               }),
             )
             .on('click', WhyOffMessage.ClickedButton())

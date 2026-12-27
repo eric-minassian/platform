@@ -4,11 +4,11 @@
  */
 import { SecretsResponse } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { Command, Query } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
-import { ConsoleTag } from './window.ts';
+import { ActivityTag, ConsoleTag, IssuesTag } from './window.ts';
 
 /** An app's secrets, on every stage: a shared one shows on each. */
 export const SecretsTag = Query.Tag('secrets');
@@ -48,7 +48,7 @@ export class PutSecret extends Command.Service<PutSecret>()('console/secrets/Put
   args: { ...secret, value: Schema.Redacted(Schema.String) },
   success: Schema.Void,
   error: ApiFailure,
-  invalidates: () => [SecretsTag],
+  invalidates: () => [SecretsTag, IssuesTag, ActivityTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -72,7 +72,7 @@ export class DeleteSecret extends Command.Service<DeleteSecret>()('console/secre
   args: secret,
   success: Schema.Void,
   error: ApiFailure,
-  invalidates: () => [SecretsTag],
+  invalidates: () => [SecretsTag, IssuesTag, ActivityTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -85,3 +85,5 @@ export class DeleteSecret extends Command.Service<DeleteSecret>()('console/secre
     ),
   );
 }
+
+export const SecretsLive = Layer.mergeAll(ListSecrets.layer, PutSecret.layer, DeleteSecret.layer);

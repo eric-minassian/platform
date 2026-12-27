@@ -43,16 +43,13 @@ export const SearchSelectEvents = UiSchema.TaggedEnum({ Picked: { value: Schema.
 export const SearchSelect = Html.component({
   name: 'SearchSelect',
   props: Schema.Struct({
-    /** The field's label, which it draws above itself ("Member"): its accessible name too. */
+    /** The field's accessible name ("Member to add"): what it's for is said above it. */
     label: Schema.String,
-    /** The label is for screen readers alone: the field's own heading is above it, with more between. */
-    hideLabel: Schema.optional(Schema.Boolean),
     /** What it lists, plural ("Platform members"): its search field is named for it. */
     name: Schema.String,
     options: Schema.Array(SearchOption),
     value: Schema.NullOr(Schema.String),
     placeholder: Schema.optional(Schema.String),
-    disabled: Schema.optional(Schema.Boolean),
     /**
      * The options are still being read. The field takes focus and opens all the same, saying so,
      * so a dialog can start on it while they load.
@@ -115,7 +112,6 @@ export const SearchSelect = Html.component({
         side: 'bottom',
         align: 'start',
         sideOffset: 4,
-        ...(h.props.disabled === true ? { disabled: true } : {}),
       },
       onEmit: {
         RequestedOpen: () => SearchSelectMessage.RequestedOpenList(),
@@ -128,7 +124,7 @@ export const SearchSelect = Html.component({
       },
       view: (combobox) =>
         h.div.class('contents').children(
-          combobox.label(h.div.class(h.props.hideLabel === true ? 'sr-only' : 'field-label')).children(label),
+          combobox.label(h.div.class('sr-only')).children(label),
           combobox
             .trigger(
               h.button
@@ -141,7 +137,7 @@ export const SearchSelect = Html.component({
                 .on(
                   'keydown',
                   ({ key, composing }) =>
-                    key === 'Enter' && !composing && !model.open && h.props.disabled !== true
+                    key === 'Enter' && !composing && !model.open
                       ? SearchSelectMessage.PressedEnter()
                       : undefined,
                   { preventDefault: true },
@@ -161,12 +157,12 @@ export const SearchSelect = Html.component({
                         : MemberAvatar(h, chosen.avatar, { key: `chosen:${chosen.value}` }),
                       h.span.class('truncate').children(chosen.label),
                     ),
-              combobox.icon(h.span.class('select-field-icon')).children(Icon(h, 'angle-down', 's')),
+              combobox.icon(h.span.class('select-field-icon')).children(Icon(h, 'chevron-down', 's')),
             ),
           combobox.positioner(h.div.class('menu-positioner')).children(
             combobox.popup(h.div.class('pop search-select-pop')).children(
               h.div.class('ctl-wrap search-select-search').children(
-                Icon(h, 'search', 's'),
+                Icon(h, 'search'),
                 combobox.input(
                   h.input.class('ctl').attrs({
                     'aria-label': `Search ${name.toLowerCase()}`,

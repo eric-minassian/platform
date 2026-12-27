@@ -1,7 +1,7 @@
 /**
  * What each viewer chooses for themselves, kept in this browser: the colour
  * scheme, whether times read in UTC, how often pages that move with now
- * refresh, and whether the navigation shows labels or only icons, and how wide.
+ * refresh, and whether the navigation shows labels or only icons.
  */
 import { Schema } from 'effect';
 
@@ -26,18 +26,11 @@ export const RefreshMs = Schema.Literals(REFRESH_INTERVALS.map((r) => r.value));
 export const NavPref = Schema.Literals(['auto', 'folded', 'open']);
 export type NavPref = typeof NavPref.Type;
 
-/** How wide the open navigation is, in pixels, dragged by its edge. */
-export const NAV_WIDTH = { min: 200, max: 360, initial: 232 } as const;
-export const NavWidth = Schema.Finite.check(
-  Schema.isBetween({ minimum: NAV_WIDTH.min, maximum: NAV_WIDTH.max }),
-);
-
 export const Prefs = Schema.Struct({
   scheme: ColorScheme,
   utc: Schema.Boolean,
   refreshMs: RefreshMs,
   nav: NavPref,
-  navWidth: NavWidth,
 });
 export type Prefs = typeof Prefs.Type;
 
@@ -46,13 +39,11 @@ export const DEFAULT_PREFS: Prefs = {
   utc: false,
   refreshMs: 30_000,
   nav: 'auto',
-  navWidth: NAV_WIDTH.initial,
 };
 
 /**
  * The preferences this browser saved, each one that doesn't read falling back to its default.
- * Older saves named the fold `sidebar` or `sidebarFolded` (a fold someone chose stays), and kept
- * where a split panel sat (`split`), which details in the inspector no longer need.
+ * Older saves named the fold `sidebar` or `sidebarFolded` (a fold someone chose stays).
  */
 export const prefsFrom = (scheme: unknown, saved: unknown): Prefs => {
   const s = (typeof saved === 'object' && saved !== null ? saved : {}) as Record<string, unknown>;
@@ -63,7 +54,6 @@ export const prefsFrom = (scheme: unknown, saved: unknown): Prefs => {
     utc: pick(Schema.Boolean, s.utc, DEFAULT_PREFS.utc),
     refreshMs: pick(RefreshMs, s.refreshMs, DEFAULT_PREFS.refreshMs),
     nav: pick(NavPref, s.nav ?? s.sidebar, s.sidebarFolded === true ? 'folded' : DEFAULT_PREFS.nav),
-    navWidth: pick(NavWidth, s.navWidth, DEFAULT_PREFS.navWidth),
   };
 };
 

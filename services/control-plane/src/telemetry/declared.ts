@@ -4,7 +4,7 @@
  * against. Kept a minute per stage, about one batch: a deploy that declares a
  * new event gets its rows a minute later at most.
  */
-import { BOOLEAN_VARIANTS, type ResolvedManifest, type TelemetryEvent } from '@ericminassian/platform-core';
+import { flagVariants, type ResolvedManifest, type TelemetryEvent } from '@ericminassian/platform-core';
 import { Cache, Context, Effect, Layer, Option } from 'effect';
 import { Deployments } from '../repos/deployments.ts';
 import { Stages } from '../repos/stages.ts';
@@ -15,7 +15,7 @@ export function stageAnalyticsOf(manifest: ResolvedManifest | undefined): StageA
   if (!manifest?.analytics) return undefined;
   return {
     events: new Set(manifest.analytics.events),
-    flags: new Map(Object.entries(manifest.flags).map(([name, f]) => [name, f.variants ?? BOOLEAN_VARIANTS])),
+    flags: new Map(Object.entries(manifest.flags).map(([name, f]) => [name, flagVariants(f)])),
   };
 }
 

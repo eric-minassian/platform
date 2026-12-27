@@ -34,6 +34,8 @@ import {
   type Bindings,
   CLIENT_WRITE_ATTRIBUTES,
   encodeBindings,
+  OBJECT_REV_META,
+  OBJECT_WRITER_META,
   readDeadLetter,
 } from '@ericminassian/platform-core';
 import { Effect, Layer, Option, Redacted, Schema } from 'effect';
@@ -51,7 +53,9 @@ import {
   toFetchHandler,
   User,
 } from '../../src/index.ts';
+import { newContext, RequestContext } from '../../src/runtime/context.ts';
 import { edgeRuntime, type FetchHandlerLike } from '../../src/runtime/server.ts';
+import { TelemetrySink } from '../../src/runtime/telemetry.ts';
 import { captureTelemetry, runJob, totpCode } from '../../src/testing.ts';
 import { batchContract, countersContract, dbContract, transactContract } from '../effect-db-contract.ts';
 import { rateLimitContract } from '../rate-limit-contract.ts';
@@ -68,7 +72,9 @@ let bindings: Bindings;
 let eventsTargetUrl = '';
 let localWorker: Server;
 const delivered: Array<{ body: unknown; at: string | string[] | undefined }> = [];
-let headObject: (key: string) => Promise<{ contentType?: string; cacheControl?: string }>;
+let headObject: (
+  key: string,
+) => Promise<{ contentType?: string; cacheControl?: string; metadata?: Record<string, string> }>;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function createTable(ddb: DynamoDBClient, name: string) {
@@ -177,6 +183,7 @@ beforeAll(async () => {
     return {
       ...(head.ContentType ? { contentType: head.ContentType } : {}),
       ...(head.CacheControl ? { cacheControl: head.CacheControl } : {}),
+      ...(head.Metadata ? { metadata: head.Metadata } : {}),
     };
   };
 
@@ -442,6 +449,7 @@ describe('against the AWS Emulator', () => {
         ).toEqual({
           contentType: 'application/json; charset=utf-8',
           cacheControl: 'public, max-age=31536000, immutable',
+          metadata: { [OBJECT_REV_META]: 'dlocal' },
         });
         expect(yield* s.getText('fires/1105.json')).toEqual(Option.some('{"n":1}'));
 
@@ -463,10 +471,31 @@ describe('against the AWS Emulator', () => {
         ).toEqual({
           contentType: 'image/png',
           cacheControl: 'no-cache',
+          metadata: {},
         });
         expect(yield* s.publicUrl('fires/1105.json')).toBe(
           `http://${APP}--${STAGE}.localhost:3000/__platform/storage/snapshots/fires/1105.json`,
         );
+      }),
+    ));
+
+  it('storage: files name what put them', () =>
+    run(
+      Effect.gen(function* () {
+        const s = (yield* Storage).store('uploads');
+        const ctx = newContext(yield* TelemetrySink, 0n);
+        const request = { method: 'POST', path: '/api/covers/4211' };
+        for (const [key, writer, by] of [
+          ['by/job.txt', { ...ctx, job: 'queue:emails' }, 'queue:emails'],
+          ['by/request.txt', { ...ctx, request }, 'route:POST /api/covers/:id'],
+        ] as const) {
+          yield* s.put(key, 'x').pipe(Effect.provideService(RequestContext, writer));
+          const { metadata } = yield* Effect.promise(() => headObject(`${APP}/${STAGE}/uploads/${key}`));
+          expect(metadata).toEqual({
+            [OBJECT_WRITER_META]: encodeURIComponent(by),
+            [OBJECT_REV_META]: 'dlocal',
+          });
+        }
       }),
     ));
 

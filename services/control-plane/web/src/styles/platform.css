@@ -1,0 +1,268 @@
+/* Platform: what the whole of it costs, serves and holds. */
+@layer pages {
+  /* ── Platform ──────────────────────────────────────────────────────────── */
+  .plat {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 40px;
+  }
+  .plat-health {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    margin-bottom: -16px;
+    color: var(--heading);
+  }
+  .plat-cost {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .plat-spent {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 10px;
+    color: var(--text-2);
+  }
+  .plat-spent > b {
+    color: var(--heading);
+    font-size: var(--fs-hero);
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 34px;
+    font-variant-numeric: tabular-nums;
+  }
+  .plat-picked {
+    color: var(--heading);
+  }
+  .plat-keys {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    margin-left: -6px;
+  }
+  .plat-key {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 24px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: var(--radius-badge);
+    background: none;
+    color: var(--text-2);
+    font: inherit;
+    font-size: 12px;
+  }
+  button.plat-key:hover,
+  .plat-key[aria-pressed='true'] {
+    background: var(--hover);
+    color: var(--heading);
+  }
+  @media (pointer: coarse) {
+    .plat-keys {
+      row-gap: 12px;
+    }
+    .plat-key {
+      position: relative;
+    }
+    .plat-key::after {
+      position: absolute;
+      inset: -6px 0;
+      content: '';
+    }
+  }
+  .plat-shared {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--divider-2);
+    color: var(--text);
+  }
+  .plat-shared > b {
+    color: var(--heading);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .plat-shared > span {
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .plat-note {
+    max-width: 760px;
+    color: var(--text-2);
+    line-height: 20px;
+  }
+  .plat-edge-row {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 10px;
+    min-height: 44px;
+    padding: 8px 14px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+    box-shadow: var(--shadow-container);
+  }
+  .plat-edge-row:has(> .plat-edge-open:not(:disabled):hover) {
+    background: var(--hover);
+  }
+  .plat-edge-row:has(> .plat-edge-open:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
+  .plat-edge-open {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    border: 0;
+    background: none;
+    color: var(--heading);
+    font: inherit;
+    font-weight: 600;
+    outline: none;
+  }
+  /* The whole row opens it; its help stays its own. */
+  .plat-edge-open::after {
+    position: absolute;
+    inset: 0;
+    content: '';
+  }
+  .plat-edge-row > :not(.plat-edge-open) {
+    position: relative;
+  }
+  .plat-edge-row > :is(.status, .plat-edge-said) {
+    pointer-events: none;
+  }
+  .plat-edge-open > .icon {
+    color: var(--text-2);
+    transition: rotate var(--motion-fast) var(--ease-responsive);
+  }
+  .plat-edge-open[aria-expanded='true'] > .icon {
+    rotate: 90deg;
+  }
+  .plat-edge-said {
+    min-width: 0;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .plat-edge-more {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    padding: 20px 2px 0;
+  }
+  .plat-figures {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+    margin: 0;
+  }
+  .plat-figures > div {
+    display: grid;
+    align-content: start;
+    gap: 2px;
+  }
+  .plat-figures dt,
+  .plat-figures .plat-figure-note {
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 16px;
+  }
+  .plat-figures dd {
+    margin: 0;
+    color: var(--heading);
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 26px;
+    font-variant-numeric: tabular-nums;
+  }
+  .plat-chart-title {
+    margin-bottom: 4px;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .plat-samples {
+    overflow-x: auto;
+  }
+  .plat-two {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: 40px;
+  }
+  .plat-limits {
+    display: grid;
+    gap: 20px;
+  }
+  .plat-limit {
+    display: grid;
+    gap: 6px;
+  }
+  .plat-limit-top {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  .plat-limit-top > span:last-child {
+    color: var(--text-2);
+  }
+  .plat-limit-top b {
+    color: var(--heading);
+    font-weight: 600;
+  }
+  .plat-limit-says {
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .plat-meter {
+    height: 6px;
+    overflow: hidden;
+    border-radius: 3px;
+    background: var(--data-soft);
+  }
+  .plat-meter > span {
+    display: block;
+    height: 100%;
+    border-radius: 3px;
+    background: var(--data-strong);
+  }
+  .plat-meter > span[data-tone='warn'] {
+    background: var(--warn-edge);
+  }
+  .tbl.plat-members > tbody > tr > td {
+    height: 40px;
+    padding-block: 5px;
+  }
+  /* A name longer than the room for it is cut, not the role. */
+  .plat-members td:first-child {
+    width: 100%;
+    max-width: 0;
+  }
+  .plat-members td:last-child {
+    color: var(--text-2);
+    text-align: right;
+  }
+  @container page (max-width: 760px) {
+    .plat-two {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .plat-figures {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    /* A long app name's link takes a line of its own. */
+    .plat > .section > .section-head {
+      flex-wrap: wrap;
+    }
+  }
+}

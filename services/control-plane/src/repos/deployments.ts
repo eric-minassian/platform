@@ -69,8 +69,16 @@ export class Deployments extends Context.Service<
      * read consistently. Concurrent reads share one `BatchGetItem`.
      */
     getWithManifest(app: string, id: string): Effect.Effect<Option.Option<DeploymentWithManifest>>;
-    /** Newest first, without manifests or event logs; with `stage`, that stage's alone. */
-    list(app: string, limit?: number, stage?: string): Effect.Effect<ReadonlyArray<DeploymentSummary>>;
+    /**
+     * Newest first, without manifests or event logs; with `stage`, that stage's alone, and with
+     * `before`, those older than the deployment with that id.
+     */
+    list(
+      app: string,
+      limit?: number,
+      stage?: string,
+      before?: string,
+    ): Effect.Effect<ReadonlyArray<DeploymentSummary>>;
     /**
      * With `ifStatus`, applies only when the current status matches and
      * answers false otherwise, so the deploy job is idempotent under retries.
@@ -241,41 +249,53 @@ export class Deployments extends Context.Service<
           Effect.withSpan('Deployments.getWithManifest', { attributes: { app, id } }),
         );
 
-      const list = Effect.fn('Deployments.list')(function* (app: string, limit: number = 50, stage?: string) {
+      const list = Effect.fn('Deployments.list')(function* (
+        app: string,
+        limit: number = 50,
+        stage?: string,
+        before?: string,
+      ) {
+        const own = {
+          // Every id sorts below `DEP$`.
+          KeyConditionExpression: 'pk = :p AND sk BETWEEN :s AND :e',
+          ExpressionAttributeValues: {
+            ':p': `APP#${app}`,
+            ':s': 'DEP#',
+            ':e': `DEP${before ? `#${before}` : '$'}`,
+          },
+          ScanIndexForward: false,
+        };
+        // BETWEEN has no exclusive end: one more is read, and `before` itself left out.
+        const wanted = before === undefined ? limit : limit + 1;
         const items =
           stage === undefined
-            ? yield* collect(
-                table.query({
-                  KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
-                  ExpressionAttributeValues: { ':p': `APP#${app}`, ':s': 'DEP#' },
-                  ScanIndexForward: false,
-                  Limit: limit,
-                }),
-                limit,
-              )
+            ? yield* collect(table.query({ ...own, Limit: wanted }), wanted)
             : (yield* layoutDone)
               ? yield* collect(
                   table.query({
                     IndexName: 'gsi1',
-                    KeyConditionExpression: 'gsi1pk = :p',
-                    ExpressionAttributeValues: { ':p': stageDeploymentsKey(app, stage) },
+                    KeyConditionExpression: `gsi1pk = :p${before === undefined ? '' : ' AND gsi1sk <= :before'}`,
+                    ExpressionAttributeValues: {
+                      ':p': stageDeploymentsKey(app, stage),
+                      ...(before === undefined ? {} : { ':before': before }),
+                    },
                     ScanIndexForward: false,
-                    Limit: limit,
+                    Limit: wanted,
                   }),
-                  limit,
+                  wanted,
                 )
               : // Items from before aren't in the stage's index yet.
                 yield* collect(
                   table.query({
-                    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+                    ...own,
                     FilterExpression: '#stage = :stage',
                     ExpressionAttributeNames: { '#stage': 'stage' },
-                    ExpressionAttributeValues: { ':p': `APP#${app}`, ':s': 'DEP#', ':stage': stage },
-                    ScanIndexForward: false,
+                    ExpressionAttributeValues: { ...own.ExpressionAttributeValues, ':stage': stage },
                   }),
-                  limit,
+                  wanted,
                 );
-        return yield* Effect.forEach(items, (item) => decodeSummary(item));
+        const summaries = yield* Effect.forEach(items, (item) => decodeSummary(item));
+        return summaries.filter((d) => d.id !== before).slice(0, limit);
       }, Effect.orDie);
 
       const update = Effect.fn('Deployments.update')(function* (

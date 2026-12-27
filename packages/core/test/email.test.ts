@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   checkEmailMessage,
+  decodeEmailTags,
   EMAIL_DEFAULT_DAILY_LIMIT,
   EMAIL_MAX_RECIPIENTS,
   EMAIL_NON_PROD_DAILY_LIMIT,
@@ -8,6 +9,8 @@ import {
   emailDomain,
   emailFromAddress,
   emailUsageDay,
+  encodeEmailTags,
+  type EmailTags,
   formatMailbox,
   isEmailAddress,
   isReservedEmailDomain,
@@ -26,10 +29,12 @@ describe('email manifest', () => {
   it('defaults the daily limit and keeps the display name', () => {
     expect(parseManifestSync({ name: 'todo', email: true }).email).toEqual({
       dailyLimit: EMAIL_DEFAULT_DAILY_LIMIT,
+      keepBodies: false,
     });
     expect(parseManifestSync({ name: 'todo', email: { name: 'Todo', dailyLimit: 500 } }).email).toEqual({
       name: 'Todo',
       dailyLimit: 500,
+      keepBodies: false,
     });
   });
 
@@ -100,5 +105,50 @@ describe('email recipients', () => {
     expect(fail({ to: 'a@x.com', subject: 'a\nBcc: evil@x.com', text: 'x' })).toMatch(/one line/);
     expect(fail({ to: 'a@x.com', subject: 'Hi', text: '' })).toMatch(/text/);
     expect(fail({ to: 'a@x.com', subject: 'Hi', text: '', html: '<p>Hi</p>' })).toBeUndefined();
+    for (const tag of ['', 'two\nlines', 'x'.repeat(65)])
+      expect(fail({ to: 'a@x.com', subject: 'Hi', text: 'x', tag })).toMatch(/`tag` must be/);
+    expect(fail({ to: 'a@x.com', subject: 'Hi', text: 'x', tag: 'Weekly digest' })).toBeUndefined();
+  });
+});
+
+describe('message tags', () => {
+  /** As SES gives them back on an event: each name's values. */
+  const onEvent = (tags: EmailTags) =>
+    Object.fromEntries(encodeEmailTags(tags).map(({ Name, Value }) => [Name, [Value]]));
+
+  it('come back as they were sent, in the characters SES takes', () => {
+    const tags: EmailTags = {
+      app: 'demo',
+      stage: 'pr-12',
+      tag: 'Résumé_ready 📄',
+      by: 'queue:send digest',
+      trace: '0af7651916cd43dd8448eb211c80319c',
+      bytes: 5120,
+      kept: true,
+    };
+    for (const { Name, Value } of encodeEmailTags(tags)) {
+      expect(Name).toMatch(/^[A-Za-z0-9_-]{1,256}$/);
+      expect(Value).toMatch(/^[A-Za-z0-9_-]{1,256}$/);
+    }
+    expect(decodeEmailTags(onEvent(tags))).toEqual(tags);
+  });
+
+  it('leave out what a message has nothing for: SES refuses an empty value', () => {
+    expect(encodeEmailTags({ app: 'demo', stage: 'prod', tag: '', kept: false }).map((t) => t.Name)).toEqual([
+      'plat-app',
+      'plat-stage',
+    ]);
+  });
+
+  it('lose the end of what is too long for SES, never half a character', () => {
+    const tags = onEvent({ app: 'demo', stage: 'prod', tag: '📄'.repeat(64) });
+    expect(tags['plat-tag']![0]!.length).toBeLessThanOrEqual(256);
+    expect(decodeEmailTags(tags).tag).toBe('📄'.repeat(21));
+  });
+
+  it('say what an older SDK’s message has: its trace, or nothing', () => {
+    const trace = '0af7651916cd43dd8448eb211c80319c';
+    expect(decodeEmailTags({ trace: [trace], 'ses:configuration-set': ['demo--prod'] })).toEqual({ trace });
+    expect(decodeEmailTags({})).toEqual({});
   });
 });

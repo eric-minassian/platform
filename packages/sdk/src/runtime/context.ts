@@ -2,11 +2,14 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   newSpanId,
   newTraceId,
+  nodeId,
+  normalizePath,
   type PlatformUser,
   type SpanEvent,
   type TelemetryEvent,
 } from '@ericminassian/platform-core';
 import { Context, Effect, Fiber } from 'effect';
+import type { Evaluations, Tallies } from './tallies.ts';
 
 /** Where lines go, and who they're from (`TelemetrySink` in telemetry.ts). */
 export interface Sink {
@@ -36,6 +39,10 @@ export interface HeldSpans {
   keep: boolean;
   /** The request or job has ended: later spans are written if `keep`, else dropped. */
   ended: boolean;
+  /** Its calls so far, counted whether or not their spans are written. */
+  readonly calls: Tallies;
+  /** The flags it evaluated so far. */
+  readonly flags: Evaluations;
 }
 
 /** Per-request / per-job state: the root of a trace and what its line reports. */
@@ -55,12 +62,16 @@ export interface RootContext {
   startedAt: bigint;
   /** Set-Cookie values produced while handling the request (e.g. token refresh). */
   cookies: string[];
+  /** The request, whose path stands for its route while none is known. */
+  request?: { readonly method: string; readonly path: string };
   /** Matched route pattern, set by the router integration. */
   route?: string;
   /** Resolved user (undefined = not looked up yet, null = signed out). */
   user?: PlatformUser | null;
-  /** Job name for error attribution in workers. */
+  /** The job (`queue:emails`), for error attribution in workers. */
   job?: string;
+  /** The last thing a job logged (its line's `said`). */
+  said?: string;
   /** The error behind a response the app answered itself (`toFetchHandler` records it), for telemetry. */
   error?: unknown;
   /** Whether `error` was a defect (an unexpected failure) rather than an expected one. */
@@ -113,8 +124,29 @@ export function startRoot(
   return {
     ...newContext(sink, startedAt, trace),
     ...(parent ? { parent } : {}),
-    spans: { lines: [], unwritten: 0, unwrittenMs: 0, keep: false, ended: false },
+    spans: {
+      lines: [],
+      unwritten: 0,
+      unwrittenMs: 0,
+      keep: false,
+      ended: false,
+      calls: new Map(),
+      flags: new Map(),
+    },
   };
+}
+
+/** The route a request's line and spans name: the matched pattern, else its path with ids as `:id`. */
+export const routeOf = (ctx: RootContext): string => ctx.route ?? normalizePath(ctx.request?.path ?? '/');
+
+/**
+ * What code running in `ctx` is part of, as the stage's map names it (core's `uses.ts`): the route or
+ * the job. Undefined outside both.
+ */
+export function nodeOf(ctx: RootContext | undefined): string | undefined {
+  // A job's name is its node's id: its kind, a colon and its key.
+  if (ctx?.job !== undefined) return ctx.job;
+  return ctx?.request ? nodeId('route', `${ctx.request.method} ${routeOf(ctx)}`) : undefined;
 }
 
 /** Trace id of the current request/job, or a fresh one outside any. */

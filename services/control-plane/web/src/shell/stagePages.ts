@@ -12,36 +12,16 @@ import {
 import { Effect, Option, Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Command } from 'effect/ui';
+import { liveOn } from '#domain/deployments';
 import { type ApiFailure, failureOf } from '#domain/errors';
-import { type AppNavTag, pagesOf } from '#domain/nav';
+import { type AppNavTag, NAV_TAGS, pagesOf } from '#domain/nav';
 import { stageOf } from '../links.ts';
 import { type AppRoute, isAppPage } from '../routes.ts';
 
 const PAGES_KEY = 'platform-console:pages';
 
-const AppNavTagSchema = Schema.Literals([
-  'Overview',
-  'Deployments',
-  'Logs',
-  'Traces',
-  'Metrics',
-  'Errors',
-  'Vitals',
-  'Alerts',
-  'Analytics',
-  'Events',
-  'Sessions',
-  'Flags',
-  'Jobs',
-  'Email',
-  'Realtime',
-  'Database',
-  'Storage',
-  'Secrets',
-  'Cost',
-  'Settings',
-]);
-export const Remembered = Schema.Record(Schema.String, Schema.Array(AppNavTagSchema));
+const NavTags = Schema.Literals(NAV_TAGS);
+export const Remembered = Schema.Record(Schema.String, Schema.Array(NavTags));
 export type Remembered = typeof Remembered.Type;
 const decodeRemembered = Schema.decodeUnknownOption(Schema.fromJsonString(Remembered));
 
@@ -59,7 +39,7 @@ export const readRememberedPages = (): Remembered => {
 
 export const RememberPages = Command.make(
   'RememberPages',
-  { args: { key: Schema.String, pages: Schema.Array(AppNavTagSchema) } },
+  { args: { key: Schema.String, pages: Schema.Array(NavTags) } },
   ({ key, pages }) =>
     Effect.sync(() => {
       try {
@@ -128,11 +108,7 @@ export const stagePages = (
 export const liveArgs = (
   route: AppRoute,
   summary: AsyncResult.AsyncResult<AppSummary, unknown>,
-): { readonly id: string } | undefined => {
-  if (!isAppPage(route) || !AsyncResult.isSuccess(summary)) return undefined;
-  const id = summary.value.stages.find((s) => s.stage === stageOf(route))?.currentDeployment;
-  return id === undefined ? undefined : { id };
-};
+): { readonly id: string } | undefined => (isAppPage(route) ? liveOn(summary, stageOf(route)) : undefined);
 
 /**
  * The route names an app there's no such app of (`/apps/nope`): the shell then draws the platform's

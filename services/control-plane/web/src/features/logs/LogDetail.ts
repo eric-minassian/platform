@@ -1,11 +1,12 @@
 /**
- * One log line in full, in the split panel under (or beside) the list: its
+ * One log line in full, in the inspector beside the list: its
  * level, time and stream, the message, every structured field (each that can
  * be one adds a filter), its stack with the app's own frames first, the raw
  * event to copy, its trace, and the lines around it in its stream. The list
  * moves the open line with ↑ and ↓; the page closes it on Escape.
  */
-import { LogFilters, type LogLine, StatusClass } from '@ericminassian/platform-core';
+import '../traces/spans.css';
+import { LogFilters, type LogLine } from '@ericminassian/platform-core';
 import { AppName, StageName, StageStream } from '@ericminassian/platform-core/platform-api';
 import { absurd, Effect, Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
@@ -14,22 +15,24 @@ import { Html } from 'effect/ui/html';
 import { ToastProvider } from 'effect/ui/kit';
 import { type ApiFailure, failureOf } from '#domain/errors';
 import { momentFormat } from '#domain/format';
+import { isStatusClass, sourceOfStream } from '#domain/logs';
 import { spansKept } from '#domain/trace';
 import { Here, traceHref } from '../../links.ts';
 import { GetLogContext, KeyedLine } from '../../queries/logs.ts';
 import { ConsoleKey } from '../../shell/ConsoleKey.ts';
 import { CopyText } from '../../ui/clipboard.ts';
+import { Json } from '../../ui/Code.ts';
 import { ErrorState } from '../../ui/ErrorState.ts';
 import { Icon } from '../../ui/Icon.ts';
+import { Inspector } from '../../ui/Inspector.ts';
 import { Badge, Button, HeldRoom, IconButton, Kbd, Skeleton } from '../../ui/parts.ts';
-import { SplitPanel } from '../../ui/SplitPanel.ts';
 import { LEVEL_TONE } from './levels.ts';
+import { requestHref, wholeOf } from './LogList.ts';
 import { StackTrace } from './StackTrace.ts';
 
 /** Fields shown elsewhere in the panel, or that every line has. */
 const HIDDEN = new Set(['_p', 'ts', 'app', 'stage', 't', 'msg', 'message', 'stack', 'level']);
 
-const isStatusClass = Schema.is(StatusClass);
 /** Lines of a stage's own streams have context (a line's stream is any string on the wire). */
 const isStageStream = Schema.is(StageStream);
 
@@ -129,7 +132,7 @@ export const LogDetail = Html.component({
           _tag: 'RequestedAdd',
           toast: message.ok
             ? { id: 'copied-line', title: 'Copied the line as JSON', type: 'success' }
-            : { id: 'copied-line', title: "Couldn't copy to the clipboard", type: 'error' },
+            : { id: 'copied-line', title: 'Couldn’t copy to the clipboard', type: 'error' },
         });
       case 'RequestedClose':
         return $.emit(LogDetailEvents.Closed());
@@ -149,11 +152,19 @@ export const LogDetail = Html.component({
     // Whether its trace kept its spans, where the line can tell, so the trace opens in its shape.
     const kept = spansKept(line.event);
     const showing = model.context === key;
-    return SplitPanel(h, {
+    const request = requestHref(app, here, line);
+    return Inspector(h, {
       key: 'line',
-      props: { title: `${when(line.ts)}${utc ? ' UTC' : ''}`, label: 'Log line' },
+      props: {
+        item: key,
+        still: true,
+        title: `${when(line.ts)}${utc ? ' UTC' : ''}`,
+        mono: true,
+        label: 'Log line',
+      },
       onEmit: { RequestedClose: () => LogDetailMessage.RequestedClose() },
       slots: {
+        foot: null,
         actions: h.span
           .class('log-detail-keys')
           .attr('aria-hidden', 'true')
@@ -166,13 +177,22 @@ export const LogDetail = Html.component({
               .class('detail-meta')
               .children(
                 Badge(h, level, LEVEL_TONE[level]),
-                h.span.class('mono').children(line.stream),
+                h.span.children(sourceOfStream(line.stream)),
                 h.time.class('sr-only').attr('datetime', line.ts).children(when(line.ts)),
               ),
             h.p.class('detail-message').attr('data-tone', LEVEL_TONE[level]).children(line.message),
             h.div.class('detail-actions').children(
+              request === undefined
+                ? null
+                : h.a
+                    .class('btn')
+                    .attrs({ href: request, 'data-size': 's' })
+                    .children(
+                      h.span.class('inline-flex').children(Icon(h, 'corner-down-right')),
+                      `Open its ${wholeOf(line)}`,
+                    ),
               isStageStream(line.stream)
-                ? Button(h, { size: 's', icon: 'list-view' })
+                ? Button(h, { size: 's', icon: 'list' })
                     .attr('aria-expanded', showing ? 'true' : 'false')
                     .on('click', LogDetailMessage.ClickedContext())
                     .children(showing ? 'Hide context' : 'Show context')
@@ -182,7 +202,7 @@ export const LogDetail = Html.component({
                 : h.a
                     .class('btn')
                     .attrs({ href: traceHref(app, here, line.trace, at, kept), 'data-size': 's' })
-                    .children(h.span.class('inline-flex').children(Icon(h, 'waterfall')), 'Open trace'),
+                    .children(h.span.class('inline-flex').children(Icon(h, 'chart-gantt')), 'Open trace'),
               Button(h, { size: 's', icon: 'copy' })
                 .attr('aria-label', 'Copy the line as JSON')
                 .on('click', LogDetailMessage.ClickedCopy())
@@ -209,7 +229,11 @@ export const LogDetail = Html.component({
                       ),
                       f === undefined
                         ? h.span
-                        : IconButton(h, { icon: 'filter', label: `Filter by ${name} ${text}`, size: 's' })
+                        : IconButton(h, {
+                            icon: 'list-filter',
+                            label: `Filter by ${name} ${text}`,
+                            size: 's',
+                          })
                             .class('log-field-filter')
                             .attr('title', `Filter by this ${name}`)
                             .on('click', LogDetailMessage.ClickedFilter({ f })),
@@ -218,9 +242,7 @@ export const LogDetail = Html.component({
               ),
             ]),
             stack === undefined ? null : section(h, 'Stack', [StackTrace(h, stack)]),
-            section(h, 'Raw', [
-              h.pre.class('code-block log-raw').children(JSON.stringify(line.event ?? line, null, 2)),
-            ]),
+            section(h, 'Raw', [Json(h, line.event ?? line).class('log-raw')]),
           ),
       },
     });
@@ -268,7 +290,7 @@ const context = <M>(
         ErrorState(h, {
           key: 'around-error',
           props: {
-            title: "Couldn't load the lines around it",
+            title: 'Couldn’t load the lines around it',
             inline: true,
             ...(failure === undefined ? {} : { failure }),
           },

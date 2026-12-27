@@ -14,7 +14,9 @@ import {
   type RetentionPeriod,
   type SessionFilters,
   SYSTEM_EVENTS,
+  VITAL_DIMENSIONS,
   defaultFunnelSteps,
+  storedHorizonMs,
 } from '@ericminassian/platform-core';
 import { BadRequest, PlatformApi } from '@ericminassian/platform-core/platform-api';
 import { Clock, Effect, Option, Schema } from 'effect';
@@ -23,22 +25,15 @@ import {
   checkFilters,
   checkStep,
   checkValue,
+  checkWhere,
   MAX_SESSIONS,
   PROP_PATTERN,
   SID_PATTERN,
   USER_PATTERN,
-  VITAL_DIMENSIONS,
 } from '../analytics/queries.ts';
 import { Analytics } from '../analytics/service.ts';
-import { parseRange, parseSeriesRange, type SeriesRange, storedHorizonMs } from '../telemetry/query.ts';
+import { parseRange, parseSeriesRange, type RangeQuery, type SeriesRange } from '../telemetry/query.ts';
 import { Access, stageIn, stageOf } from './access.ts';
-
-interface RangeQuery {
-  readonly from?: string | undefined;
-  readonly to?: string | undefined;
-  readonly range?: string | undefined;
-  readonly res?: string | undefined;
-}
 
 const isQueryResolution = Schema.is(QueryResolution);
 
@@ -146,6 +141,17 @@ export const AnalyticsLive = HttpApiBuilder.group(
         return yield* analytics.vitalElements(app, stage, { vital: query.vital, from, to, limit });
       }),
 
+      vitalVisits: Effect.fn('analytics.vitalVisits')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const { vital, route } = query;
+        const problem = checkValue('page', route);
+        if (problem) return yield* BadRequest.of(problem);
+        const filters = yield* checked(query.f, VITAL_DIMENSIONS);
+        const { from, to } = yield* windowOf(query, '7d');
+        const limit = yield* limitOf(query.limit, 5, 50);
+        return yield* analytics.vitalVisits(app, stage, { vital, route, filters, from, to, limit });
+      }),
+
       events: Effect.fn('analytics.events')(function* ({ params, query }) {
         const { app, stage } = yield* scope(params.app, query.stage);
         const manifest = Option.getOrUndefined(yield* access.liveManifest(app, stage));
@@ -155,6 +161,25 @@ export const AnalyticsLive = HttpApiBuilder.group(
           yield* seriesRangeOf(query),
           manifest?.analytics?.events ?? [],
         );
+      }),
+
+      eventUsers: Effect.fn('analytics.eventUsers')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        return yield* analytics.eventUsers(app, stage, yield* windowOf(query, '24h'));
+      }),
+
+      eventSeries: Effect.fn('analytics.eventSeries')(function* ({ params, query }) {
+        const { app, stage } = yield* scope(params.app, query.stage);
+        const { name } = params;
+        const { by, where } = query;
+        if (!isEventName(name)) return yield* BadRequest.of(`${JSON.stringify(name)} isn't an event name`);
+        if (by !== undefined && !PROP_PATTERN.test(by))
+          return yield* BadRequest.of(
+            'by must be 1-64 letters, digits and underscores, starting with a letter',
+          );
+        const problem = checkWhere(where);
+        if (problem) return yield* BadRequest.of(problem);
+        return yield* analytics.eventSeries(app, stage, yield* seriesRangeOf(query), { name, by, where });
       }),
 
       eventPropNames: Effect.fn('analytics.eventPropNames')(function* ({ params, query }) {

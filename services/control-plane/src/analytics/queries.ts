@@ -19,24 +19,32 @@ import {
   type AnalyticsStep,
   type AnalyticsTotals,
   type BreakdownRow,
+  canNarrowTo,
+  EVENT_VALUE_MAX_CHARS,
+  type EventWhere,
   type Experiment,
   type FunnelResponse,
   type FunnelWithin,
   QUERY_RESOLUTION_MS,
   type QueryResolution,
+  RETENTION_PERIOD_MS,
   type RetentionPeriod,
   type RetentionResponse,
   SAMPLE_BUCKETS,
+  SESSION_LIST_VIEWS,
   type SessionFilters,
   type SessionSummary,
   telemetryKeys,
   VITAL_SPECS,
   VITALS,
   type Vital,
+  type VitalPage,
+  type VitalSplit,
+  UNQUOTABLE,
   type VitalSummary,
 } from '@ericminassian/platform-core';
 import type { VariantCounts } from '../experiments.ts';
-import { insightsTime, type Row, str } from '../insights.ts';
+import { insightsTime, type Row, str, timeBounds } from '../insights.ts';
 
 /** Insights answers at most this many rows. */
 export const MAX_ROWS = 10_000;
@@ -46,10 +54,6 @@ const SAMPLE_TARGET = 9_000;
 const BIG = 9_999_999_999_999;
 
 const TELEMETRY = '`_p` = 1';
-const UNQUOTABLE = /["\\\p{Cc}\u2028\u2029]/u;
-
-const timeBounds = (from: number, to: number) =>
-  `toMillis(@timestamp) >= ${Math.floor(from)} and toMillis(@timestamp) <= ${Math.ceil(to)}`;
 
 const list = (values: ReadonlyArray<string>) => `[${values.map(str).join(', ')}]`;
 const join = (lines: ReadonlyArray<string>) => lines.join('\n| ');
@@ -76,15 +80,6 @@ export const DIMENSION_FIELD: Record<AnalyticsDimension, string> = {
   browser: 'br',
   os: 'os',
 };
-
-/** Dimensions `leave` lines carry too, so vitals filter by them. */
-export const VITAL_DIMENSIONS: ReadonlyArray<AnalyticsDimension> = [
-  'page',
-  'country',
-  'device',
-  'browser',
-  'os',
-];
 
 /** Why a dimension value can't be queried, or undefined. */
 export function checkValue(dim: AnalyticsDimension, value: string): string | undefined {
@@ -214,7 +209,14 @@ export function summaryOf(
   step: number,
 ): { readonly totals: AnalyticsTotals; readonly series: AnalyticsPoint[] } {
   const slot = new Map(times.map((t, i) => [t, i]));
-  const series = times.map((t) => ({ t: telemetryKeys.time(t), visitors: 0, views: 0, sessions: 0 }));
+  const series = times.map((t) => ({
+    t: telemetryKeys.time(t),
+    visitors: 0,
+    views: 0,
+    sessions: 0,
+    bounces: 0,
+    visMs: 0,
+  }));
   const totals = { visitors: 0, views: 0, sessions: 0, bounces: 0, visMs: 0, errors: 0 };
   for (const r of rows) {
     totals.visitors += n(r.visitors);
@@ -228,6 +230,8 @@ export function summaryOf(
     series[at]!.visitors += n(r.visitors);
     series[at]!.views += n(r.views);
     series[at]!.sessions += n(r.sessions);
+    series[at]!.bounces += n(r.bounces);
+    series[at]!.visMs += n(r.visMs);
   }
   return { totals, series };
 }
@@ -275,7 +279,7 @@ const vitalLines = (filters: AnalyticsFilters, from: number, to: number) =>
 
 /**
  * A filtered Vitals page: each vital's count, p75 and its good and poor
- * counts; p75 per bucket; and views and p75 by page and by device. Insights'
+ * counts; p75 per bucket; views, p75 and those counts by page; and views and p75 by device. Insights'
  * `pct` is exact where rollups interpolate within a bucket.
  */
 export function vitalsQueries(o: {
@@ -289,17 +293,20 @@ export function vitalsQueries(o: {
   // `p75_lcp`, not `lcp`: an alias that names the field it reads is a cycle to Insights.
   const p75 = VITALS.map((v) => `pct(${v}, 75) as p75_${v}`).join(', ');
   const views = 'fields if(t = "view", 1, 0) as isView';
+  const rated = `fields ${VITALS.flatMap((v) => [`if(${v} <= ${VITAL_SPECS[v].good}, 1, 0) as ${v}_good`, `if(${v} > ${VITAL_SPECS[v].poor}, 1, 0) as ${v}_poor`]).join(', ')}`;
+  const counts = (v: Vital) => `count(${v}) as ${v}_n, sum(${v}_good) as ${v}_g, sum(${v}_poor) as ${v}_p`;
   return {
     totals: join([
       where,
-      `fields ${VITALS.flatMap((v) => [`if(${v} <= ${VITAL_SPECS[v].good}, 1, 0) as ${v}_good`, `if(${v} > ${VITAL_SPECS[v].poor}, 1, 0) as ${v}_poor`]).join(', ')}`,
-      `stats ${VITALS.map((v) => `count(${v}) as ${v}_n, pct(${v}, 75) as ${v}_p75, sum(${v}_good) as ${v}_g, sum(${v}_poor) as ${v}_p`).join(', ')}`,
+      rated,
+      `stats ${VITALS.map((v) => `${counts(v)}, pct(${v}, 75) as ${v}_p75`).join(', ')}`,
     ]),
     series: join([where, `stats ${p75} by bin(${o.res}) as bucket`]),
     pages: join([
       where,
       views,
-      `stats sum(isView) as views, ${p75} by route`,
+      rated,
+      `stats sum(isView) as views, ${p75}, ${VITALS.map(counts).join(', ')} by route`,
       'sort views desc',
       `limit ${o.limit}`,
     ]),
@@ -323,19 +330,23 @@ const vitalValue = (vital: Vital, v: string | undefined): number | null => {
 const p75Fields = (r: Row) =>
   Object.fromEntries(VITALS.map((v) => [v, vitalValue(v, r[`p75_${v}`])])) as Record<Vital, number | null>;
 
+/** A vital's good, needs-improvement and poor shares, from its counts. */
+function splitOf(row: Row | undefined, vital: Vital): VitalSplit {
+  const count = n(row?.[`${vital}_n`]);
+  const good = n(row?.[`${vital}_g`]);
+  const poor = n(row?.[`${vital}_p`]);
+  const share = (x: number) => (count ? Math.round((x / count) * 10_000) / 10_000 : 0);
+  return { good: share(good), needsImprovement: share(count - good - poor), poor: share(poor) };
+}
+
 export function vitalSummariesOf(row: Row | undefined): VitalSummary[] {
   return VITALS.map((vital) => {
     const count = n(row?.[`${vital}_n`]);
-    const good = n(row?.[`${vital}_g`]);
-    const poor = n(row?.[`${vital}_p`]);
-    const share = (x: number) => (count ? Math.round((x / count) * 10_000) / 10_000 : 0);
     return {
       vital,
       count,
       p75: count ? vitalValue(vital, row?.[`${vital}_p75`]) : null,
-      good: share(good),
-      needsImprovement: count ? Math.round(((count - good - poor) / count) * 10_000) / 10_000 : 0,
-      poor: share(poor),
+      ...splitOf(row, vital),
     };
   });
 }
@@ -349,8 +360,15 @@ export function vitalSeriesOf(rows: ReadonlyArray<Row>, times: ReadonlyArray<num
   });
 }
 
-export const vitalPagesOf = (rows: ReadonlyArray<Row>) =>
-  rows.filter((r) => r.route).map((r) => ({ route: r.route!, views: n(r.views), ...p75Fields(r) }));
+export const vitalPagesOf = (rows: ReadonlyArray<Row>): VitalPage[] =>
+  rows
+    .filter((r) => r.route)
+    .map((r) => ({
+      route: r.route!,
+      views: n(r.views),
+      ...p75Fields(r),
+      split: Object.fromEntries(VITALS.filter((v) => n(r[`${v}_n`]) > 0).map((v) => [v, splitOf(r, v)])),
+    }));
 
 export const vitalDevicesOf = (rows: ReadonlyArray<Row>) =>
   rows.filter((r) => r.dev).map((r) => ({ device: r.dev!, views: n(r.views), ...p75Fields(r) }));
@@ -383,12 +401,180 @@ export const vitalElementsOf = (vital: 'lcp' | 'inp' | 'cls', rows: ReadonlyArra
       p75: vitalValue(vital, r.p75) ?? 0,
     }));
 
+/**
+ * The page's slowest visits by one vital, worst first. TTFB and FCP are on the view's line, the rest
+ * on its leave's. A session that left the page slowly twice answers twice, so more than are shown
+ * are read and `vitalVisitsOf` keeps each session's worst.
+ */
+export function vitalVisitsQuery(o: {
+  readonly vital: Vital;
+  readonly route: string;
+  readonly filters: AnalyticsFilters;
+  readonly from: number;
+  readonly to: number;
+  readonly limit: number;
+}): string {
+  const line = o.vital === 'ttfb' || o.vital === 'fcp' ? 'view' : 'leave';
+  return join([
+    `filter ${[
+      timeBounds(o.from, o.to),
+      TELEMETRY,
+      `t = ${str(line)}`,
+      `route = ${str(o.route)}`,
+      `ispresent(${o.vital})`,
+      'ispresent(sid)',
+      ...filterConditions(o.filters.filter((f) => f.dim !== 'page')),
+    ].join(' and ')}`,
+    `fields toMillis(@timestamp) as at, sid, user, country, dev, br, ${o.vital} as worst`,
+    'sort worst desc',
+    `limit ${o.limit * 5}`,
+  ]);
+}
+
+export function vitalVisitsOf(vital: Vital, rows: ReadonlyArray<Row>, limit: number) {
+  const seen = new Set<string>();
+  return rows
+    .flatMap((r) => {
+      const value = vitalValue(vital, r.worst);
+      if (!r.sid || value === null || seen.has(r.sid)) return [];
+      seen.add(r.sid);
+      return [
+        {
+          sid: r.sid,
+          ts: new Date(n(r.at)).toISOString(),
+          value,
+          ...(r.user ? { user: r.user } : {}),
+          ...(r.country ? { country: r.country } : {}),
+          ...(r.dev ? { dev: r.dev } : {}),
+          ...(r.br ? { br: r.br } : {}),
+        },
+      ];
+    })
+    .slice(0, limit);
+}
+
 // ---------------------------------------------------------------------------
 // Event props
 // ---------------------------------------------------------------------------
 
 /** Prop names a query can name: `props.<name>` is the field Insights finds in the line's JSON. */
 export const PROP_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+/** Who a `track` line is from: the signed-in user, else the session (as an experiment's units are). */
+const PERSON = 'coalesce(user, sid) as person';
+
+/** How many did each event. Rollups count events; this counts who did them. */
+export const eventUsersQuery = (o: { readonly from: number; readonly to: number }): string =>
+  join([
+    `filter ${timeBounds(o.from, o.to)} and ${TELEMETRY} and t = "track" and ispresent(name)`,
+    `fields ${PERSON}`,
+    'stats countDistinct(person) as people by name',
+    'sort people desc',
+    'limit 1000',
+  ]);
+
+export const eventUsersOf = (rows: ReadonlyArray<Row>) =>
+  rows.filter((r) => r.name).map((r) => ({ name: r.name!, users: n(r.people) }));
+
+/** An event's commonest values of a prop drawn apart; the rest are one. */
+export const EVENT_GROUPS = 3;
+
+/** Why an event can't be narrowed to a prop's value, or undefined. */
+export function checkWhere(where: EventWhere | undefined): string | undefined {
+  if (where === undefined) return undefined;
+  if (!PROP_PATTERN.test(where.prop))
+    return 'where.prop must be 1-64 letters, digits and underscores, starting with a letter';
+  return canNarrowTo(where.value)
+    ? undefined
+    : `where.value must be at most ${EVENT_VALUE_MAX_CHARS} characters, without quotes, backslashes or line breaks`;
+}
+
+/**
+ * One event over the window and per bucket of it, narrowed to a prop's value; and by the values of a
+ * prop. A value is compared as text (`concat`), as `eventPropsQuery` answers it, whatever its type.
+ */
+export function eventSeriesQueries(o: {
+  readonly name: string;
+  readonly by?: string | undefined;
+  readonly where?: EventWhere | undefined;
+  readonly from: number;
+  readonly to: number;
+  readonly res: QueryResolution;
+}): { readonly totals: string; readonly series: string; readonly groups: string | undefined } {
+  if (o.by !== undefined && !PROP_PATTERN.test(o.by)) throw new Error(`invalid prop ${o.by}`);
+  const problem = checkWhere(o.where);
+  if (problem !== undefined) throw new Error(problem);
+  const lines = [
+    `filter ${timeBounds(o.from, o.to)} and ${TELEMETRY} and t = "track" and name = ${str(o.name)}`,
+    ...(o.where === undefined
+      ? []
+      : [`fields concat(props.${o.where.prop}, "") as wanted`, `filter wanted = ${str(o.where.value)}`]),
+  ];
+  return {
+    totals: join([...lines, `fields ${PERSON}`, 'stats count(*) as hits, countDistinct(person) as people']),
+    series: join([
+      ...lines,
+      `fields ${PERSON}`,
+      `stats count(*) as hits, countDistinct(person) as people by bin(${o.res}) as bucket`,
+    ]),
+    groups:
+      o.by === undefined
+        ? undefined
+        : join([
+            ...lines,
+            `fields props.${o.by} as value`,
+            `stats count(*) as hits by bin(${o.res}) as bucket, value`,
+            'sort hits desc',
+            `limit ${MAX_ROWS}`,
+          ]),
+  };
+}
+
+/** `eventSeriesQueries`' rows on `times`: the commonest values apart, then the lines without the prop. */
+export function eventSeriesOf(
+  rows: {
+    readonly totals: ReadonlyArray<Row>;
+    readonly series: ReadonlyArray<Row>;
+    readonly groups: ReadonlyArray<Row> | undefined;
+  },
+  times: ReadonlyArray<number>,
+  res: QueryResolution,
+) {
+  const step = QUERY_RESOLUTION_MS[res];
+  const bucketOf = (r: Row) => Math.floor(insightsTime(r.bucket) / step) * step;
+  const byTime = new Map(rows.series.map((r) => [bucketOf(r), r]));
+  const sums = new Map<string | null, number>();
+  const split = new Map<number, Map<string | null, number>>();
+  for (const r of rows.groups ?? []) {
+    // A line without the prop has no `value` in its row.
+    const value = r.value === undefined || r.value === '' ? null : r.value;
+    sums.set(value, (sums.get(value) ?? 0) + n(r.hits));
+    const at = split.get(bucketOf(r)) ?? new Map<string | null, number>();
+    at.set(value, (at.get(value) ?? 0) + n(r.hits));
+    split.set(bucketOf(r), at);
+  }
+  const none = sums.get(null);
+  const groups = [
+    ...[...sums]
+      .filter(([value]) => value !== null)
+      .toSorted((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])))
+      .slice(0, EVENT_GROUPS),
+    ...(none === undefined ? [] : [[null, none] as const]),
+  ].map(([value, count]) => ({ value, count }));
+  return {
+    count: n(rows.totals[0]?.hits),
+    users: n(rows.totals[0]?.people),
+    ...(rows.groups === undefined ? {} : { groups }),
+    series: times.map((t) => ({
+      t: telemetryKeys.time(t),
+      count: n(byTime.get(t)?.hits),
+      users: n(byTime.get(t)?.people),
+      ...(rows.groups === undefined
+        ? {}
+        : { groups: groups.map(({ value }) => split.get(t)?.get(value) ?? 0) }),
+    })),
+  };
+}
 
 /** One event's counts by one prop's values, from the browser's and the server's `track` lines. */
 export function eventPropsQuery(o: {
@@ -414,6 +600,8 @@ export const eventPropsOf = (rows: ReadonlyArray<Row>) =>
 
 /** One event's lines looked at for the props they carry. */
 export const EVENT_LINES_SEEN = 500;
+/** The newest of them, answered whole. */
+export const EVENT_LINES_SHOWN = 30;
 
 /**
  * One event's latest lines, whole: Insights can count a prop's values but
@@ -536,14 +724,13 @@ export function funnelOf(
 // Retention
 // ---------------------------------------------------------------------------
 
-export const PERIOD_MS: Record<RetentionPeriod, number> = { day: 86_400_000, week: 7 * 86_400_000 };
 /** Weeks start on Monday (1970-01-05), days at 00:00 UTC. */
 export const PERIOD_ORIGIN: Record<RetentionPeriod, number> = { day: 0, week: 4 * 86_400_000 };
 
 export const periodOf = (ts: number, period: RetentionPeriod) =>
-  Math.floor((ts - PERIOD_ORIGIN[period]) / PERIOD_MS[period]);
+  Math.floor((ts - PERIOD_ORIGIN[period]) / RETENTION_PERIOD_MS[period]);
 export const periodStart = (index: number, period: RetentionPeriod) =>
-  index * PERIOD_MS[period] + PERIOD_ORIGIN[period];
+  index * RETENTION_PERIOD_MS[period] + PERIOD_ORIGIN[period];
 
 /**
  * One row per signed-in user and period they were active in: whether they
@@ -564,7 +751,7 @@ export function retentionQuery(o: {
   const sample = o.keep !== undefined ? userSample(o.keep) : undefined;
   const stage = [
     `filter ${[timeBounds(o.from, o.to), TELEMETRY, 'ispresent(user)', `(${start} or ${back})`, ...(sample ? [sample] : [])].join(' and ')}`,
-    `fields floor((toMillis(@timestamp) - ${PERIOD_ORIGIN[o.period]}) / ${PERIOD_MS[o.period]}) as period, if(${start}, 1, 0) as s, if(${back}, 1, 0) as r`,
+    `fields floor((toMillis(@timestamp) - ${PERIOD_ORIGIN[o.period]}) / ${RETENTION_PERIOD_MS[o.period]}) as period, if(${start}, 1, 0) as s, if(${back}, 1, 0) as r`,
     'stats max(s) as started, max(r) as returned by user, period',
   ];
   return join(o.count ? [...stage, 'stats count(*) as rows'] : [...stage, `limit ${MAX_ROWS}`]);
@@ -688,13 +875,42 @@ export function sessionCountsQuery(o: {
   ]);
 }
 
-/** Session rows from `sessionsQuery` and `sessionCountsQuery`, newest first. */
-export function sessionsOf(views: ReadonlyArray<Row>, counts: ReadonlyArray<Row>): SessionSummary[] {
+/** The pages the listed sessions saw, oldest first: `sessionPath` of each. */
+export const sessionPathsQuery = (o: {
+  readonly sids: ReadonlyArray<string>;
+  readonly from: number;
+  readonly to: number;
+}) =>
+  join([
+    `filter ${timeBounds(o.from, o.to)} and ${TELEMETRY} and t = "view" and sid in ${list(o.sids)}`,
+    'fields sid, route',
+    'sort @timestamp asc',
+    `limit ${MAX_ROWS}`,
+  ]);
+
+/** The routes a session saw in order, as a list shows them: one seen again straight after itself is one. */
+export const sessionPath = (routes: ReadonlyArray<string>): string[] =>
+  routes.filter((route, i) => route !== routes[i - 1]).slice(0, SESSION_LIST_VIEWS);
+
+/** Session rows from `sessionsQuery`, `sessionCountsQuery` and `sessionPathsQuery`, newest first. */
+export function sessionsOf(
+  views: ReadonlyArray<Row>,
+  counts: ReadonlyArray<Row>,
+  paths: ReadonlyArray<Row> = [],
+): SessionSummary[] {
   const extra = new Map(counts.map((r) => [r.sid ?? '', r]));
+  const seen = new Map<string, string[]>();
+  for (const { sid, route } of paths) {
+    if (!sid || !route) continue;
+    const routes = seen.get(sid) ?? [];
+    routes.push(route);
+    seen.set(sid, routes);
+  }
   return views
     .filter((r) => r.sid)
     .map((r) => {
       const c = extra.get(r.sid!);
+      const routes = seen.get(r.sid!);
       const start = n(r.s_start);
       const end = Math.max(n(r.s_last), n(c?.last));
       const opt = (k: Exclude<(typeof SESSION_FIELDS)[number], 'entry'>) =>
@@ -716,6 +932,7 @@ export function sessionsOf(views: ReadonlyArray<Row>, counts: ReadonlyArray<Row>
         errors: n(c?.errors),
         events: n(c?.events),
         replay: n(c?.replays) > 0,
+        ...(routes === undefined ? {} : { path: sessionPath(routes) }),
       };
     })
     .toSorted((a, b) => b.start.localeCompare(a.start));

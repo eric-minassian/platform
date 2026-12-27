@@ -794,6 +794,8 @@ export function timeAxis({
       ...TICK_LABELS,
       // `timeTicks` spaced them already; thinning would drop an end.
       thin: false,
+      // Clear of the deployments' dots on the axis (`markerDots`).
+      dy: 3,
       anchor: ({ value }: { value: unknown }) => at.get((value as Date).getTime())?.anchor ?? 'middle',
     },
   };
@@ -924,7 +926,7 @@ export interface Buckets {
  * its `peak`, the source bucket whose series add up to the most, so a busy
  * minute held up against a per-minute threshold isn't averaged away.
  */
-export function mergeBuckets(buckets: Buckets, max: number, how: 'sum' | 'peak' = 'sum'): Buckets {
+export function mergeBuckets(buckets: Buckets, max: number, how: 'sum' | 'peak' | 'low' = 'sum'): Buckets {
   const { timestamps, stepMs } = buckets;
   if (timestamps.length <= max) return buckets;
   const first = timestamps[0] ?? 0;
@@ -942,13 +944,16 @@ export function mergeBuckets(buckets: Buckets, max: number, how: 'sum' | 'peak' 
       starts.push(start);
     }
   }
-  if (how === 'peak') {
-    // Per merged bucket, the source bucket with the highest total: its values, series by series.
+  if (how !== 'sum') {
+    // Per merged bucket, the source bucket with the highest total (or the lowest of those with any
+    // value): its values, series by series.
     const best: Array<{ i: number; total: number } | undefined> = starts.map(() => undefined);
     timestamps.forEach((t, i) => {
+      if (how === 'low' && buckets.values.every((s) => (s[i] ?? null) === null)) return;
       const j = slot.get(Math.floor(t / step) * step)!;
       const total = buckets.values.reduce((n, s) => n + (Number.isFinite(s[i]) ? (s[i] ?? 0) : 0), 0);
-      if (!best[j] || total > best[j].total) best[j] = { i, total };
+      if (!best[j] || (how === 'peak' ? total > best[j].total : total < best[j].total))
+        best[j] = { i, total };
     });
     const values = buckets.values.map((series) =>
       best.map((b) => (b === undefined ? null : (series[b.i] ?? null))),

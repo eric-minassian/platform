@@ -11,7 +11,7 @@ import {
   type SeriesQuery,
   type SeriesResponse,
 } from '@ericminassian/platform-core';
-import { fmtMs, fmtNum, fmtUsd } from './format.ts';
+import { fmtMs, fmtNum, fmtSpan, fmtUsd } from './format.ts';
 
 /** Each metric's name, as the query editor lists it. */
 export const METRIC_LABELS: Record<SeriesMetric, string> = {
@@ -66,8 +66,9 @@ export const STATUS_COLORS: Record<string, string> = {
   '3xx': 'var(--s3xx)',
   '4xx': 'var(--s4xx)',
   '5xx': 'var(--s5xx)',
-  ok: 'var(--chart-1)',
-  allowed: 'var(--chart-1)',
+  // What went well is the ground the rest stands out from, as 2xx is.
+  ok: 'var(--s2xx)',
+  allowed: 'var(--s2xx)',
   error: 'var(--s5xx)',
   denied: 'var(--s4xx)',
 };
@@ -100,10 +101,42 @@ export function formatterFor(unit: string): (value: number) => string {
 const plain = (v: number): string =>
   Math.abs(v) >= 100 ? fmtNum(Math.round(v)) : String(Number(v.toPrecision(3)));
 
+/**
+ * Bytes in one of a custom metric's own unit, where that's a size: sizes add up past the unit they're
+ * recorded in. By the thousand, as the names say, so an axis's round steps stay round (500 KB, 1 MB).
+ */
+const BYTES: Readonly<Record<string, number>> = {
+  B: 1,
+  bytes: 1,
+  KB: 1e3,
+  MB: 1e6,
+  GB: 1e9,
+};
+const SIZES = [
+  ['TB', 1e12],
+  ['GB', 1e9],
+  ['MB', 1e6],
+  ['KB', 1e3],
+  ['B', 1],
+] as const;
+/** `145 MB`, `2.8 MB`. */
+const fmtSize = (bytes: number): string => {
+  const [unit, per] = SIZES.find((size) => Math.abs(bytes) >= size[1]) ?? SIZES[4];
+  const size = bytes / per;
+  return `${size.toFixed(unit === 'B' || Math.abs(size) >= 10 ? 0 : 1)} ${unit}`;
+};
+export const bytesIn = (unit: string): number | undefined =>
+  Object.hasOwn(BYTES, unit) ? BYTES[unit] : undefined;
+
 function makeFormatter(unit: string): (value: number) => string {
+  const bytes = bytesIn(unit);
+  if (bytes !== undefined) return (v) => (v === 0 ? `0 ${unit}` : fmtSize(v * bytes));
   switch (unit) {
     case 'ms':
       return fmtMs;
+    // Time people spend, not a latency: `1m 46s`, where `ms` would say 106s.
+    case 'span':
+      return fmtSpan;
     case 'percent':
       return (v) => `${v >= 10 || v === 0 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2)}%`;
     case 'per_second':
@@ -182,12 +215,20 @@ export interface ResolvedLine {
 
 /**
  * The lines of one query's answer, colored by what they are: status classes
- * and outcomes by their meaning, percentiles on the blue ramp, everything
+ * and outcomes by their meaning, percentiles on the grey ramp, everything
  * else by categorical slot in the order the lines first appear. A job is
  * named without its kind (`refresh`, not `queue:refresh`) unless another
  * kind has a job of that name: the Jobs table says which kind each is.
  */
 const FIXED_ORDER = ['2xx', '3xx', '4xx', '5xx', 'ok', 'allowed', 'error', 'denied'];
+
+/** An outcome as people say it. */
+const OUTCOME_LABELS: Record<string, string> = {
+  ok: 'Succeeded',
+  error: 'Failed',
+  allowed: 'Allowed',
+  denied: 'Denied',
+};
 
 const jobName = (key: string) => key.slice(key.indexOf(':') + 1);
 
@@ -205,7 +246,9 @@ export function linesOf(
   const named = (key: string) =>
     query.groupBy === 'job' && ordered.filter((o) => jobName(o.key) === jobName(key)).length === 1
       ? jobName(key)
-      : key;
+      : query.groupBy === 'outcome'
+        ? (OUTCOME_LABELS[key] ?? key)
+        : key;
   const grouped = query.groupBy !== undefined;
   const kept = outcomeOf(query);
   const keptColor = kept === undefined ? undefined : STATUS_COLORS[kept];

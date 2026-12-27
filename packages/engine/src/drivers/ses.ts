@@ -1,13 +1,17 @@
 import {
   CreateConfigurationSetCommand,
+  CreateConfigurationSetEventDestinationCommand,
   CreateEmailIdentityCommand,
   CreateTenantCommand,
   CreateTenantResourceAssociationCommand,
   DeleteConfigurationSetCommand,
   DeleteTenantCommand,
   DeleteTenantResourceAssociationCommand,
+  type EventDestination,
+  type EventType,
   GetConfigurationSetCommand,
   type GetConfigurationSetCommandOutput,
+  GetConfigurationSetEventDestinationsCommand,
   GetEmailIdentityCommand,
   GetTenantCommand,
   ListTenantResourcesCommand,
@@ -17,6 +21,7 @@ import {
   TagResourceCommand,
   type Tenant,
   type TenantSuppressionAttributes,
+  UpdateConfigurationSetEventDestinationCommand,
 } from '@aws-sdk/client-sesv2';
 import { Effect } from 'effect';
 import { Aws, send } from '../aws.ts';
@@ -93,6 +98,52 @@ export const ensureConfigurationSet = Effect.fn('ensureConfigurationSet')(
     return { name: spec.name, arn };
   },
   (effect, spec) => Effect.annotateLogs(effect, { resource: `configuration-set ${spec.name}` }),
+);
+
+/** Its event destination's name: the set is the stage's own, so it needs no more than one. */
+const EVENT_DESTINATION = 'platform';
+/** What becomes of a message. Not opens or clicks: those rewrite what the app sends. */
+const MESSAGE_EVENTS = [
+  'SEND',
+  'DELIVERY',
+  'DELIVERY_DELAY',
+  'BOUNCE',
+  'COMPLAINT',
+  'REJECT',
+] as const satisfies readonly EventType[];
+
+/**
+ * Has SES publish what becomes of the stage's messages to EventBridge's
+ * default bus (the only one it can), where the foundation stack's rule hands
+ * them to the control plane. They go with the configuration set.
+ */
+export const ensureMessageEvents = Effect.fn('ensureMessageEvents')(
+  function* (configurationSet: string) {
+    const aws = yield* Aws;
+    const wanted = {
+      Enabled: true,
+      MatchingEventTypes: [...MESSAGE_EVENTS],
+      EventBridgeDestination: {
+        EventBusArn: `arn:aws:events:${aws.region}:${yield* aws.accountId}:event-bus/default`,
+      },
+    };
+    const { EventDestinations = [] } = yield* send(
+      'ses',
+      new GetConfigurationSetEventDestinationsCommand({ ConfigurationSetName: configurationSet }),
+    );
+    const existing = EventDestinations.find((d) => d.Name === EVENT_DESTINATION);
+    if (existing && sameDestination(existing, wanted)) return;
+    const input = {
+      ConfigurationSetName: configurationSet,
+      EventDestinationName: EVENT_DESTINATION,
+      EventDestination: wanted,
+    };
+    yield* existing
+      ? send('ses', new UpdateConfigurationSetEventDestinationCommand(input))
+      : send('ses', new CreateConfigurationSetEventDestinationCommand(input));
+    yield* Effect.logInfo("SES reports what becomes of the stage's messages");
+  },
+  (effect, name) => Effect.annotateLogs(effect, { resource: `configuration-set ${name}` }),
 );
 
 export const deleteConfigurationSet = Effect.fn('deleteConfigurationSet')(
@@ -259,6 +310,13 @@ function sameSuppression(a: TenantSuppressionAttributes | undefined): boolean {
     reasons === TENANT_SUPPRESSION.SuppressedReasons.toSorted().join(',')
   );
 }
+
+type Destination = Pick<EventDestination, 'Enabled' | 'MatchingEventTypes' | 'EventBridgeDestination'>;
+
+const sameDestination = (a: Destination, b: Destination): boolean =>
+  a.Enabled === b.Enabled &&
+  a.EventBridgeDestination?.EventBusArn === b.EventBridgeDestination?.EventBusArn &&
+  (a.MatchingEventTypes ?? []).toSorted().join() === (b.MatchingEventTypes ?? []).toSorted().join();
 
 /** Add or correct the platform's tags; tags someone else added stay. */
 const ensureTags = Effect.fnUntraced(function* (

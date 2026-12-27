@@ -4,13 +4,27 @@
  * as they're read, and condition failures as typed errors.
  */
 import type * as DynamoDB from '@aws-sdk/lib-dynamodb';
-import { Array as Arr, Effect, Option, Stream } from 'effect';
+import { Array as Arr, Effect, Option, Predicate, Stream } from 'effect';
 import type { AwsClient } from './clients.ts';
 import { AwsError, ConditionFailed, retryAws, TransactionCancelled } from './error.ts';
 
 /** An item as the document client reads and writes it. */
 export type Item = Record<string, unknown>;
 export type Key = Record<string, unknown>;
+
+/** Bytes DynamoDB counts for a value, near enough (names and values, in UTF-8). */
+function valueBytes(v: unknown): number {
+  if (typeof v === 'string') return Buffer.byteLength(v);
+  if (typeof v === 'number') return Math.ceil(String(v).length / 2) + 1;
+  if (Array.isArray(v)) return v.reduce<number>((n, x) => n + 1 + valueBytes(x), 3);
+  if (v instanceof Uint8Array) return v.byteLength;
+  if (Predicate.isObject(v))
+    return Object.entries(v).reduce((n, [k, x]) => n + 1 + Buffer.byteLength(k) + valueBytes(x), 3);
+  return 1;
+}
+/** The size of an item, which DynamoDB limits to 400 KB. */
+export const itemBytes = (item: Item): number =>
+  Object.entries(item).reduce((n, [k, v]) => n + Buffer.byteLength(k) + valueBytes(v), 0);
 
 type WithoutTable<T> = Omit<T, 'TableName'>;
 
@@ -34,6 +48,16 @@ export type BatchWrite = { readonly put: Item } | { readonly delete: Key };
 
 export type QueryInput = WithoutTable<Omit<DynamoDB.QueryCommandInput, 'ExclusiveStartKey'>>;
 export type ScanInput = WithoutTable<Omit<DynamoDB.ScanCommandInput, 'ExclusiveStartKey'>>;
+
+/** One page of a query or scan. */
+export interface Page {
+  readonly items: ReadonlyArray<Item>;
+  readonly next: Option.Option<Key>;
+  /** Items read before the filter (`ScannedCount`). */
+  readonly scanned: number;
+  /** Read units it took, when the input asks (`ReturnConsumedCapacity: 'TOTAL'`); 0 otherwise. */
+  readonly units: number;
+}
 
 export interface Table {
   readonly name: Effect.Effect<string>;
@@ -63,15 +87,12 @@ export interface Table {
    */
   query(input: QueryInput): Stream.Stream<Item, AwsError>;
   /** One page from `start` (a previous page's `next`), for callers that hand the cursor out. */
-  queryPage(
-    input: QueryInput,
-    start?: Key,
-  ): Effect.Effect<{ readonly items: ReadonlyArray<Item>; readonly next: Option.Option<Key> }, AwsError>;
+  queryPage(input: QueryInput, start?: Key): Effect.Effect<Page, AwsError>;
   scan(input: ScanInput): Stream.Stream<Item, AwsError>;
-  /** The scan's pages, with how many items each read before its filter (`ScannedCount`). */
-  scanPages(
-    input: ScanInput,
-  ): Stream.Stream<{ readonly items: ReadonlyArray<Item>; readonly scanned: number }, AwsError>;
+  /** One page of a scan from `start`, as `queryPage`. */
+  scanPage(input: ScanInput, start?: Key): Effect.Effect<Page, AwsError>;
+  /** The scan's pages; one without a `next` is the table's last. */
+  scanPages(input: ScanInput): Stream.Stream<Page, AwsError>;
   /** The items of `keys` that exist, in no particular order (100 keys a request, unprocessed ones retried). */
   batchGet(
     keys: ReadonlyArray<Key>,
@@ -89,6 +110,14 @@ const conditionFailed = <A, I>(
   Effect.mapError(effect, (e): AwsError | Conditioned<I> =>
     e.code === 'ConditionalCheckFailedException' ? (new ConditionFailed() as Conditioned<I>) : e,
   );
+
+/** A query's or scan's answer as a page. */
+const pageOf = (res: DynamoDB.QueryCommandOutput | DynamoDB.ScanCommandOutput): Page => ({
+  items: res.Items ?? [],
+  next: Option.fromNullishOr(res.LastEvaluatedKey),
+  scanned: res.ScannedCount ?? 0,
+  units: res.ConsumedCapacity?.CapacityUnits ?? 0,
+});
 
 const reasonsOf = (cause: unknown): ReadonlyArray<string> => {
   const reasons = (cause as { CancellationReasons?: ReadonlyArray<{ Code?: string }> } | undefined)
@@ -144,30 +173,23 @@ export const tableOf = (ddb: AwsClient<typeof DynamoDB, unknown>, name: Effect.E
       ddb.send(
         (m) => new m.QueryCommand({ ...input, TableName, ...(start ? { ExclusiveStartKey: start } : {}) }),
       ),
-    ).pipe(
-      Effect.map((res) => ({ items: res.Items ?? [], next: Option.fromNullishOr(res.LastEvaluatedKey) })),
-    );
+    ).pipe(Effect.map(pageOf));
 
   const query: Table['query'] = (input) =>
     Stream.paginate(undefined as Key | undefined, (start) =>
       Effect.map(queryPage(input, start), ({ items, next }) => [items, next] as const),
     );
 
+  const scanPage: Table['scanPage'] = (input, start) =>
+    Effect.flatMap(name, (TableName) =>
+      ddb.send(
+        (m) => new m.ScanCommand({ ...input, TableName, ...(start ? { ExclusiveStartKey: start } : {}) }),
+      ),
+    ).pipe(Effect.map(pageOf));
+
   const scanPages: Table['scanPages'] = (input) =>
     Stream.paginate(undefined as Key | undefined, (start) =>
-      Effect.flatMap(name, (TableName) =>
-        ddb.send(
-          (m) => new m.ScanCommand({ ...input, TableName, ...(start ? { ExclusiveStartKey: start } : {}) }),
-        ),
-      ).pipe(
-        Effect.map(
-          (res) =>
-            [
-              [{ items: res.Items ?? [], scanned: res.ScannedCount ?? 0 }],
-              Option.fromNullishOr(res.LastEvaluatedKey),
-            ] as const,
-        ),
-      ),
+      Effect.map(scanPage(input, start), (page) => [[page], page.next] as const),
     );
 
   const scan: Table['scan'] = (input) =>
@@ -264,6 +286,7 @@ export const tableOf = (ddb: AwsClient<typeof DynamoDB, unknown>, name: Effect.E
     query,
     queryPage,
     scan,
+    scanPage,
     scanPages,
     batchGet,
     batchWrite,

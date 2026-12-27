@@ -14,7 +14,7 @@ import {
   TELEMETRY_BATCH_PREFIX,
   type TelemetryEvent,
 } from '@ericminassian/platform-core';
-import { Clock, Context, Data, Effect, Exit, Fiber, Layer } from 'effect';
+import { absurd, Clock, Context, Data, Effect, Exit, Fiber, Layer } from 'effect';
 import { Aws } from '../aws/clients.ts';
 import { AwsError, tryAws } from '../aws/error.ts';
 import { Settings } from '../config.ts';
@@ -26,6 +26,7 @@ import {
   accumulator,
   addEdgeLines,
   addLines,
+  type DefinitionUpdate,
   type ErrorGroupUpdate,
   parseLogMessage,
   type RollupUpdate,
@@ -34,6 +35,7 @@ import { DeclaredAnalytics } from './declared.ts';
 import { deliveredPayloads, type LogsPayload } from './delivery.ts';
 import { BatchLedger, type BatchProgress } from './ledger.ts';
 import { type LoggedEvent, type TraceListItem, traceListItems } from './lists.ts';
+import type { UsesDay } from './uses.ts';
 import { TelemetryWriter } from './write.ts';
 
 // ---------------------------------------------------------------------------
@@ -43,14 +45,20 @@ import { TelemetryWriter } from './write.ts';
 /** One write of a batch, by the key it's ordered and its progress recorded by. */
 export type BatchWrite =
   | { readonly kind: 'rollup'; readonly key: string; readonly update: RollupUpdate }
-  | { readonly kind: 'group'; readonly key: string; readonly group: ErrorGroupUpdate };
+  | { readonly kind: 'group'; readonly key: string; readonly group: ErrorGroupUpdate }
+  | { readonly kind: 'definition'; readonly key: string; readonly definition: DefinitionUpdate }
+  | { readonly kind: 'late'; readonly key: string; readonly day: UsesDay };
 
-/** A batch's writes in the order they're made: its rollup rows, then its error groups, each by key. */
-export function batchWrites(aggregation: Aggregation): BatchWrite[] {
+/**
+ * A batch's writes in the order they're made: its rollup rows, then its error groups, then the
+ * collections' definitions, each by key; last the marks of days that were over by `now`, whose calls
+ * may have been added up without this batch's (`uses.ts`).
+ */
+export function batchWrites(aggregation: Aggregation, now: number): BatchWrite[] {
   const writes: BatchWrite[] = [
     ...aggregation.rollups.map((update) => ({
       kind: 'rollup' as const,
-      key: `1\u0000${update.pk}\u0000${update.sk}`,
+      key: `1\u0000${update.pk}\u0000${update.sk}${update.part ? `\u0000${update.part}` : ''}`,
       update,
     })),
     ...aggregation.errors.map((group) => ({
@@ -58,6 +66,14 @@ export function batchWrites(aggregation: Aggregation): BatchWrite[] {
       key: `2\u0000${group.pk}\u0000${group.sk}`,
       group,
     })),
+    ...aggregation.definitions.map((definition) => ({
+      kind: 'definition' as const,
+      key: `3\u0000${definition.pk}\u0000${definition.sk}\u0000${definition.rev}`,
+      definition,
+    })),
+    ...aggregation.days
+      .filter((day) => day.end <= now)
+      .map((day) => ({ kind: 'late' as const, key: `4\u0000${day.pk}\u0000${day.sk}`, day })),
   ];
   return writes.toSorted((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
@@ -96,6 +112,18 @@ export function chunks<T>(items: ReadonlyArray<T>, size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
   return out;
+}
+
+/**
+ * The writes of a run in the chunks it makes them in, one after another. The marks (`late`) have
+ * chunks of their own, tried only once every other write is in: a read adds a marked day up again
+ * over its mark, and would leave out a line whose write failed beside the mark.
+ */
+export function batchChunks(writes: ReadonlyArray<BatchWrite>, size: number): BatchWrite[][] {
+  const marks = writes.findIndex((w) => w.kind === 'late');
+  return marks < 0
+    ? chunks(writes, size)
+    : [...chunks(writes.slice(0, marks), size), ...chunks(writes.slice(marks), size)];
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +187,7 @@ export interface RunContext {
 export interface BatchSummary {
   /** Telemetry lines and edge records counted. */
   readonly events: number;
-  /** Rows and groups written by this run (not those an earlier run of the batch wrote). */
+  /** Rows, groups and definitions written by this run (not those an earlier run of the batch wrote). */
   readonly writes: number;
   readonly traces: number;
   readonly newGroups: number;
@@ -244,8 +272,21 @@ export class TelemetryProcessor extends Context.Service<
         return { aggregation: accumulated(acc), roots: [...roots.values()] };
       });
 
-      const write = (w: BatchWrite): Effect.Effect<boolean, AwsError> =>
-        w.kind === 'rollup' ? Effect.as(writer.rollup(w.update), false) : writer.group(w.group);
+      /** Makes one write; true for an error group to alert on. */
+      const write = (w: BatchWrite): Effect.Effect<boolean, AwsError> => {
+        switch (w.kind) {
+          case 'rollup':
+            return Effect.as(writer.rollup(w.update), false);
+          case 'group':
+            return writer.group(w.group);
+          case 'definition':
+            return Effect.as(writer.definition(w.definition), false);
+          case 'late':
+            return Effect.as(writer.late(w.day), false);
+          default:
+            return absurd(w);
+        }
+      };
 
       /**
        * Processes batch `id`, whose payloads `load` reads. The ledger is claimed before anything is
@@ -306,8 +347,8 @@ export class TelemetryProcessor extends Context.Service<
           const payloads = yield* load;
           if (!payloads) return SKIPPED('gone');
           const { aggregation, roots } = yield* aggregateBatch(payloads);
-          const writes = batchWrites(aggregation);
-          const todo = chunks(remainingWrites(writes, progress), CHUNK);
+          const writes = batchWrites(aggregation, yield* Clock.currentTimeMillis);
+          const todo = batchChunks(remainingWrites(writes, progress), CHUNK);
           let written = 0;
           const fresh: ErrorGroupUpdate[] = [];
           for (const [i, chunk] of todo.entries()) {

@@ -23,7 +23,9 @@ type DeepReadonly<T> = T extends readonly (infer U)[]
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 /** Fields the schema still knows only to refuse them with what replaced them. */
 type Removed = 'services';
-const configFitsSchema: Same<keyof AppConfig, Exclude<keyof ManifestInput, Removed>> = true;
+/** Fields the CLI adds from what the author declared (payloads' JSON Schemas). */
+type Derived = 'schemas';
+const configFitsSchema: Same<keyof AppConfig, Exclude<keyof ManifestInput, Removed | Derived>> = true;
 export const _checks = [
   configFitsSchema,
   (c: AppConfig): DeepReadonly<ManifestInput> => c,

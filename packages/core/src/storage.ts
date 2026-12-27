@@ -19,6 +19,9 @@ export const STORAGE_PATH = '/__platform/storage/';
 /** Top-level prefix of public stores in the storage bucket. */
 export const PUBLIC_STORAGE_ROOT = '_public/';
 
+/** Top-level prefix of the kept bodies of sent messages (`names.emailBodyKey`) in the storage bucket. */
+export const EMAIL_BODY_ROOT = '_email/';
+
 /**
  * Headers the edge adds to every public-store response (the router
  * distribution's response headers policy; `plat dev` sends the same), in
@@ -146,4 +149,34 @@ export function contentTypeFor(path: string): string {
   return (
     (dot === -1 ? undefined : CONTENT_TYPES[file.slice(dot + 1).toLowerCase()]) ?? 'application/octet-stream'
   );
+}
+
+/**
+ * What the SDK and the console write on each file as S3 user metadata: what wrote it (`objectWriter`
+ * of a map node's id, `uses.ts`, or of `CONSOLE_WRITER`), and its deployment. A file a browser put
+ * through a signed URL has neither. S3 answers every read of a file with its metadata: the edge
+ * takes these off a public store's answers (`OBJECT_META_HEADERS`), and neither says who a person is.
+ */
+export const OBJECT_WRITER_META = 'plat-by';
+export const OBJECT_REV_META = 'plat-rev';
+/** The headers S3 answers with for them. */
+export const OBJECT_META_HEADERS = [OBJECT_WRITER_META, OBJECT_REV_META].map((name) => `x-amz-meta-${name}`);
+
+/** What wrote a file someone uploaded in the console, whose activity says who. */
+export const CONSOLE_WRITER = 'console';
+
+/** Characters `objectWriter` keeps: S3 refuses a file whose metadata is over 2 KB in all. */
+const OBJECT_WRITER_MAX = 512;
+
+/** What wrote a file as its metadata holds it, which takes ASCII: the start of a very long name. */
+export function objectWriter(writer: string): string {
+  let encoded = '';
+  // By character, so none is cut in the middle of its bytes. Half of one, which has no bytes to
+  // encode, becomes the replacement character. Not `toWellFormed`: apps check this file with ES2023.
+  for (const character of writer.replace(/\p{Surrogate}/gu, '\ufffd')) {
+    const next = encodeURIComponent(character);
+    if (encoded.length + next.length > OBJECT_WRITER_MAX) break;
+    encoded += next;
+  }
+  return encoded;
 }

@@ -1,10 +1,11 @@
 import { AlertHistoryResponse, AlertRule, AlertRuleInput } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { Command, Query } from 'effect/ui';
+import { isStageName } from '#domain/deployments';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
-import { apiWindow, ConsoleTag, followLive, WindowArgs, WindowTag } from './window.ts';
+import { ActivityTag, apiWindow, ConsoleTag, followLive, IssuesTag, WindowArgs } from './window.ts';
 
 export const AlertsTag = Query.Tag('alerts');
 
@@ -34,7 +35,7 @@ export class GetAlertHistory extends Query.Service<GetAlertHistory>()('console/a
   error: ApiFailure,
   staleTime: '15 seconds',
   refetchInterval: followLive,
-  tags: [ConsoleTag, AlertsTag, WindowTag],
+  tags: [ConsoleTag, AlertsTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -46,12 +47,22 @@ export class GetAlertHistory extends Query.Service<GetAlertHistory>()('console/a
   );
 }
 
+/** A change to an app's rules as they're listed: all of them, and one stage's. */
+const listed = (
+  app: AppName,
+  stage: string,
+  change: (rules: ReadonlyArray<AlertRule>) => ReadonlyArray<AlertRule>,
+) => [
+  ListAlertRules.patch({ app }, change),
+  ...(isStageName(stage) ? [ListAlertRules.patch({ app, stage }, change)] : []),
+];
+
 /** Adds a rule to a stage; the rules, the drawer and the nav's firing count read anew. */
 export class CreateAlertRule extends Command.Service<CreateAlertRule>()('console/alerts/CreateAlertRule', {
   args: { app: AppName, input: AlertRuleInput },
   success: AlertRule,
   error: ApiFailure,
-  invalidates: () => [AlertsTag],
+  invalidates: () => [AlertsTag, IssuesTag, ActivityTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -68,7 +79,9 @@ export class UpdateAlertRule extends Command.Service<UpdateAlertRule>()('console
   args: { app: AppName, id: Schema.String, input: AlertRuleInput },
   success: AlertRule,
   error: ApiFailure,
-  invalidates: () => [AlertsTag],
+  optimistic: ({ app, id, input }) =>
+    listed(app, input.stage, (rules) => rules.map((rule) => (rule.id === id ? { ...rule, ...input } : rule))),
+  invalidates: () => [AlertsTag, IssuesTag, ActivityTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -82,9 +95,10 @@ export class UpdateAlertRule extends Command.Service<UpdateAlertRule>()('console
 
 /** Deletes a rule: it stops being checked; its history stays. */
 export class RemoveAlertRule extends Command.Service<RemoveAlertRule>()('console/alerts/RemoveAlertRule', {
-  args: { app: AppName, id: Schema.String },
+  args: { app: AppName, stage: Schema.String, id: Schema.String },
   error: ApiFailure,
-  invalidates: () => [AlertsTag],
+  optimistic: ({ app, stage, id }) => listed(app, stage, (rules) => rules.filter((rule) => rule.id !== id)),
+  invalidates: () => [AlertsTag, IssuesTag, ActivityTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -95,3 +109,11 @@ export class RemoveAlertRule extends Command.Service<RemoveAlertRule>()('console
     ),
   );
 }
+
+export const AlertsLive = Layer.mergeAll(
+  ListAlertRules.layer,
+  GetAlertHistory.layer,
+  CreateAlertRule.layer,
+  UpdateAlertRule.layer,
+  RemoveAlertRule.layer,
+);

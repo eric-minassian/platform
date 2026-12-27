@@ -56,6 +56,7 @@ import {
   stageHost,
   supportsEdgeSession,
   toSchedulerExpression,
+  unloggedHandlers,
   validateStageName,
   VAULT_APP,
   type WebCompute,
@@ -121,6 +122,7 @@ import {
   deleteConfigurationSet,
   deleteTenant,
   ensureConfigurationSet,
+  ensureMessageEvents,
   ensureTenant,
   ensureTenantResources,
   getConfigurationSet,
@@ -405,6 +407,7 @@ export const deployStage = Effect.fn('deployStage')(function* (
                   dead: s.deadLetters.url,
                   group: scheduleGroup,
                   role: s.roleArn,
+                  unlogged: unloggedHandlers(m),
                 }
               : undefined;
             const bindings: Bindings = {
@@ -1166,7 +1169,7 @@ export const reconcileStageEmail = Effect.fn('reconcileStageEmail')(function* (p
   app: string;
   stage: string;
   manifest: Pick<ResolvedManifest, 'email'>;
-  platform: Pick<PlatformRuntimeConfig, 'target' | 'telemetryTable' | 'email'>;
+  platform: Pick<PlatformRuntimeConfig, 'target' | 'telemetryTable' | 'storageBucket' | 'email'>;
   tags: Record<string, string>;
   resources: ResourceRef[];
 }): Effect.fn.Return<EmailBindings | undefined, EngineError, Aws> {
@@ -1184,6 +1187,9 @@ export const reconcileStageEmail = Effect.fn('reconcileStageEmail')(function* (p
     return undefined;
   }
   const configurationSet = yield* ensureConfigurationSet({ name, tags: p.tags });
+  const emulated = platform.target === 'emulator';
+  // Local mail never reaches SES.
+  if (!emulated) yield* ensureMessageEvents(name);
   const tenant = yield* ensureTenant({ name, tags: p.tags });
   yield* ensureTenantResources(name, [platform.email.identityArn, configurationSet.arn]);
   p.resources.push(
@@ -1191,12 +1197,14 @@ export const reconcileStageEmail = Effect.fn('reconcileStageEmail')(function* (p
     { type: 'configuration-set', name, arn: configurationSet.arn },
   );
   return {
-    mode: platform.target === 'emulator' ? 'local' : 'ses',
+    mode: emulated ? 'local' : 'ses',
     from: emailFromAddress(app, stage, platform.email.domain),
     ...(declared.name ? { name: declared.name } : {}),
     tenant: name,
     dailyLimit: emailDailyLimit(stage, declared.dailyLimit),
     usageTable: platform.telemetryTable,
+    // `plat dev`'s inbox keeps every message whole.
+    ...(declared.keepBodies && !emulated ? { bodies: platform.storageBucket } : {}),
   };
 });
 
@@ -1758,6 +1766,8 @@ export const destroyStage = Effect.fn('destroyStage')(function* (
   // Session replays go with the stage's other raw browser data (its log group, above).
   if (platform.analytics)
     yield* deletePrefix(platform.analytics.replayBucket, names.replayPrefix(app, stage));
+  // And the messages it sent, a record of what it did rather than data of its own.
+  yield* deletePrefix(platform.storageBucket, names.emailBodyPrefix(app, stage));
   if (!input.keepData) {
     yield* deleteTable(names.table(app, stage));
     yield* deletePrefix(platform.storageBucket, names.storagePrefix(app, stage));

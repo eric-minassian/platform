@@ -2,9 +2,11 @@ import type { CloudWatchClient, GetMetricDataCommand } from '@aws-sdk/client-clo
 import type { SESv2Client } from '@aws-sdk/client-sesv2';
 import type { DynamoDBDocumentClient, GetCommand } from '@aws-sdk/lib-dynamodb';
 import { assert, describe, it } from '@effect/vitest';
+import type { ResolvedManifest } from '@ericminassian/platform-core';
 import { Effect, Fiber, Layer, Option } from 'effect';
 import { TestClock } from 'effect/testing';
 import { expect } from 'vitest';
+import { EmailDomain } from '../src/email-domain.ts';
 import {
   AppEmail,
   EMAIL_METRICS,
@@ -56,20 +58,22 @@ const service = (clients: Parameters<typeof awsLayer>[0], rt: typeof runtime = w
 
 describe('email facts', () => {
   it('derives the sender, tenant and limit from the live manifest', () => {
-    expect(stageEmail('shop', 'prod', { name: 'Shop', dailyLimit: 500 }, withEmail.email)).toEqual({
+    expect(
+      stageEmail('shop', 'prod', { name: 'Shop', dailyLimit: 500, keepBodies: false }, withEmail.email),
+    ).toEqual({
       from: '"Shop" <shop@mail.platform.example.com>',
       tenant: 'shop--prod',
       dailyLimit: 500,
     });
     // Previews send from their own address, at most 50 recipients a day.
-    expect(stageEmail('shop', 'pr-3', { dailyLimit: 500 }, withEmail.email)).toEqual({
+    expect(stageEmail('shop', 'pr-3', { dailyLimit: 500, keepBodies: false }, withEmail.email)).toEqual({
       from: 'shop--pr-3@mail.platform.example.com',
       tenant: 'shop--pr-3',
       dailyLimit: 50,
     });
     expect(stageEmail('shop', 'prod', undefined, withEmail.email)).toBeUndefined();
     // A platform that predates email has no domain to send from.
-    expect(stageEmail('shop', 'prod', { dailyLimit: 200 }, undefined)).toBeUndefined();
+    expect(stageEmail('shop', 'prod', { dailyLimit: 200, keepBodies: false }, undefined)).toBeUndefined();
   });
 
   it('tells who paused sending', () => {
@@ -194,7 +198,7 @@ describe('email stats', () => {
         e.stats(
           'shop',
           'prod',
-          { name: 'Shop', dailyLimit: 300 },
+          { name: 'Shop', dailyLimit: 300, keepBodies: false },
           { from: t0, to: t0 + 3 * hour, res: '1h' },
         ),
       ).pipe(
@@ -247,11 +251,7 @@ describe('email stats', () => {
         },
       });
       const ddb = { send: async () => ({}) } as unknown as DynamoDBDocumentClient;
-      const stats = (
-        email: { dailyLimit: number } | undefined,
-        stage = 'prod',
-        rt: typeof runtime = withEmail,
-      ) =>
+      const stats = (email: ResolvedManifest['email'], stage = 'prod', rt: typeof runtime = withEmail) =>
         AppEmail.use((e) => e.stats('shop', stage, email, range)).pipe(
           Effect.provide(service({ sesv2: () => ses.client, ddb: () => ddb }, rt)),
         );
@@ -262,10 +262,13 @@ describe('email stats', () => {
       assert.strictEqual(off.points.length, 1);
       assert.deepStrictEqual(off.totals, { sends: 0, deliveries: 0, bounces: 0, complaints: 0 });
       // A platform without a mail domain can't have sent any.
-      assert.strictEqual((yield* stats({ dailyLimit: 200 }, 'prod', runtime)).enabled, false);
+      assert.strictEqual(
+        (yield* stats({ dailyLimit: 200, keepBodies: false }, 'prod', runtime)).enabled,
+        false,
+      );
       assert.strictEqual(ses.sent.length, 0);
 
-      const pending = yield* stats({ dailyLimit: 200 }, 'pr-2');
+      const pending = yield* stats({ dailyLimit: 200, keepBodies: false }, 'pr-2');
       assert.strictEqual(pending.enabled, true);
       assert.strictEqual(pending.from, 'shop--pr-2@mail.platform.example.com');
       assert.deepStrictEqual(pending.today, { sent: 0, limit: 50 });
@@ -375,6 +378,119 @@ describe('suppression list', () => {
       });
       const missing = yield* Effect.flip(unsuppress('nobody@x.com'));
       assert.strictEqual(missing.message, "nobody@x.com is not on shop/prod's suppression list");
+    }),
+  );
+});
+
+describe('stopping email', () => {
+  it.effect('puts an address on the tenant’s own list, with SES’s reason for it', () =>
+    Effect.gen(function* () {
+      const ses = fakeSes({
+        putSuppressedDestination: (input) => {
+          if (input.TenantName === 'shop--pr-9') throw awsError('NotFoundException');
+          return {};
+        },
+      });
+      const suppress = (stage: string) =>
+        AppEmail.use((e) => e.suppress('shop', stage, 'a@x.com', 'complaint')).pipe(
+          Effect.provide(service({ sesv2: () => ses.client })),
+        );
+      yield* TestClock.setTime(t0);
+      assert.deepStrictEqual(yield* suppress('prod'), {
+        address: 'a@x.com',
+        reason: 'complaint',
+        since: new Date(t0).toISOString(),
+      });
+      assert.deepStrictEqual(ses.sent[0]?.input, {
+        EmailAddress: 'a@x.com',
+        Reason: 'COMPLAINT',
+        TenantName: 'shop--prod',
+      });
+      assert.strictEqual((yield* Effect.flip(suppress('pr-9')))._tag, 'NotFound');
+    }),
+  );
+
+  it.effect('pauses a stage that sends, and leaves a pause that’s on as it is', () =>
+    Effect.gen(function* () {
+      const pause = (reputation: Record<string, unknown>) => {
+        const ses = fakeSes({
+          ...enabledTenant,
+          getReputationEntity: () => ({ ReputationEntity: reputation }),
+          updateReputationEntityCustomerManagedStatus: () => ({}),
+        });
+        const statuses = () => ses.sent.flatMap((s) => s.input.SendingStatus ?? []);
+        return AppEmail.use((e) => e.pause('shop', 'prod')).pipe(
+          Effect.provide(service({ sesv2: () => ses.client })),
+          Effect.map((sending) => [sending.status, sending.pausedBy, statuses()]),
+        );
+      };
+      assert.deepStrictEqual(yield* pause({}), ['paused', 'manual', ['DISABLED']]);
+      assert.deepStrictEqual(
+        yield* pause({ CustomerManagedStatus: { Status: 'DISABLED', Cause: 'Bounce finding' } }),
+        ['paused', 'policy', []],
+      );
+    }),
+  );
+});
+
+describe('the domain mail is sent from', () => {
+  const check = (answers: Record<string, string[]>, verified = true) => {
+    const ses = fakeSes({
+      getEmailIdentity: () => ({
+        VerifiedForSendingStatus: verified,
+        DkimAttributes: { Tokens: ['k1', 'k2'] },
+      }),
+    });
+    return EmailDomain.use((d) => d.check).pipe(
+      Effect.provide(
+        EmailDomain.layerWith((type, name) => {
+          const answer = answers[`${type} ${name}`];
+          return answer ? Promise.resolve(answer) : Promise.reject(new Error('SERVFAIL'));
+        }).pipe(
+          Layer.provide([
+            awsLayer({ sesv2: () => ses.client }),
+            settingsLayer({ runtime: Effect.succeed(withEmail) }),
+          ]),
+        ),
+      ),
+      Effect.map(Option.getOrThrow),
+    );
+  };
+  const mail = 'mail.platform.example.com';
+  const all = {
+    [`CNAME k1._domainkey.${mail}`]: ['k1.dkim.amazonses.com'],
+    [`CNAME k2._domainkey.${mail}`]: ['k2.dkim.amazonses.com'],
+    [`TXT bounce.${mail}`]: ['v=spf1 include:amazonses.com ~all'],
+    [`MX bounce.${mail}`]: ['10 feedback-smtp.us-east-1.amazonses.com'],
+    [`TXT _dmarc.${mail}`]: ['v=DMARC1; p=quarantine; adkim=r; aspf=r'],
+  };
+
+  it.effect('has every record the platform put in its zone, by the names only SES knows', () =>
+    Effect.gen(function* () {
+      const domain = yield* check(all);
+      assert.deepStrictEqual([domain.domain, domain.verified], [mail, true]);
+      assert.deepStrictEqual(
+        domain.records.map((r) => [r.purpose, `${r.type} ${r.name}`, r.ok]),
+        Object.keys(all).map((name, i) => [['dkim', 'dkim', 'spf', 'mx', 'dmarc'][i], name, true]),
+      );
+    }),
+  );
+
+  it.effect('says what a record answers instead, and that one is missing when DNS has none', () =>
+    Effect.gen(function* () {
+      const { [`MX bounce.${mail}`]: _, ...rest } = all;
+      const { records, verified } = yield* check(
+        { ...rest, [`TXT _dmarc.${mail}`]: ['unrelated', 'v=DMARC1; p=none'] },
+        false,
+      );
+      assert.isFalse(verified);
+      assert.deepStrictEqual(
+        records.flatMap((r) => (r.ok ? [] : [[r.purpose, r.found]])),
+        [
+          ['mx', []],
+          ['dmarc', ['v=DMARC1; p=none']],
+        ],
+      );
     }),
   );
 });

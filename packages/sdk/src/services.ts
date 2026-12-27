@@ -40,6 +40,7 @@ import { makeRealtime, RealtimeTransport } from './runtime/realtime.ts';
 import { makeSecrets } from './runtime/secrets.ts';
 import { makeStorage, type PublicStore, type Store } from './runtime/storage.ts';
 import { line } from './runtime/telemetry.ts';
+import { sdkSpan } from './runtime/tracer.ts';
 
 export { EmailNotSent } from './runtime/email.ts';
 export { delaySeconds, type SendOptions } from './runtime/queue.ts';
@@ -314,7 +315,9 @@ export class Jobs extends Context.Service<
       Jobs.of({
         // `plat jobs invoke` sends the same (core's `invokePayload`), so a handler can't tell the two apart.
         invoke: (name, payload) =>
-          Effect.flatMap(currentTrace, (trace) => delivery.invoke(invokePayload(name, payload, trace))),
+          Effect.flatMap(currentTrace, (trace) => delivery.invoke(invokePayload(name, payload, trace))).pipe(
+            sdkSpan('jobs.invoke', name),
+          ),
       }),
     ),
   );

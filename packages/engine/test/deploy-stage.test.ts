@@ -915,6 +915,24 @@ describe('deployStage ordering', () => {
   );
 });
 
+it.effect('tells the SDK which payloads to keep out of the log, even when that’s none', () =>
+  Effect.gen(function* () {
+    const unlogged = (config: Record<string, unknown>) =>
+      Effect.map(
+        deploy(
+          fakeAccount({ route: route('d1'), params: remembered('e1') }),
+          { worker: { entry: 'src/worker.ts' }, ...config },
+          { liveRoute: route('d1') },
+        ),
+        (result) => result.bindings.jobs?.unlogged,
+      );
+    expect(yield* unlogged({ queues: { jobs: {} } })).toEqual([]);
+    expect(
+      yield* unlogged({ queues: { jobs: {}, cards: { logPayload: false } }, events: { signup: {} } }),
+    ).toEqual(['queue:cards']);
+  }),
+);
+
 describe('request-mode servers’ reserved concurrency', () => {
   it.effect('reserves `web.reservedConcurrency` for the server, and removes it once unset', () =>
     Effect.gen(function* () {

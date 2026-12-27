@@ -94,6 +94,35 @@ function preloadFonts(): Plugin {
   };
 }
 
+const PRELOAD = /[\\/]src[\\/]preload\.ts$/;
+
+/**
+ * Runs `src/preload.ts` as the page's first script. A build makes one entry of the page's scripts, which
+ * runs once all of it has arrived: too late to start the page's code beside it.
+ */
+function preloadFirst(): Plugin {
+  return {
+    name: 'preload-first',
+    transformIndexHtml: {
+      order: 'post',
+      handler: (_html, { bundle }) => {
+        const chunk = Object.values(bundle ?? {}).find(
+          (file) => file.type === 'chunk' && file.moduleIds.some((id) => PRELOAD.test(id)),
+        );
+        return chunk === undefined
+          ? []
+          : [
+              {
+                tag: 'script',
+                attrs: { type: 'module', crossorigin: true, src: `/${chunk.fileName}` },
+                injectTo: 'head-prepend' as const,
+              },
+            ];
+      },
+    },
+  };
+}
+
 export default defineConfig({
   root: fileURLToPath(new URL('.', import.meta.url)),
   plugins: [
@@ -101,6 +130,7 @@ export default defineConfig({
     agentGuide(),
     colorSchemeScript(),
     preloadFonts(),
+    preloadFirst(),
     // The message log's inspector, during `vite dev` only: builds and tests never include it, and
     // screenshots (`web:shots`) turn it off.
     ...(process.env.PLATFORM_DEVTOOLS === 'off'
@@ -113,15 +143,24 @@ export default defineConfig({
     sourcemap: false,
     rolldownOptions: {
       output: {
-        // The chart library changes far less often than the console, so its chunk stays cached across
-        // deploys. Effect stays where the pages need it: one vendor chunk of it would pull the parts
-        // only lazy pages use (queries, the kit) into the first load.
+        // What changes far less often than the console has a chunk of its own, which stays cached across
+        // deploys: the chart library, and what every address needs of Effect. The rest of Effect stays
+        // where the pages need it.
         codeSplitting: {
           groups: [
             {
               name: 'charts',
               test: /[\\/]node_modules[\\/](@tanstack[\\/]charts|d3-[a-z-]+|internmap)[\\/]/,
             },
+            { name: 'effect', test: /[\\/]node_modules[\\/]/, tags: ['$initial'], priority: 5 },
+            // Its own few lines, so it runs while the rest is still on its way.
+            { name: 'preload', test: PRELOAD, priority: 4 },
+            // What every address needs, then the parts each page draws with (the sign-in page too), then what
+            // the console needs once signed in: one chunk each, where splitting by which pages share a module
+            // would make dozens that are always read together.
+            { name: 'console', tags: ['$initial'], priority: 3 },
+            { name: 'parts', test: /[\\/]src[\\/]ui[\\/]parts\.ts$/, priority: 2 },
+            { name: 'shell', test: /[\\/]src[\\/]shell[\\/]SignedIn\.ts$/, priority: 1 },
           ],
         },
       },

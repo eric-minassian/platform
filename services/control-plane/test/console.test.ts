@@ -3,14 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { evalExpr, exprRefs, parseExpr } from '../web/src/domain/expr.ts';
 import { chartOf } from '../web/src/domain/insights.ts';
 import { dotsOnly } from '../web/src/domain/series.ts';
-import {
-  apiTime,
-  describeTime,
-  resolveWindow,
-  validateTimeSearch,
-  zoomOut,
-  zoomTo,
-} from '../web/src/domain/time.ts';
+import { describeTime, resolveWindow, zoomOut, zoomTo } from '../web/src/domain/time.ts';
 import { layoutTrace, type TraceSpan } from '../web/src/domain/trace.ts';
 import { resolveView, viewResolution } from '../web/src/domain/view.ts';
 
@@ -43,19 +36,8 @@ describe('expressions', () => {
 describe('the time model', () => {
   const now = Date.UTC(2026, 10, 16, 14, 0);
 
-  it('reads a URL leniently', () => {
-    expect(validateTimeSearch({ range: '6h' })).toEqual({ range: '6h' });
-    expect(validateTimeSearch({ range: 'forever' })).toEqual({});
-    expect(validateTimeSearch({ from: 1000, to: 2000, range: '6h' })).toEqual({ from: 1000, to: 2000 });
-    expect(validateTimeSearch({ from: '1000', to: '2000' })).toEqual({ from: 1000, to: 2000 });
-    // An inverted window isn't a window.
-    expect(validateTimeSearch({ from: 2000, to: 1000 })).toEqual({});
-  });
-
-  it('sends a moving window as a range and a fixed one as from/to', () => {
-    expect(apiTime({})).toEqual({ range: '24h' });
-    expect(apiTime({ range: '7d' })).toEqual({ range: '7d' });
-    expect(apiTime({ from: 1, to: 2 })).toEqual({ from: '1', to: '2' });
+  it('ends a moving window now and leaves a fixed one where it is', () => {
+    expect(resolveWindow({ from: 1, to: 2 }, now)).toEqual({ from: 1, to: 2 });
     expect(resolveWindow({ range: '1h' }, now)).toEqual({ from: now - 3_600_000, to: now, relative: '1h' });
   });
 
@@ -224,7 +206,7 @@ describe('explorer views', () => {
       chart: 'line',
     };
     expect(resolveView(view, [answer([{ key: 'all', values: [1, 2] }])]).errors).toEqual([
-      "e1: z isn't a query",
+      'e1: z isn’t a query',
     ]);
   });
 
@@ -246,10 +228,7 @@ describe('explorer views', () => {
       [40, 400],
       [40, 400],
     ]);
-    expect(resolved.notes).toEqual([
-      'dots: buckets under 100 requests',
-      'p99 only in buckets with 100+ requests',
-    ]);
+    expect(resolved.notes).toEqual(['dots: under 100 requests', 'p99 only in buckets with 100+ requests']);
     // Busy buckets need no note.
     expect(
       resolveView(view, [
@@ -317,7 +296,7 @@ describe('explorer views', () => {
 
 describe('Logs Insights charts', () => {
   it('charts a stats-by-bin result, split by its other column', () => {
-    const chart = chartOf({
+    const chart = chartOf('stats count() by bin(5m), status', {
       columns: ['bin(5m)', 'status', 'count()'],
       rows: [
         ['2026-11-16 10:00:00.000', '2xx', '10'],
@@ -337,7 +316,7 @@ describe('Logs Insights charts', () => {
 
   it('leaves a plain table as a table', () => {
     expect(
-      chartOf({
+      chartOf('fields @timestamp, @message', {
         columns: ['@timestamp', '@message'],
         rows: [['x', 'y']],
         recordsMatched: 1,

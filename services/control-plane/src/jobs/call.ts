@@ -47,6 +47,8 @@ export const Rollback = {
     app: Schema.String,
     stage: Schema.String,
     deploymentId: Schema.optional(Schema.String),
+    /** The member who asked. */
+    by: Schema.optional(Schema.String),
   }),
   success: RollbackResponse,
 } satisfies WorkerInvoke<Schema.Top, Schema.Top>;

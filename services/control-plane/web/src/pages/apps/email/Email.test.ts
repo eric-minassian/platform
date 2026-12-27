@@ -2,60 +2,114 @@ import { describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 import { HtmlLocator } from 'effect/ui/html/testing';
 import { Locator, TestHost } from 'effect/ui/testing';
-import { confirmButton, unnamedControls, withConsole } from '../../../testing/console.ts';
+import {
+  answerHeld,
+  confirmButton,
+  currentRoute,
+  holdAnswers,
+  requested,
+  unnamedControls,
+  withConsole,
+} from '../../../testing/console.ts';
+import { HoldInspector } from '../../../ui/Inspector.ts';
 
-describe('email', () => {
-  it.live('removing a suppressed address asks first, naming it', () =>
-    withConsole('/apps/inbox/email', (play) =>
+const EMAIL = '/apps/inbox/email';
+const button = (name: string | RegExp) => HtmlLocator.role('button', { name });
+const dialog = HtmlLocator.role('alertdialog');
+const messages = HtmlLocator.role('table', { name: 'Messages' });
+const panel = HtmlLocator.role('complementary', { name: 'Message' });
+const frame = Locator.tag('iframe').pipe(Locator.inside(panel));
+/** The first message whose row says it, by the item it opens. */
+const firstOf = (root: Locator.Node, says: RegExp) =>
+  Effect.sync(() => {
+    const [first] = Locator.all(root, HtmlLocator.role('row', { name: says }).pipe(Locator.inside(messages)));
+    return Locator.attr('data-item', first?.attrs?.['data-item'] ?? '');
+  });
+
+describe('messages', () => {
+  it.live('one never shows the body of the one open before it', () =>
+    withConsole(EMAIL, (play) =>
       Effect.gen(function* () {
-        yield* play.expect(HtmlLocator.role('button', { name: 'Remove bounced@example.net' })).toExist();
+        const [first = '', second = ''] = Locator.all(
+          play.root.container,
+          HtmlLocator.role('row', { name: /Delivered/ }).pipe(Locator.inside(messages)),
+        ).map((row) => String(row.attrs?.['data-item']));
+        yield* play.keydown(Locator.attr('data-item', first), 'Enter');
+        yield* play.expect(frame).toExist();
+        holdAnswers(/\/body/);
+        yield* play.keydown(Locator.attr('data-item', second), 'Enter');
+        expect((yield* currentRoute).search).toMatchObject({ item: second });
+        yield* play.expect(frame).toBeAbsent();
+        answerHeld();
+        yield* play.expect(frame).toExist();
+      }),
+    ),
+  );
+
+  it.live('one opens with what became of it, and its body in a frame that can do nothing', () =>
+    withConsole(EMAIL, (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(messages).toExist();
         expect(unnamedControls(play.root.container)).toEqual([]);
-        for (const name of ['Delivery', 'Suppression list']) {
-          yield* play.expect(HtmlLocator.role('heading', { name })).toExist();
-        }
-        yield* play.click(HtmlLocator.role('button', { name: 'Remove bounced@example.net' }));
-        const dialog = HtmlLocator.role('alertdialog', { name: 'Remove bounced@example.net?' });
-        yield* play.expect(dialog).toExist();
-        yield* play.expect(confirmButton('Remove address')).toExist();
-        yield* play.click(HtmlLocator.role('button', { name: 'Cancel' }).pipe(Locator.inside(dialog)));
-        yield* play.expect(dialog).toBeAbsent();
+        yield* play.keydown(yield* firstOf(play.root.container, /Delivered/), 'Enter');
+        yield* play.expect(panel).toExist();
+        yield* play
+          .expect(HtmlLocator.role('list', { name: 'Delivery' }).pipe(Locator.inside(panel)))
+          .toHaveText(/Sent.*Delivered/);
+        // No permission at all: no scripts, no origin, no forms, no popups.
+        yield* play.expect(frame).toHaveAttribute('sandbox', '');
+        yield* play.expect(frame).toHaveAttribute('referrerpolicy', 'no-referrer');
+        yield* play.expect(frame).toHaveAttribute('srcdoc', /default-src 'none'/);
+        yield* play.mounted(HoldInspector, 'escape-key');
+        yield* play.expect(panel).toBeAbsent();
+        expect((yield* currentRoute).search).not.toHaveProperty('item');
       }),
     ),
   );
 
-  it.live('a confirmed Remove takes the address off the list and says so', () =>
-    withConsole('/apps/inbox/email', (play) =>
-      Effect.gen(function* () {
-        const remove = HtmlLocator.role('button', { name: 'Remove bounced@example.net' });
-        yield* play.click(remove);
-        yield* play.click(confirmButton('Remove address'));
-        yield* play.expect(HtmlLocator.role('alertdialog')).toBeAbsent();
-        yield* play.expect(remove).toBeAbsent();
-        yield* play.expect(Locator.text('bounced@example.net can receive mail from prod again')).toExist();
-        // Read again, the list agrees; focus, its row gone with its Remove, is on the emptied card.
-        yield* play.expect(Locator.text('No suppressed addresses')).toExist();
-        yield* play.expect(Locator.and(Locator.tag('section'), Locator.attr('tabindex', '-1'))).toBeFocused();
-      }),
-    ),
-  );
-
-  it.live("the activity unread says so once, under the header's line", () =>
+  it.live('a filter that met none of the newest ones says so, and looks further back', () =>
     withConsole(
-      '/apps/inbox/email',
+      `${EMAIL}?status=bounced`,
       (play) =>
         Effect.gen(function* () {
-          // Past the read's one retry, half a second on.
-          yield* Effect.sleep('700 millis');
-          yield* TestHost.settle;
-          yield* play.expect(Locator.text("Couldn't load the email activity")).toExist();
-          expect(
-            Locator.all(play.root.container, Locator.text("Couldn't load the email activity")),
-          ).toHaveLength(1);
-          yield* play.expect(Locator.text("SES activity of prod's mail.")).toExist();
-          for (const name of ['Delivery', 'Suppression list'])
-            yield* play.expect(HtmlLocator.role('heading', { name })).toBeAbsent();
+          yield* play.expect(Locator.text('No recent messages with this status')).toExist();
+          yield* play.expect(messages).toBeAbsent();
+          yield* play.click(button('Look further back'));
+          yield* play.expect(messages).toHaveText(/bounced@example\.net/);
+          yield* play.expect(Locator.text('No recent messages with this status')).toBeAbsent();
         }),
-      { failing: /\/email(\?|$)/ },
+      {
+        amended: {
+          of: /\/email\/messages\?(?!.*cursor=)/,
+          as: () => ({ messages: [], cursor: `${new Date().toISOString()}#x` }),
+        },
+      },
+    ),
+  );
+
+  it.live('one that bounced says why, and that the address is suppressed', () =>
+    withConsole(`${EMAIL}?status=bounced`, (play) =>
+      Effect.gen(function* () {
+        yield* play.expect(messages).toExist();
+        yield* play.keydown(yield* firstOf(play.root.container, /bounced@example\.net/), 'Enter');
+        yield* play.expect(panel).toHaveText(/550 5\.1\.1/);
+        yield* play
+          .expect(HtmlLocator.role('link', { name: 'Suppression list' }).pipe(Locator.inside(panel)))
+          .toHaveAttribute('href', `${EMAIL}?tab=suppressed`);
+      }),
+    ),
+  );
+
+  it.live('a list that can’t be read says so once, under its filters', () =>
+    withConsole(
+      EMAIL,
+      (play) =>
+        Effect.gen(function* () {
+          yield* TestHost.settle;
+          yield* play.expect(Locator.text('Couldn’t load the messages')).toExist();
+          expect(Locator.all(play.root.container, button('Retry'))).toHaveLength(1);
+        }),
+      { failing: /\/email\/messages/ },
     ),
   );
 
@@ -66,30 +120,85 @@ describe('email', () => {
   );
 });
 
-describe('realtime', () => {
-  it.live("the channel's publishes, subscribes and errors", () =>
-    withConsole('/apps/notes/realtime', (play) =>
+describe('suppressed addresses', () => {
+  const SUPPRESSED = `${EMAIL}?tab=suppressed`;
+
+  it.live('removing one is reviewed, takes it off the list, and focus goes to the next', () =>
+    withConsole(SUPPRESSED, (play) =>
       Effect.gen(function* () {
-        yield* play.expect(Locator.text('notes/*', { exact: true })).toExist();
-        for (const name of ['Published', 'Subscribes', 'Errors']) {
-          yield* play.expect(HtmlLocator.role('heading', { name, level: 2 })).toExist();
-        }
-        yield* play.expect(HtmlLocator.role('button', { name: 'More for Errors' })).toExist();
+        const remove = button('Remove bounced@example.net');
+        yield* play.expect(remove).toExist();
         expect(unnamedControls(play.root.container)).toEqual([]);
+        yield* play.click(remove);
+        yield* play.expect(dialog).toHaveText(/bounced@example\.net can be mailed again from prod/);
+        yield* play.click(button('Cancel').pipe(Locator.inside(dialog)));
+        yield* play.expect(dialog).toBeAbsent();
+        yield* play.expect(remove).toExist();
+
+        yield* play.click(remove);
+        yield* play.click(confirmButton('Remove from the list on prod'));
+        yield* play.expect(remove).toBeAbsent();
+        yield* play.expect(Locator.text('Removed bounced@example.net')).toExist();
+        const last = button('Remove k.wright@example.com');
+        yield* play.expect(last).toBeFocused();
+        yield* play.click(last);
+        // A person who complained agrees to more mail first.
+        yield* play.expect(dialog).toHaveText(/spam/);
+        yield* play.click(confirmButton('Remove from the list on prod'));
+        yield* play.expect(Locator.text('No suppressed addresses')).toExist();
+        yield* play.expect(HtmlLocator.role('region', { name: 'Suppressed addresses' })).toBeFocused();
+      }),
+    ),
+  );
+
+  it.live('one is added by hand', () =>
+    withConsole(SUPPRESSED, (play) =>
+      Effect.gen(function* () {
+        yield* play.click(button('Add address'));
+        const confirm = confirmButton('Add address on prod');
+        yield* play.expect(confirm).toHaveAttribute('aria-disabled', 'true');
+        yield* play.type(HtmlLocator.role('textbox', { name: 'Address' }), 'lee@example.org');
+        yield* play.click(confirm);
+        yield* play.expect(Locator.text('Added lee@example.org')).toExist();
+        yield* play.expect(button('Remove lee@example.org')).toExist();
       }),
     ),
   );
 });
 
-describe('cost', () => {
-  it.live("the cost per day, and each stage's compute priced in both modes", () =>
-    withConsole('/apps/atlas/cost', (play) =>
+describe('the domain', () => {
+  const DOMAIN = `${EMAIL}?tab=domain`;
+
+  it.live('has its records, and sending is paused and resumed', () =>
+    withConsole(DOMAIN, (play) =>
       Effect.gen(function* () {
-        yield* play.expect(HtmlLocator.role('heading', { name: 'Cost per day' })).toExist();
-        yield* play.expect(Locator.text('Month to date', { exact: true })).toExist();
-        yield* play.expect(HtmlLocator.role('table', { name: 'Server compute' })).toExist();
+        const records = HtmlLocator.role('table', { name: 'DNS records' });
+        yield* play
+          .expect(HtmlLocator.role('row', { name: /_dmarc.*Policy none/ }).pipe(Locator.inside(records)))
+          .toExist();
         expect(unnamedControls(play.root.container)).toEqual([]);
+        yield* play.click(button('Pause sending'));
+        expect(requested.some((url) => url.includes('/email/pause'))).toBe(false);
+        yield* play.click(confirmButton('Pause sending on prod'));
+        yield* play.expect(HtmlLocator.role('alert')).toHaveText(/Sending paused by hand/);
+        yield* play.click(button('Resume sending'));
+        yield* play.click(confirmButton('Resume sending on prod'));
+        yield* play.expect(HtmlLocator.role('alert')).toBeAbsent();
+        yield* play.expect(button('Pause sending')).toExist();
       }),
+    ),
+  );
+
+  it.live('says each thing it couldn’t read in its own place', () =>
+    withConsole(
+      DOMAIN,
+      (play) =>
+        Effect.gen(function* () {
+          yield* TestHost.settle;
+          yield* play.expect(Locator.text('Couldn’t check the DNS records')).toExist();
+          yield* play.expect(Locator.text('Couldn’t load the email activity')).toExist();
+        }),
+      { failing: /\/email(\/domain)?(\?|$)/ },
     ),
   );
 });

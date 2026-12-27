@@ -46,6 +46,8 @@ export class JobDelivery extends Context.Service<
     invoke(payload: InvokePayload): Effect.Effect<void>;
     /** Runs a handler gets: `maxAttempts`, or its kind's default. */
     attemptsFor(kind: HandlerKind, name: string): number;
+    /** Whether a run's payload goes on its `job` line (`logPayload`). */
+    logsPayload(kind: HandlerKind | 'invoke', name: string): boolean;
     /** Keeps a job that won't run again, with why, in the stage's dead-letter queue. */
     deadLetter(job: JobPayload, error: unknown): Effect.Effect<void>;
   }
@@ -180,6 +182,13 @@ export class JobDelivery extends Context.Service<
         deliver,
         invoke,
         attemptsFor: (kind, name) => b.jobs?.attempts[handlerKey(kind, name)] ?? DEFAULT_ATTEMPTS[kind],
+        logsPayload: (kind, name) => {
+          // Bindings from before a config could say so: it may have, and gone unheard.
+          const unlogged = b.jobs?.unlogged;
+          return (
+            unlogged !== undefined && !unlogged.includes(kind === 'invoke' ? kind : handlerKey(kind, name))
+          );
+        },
         deadLetter,
       });
     }),
@@ -197,6 +206,7 @@ export class JobDelivery extends Context.Service<
         deliver: (job) => Effect.asVoid(encodeJob(job)),
         invoke: () => Effect.void,
         attemptsFor: (kind) => DEFAULT_ATTEMPTS[kind],
+        logsPayload: () => true,
         deadLetter: (job, error) =>
           Effect.flatMap(letterFor(job, error), (letter) => appendTo(log.deadLetters, letter)),
       }),

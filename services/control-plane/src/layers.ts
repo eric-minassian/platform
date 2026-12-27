@@ -19,14 +19,19 @@ import { EndUsers } from './api/gate.ts';
 import { Artifacts } from './artifacts.ts';
 import { Tokens } from './auth.ts';
 import { Aws } from './aws/clients.ts';
+import { AppChannels } from './channels.ts';
 import { Settings } from './config.ts';
 import { DataBrowser } from './data.ts';
 import { Deployer } from './deploy.ts';
 import { Dns } from './dns.ts';
+import { Domains } from './domains.ts';
 import { EdgeFloor } from './edge-floor.ts';
+import { EmailDomain } from './email-domain.ts';
 import { AppEmail } from './email.ts';
+import { AppFiles } from './files.ts';
 import { Flags } from './flags.ts';
 import { GitHub } from './github.ts';
+import { Issues } from './issues.ts';
 import { WorkerJobs } from './jobs/call.ts';
 import { ComputeChooser } from './jobs/compute.ts';
 import { CostCollector } from './jobs/cost.ts';
@@ -38,11 +43,16 @@ import { AnalyticsSalt } from './jobs/salt.ts';
 import { StorageExpiry } from './jobs/storage.ts';
 import { Watchdog } from './jobs/watchdog.ts';
 import { Logs } from './logs.ts';
+import { Removal } from './removal.ts';
+import { Activity } from './repos/activity.ts';
 import { AlertRules } from './repos/alert-rules.ts';
 import { Apps } from './repos/apps.ts';
+import { Boards } from './repos/boards.ts';
 import { Deployments } from './repos/deployments.ts';
 import { EdgeFloorSwitch } from './repos/edge-floor.ts';
+import { Mutes } from './repos/mutes.ts';
 import { Orgs } from './repos/orgs.ts';
+import { SentEmails } from './repos/sent-emails.ts';
 import { StageFlags } from './repos/stage-flags.ts';
 import { Stages } from './repos/stages.ts';
 import { StateTable } from './repos/state.ts';
@@ -70,6 +80,10 @@ export const RepositoriesNoDeps = Layer.mergeAll(
   StageFlags.layer,
   EdgeFloorSwitch.layer,
   AlertRules.layer,
+  Activity.layer,
+  Boards.layer,
+  Mutes.layer,
+  SentEmails.layer,
 );
 
 /** Both tables on AWS, and every repository over them. */
@@ -95,6 +109,7 @@ const SharedNoDeps = Layer.mergeAll(
   AlertsTopic.layer,
   Artifacts.layer,
   Flags.layer,
+  Removal.layer,
   TelemetryQuery.layer,
   StageAccess.layer,
 );
@@ -102,10 +117,14 @@ const SharedNoDeps = Layer.mergeAll(
 /** The services the API's handlers call that the demo has its own of: AWS's logs, queues, email and the rest. */
 export const ApiAdaptersNoDeps = Layer.mergeAll(
   SharedAdaptersNoDeps,
+  AppChannels.layer,
+  AppFiles.layer,
   AppQueues.layer,
   AppRealtime.layer,
   AppSecrets.layer,
   DataBrowser.layer,
+  Domains.layer,
+  EmailDomain.layer,
   EndUsers.layer,
   // Analytics reads Logs Insights through Logs, which the handlers use too.
   Analytics.layer.pipe(Layer.provideMerge(Logs.layer)),
@@ -115,7 +134,9 @@ export const ApiAdaptersNoDeps = Layer.mergeAll(
  * The services the API's handlers call over the repositories and the
  * adapters given to them: the same in the demo as on AWS.
  */
-export const ApiDomainNoDeps = Layer.mergeAll(SharedNoDeps, Tokens.layer);
+export const ApiDomainNoDeps = Layer.mergeAll(Issues.layer, Tokens.layer).pipe(
+  Layer.provideMerge(SharedNoDeps),
+);
 
 /** The API's services on AWS. */
 export const ApiServices = ApiDomainNoDeps.pipe(

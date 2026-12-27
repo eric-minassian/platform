@@ -1,15 +1,26 @@
 /**
- * The Metrics explorer's own rules: the view a bare link opens, the `plat
- * metrics` command that answers a query, and how a bucket size reads.
+ * A chart's own words: what a new one starts on, the `plat metrics` commands that answer its
+ * queries, and how a bucket size reads.
  */
-import type { MetricsView, NamedSeriesQuery } from '@ericminassian/platform-core';
+import type { MetricsView, NamedSeriesQuery, ResolvedManifest } from '@ericminassian/platform-core';
+import type { TimeSearch } from './time.ts';
 
-/** What the explorer shows without a `view` in its URL: requests by status class. */
-export const DEFAULT_VIEW: MetricsView = {
+/**
+ * What a new chart starts on: requests by status class, of the server where the stage has one, else at the
+ * edge.
+ */
+export const startingView = (manifest: ResolvedManifest | undefined): MetricsView => ({
   kind: 'metrics',
-  queries: [{ id: 'a', metric: 'requests', stat: 'count', groupBy: 'status' }],
+  queries: [
+    {
+      id: 'a',
+      metric: manifest !== undefined && !manifest.web?.server ? 'edge_requests' : 'requests',
+      stat: 'count',
+      groupBy: 'status',
+    },
+  ],
   chart: 'bar',
-};
+});
 
 const shellQuote = (s: string) => (/^[\w:./@%+-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
 
@@ -46,7 +57,18 @@ export function cliCommand(
   ].join(' ');
 }
 
-/** A bucket size as the explorer names it: "5-minute buckets", "Hourly buckets". */
+/** The `plat metrics` lines for a chart's shown queries, over a moving window's range. */
+export const cliLines = (
+  app: string,
+  stage: string,
+  view: MetricsView,
+  time: TimeSearch,
+): ReadonlyArray<string> =>
+  view.queries
+    .filter((q) => !q.hidden)
+    .map((q) => cliCommand(app, stage, q, time.from === undefined ? (time.range ?? '24h') : undefined));
+
+/** A bucket size as an editor names it: "5-minute buckets", "Hourly buckets". */
 export function bucketLabel(ms: number): string {
   if (ms < 3_600_000) return `${ms / 60_000}-minute buckets`;
   if (ms === 3_600_000) return 'Hourly buckets';

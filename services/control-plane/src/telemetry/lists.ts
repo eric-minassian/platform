@@ -33,6 +33,7 @@ import {
   utcDay,
 } from '@ericminassian/platform-core';
 import { Cache, Clock, Duration, Effect, Exit, Option } from 'effect';
+import { sessionPath } from '../analytics/queries.ts';
 import { AwsError } from '../aws/error.ts';
 import { analyticsRetentionDays, logRetentionDays } from '../config.ts';
 import { rootMatches, rootSummary, type TraceRoot, traceRoot } from '../insights.ts';
@@ -46,7 +47,9 @@ const DAY_MS = 86_400_000;
  * Rows a list reads for one request at most before it leaves the request to Logs Insights: a
  * filter that few rows pass, over days of them. Trace rows are about 250 bytes and session rows
  * 400, so either budget is about a megabyte, 120 to 160 of the table's read units (eventually
- * consistent): seconds of its 25 a second, which its burst bucket (300 seconds' worth) covers.
+ * consistent): seconds of its 25 a second, which its burst bucket (300 seconds' worth) covers. A
+ * job's trace row can be 600 (what it was given and what it said), and a stage of only those is
+ * three times that, still a twentieth of the bucket.
  */
 export const LIST_BUDGET = { traces: 5_000, sessions: 2_500 } as const;
 
@@ -162,6 +165,10 @@ export function traceRootOfItem(item: Item): TraceRoot | undefined {
       status: item.status,
       dur: item.dur,
       ...numeric('calls', item.calls),
+      ...numeric('attempt', item.attempt),
+      ...(item.next === 'retry' || item.next === 'dead' ? { next: item.next } : {}),
+      ...text('said', item.said),
+      ...text('payload', item.payload),
     };
   if (t === 'view' && str(item.route))
     return { ...common, t, route: item.route, ...numeric('fcp', item.fcp) };
@@ -214,6 +221,8 @@ export interface SessionInRange {
   readonly pages: number;
   /** `routeHash` of the routes viewed there; `partial` when its row didn't keep every view's. */
   readonly routes: ReadonlySet<string>;
+  /** Those hashes in the order it viewed them. */
+  readonly path: ReadonlyArray<string>;
   readonly partial: boolean;
 }
 
@@ -241,12 +250,19 @@ export function sessionInRange(
       // Two views in one millisecond are one entry: a range with all of them has them all.
       pages: hits.length === views.length ? row.pages : hits.length,
       routes: new Set(hits.map((v) => v.route)),
+      path: hits.map((v) => v.route),
       partial: false,
     };
   }
   // Views past the first `SESSION_LIST_VIEWS` aren't kept: a session wholly in the range has every one there.
   if (row.start >= from && row.last <= to)
-    return { start: row.start, pages: row.pages, routes: new Set(views.map((v) => v.route)), partial: true };
+    return {
+      start: row.start,
+      pages: row.pages,
+      routes: new Set(views.map((v) => v.route)),
+      path: views.map((v) => v.route),
+      partial: true,
+    };
   return { unsure: hits[0]?.ts ?? Math.min(to, row.last) };
 }
 
@@ -421,6 +437,8 @@ export const listTraces = Effect.fnUntraced(function* (
     readonly from: number;
     readonly to: number;
     readonly filters?: TraceFilters | undefined;
+    /** Text every row must have (`searchTerms`). */
+    readonly terms?: ReadonlyArray<string> | undefined;
     readonly limit: number;
   },
 ) {
@@ -431,7 +449,7 @@ export const listTraces = Effect.fnUntraced(function* (
   const { since, gapped } = yield* coverage(reader, 'traces', o, days);
   if (since === undefined || o.from < since || gapped) return Option.none<TracesResponse>();
   const matched: TraceRoot[] = [];
-  const filtered = Object.values(o.filters ?? {}).some((v) => v !== undefined);
+  const filtered = Boolean(o.terms?.length) || Object.values(o.filters ?? {}).some((v) => v !== undefined);
   let unreadable = false;
   const read = yield* readNewestFirst({
     reader,
@@ -447,7 +465,7 @@ export const listTraces = Effect.fnUntraced(function* (
         unreadable = true;
         return false;
       }
-      if (rootMatches(root, o.filters)) matched.push(root);
+      if (rootMatches(root, o.filters, o.terms)) matched.push(root);
       // One more than asked for tells whether there were more.
       return matched.length <= o.limit;
     },
@@ -499,6 +517,16 @@ export const listSessions = Effect.fnUntraced(function* (
     readonly to: number;
     readonly filters?: SessionFilters | undefined;
     readonly limit: number;
+    /**
+     * The routes behind the hashes (`routeHash`) the rows keep of the sessions' views, given their
+     * entry pages; without it the sessions come without their paths.
+     */
+    readonly routes?:
+      | ((
+          entries: ReadonlySet<string>,
+          hashes: ReadonlySet<string>,
+        ) => Effect.Effect<ReadonlyMap<string, string>>)
+      | undefined;
   },
 ) {
   if (o.from > o.to) return Option.none<SessionSummary[]>();
@@ -547,7 +575,21 @@ export const listSessions = Effect.fnUntraced(function* (
   // A session the list can't judge leaves the answer to Insights only if it could be in it.
   if (read === 'over' || unreadable || (unsure !== undefined && unsure >= listed.cut()))
     return Option.none<SessionSummary[]>();
-  return Option.some(listed.items().map((s) => sessionSummaryOf(s.sid, s.row, s.seen, o.to)));
+  const items = listed.items();
+  const routes =
+    o.routes === undefined
+      ? undefined
+      : yield* o.routes(new Set(items.map((s) => s.row.entry)), new Set(items.flatMap((s) => s.seen.path)));
+  return Option.some(
+    items.map((s) => {
+      const path = routes === undefined ? [undefined] : s.seen.path.map((hash) => routes.get(hash));
+      return {
+        ...sessionSummaryOf(s.sid, s.row, s.seen, o.to),
+        // A page without a name leaves the path out: one with a gap would say it went elsewhere.
+        ...(path.every((route) => route !== undefined) ? { path: sessionPath(path) } : {}),
+      };
+    }),
+  );
 });
 
 /**

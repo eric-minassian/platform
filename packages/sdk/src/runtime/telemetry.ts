@@ -2,6 +2,8 @@ import { format } from 'node:util';
 import {
   type ErrorEvent,
   errorFingerprint,
+  JOB_PAYLOAD_LOG_CHARS,
+  JOB_SAID_CHARS,
   SLOW_TRACE_MS,
   type TelemetryEvent,
   type TelemetryKind,
@@ -19,6 +21,7 @@ import {
   type Sink,
   type SpanFields,
 } from './context.ts';
+import { callTallies } from './tallies.ts';
 
 /**
  * Telemetry writer. Every line is one core `TelemetryEvent` as JSON on stdout
@@ -94,6 +97,7 @@ export function emit<K extends TelemetryKind>(
       ...(ctx ? { trace: ctx.trace } : {}),
       ...fields,
     } as unknown as TelemetryEvent;
+    if (event.t === 'log' && event.level !== 'debug' && ctx?.job !== undefined) ctx.said = event.msg;
     sink.write(compact(event));
   } catch {
     // never throw from telemetry
@@ -174,13 +178,44 @@ export function endRoot<K extends 'req' | 'job'>(
     }
     held.lines = [];
   }
+  const uses = callTallies(held.calls, held.flags);
   emit(ctx.sink, ctx, t, {
     ...fields,
     ...(held.keep || ctx.sink.pretty ? { span: ctx.span } : {}),
     // The caller's span (a page view): the trace draws this request under it.
     ...(ctx.parent ? { parent: ctx.parent } : {}),
     ...(held.unwritten > 0 ? { calls: held.unwritten, callMs: Math.round(held.unwrittenMs) } : {}),
+    ...(uses ? { uses } : {}),
   });
+}
+
+/** `text` in at most `max` characters, never ending in half of one. */
+const cut = (text: string, max: number) => text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
+
+/** A job line's `said`: what the run failed with, else the last thing it logged. */
+export function jobSaid(ctx: RootContext, error?: Error): { said?: string } {
+  const text = error ? `${error.name}: ${error.message}` : ctx.said;
+  // Read off the start: a message can be a page long, and only its first line's worth is kept.
+  const said =
+    text &&
+    cut(
+      text
+        .slice(0, JOB_SAID_CHARS * 4)
+        .replace(/\s+/g, ' ')
+        .trim(),
+      JOB_SAID_CHARS,
+    );
+  return said ? { said } : {};
+}
+
+/** A job line's `payload`: what the run was given, as JSON. */
+export function jobPayload(value: unknown): { payload?: string; payloadCut?: true } {
+  // Given as JSON, so it's JSON again; `undefined` (a cron's) has none.
+  const json = JSON.stringify(value) as string | undefined;
+  if (json === undefined) return {};
+  return json.length <= JOB_PAYLOAD_LOG_CHARS
+    ? { payload: json }
+    : { payload: cut(json, JOB_PAYLOAD_LOG_CHARS), payloadCut: true };
 }
 
 /** Writes an `err` line for a thrown value, keeping the spans of the request or job it happened in. */
@@ -341,6 +376,11 @@ export function prettyLine(e: TelemetryEvent): string {
       return c('dim', `${time} flag ${e.flag}=${e.variant}${e.src === 'server' ? ' (server)' : ''}`);
     case 'replay':
       return c('dim', `${time} replay #${e.seq} ${Math.round(e.bytes / 1024)} KB`);
+    case 'coll': {
+      const { name, partition, sort, indexes } = e.def;
+      const key = [...partition, ...sort].join(' + ');
+      return c('dim', `${time} collection ${name} by ${key}${indexes.map((i) => `, ${i.name}`).join('')}`);
+    }
     default:
       return e satisfies never;
   }

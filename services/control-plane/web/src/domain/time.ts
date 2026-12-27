@@ -5,15 +5,18 @@
  * a zoom or a custom range sets). The API takes either form, so a relative
  * range is sent as is and the server applies its own clock.
  */
+import type { RetentionPeriod } from '@ericminassian/platform-core';
 import { Schema } from 'effect';
 
 export const DEFAULT_RANGE = '24h';
 
-export interface TimeSearch {
-  readonly range?: string | undefined;
-  readonly from?: number | undefined;
-  readonly to?: number | undefined;
-}
+/** A page's window, as its address says it. */
+export const TimeSearch = Schema.Struct({
+  range: Schema.optional(Schema.String),
+  from: Schema.optional(Schema.Finite),
+  to: Schema.optional(Schema.Finite),
+});
+export type TimeSearch = typeof TimeSearch.Type;
 
 export const RANGE_PATTERN = /^(\d{1,3})(m|h|d)$/;
 
@@ -38,22 +41,6 @@ export const RANGE_PRESETS: ReadonlyArray<{ readonly value: string; readonly lab
   { value: '30d', label: 'Last 30 days' },
 ];
 
-const Millis = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 8.64e15 }));
-const decodeMillis = Schema.decodeUnknownOption(
-  Schema.Union([Millis, Schema.FiniteFromString.pipe(Schema.decodeTo(Millis))]),
-);
-
-/** Reads the time params of a URL leniently: anything unusable is dropped, never an error page. */
-export function validateTimeSearch(search: Record<string, unknown>): TimeSearch {
-  const from = decodeMillis(search.from);
-  const to = decodeMillis(search.to);
-  if (from._tag === 'Some' && to._tag === 'Some' && from.value < to.value) {
-    return { from: from.value, to: to.value };
-  }
-  const range = typeof search.range === 'string' && rangeMs(search.range) ? search.range : undefined;
-  return range ? { range } : {};
-}
-
 export interface TimeWindow {
   readonly from: number;
   readonly to: number;
@@ -65,14 +52,6 @@ export function resolveWindow(search: TimeSearch, now: number): TimeWindow {
   if (search.from !== undefined && search.to !== undefined) return { from: search.from, to: search.to };
   const range = search.range ?? DEFAULT_RANGE;
   return { from: now - (rangeMs(range) ?? 86_400_000), to: now, relative: range };
-}
-
-/** The API's `range` or `from`/`to` query params for the URL's time. */
-export function apiTime(search: TimeSearch): { range?: string; from?: string; to?: string } {
-  if (search.from !== undefined && search.to !== undefined) {
-    return { from: String(search.from), to: String(search.to) };
-  }
-  return { range: search.range ?? DEFAULT_RANGE };
 }
 
 /** The search that zooms into `from`..`to` (Back returns to the previous window). */
@@ -87,10 +66,6 @@ export function zoomOut(window: TimeWindow): TimeSearch {
   const span = window.to - window.from;
   const center = (window.from + window.to) / 2;
   return zoomTo(center - span, center + span);
-}
-
-export interface TimeZoneSetting {
-  readonly utc: boolean;
 }
 
 /**
@@ -121,6 +96,10 @@ export function describeTime(search: TimeSearch, utc: boolean): string {
   }
   return rangeLabel(search.range ?? DEFAULT_RANGE);
 }
+
+/** `describeTime` where it follows a heading's words: "last 24 hours". */
+export const rangeNote = (search: TimeSearch, utc: boolean): string =>
+  describeTime(search, utc).replace(/^Last /, 'last ');
 
 const UNIT_WORDS = { m: 'minute', h: 'hour', d: 'day' } as const;
 
@@ -168,3 +147,12 @@ export function bucketFormat(from: number, to: number, utc: boolean): (value: Da
     ? timeFormat(utc, { hour: '2-digit', minute: '2-digit' })
     : timeFormat(utc, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
+
+/** The window Speed reads, whatever the page's: a p75 needs more loads than a quiet page has in a day. */
+export const SPEED_SPAN = '7d';
+
+/**
+ * The window a retention view reads, as a relative range (the API's own
+ * defaults: a day's window holds one weekly cohort).
+ */
+export const RETENTION_SPANS: Record<RetentionPeriod, string> = { week: '56d', day: '14d' };

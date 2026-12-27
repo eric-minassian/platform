@@ -29,6 +29,11 @@ export const JobBindings = Schema.Struct({
   group: Schema.String,
   /** The role Scheduler invokes them as: the stage's own. */
   role: Schema.String,
+  /**
+   * Handlers whose payloads stay out of the log (`logPayload: false`), by key, and `invoke` for every
+   * direct job. Absent on stages deployed before there was a say, where none is written.
+   */
+  unlogged: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 export type JobBindings = typeof JobBindings.Type;
 
@@ -89,6 +94,8 @@ export const EmailBindings = Schema.Struct({
   dailyLimit: Schema.Finite,
   /** Table holding the stage's usage rows (the platform's telemetry table; `telemetryKeys.email`). */
   usageTable: Schema.String,
+  /** `email.keepBodies`: the bucket each message's body is kept in, at `names.emailBodyKey`. */
+  bodies: Schema.optionalKey(Schema.String),
 });
 export type EmailBindings = typeof EmailBindings.Type;
 

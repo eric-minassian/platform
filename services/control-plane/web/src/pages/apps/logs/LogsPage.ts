@@ -1,45 +1,59 @@
 /**
- * An app stage's logs. Search text, pick facets, read the volume by level
- * (drag across it to zoom), open a line in the split panel for every field it
- * carries; or tail live, or switch to Logs Insights for anything filters
- * can't express. The mode, search, filters and Insights query live in the URL.
+ * A stage's logs, in four views, each a tab with an address of its own: its requests, runs and page
+ * views; its lines; the lines as they arrive; and Logs Insights. The first two share a search, its
+ * filters and the count over time above the rows; Live takes the same search with no window.
  */
-import { type DeploymentRecord, LogFilters } from '@ericminassian/platform-core';
-import { absurd, Schema } from 'effect';
+import '../../../features/logs/logs.css';
+import type { DeploymentRecord } from '@ericminassian/platform-core';
+import { Option, Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
-import { Command, Head, Router, UiSchema } from 'effect/ui';
-import { Html, HtmlCommand, HtmlSubscription } from 'effect/ui/html';
-import { fmtNum } from '#domain/format';
-import { zoomTo } from '#domain/time';
-import { Facets, filterCount, Volume } from '../../../features/logs/Facets.ts';
+import { Command, Component, Head, Router, UiSchema } from 'effect/ui';
+import { Html } from 'effect/ui/html';
+import { liveOn } from '#domain/deployments';
+import { fmtNum, plural } from '#domain/format';
+import { askedFor, isPattern, type LogsFilters } from '#domain/logs';
+import { describeTime, timeFormat, zoomTo } from '#domain/time';
+import { NothingLive } from '../../../features/app/NothingLive.ts';
+import { Histogram } from '../../../features/logs/Histogram.ts';
 import { Insights } from '../../../features/logs/Insights.ts';
 import { LogDetail } from '../../../features/logs/LogDetail.ts';
 import { LogList, type Source } from '../../../features/logs/LogList.ts';
-import { hereOf, pageTitle, stageOf, timeOf } from '../../../links.ts';
+import { LogsBar } from '../../../features/logs/LogsBar.ts';
+import { filtersOf, type LogsTab, logsTabOf, searchFor } from '../../../features/logs/tabs.ts';
+import { requestArgs, Requests } from '../../../features/traces/Requests.ts';
+import { hereOf, logsHref, pageTitle, stageOf, timeOf } from '../../../links.ts';
 import { GetAppSummary } from '../../../queries/apps.ts';
 import { GetDeployment } from '../../../queries/deployments.ts';
-import { hasFilters, KeyedLine, TailLogs } from '../../../queries/logs.ts';
+import { hasFilters, KeyedLine, ListLogs, LogsLive, TailLogs } from '../../../queries/logs.ts';
+import { RetryReads } from '../../../queries/refresh.ts';
+import { ListRequests, TracesLive } from '../../../queries/traces.ts';
 import { windowArgs } from '../../../queries/window.ts';
-import { AppRoute } from '../../../routes.ts';
+import { AppRoute, LogsFilters as LogsFiltersSchema } from '../../../routes.ts';
 import { ConsoleKey } from '../../../shell/ConsoleKey.ts';
-import { Icon } from '../../../ui/Icon.ts';
-import { Page } from '../../../ui/Page.ts';
-import { Button, Flash, IconButton, Kbd } from '../../../ui/parts.ts';
+import { Page, PageBody } from '../../../ui/Page.ts';
+import { Button, Flash } from '../../../ui/parts.ts';
+import { Subbar } from '../../../ui/Subbar.ts';
 
 const LogsRoute = AppRoute.subset(['Logs']);
 type LogsRoute = typeof LogsRoute.Type;
+type LogsPatch = Parameters<typeof Router.patchSearch<typeof LogsRoute, LogsRoute>>[2];
 
-type Mode = 'search' | 'live' | 'insights';
-const MODES: ReadonlyArray<{ readonly mode: Mode; readonly label: string }> = [
-  { mode: 'search', label: 'Search' },
-  { mode: 'live', label: 'Live' },
-  { mode: 'insights', label: 'Insights' },
-];
+const LogsMessage = UiSchema.TaggedEnum({
+  ChangedSearch: { q: Schema.String, f: LogsFiltersSchema },
+  ClearedSearch: {},
+  ClearedWindow: {},
+  ZoomedChart: { from: Schema.Finite, to: Schema.Finite },
+  OpenedRow: { item: Schema.NullOr(Schema.String) },
+  OpenedLine: { line: KeyedLine },
+  ClosedLine: {},
+  AddedFilter: { f: LogsFiltersSchema },
+  RanInsights: { query: Schema.String },
+  ClickedPause: {},
+  ClickedResume: {},
+  ClickedRestart: {},
+});
 
-const modeOf = (route: LogsRoute): Mode =>
-  route.search.insights !== undefined ? 'insights' : route.search.live ? 'live' : 'search';
-
-/** The streams a stage writes, from its live manifest: listed in the facets even before they log. */
+/** The streams a stage writes, from its live manifest: listed among the filters even before they log. */
 const streamsOf = (live: DeploymentRecord | undefined): ReadonlyArray<string> => {
   const manifest = live?.manifest;
   if (manifest === undefined) return [];
@@ -50,109 +64,34 @@ const streamsOf = (live: DeploymentRecord | undefined): ReadonlyArray<string> =>
   ];
 };
 
-// ---------------------------------------------------------------------------
-// The search box: its own draft, started again from the URL's whenever that changes
-// ---------------------------------------------------------------------------
+/** What a view of the lines reads, but for its window. */
+const lineArgs = (route: LogsRoute) => {
+  const f = filtersOf('lines', route.search.f);
+  return {
+    app: route.params.app,
+    stage: stageOf(route),
+    ...(route.search.q === undefined ? {} : { q: route.search.q }),
+    ...(hasFilters(f) ? { f } : {}),
+  };
+};
 
-const SearchInput = Html.ref('LogSearch', 'input');
-
-const SearchBoxMessage = UiSchema.TaggedEnum({
-  EditedDraft: { value: Schema.String },
-  SubmittedSearch: {},
-  ClickedClear: {},
-  PressedSlash: {},
-});
-const SearchBoxEvents = UiSchema.TaggedEnum({ Searched: { q: Schema.NullOr(Schema.String) } });
-
-const SearchBox = Html.component({
-  name: 'LogSearchBox',
-  props: Schema.Struct({ q: Schema.NullOr(Schema.String) }),
-  model: Schema.Struct({ draft: Schema.String }),
-  message: SearchBoxMessage,
-  events: SearchBoxEvents,
-}).make({
-  init: ($) => ({ draft: $.props.q ?? '' }),
-  // `/` puts the cursor in the search, as in most log viewers.
-  subscriptions: () => [HtmlSubscription.shortcuts([{ key: '/', message: SearchBoxMessage.PressedSlash() }])],
-  update: ($, message) => {
-    switch (message._tag) {
-      case 'EditedDraft':
-        return $.evolve({ draft: message.value });
-      case 'SubmittedSearch': {
-        const q = $.model.draft.trim();
-        return $.emit(SearchBoxEvents.Searched({ q: q === '' ? null : q }));
-      }
-      case 'ClickedClear':
-        return $.evolve({ draft: '' }).emit(SearchBoxEvents.Searched({ q: null }));
-      case 'PressedSlash':
-        return $.run(HtmlCommand.Focus.make({ ref: SearchInput }).pipe(Command.asNoop));
-      default:
-        return absurd<never>(message);
-    }
-  },
-  view: (h, model) =>
-    h.search.class('logs-search').children(
-      h.form.on('submit', SearchBoxMessage.SubmittedSearch()).children(
-        h.div.class('ctl-wrap').children(
-          Icon(h, 'search', 's'),
-          h.input
-            .ref(SearchInput)
-            .class('ctl mono log-search')
-            .attrs({
-              type: 'search',
-              'aria-label': 'Search log lines',
-              'aria-keyshortcuts': '/',
-              placeholder: 'Search text, or a filter pattern like { $.status >= 500 }',
-              autocomplete: 'off',
-              spellcheck: 'false',
-            })
-            .value(model.draft)
-            .on('input', ({ value }) => SearchBoxMessage.EditedDraft({ value })),
-          h.span
-            .class('ctl-end')
-            .children(
-              h.props.q !== null
-                ? IconButton(h, { icon: 'close', label: 'Clear the search', size: 's' }).on(
-                    'click',
-                    SearchBoxMessage.ClickedClear(),
-                  )
-                : model.draft === ''
-                  ? h.span.class('mr-1 key-hint').attr('aria-hidden', 'true').children(Kbd(h, '/'))
-                  : null,
-            ),
-        ),
-      ),
-    ),
-});
-
-// ---------------------------------------------------------------------------
-// The page
-// ---------------------------------------------------------------------------
-
-const LogsMessage = UiSchema.TaggedEnum({
-  ClickedMode: { mode: Schema.Literals(['search', 'live', 'insights']) },
-  Searched: { q: Schema.NullOr(Schema.String) },
-  ChangedFilters: { f: LogFilters },
-  AddedFilter: { f: LogFilters },
-  ZoomedChart: { from: Schema.Finite, to: Schema.Finite },
-  OpenedLine: { line: KeyedLine },
-  ClosedLine: {},
-  ClickedPause: {},
-  ClickedResume: {},
-  ClickedFilters: {},
-  RanInsights: { query: Schema.String },
+/** What the requests' list reads, as it's told. */
+const requestProps = (route: LogsRoute) => ({
+  app: route.params.app,
+  stage: stageOf(route),
+  time: timeOf(route),
+  ...(route.search.q === undefined ? {} : { q: route.search.q }),
+  f: filtersOf('requests', route.search.f),
 });
 
 export const LogsPage = Html.component({
   name: 'LogsPage',
   props: Schema.Struct({ route: LogsRoute }),
   model: Schema.Struct({
-    /** The line open in the split panel. */
-    open: Schema.NullOr(KeyedLine),
+    /** The line open in the inspector, in the view it was opened from. */
+    open: Schema.NullOr(Schema.Struct({ tab: Schema.String, line: KeyedLine })),
     /** Live: the newest line's key when the reader paused. */
     pausedAt: Schema.NullOr(Schema.String),
-    /** Narrow screens: the facets shown above the list. */
-    filtersShown: Schema.Boolean,
   }),
   message: LogsMessage,
   reads: { prefs: ConsoleKey },
@@ -160,273 +99,281 @@ export const LogsPage = Html.component({
     summary: { query: GetAppSummary, args: ({ props }) => ({ app: props.route.params.app }) },
     live: {
       query: GetDeployment,
-      args: ({ props, queries }) => {
-        if (!AsyncResult.isSuccess(queries.summary)) return undefined;
-        const stage = stageOf(props.route);
-        const id = queries.summary.value.stages.find((s) => s.stage === stage)?.currentDeployment;
-        return id === undefined ? undefined : { id };
-      },
+      args: ({ props, queries }) => liveOn(queries.summary, stageOf(props.route)),
     },
-    // The list reads the same tail: one stream serves both, and the page counts what arrived while paused.
-    tail: {
-      query: TailLogs,
-      args: ({ props }) =>
-        modeOf(props.route) === 'live'
-          ? {
-              app: props.route.params.app,
-              stage: stageOf(props.route),
-              ...(props.route.search.q === undefined ? {} : { q: props.route.search.q }),
-              ...(hasFilters(props.route.search.f) ? { f: props.route.search.f } : {}),
-            }
+    // Each list reads its own; the page reads the same for whether it's empty, and what waits while paused.
+    requests: {
+      query: ListRequests,
+      args: ({ props, reads }) =>
+        logsTabOf(props.route) === 'requests' && !isPattern(props.route.search.q)
+          ? requestArgs(requestProps(props.route), reads.prefs.refreshMs)
           : undefined,
     },
+    lines: {
+      query: ListLogs,
+      args: ({ props, reads }) =>
+        logsTabOf(props.route) === 'lines'
+          ? { ...lineArgs(props.route), window: windowArgs(timeOf(props.route), reads.prefs.refreshMs) }
+          : undefined,
+    },
+    tail: {
+      query: TailLogs,
+      args: ({ props }) => (logsTabOf(props.route) === 'live' ? lineArgs(props.route) : undefined),
+    },
   },
-}).make({
-  init: () => ({ open: null, pausedAt: null, filtersShown: false }),
-  subscriptions: ({ model }) =>
-    model.open === null
-      ? []
-      : [HtmlSubscription.shortcuts([{ key: 'Escape', message: LogsMessage.ClosedLine() }])],
-  update: ($, message) => {
-    const route = $.props.route;
-    const f = route.search.f ?? {};
-    const patch = (search: Parameters<typeof Router.patchSearch<typeof LogsRoute, LogsRoute>>[2]) =>
-      $.run(Router.patchSearch(LogsRoute, route, search, { history: 'push' }).pipe(Command.asNoop));
-    const setFilters = (next: LogFilters) => patch({ f: hasFilters(next) ? next : undefined });
-    switch (message._tag) {
-      case 'ClickedMode':
-        if (message.mode === modeOf(route)) return $.model;
-        return $.evolve({ pausedAt: null }).run(
-          Router.patchSearch(
-            LogsRoute,
-            route,
-            {
-              // Insights opens on the sample query, not yet run; a link that carries a query runs it.
-              insights: message.mode === 'insights' ? (route.search.insights ?? '') : undefined,
-              live: message.mode === 'live' ? true : undefined,
-            },
-            { history: 'push' },
-          ).pipe(Command.asNoop),
-        );
-      case 'Searched':
-        return patch({ q: message.q ?? undefined });
-      case 'ChangedFilters':
-        return setFilters(message.f);
-      case 'AddedFilter':
-        return setFilters({ ...f, ...message.f });
-      case 'ZoomedChart':
-        return patch(zoomTo(message.from, message.to));
-      case 'OpenedLine':
-        return $.evolve({ open: message.line });
-      case 'ClosedLine':
-        return $.evolve({ open: null });
-      case 'ClickedPause': {
-        const tail = $.queries.tail;
-        const newest = AsyncResult.isSuccess(tail) ? tail.value.lines[0]?.key : undefined;
-        return newest === undefined ? $.model : $.evolve({ pausedAt: newest });
-      }
-      case 'ClickedResume':
-        return $.evolve({ pausedAt: null });
-      case 'ClickedFilters':
-        return $.evolve({ filtersShown: (shown) => !shown });
-      case 'RanInsights':
-        return $.run(
-          Router.patchSearch(LogsRoute, route, { insights: message.query }, { history: 'replace' }).pipe(
-            Command.asNoop,
+})
+  .make({
+    init: () => ({ open: null, pausedAt: null }),
+    update: ($, message) => {
+      const { route } = $.props;
+      const tab = logsTabOf(route);
+      const patch = (search: LogsPatch, history: 'push' | 'replace' = 'push') =>
+        Router.patchSearch(LogsRoute, route, search, { history }).pipe(Command.asNoop);
+      /** Which rows an address lists is said outright once it's searched: a bare search means lines. */
+      const view: LogsPatch = tab === 'live' ? {} : { view: tab === 'requests' ? 'traces' : 'lines' };
+      const searched = (q: string, f: LogsFilters) =>
+        patch({
+          ...view,
+          q: q === '' ? undefined : q,
+          f: hasFilters(f) ? f : undefined,
+          item: undefined,
+        });
+      return LogsMessage.match(message, {
+        ChangedSearch: ({ q, f }) =>
+          q === (route.search.q ?? '') && f === filtersOf(tab, route.search.f)
+            ? $.model
+            : $.run(searched(q, f)),
+        ClearedSearch: () =>
+          $.run(
+            patch({
+              ...view,
+              q: undefined,
+              f: undefined,
+              item: undefined,
+              ...(route.search.from === undefined
+                ? {}
+                : { range: undefined, from: undefined, to: undefined }),
+            }),
           ),
-        );
-      default:
-        return absurd<never>(message);
-    }
-  },
-  head: ({ props }) => [Head.title(pageTitle('Logs', props.route))],
-  view: (h, model) => {
-    const { route } = h.props;
-    const app = route.params.app;
-    const stage = stageOf(route);
-    const time = timeOf(route);
-    const here = hereOf(route);
-    const mode = modeOf(route);
-    const q = route.search.q;
-    const f = route.search.f ?? {};
-    const window = windowArgs(time, h.reads.prefs.refreshMs);
-    const live = AsyncResult.isSuccess(h.queries.live) ? h.queries.live.value : undefined;
-    const scoped = {
-      ...(q === undefined ? {} : { q }),
-      ...(hasFilters(f) ? { f } : {}),
-    };
-    const source: Source =
-      mode === 'live'
-        ? { _tag: 'Live', app, stage, ...scoped, pausedAt: model.pausedAt }
-        : { _tag: 'Search', app, stage, window, ...scoped };
-    const count = filterCount(f);
-
-    // The mode switch sits at the right of the workspace's top row in every mode, so it stays put
-    // as the reader moves between them.
-    const modes = h.div
-      .class('seg logs-modes')
-      .attrs({ role: 'group', 'aria-label': 'Mode' })
-      .children(
-        MODES.map(({ mode: m, label }) =>
-          h.button
-            .key(m)
-            .class('seg-item')
-            .attrs({ type: 'button', 'aria-pressed': m === mode ? 'true' : 'false' })
-            .on('click', LogsMessage.ClickedMode({ mode: m }))
-            .children(label),
-        ),
-      );
-    // The top bar names the page; the heading is for assistive technology and the outline.
-    const title = h.h1.class('sr-only').children('Logs');
-
-    if (mode === 'insights') {
-      return Page(h, {
-        fill: true,
-        children: [
-          title,
-          h.div
-            .class('logs')
-            .attr('data-mode', 'insights')
-            .children(
-              h.div
-                .class('logs-toolbar')
-                .children(h.h2.class('logs-toolbar-title').children('Logs Insights'), modes),
-              h.div.class('logs-insights').children(
-                Insights(h, {
-                  key: 'insights',
-                  props: { app, stage, window, query: route.search.insights ?? '' },
-                  onEmit: { Ran: ({ query }) => LogsMessage.RanInsights({ query }) },
-                }),
-              ),
+        ClearedWindow: () => $.run(patch({ range: undefined, from: undefined, to: undefined })),
+        ZoomedChart: ({ from, to }) => $.run(patch(zoomTo(from, to))),
+        OpenedRow: ({ item }) =>
+          $.run(
+            patch(
+              { item: item ?? undefined },
+              item !== null && route.search.item === undefined ? 'push' : 'replace',
             ),
-        ],
+          ),
+        OpenedLine: ({ line }) => {
+          const step = $.evolve({ open: () => ({ tab, line }) });
+          // What's being read holds still.
+          return tab === 'live' && $.model.pausedAt === null ? step.evolve({ pausedAt: newest($) }) : step;
+        },
+        ClosedLine: () => $.evolve({ open: null }),
+        AddedFilter: ({ f }) =>
+          $.run(searched(route.search.q ?? '', { ...filtersOf(tab, route.search.f), ...f })),
+        RanInsights: ({ query }) => $.run(patch({ insights: query }, 'replace')),
+        ClickedPause: () => $.evolve({ pausedAt: newest($) }),
+        ClickedResume: () => $.evolve({ pausedAt: null }),
+        ClickedRestart: () => $.evolve({ pausedAt: null }).run(RetryReads.make().pipe(Command.asNoop)),
       });
-    }
+    },
+    head: ({ props }) => [Head.title(pageTitle('Logs', props.route))],
+    view: (h, model) => {
+      const { route } = h.props;
+      const app = route.params.app;
+      const stage = stageOf(route);
+      const here = hereOf(route);
+      const time = timeOf(route);
+      const { utc, refreshMs } = h.reads.prefs;
+      const open = logsTabOf(route);
+      const record = AsyncResult.isSuccess(h.queries.summary)
+        ? h.queries.summary.value.stages.find((s) => s.stage === stage)
+        : undefined;
 
-    const tail = h.queries.tail;
-    const waiting =
-      model.pausedAt !== null && AsyncResult.isSuccess(tail)
-        ? Math.max(
-            0,
-            tail.value.lines.findIndex((l) => l.key === model.pausedAt),
-          )
-        : 0;
-    const tailError = AsyncResult.isSuccess(tail) ? tail.value.error : null;
+      // A stage that has never had a deployment has written nothing.
+      if (AsyncResult.isSuccess(h.queries.summary) && record?.currentDeployment === undefined)
+        return Page(h, {
+          title: 'Logs',
+          children: [NothingLive(h, route)],
+        });
 
-    const top =
-      mode === 'live'
-        ? h.div.class('live-bar').children(
-            h.span
-              .class('live-dot')
-              .attrs({ 'aria-hidden': 'true', 'data-paused': model.pausedAt === null ? undefined : '' }),
-            h.span
-              .class('min-w-0 truncate')
-              .attrs({ role: 'status' })
-              .children(
-                model.pausedAt === null
-                  ? 'Streaming new lines as they arrive'
-                  : `Paused · ${fmtNum(waiting)} new ${waiting === 1 ? 'line' : 'lines'} waiting`,
-              ),
-            Button(h, { size: 's', icon: model.pausedAt === null ? 'pause' : 'play' })
-              .class('ml-auto')
-              .on('click', model.pausedAt === null ? LogsMessage.ClickedPause() : LogsMessage.ClickedResume())
-              .children(model.pausedAt === null ? 'Pause' : 'Resume'),
-          )
-        : Volume(h, {
-            key: 'volume',
-            props: { app, stage, window, time, f, ...(q === undefined ? {} : { q }) },
-            onEmit: { Zoomed: ({ from, to }) => LogsMessage.ZoomedChart({ from, to }) },
-          });
-
-    return Page(h, {
-      fill: true,
-      children: [
-        title,
-        h.div
-          .class('logs')
-          .attrs({ 'data-mode': mode, 'data-filters': model.filtersShown ? '' : undefined })
-          .children(
-            h.div.class('logs-toolbar').children(
-              SearchBox(h, {
-                key: `search:${q ?? ''}`,
-                props: { q: q ?? null },
-                onEmit: { Searched: ({ q: next }) => LogsMessage.Searched({ q: next }) },
-              }),
-              Button(h, { icon: 'filter' })
-                .class('logs-filters-toggle')
-                .attrs({
-                  'aria-expanded': model.filtersShown ? 'true' : 'false',
-                  'aria-controls': h.id('facets'),
-                  'aria-label': count > 0 ? `Filters, ${count} applied` : 'Filters',
-                })
-                .on('click', LogsMessage.ClickedFilters())
-                .children(
-                  'Filters',
-                  count > 0
-                    ? h.span
-                        .class('badge')
-                        .attrs({ 'aria-hidden': 'true', 'data-tone': 'info' })
-                        .children(String(count))
-                    : null,
-                ),
-              modes,
-            ),
-            h.aside
-              .id(h.id('facets'))
-              .class('logs-facets')
-              .attrs({ 'aria-label': 'Filters', 'data-shown': model.filtersShown ? '' : undefined })
-              .children(
-                Facets(h, {
-                  key: 'facets',
-                  props: {
-                    app,
-                    stage,
-                    window,
-                    time,
-                    f,
-                    streams: streamsOf(live),
-                    ...(q === undefined ? {} : { q }),
-                  },
-                  onEmit: { Changed: ({ f: next }) => LogsMessage.ChangedFilters({ f: next }) },
-                }),
-              ),
-            h.section
-              .class('logs-card')
-              .attr('aria-label', mode === 'live' ? 'Live lines' : 'Lines')
-              .children(
-                top,
-                tailError === null || mode !== 'live'
+      const tail = Option.getOrUndefined(AsyncResult.value(h.queries.tail));
+      const paused = model.pausedAt !== null;
+      const waiting = !paused
+        ? 0
+        : Math.max(0, tail?.lines.findIndex((line) => line.key === model.pausedAt) ?? 0);
+      const tab = (name: LogsTab, label: string) => ({
+        label,
+        href: logsHref(app, here, open === name ? {} : searchFor(name, route)),
+        current: open === name,
+        ...(name === 'live' && open === 'live' && !paused && tail?.error === null
+          ? { tone: 'live' as const, note: 'running' }
+          : {}),
+      });
+      const subbar = Subbar(h, {
+        label: 'Logs views',
+        tabs: [
+          tab('requests', 'Requests'),
+          tab('lines', 'Lines'),
+          tab('live', 'Live'),
+          tab('insights', 'Insights'),
+        ],
+        end:
+          open !== 'live'
+            ? undefined
+            : [
+                // Said when it's paused and when it goes on, not at every line that arrives.
+                h.span
+                  .key('said')
+                  .class('sr-only')
+                  .attr('role', 'status')
+                  .children(tail === undefined ? '' : paused ? 'Paused' : 'Following new lines'),
+                tail === undefined
                   ? null
-                  : h.div
-                      .class('logs-tail-flash')
-                      .children(Flash(h, { tone: 'warn', title: 'The tail stopped', children: [tailError] })),
-                LogList(h, {
-                  key: mode,
+                  : h.span
+                      .key('note')
+                      .class('logs-live-note')
+                      .children(
+                        paused
+                          ? `Paused · ${fmtNum(waiting)} new`
+                          : `${plural(tail.received, 'line')} since ${timeFormat(utc, {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })(tail.since)}`,
+                      ),
+                Button(h, { size: 's', icon: paused ? 'play' : 'pause', disabled: !tail?.lines.length })
+                  .on('click', paused ? LogsMessage.ClickedResume() : LogsMessage.ClickedPause())
+                  .children(paused ? 'Resume' : 'Pause'),
+              ],
+      });
+
+      if (open === 'insights')
+        return Page(h, {
+          title: 'Logs',
+          subbar,
+          body: PageBody(h, {
+            fill: true,
+            bleed: true,
+            children: h.div.class('logs').children(
+              Insights(h, {
+                key: 'insights',
+                props: { app, stage, time, query: route.search.insights ?? '' },
+                onEmit: { Ran: ({ query }) => LogsMessage.RanInsights({ query }) },
+              }),
+            ),
+          }),
+        });
+
+      const requests = open === 'requests';
+      const f = filtersOf(open, route.search.f);
+      const q = route.search.q;
+      const live = AsyncResult.isSuccess(h.queries.live) ? h.queries.live.value : undefined;
+      const search = { app, stage, time, ...(q === undefined ? {} : { q }), f };
+      const listed = requests
+        ? Option.map(AsyncResult.value(h.queries.requests), ({ items }) => items.length)
+        : Option.map(AsyncResult.value(h.queries.lines), ({ items }) => items.length);
+      const none = open !== 'live' && Option.contains(listed, 0);
+      const source: Source =
+        open === 'live'
+          ? { _tag: 'Live', ...lineArgs(route), pausedAt: model.pausedAt }
+          : { _tag: 'Search', ...lineArgs(route), window: windowArgs(time, refreshMs) };
+      const line = model.open !== null && model.open.tab === open ? model.open.line : null;
+
+      return Page(h, {
+        title: 'Logs',
+        subbar,
+        body: PageBody(h, {
+          fill: true,
+          bleed: true,
+          children: h.div.class('logs').children(
+            LogsBar(h, {
+              key: 'bar',
+              props: {
+                rows: requests ? 'requests' : 'lines',
+                live: open === 'live',
+                ...search,
+                streams: streamsOf(live),
+                none,
+              },
+              onEmit: {
+                Changed: ({ q: text, f: filters }) => LogsMessage.ChangedSearch({ q: text, f: filters }),
+                Cleared: () => LogsMessage.ClearedSearch(),
+                Widened: () => LogsMessage.ClearedWindow(),
+              },
+            }),
+            open === 'live'
+              ? null
+              : Histogram(h, {
+                  key: 'volume',
+                  props: { rows: requests ? 'requests' : 'lines', ...search },
+                  onEmit: { Zoomed: ({ from, to }) => LogsMessage.ZoomedChart({ from, to }) },
+                }),
+            open !== 'live' || (tail?.error ?? null) === null
+              ? null
+              : h.div.class('logs-flash').children(
+                  Flash(h, {
+                    tone: 'warn',
+                    title: 'The tail stopped',
+                    children: [tail!.error],
+                    actions: [
+                      Button(h, { size: 's', icon: 'rotate-ccw' })
+                        .on('click', LogsMessage.ClickedRestart())
+                        .children('Start again'),
+                    ],
+                  }),
+                ),
+            requests
+              ? Requests(h, {
+                  key: 'requests',
+                  props: { ...requestProps(route), here, item: route.search.item ?? null },
+                  onEmit: {
+                    Opened: ({ item }) => LogsMessage.OpenedRow({ item }),
+                    Filtered: ({ f: filters }) => LogsMessage.ChangedSearch({ q: q ?? '', f: filters }),
+                    Cleared: () => LogsMessage.ClearedSearch(),
+                  },
+                })
+              : LogList(h, {
+                  key: open,
                   props: {
                     source,
-                    open: model.open?.key ?? null,
-                    // Filtered to one level, every row would carry the same tint.
+                    open: line?.key ?? null,
+                    here,
+                    asked: askedFor(
+                      q,
+                      f,
+                      time.from === undefined || open === 'live' ? undefined : describeTime(time, utc),
+                    ),
+                    // Filtered to one level, every row would carry the same colour.
                     tinted: f.levels?.length !== 1,
-                    label: mode === 'live' ? 'Live log lines' : 'Log lines',
+                    label: open === 'live' ? 'Lines as they arrive' : 'Log lines',
                   },
-                  onEmit: { Opened: ({ line }) => LogsMessage.OpenedLine({ line }) },
+                  onEmit: {
+                    Opened: ({ line: opened }) => LogsMessage.OpenedLine({ line: opened }),
+                    Cleared: () => LogsMessage.ClearedSearch(),
+                  },
                 }),
-              ),
           ),
-      ],
-      split:
-        model.open === null
-          ? undefined
-          : [
-              LogDetail(h, {
-                key: 'detail',
-                props: { app, stage, line: model.open, here },
-                onEmit: {
-                  Filtered: ({ f: added }) => LogsMessage.AddedFilter({ f: added }),
-                  Closed: () => LogsMessage.ClosedLine(),
-                },
-              }),
-            ],
-    });
-  },
-});
+          inspector:
+            line === null
+              ? undefined
+              : LogDetail(h, {
+                  key: 'detail',
+                  props: { app, stage, line, here },
+                  onEmit: {
+                    Filtered: ({ f: added }) => LogsMessage.AddedFilter({ f: added }),
+                    Closed: () => LogsMessage.ClosedLine(),
+                  },
+                }),
+        }),
+      });
+    },
+  })
+  .pipe(Component.provide([LogsLive, TracesLive]));
+
+/** The newest line the tail has, where a pause holds the list. */
+const newest = ($: {
+  readonly queries: {
+    readonly tail: AsyncResult.AsyncResult<{ readonly lines: ReadonlyArray<KeyedLine> }, unknown>;
+  };
+}): string | null => Option.getOrUndefined(AsyncResult.value($.queries.tail))?.lines[0]?.key ?? null;

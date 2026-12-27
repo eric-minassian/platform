@@ -12,6 +12,8 @@ import { Icon } from '../../ui/Icon.ts';
 
 export const PickerOption = Schema.Struct({
   value: Schema.String,
+  /** What it reads as, where that isn't the value: `refresh`, for `queue:refresh`. */
+  label: Schema.optional(Schema.String),
   /** Shown at the right, e.g. a count. */
   hint: Schema.optional(Schema.String),
 });
@@ -71,12 +73,6 @@ export const ValuePicker = Html.component({
   },
   view: (h, model) => {
     const { label, name, options, selected } = h.props;
-    const summary =
-      selected.length === 0
-        ? label
-        : selected.length === 1
-          ? selected[0]!
-          : `${selected[0]} +${selected.length - 1}`;
     // Picked values the range didn't report still show, checked, so they can be unpicked.
     const listed = [
       ...options,
@@ -84,11 +80,15 @@ export const ValuePicker = Html.component({
         .filter((v) => !options.some((o) => o.value === v))
         .map((value): PickerOption => ({ value })),
     ];
+    const labels = new Map(listed.map((o) => [o.value, o.label ?? o.value]));
+    const picked = selected.map((value) => labels.get(value) ?? value);
+    const summary =
+      picked.length === 0 ? label : picked.length === 1 ? picked[0]! : `${picked[0]} +${picked.length - 1}`;
     const typed = model.query.trim();
     const custom =
       h.props.allowCustom === true &&
       typed !== '' &&
-      !listed.some((o) => o.value.toLowerCase() === typed.toLowerCase());
+      ![...labels].flat().some((said) => said.toLowerCase() === typed.toLowerCase());
     const hints = new Map(listed.map((o) => [o.value, o.hint]));
     return Combobox(h, {
       props: {
@@ -98,7 +98,7 @@ export const ValuePicker = Html.component({
         inputInPopup: true,
         value: selected,
         items: [
-          ...listed.map((o) => ({ value: o.value, label: o.value })),
+          ...listed.map((o) => ({ value: o.value, label: o.label ?? o.value })),
           ...(custom ? [{ value: CUSTOM, label: typed }] : []),
         ],
         side: 'bottom',
@@ -122,20 +122,20 @@ export const ValuePicker = Html.component({
           combobox
             .trigger(
               h.button.class('picker value-picker').attrs({
-                'aria-label': selected.length > 0 ? `${name}: ${selected.join(', ')}` : label,
+                'aria-label': picked.length > 0 ? `${name}: ${picked.join(', ')}` : label,
                 'data-picked': selected.length > 0 ? '' : undefined,
                 title: h.props.title,
               }),
             )
             .children(
               h.span.class('picker-value').children(summary),
-              combobox.icon(h.span.class('inline-flex')).children(Icon(h, 'angle-down', 's')),
+              combobox.icon(h.span.class('inline-flex')).children(Icon(h, 'chevron-down', 's')),
             ),
           combobox.positioner(h.div.class('menu-positioner')).children(
             combobox.popup(h.div.class('pop value-picker-pop')).children(
               combobox.label(h.div.class('sr-only')).children(name),
               h.div.class('ctl-wrap value-picker-search').children(
-                Icon(h, 'search', 's'),
+                Icon(h, 'search'),
                 combobox.input(
                   h.input.class('ctl').attrs({
                     'aria-label': `Search ${name.toLowerCase()}`,
@@ -168,7 +168,7 @@ export const ValuePicker = Html.component({
                               .children('Add ', h.span.class('mono').children(text))
                           : h.span.class('mono min-w-0 flex-1 truncate').children(text),
                         value === CUSTOM
-                          ? Icon(h, 'add-plus', 's')
+                          ? Icon(h, 'plus', 's')
                           : hints.get(value) === undefined
                             ? null
                             : h.span.class('menu-item-end t-small tabular').children(hints.get(value) ?? ''),

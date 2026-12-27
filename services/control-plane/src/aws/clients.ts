@@ -144,7 +144,8 @@ const constructors: { readonly [K in ClientName]: (m: Packages[K], o: Options) =
       marshallOptions: { removeUndefinedValues: true },
     }),
   ssm: (m, o) => new m.SSMClient(o),
-  s3: (m, o) => new m.S3Client(o),
+  // A presigned PUT would otherwise carry the checksum of an empty body, which no real one matches.
+  s3: (m, o) => new m.S3Client({ ...o, requestChecksumCalculation: 'WHEN_REQUIRED' }),
   lambda: (m, o) => new m.LambdaClient(o),
   sqs: (m, o) => new m.SQSClient(o),
   scheduler: (m, o) => new m.SchedulerClient(o),

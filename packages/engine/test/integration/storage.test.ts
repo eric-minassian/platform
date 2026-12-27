@@ -78,10 +78,18 @@ describe.skipIf(!hasEmulator)('public stores on the AWS Emulator', () => {
     expect(result.bindings.storage?.public).toEqual(['snapshots', 'avatars']);
   });
 
-  it('deletes both prefixes when the stage is destroyed', async () => {
+  it('deletes both prefixes when the stage is destroyed, and the bodies of what it sent either way', async () => {
     await put(`${names.publicStoragePrefix(app, stage, 'avatars')}me.png`);
+    await Promise.all([
+      put(names.emailBodyKey(app, stage, '0100')),
+      put(names.emailBodyKey(app, 'other', '1')),
+    ]);
+    await engine.destroyStage({ app, stage, platform, keepData: true });
+    expect(await keys(names.emailBodyPrefix(app, stage))).toEqual([]);
+    expect(await keys(names.publicStoragePrefix(app, stage))).toEqual(['avatars/me.png']);
     await engine.destroyStage({ app, stage, platform });
     expect(await keys(names.storagePrefix(app, stage))).toEqual([]);
     expect(await keys(names.publicStoragePrefix(app, stage))).toEqual([]);
+    expect(await keys(names.emailBodyPrefix(app, 'other'))).toEqual(['1.json']);
   });
 });

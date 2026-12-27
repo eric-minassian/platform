@@ -5,6 +5,8 @@
  */
 import {
   autoQueryResolution,
+  autoResolution,
+  countedRange,
   type MetricsView,
   MIN_BUCKET_REQUESTS,
   type NamedSeriesQuery,
@@ -12,23 +14,29 @@ import {
   QUERY_RESOLUTION_MS,
   type QueryResolution,
   RESOLUTION_TTL_DAYS,
+  storedHorizonMs,
   type SeriesQuery,
   type SeriesResponse,
 } from '@ericminassian/platform-core';
+import { Equal } from 'effect';
 import { evalExpr, ExprError, exprRefs, parseExpr } from './expr.ts';
-import { colorSlots, dotsOnly, linesOf, type ResolvedLine, STEADY_REQUESTS } from './series.ts';
-import { DEFAULT_RANGE, rangeMs, resolveWindow, type TimeSearch } from './time.ts';
+import { CATEGORICAL, colorSlots, dotsOnly, linesOf, type ResolvedLine, STEADY_REQUESTS } from './series.ts';
+import { DEFAULT_RANGE, describeTime, rangeMs, resolveWindow, type TimeSearch } from './time.ts';
 
-const MINUTE_HORIZON_MS = RESOLUTION_TTL_DAYS['1m'] * 86_400_000;
+const MINUTE_HORIZON_MS = storedHorizonMs('1m');
 
 /**
  * Buckets a chart of the window draws at most. Every chart of a range takes
  * the same ones, bars or lines, on the Overview or in Metrics, wide or
  * narrow (30 minutes for 24 hours, 3 hours for a week): a series peaks at
  * the same value wherever it's drawn, charts of one page share their reads,
- * and the narrowest chart's bars are still about 5px wide.
+ * and the narrowest chart's bars are still about 5px wide. One under a rule on a count is the
+ * exception (`countedResolution`).
  */
 export const CHART_BUCKETS = 60;
+
+/** The fewest and most of a rule's windows that make a chart: a day of 15 minutes is 96. */
+const COUNTED_BUCKETS = { least: 12, most: 100 };
 
 /**
  * The resolution every query of a view asks for, so their buckets line up
@@ -44,6 +52,19 @@ export function viewResolution(
   return autoQueryResolution(w.from, w.to, now, MINUTE_HORIZON_MS, maxPoints);
 }
 
+/**
+ * The buckets a chart is read in under a rule on a count, whose threshold is only true of bars as
+ * long as its window: "3 in 15 min" says nothing about half an hour's. Undefined where the range
+ * makes too few or too many of them, and then the threshold isn't drawn.
+ */
+export function countedResolution(window: QueryResolution, time: TimeSearch): QueryResolution | undefined {
+  const now = Date.now();
+  const { from, to } = resolveWindow(time, now);
+  const buckets = (to - from) / QUERY_RESOLUTION_MS[window];
+  const kept = window === '1h' || from >= now - MINUTE_HORIZON_MS;
+  return kept && buckets >= COUNTED_BUCKETS.least && buckets <= COUNTED_BUCKETS.most ? window : undefined;
+}
+
 /** A query without the view-only fields, as the series endpoint takes it. */
 export function plainQuery(q: NamedSeriesQuery): SeriesQuery {
   return {
@@ -53,6 +74,23 @@ export function plainQuery(q: NamedSeriesQuery): SeriesQuery {
     ...(q.groupBy ? { groupBy: q.groupBy } : {}),
     ...(q.stage ? { stage: q.stage } : {}),
   };
+}
+
+/**
+ * The answer each of a view's queries has. The answer held while a changed view's own is read is to
+ * other queries: those of them it still asks keep theirs, and a new one has none.
+ */
+export function responsesTo(
+  view: MetricsView,
+  read: {
+    readonly queries: readonly SeriesQuery[];
+    readonly responses: readonly SeriesResponse[];
+  },
+): ReadonlyArray<SeriesResponse | undefined> {
+  return view.queries.map((q) => {
+    const asked = plainQuery(q);
+    return read.responses[read.queries.findIndex((query) => Equal.equals(query, asked))];
+  });
 }
 
 export interface ResolvedView {
@@ -66,15 +104,15 @@ export interface ResolvedView {
 
 /**
  * Lines for the view's visible queries and expressions, aligned on the first
- * answer's buckets. `now` is the window's end: the bucket it falls in is
+ * answer's buckets; one without an answer yet has none. `now` is the window's end: the bucket it falls in is
  * still counting, so its few requests so far aren't worth a note.
  */
 export function resolveView(
   view: MetricsView,
-  responses: readonly SeriesResponse[],
+  responses: ReadonlyArray<SeriesResponse | undefined>,
   now = Number.POSITIVE_INFINITY,
 ): ResolvedView {
-  const first = responses[0];
+  const first = responses.find((response) => response !== undefined);
   const timestamps = first ? first.timestamps.map((t) => Date.parse(t)) : [];
   const stepMs = first ? QUERY_RESOLUTION_MS[first.res] : 60_000;
   const nextSlot = colorSlots();
@@ -122,11 +160,12 @@ export function resolveView(
     try {
       const expr = parseExpr(e.expr);
       const refs = [...exprRefs(expr)];
-      const missing = refs.filter((r) => !byId.has(r));
+      const missing = refs.filter((r) => !view.queries.some((q) => q.id === r));
       if (missing.length)
         throw new ExprError(
-          `${missing.join(', ')} ${missing.length > 1 ? "aren't queries" : "isn't a query"}`,
+          `${missing.join(', ')} ${missing.length > 1 ? 'aren’t queries' : 'isn’t a query'}`,
         );
+      if (refs.some((r) => !byId.has(r))) continue;
       // A grouped query stands for the sum of its groups.
       const units = new Set(refs.map((r) => byId.get(r)![0]?.unit).filter(Boolean));
       const values = timestamps.map((_, t) => {
@@ -152,7 +191,26 @@ export function resolveView(
       errors.push(`${e.id}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  return { timestamps, stepMs, lines, histogram, notes: [...notes], errors };
+  // Two queries split alike have lines of one name: each says which query it's of.
+  const names = new Map<string, number>();
+  for (const { label } of lines) names.set(label, (names.get(label) ?? 0) + 1);
+  const named = lines.map((line) =>
+    names.get(line.label) === 1 ? line : { ...line, label: `${line.label} (${line.id.split(':')[0]})` },
+  );
+  const [only] = lines;
+  const grey = view.chart === 'bar' ? 'var(--data)' : 'var(--data-strong)';
+  return {
+    timestamps,
+    stepMs,
+    // A series alone needs no hue to be told from another: it's a volume or a level, in the data's grey.
+    lines:
+      only !== undefined && lines.length === 1 && view.queries.every((q) => q.groupBy === undefined)
+        ? [{ ...only, color: CATEGORICAL.some((c) => c === only.color) ? grey : only.color }]
+        : named,
+    histogram,
+    notes: [...notes],
+    errors,
+  };
 }
 
 /**
@@ -188,7 +246,7 @@ function sampledNotes(
     ...(allDots
       ? ['too few requests for a line']
       : someDots
-        ? [`dots: buckets under ${STEADY_REQUESTS} requests`]
+        ? [`dots: under ${STEADY_REQUESTS} requests`]
         : []),
     ...(dropped.length
       ? [`${names} only in buckets with ${Math.max(...dropped.map((d) => d.needs))}+ requests`]
@@ -201,6 +259,37 @@ export const drawnWindow = (time: TimeSearch, at: number): { readonly from: numb
   time.from !== undefined && time.to !== undefined
     ? { from: time.from, to: time.to }
     : { from: at - (rangeMs(time.range ?? DEFAULT_RANGE) ?? 86_400_000), to: at };
+
+/**
+ * What the counts of an old window cover: the whole hours or days it touches, once its finer rows have
+ * expired. Undefined while they're kept, or where it starts and ends on those.
+ */
+export const widened = (
+  window: { readonly from: number; readonly to: number },
+  now: number,
+): ReturnType<typeof countedRange> | undefined => {
+  const counted = countedRange(window, now);
+  const minute = QUERY_RESOLUTION_MS['1m'];
+  return counted.res === autoResolution(window.from, window.to) ||
+    (window.from - counted.from < minute && counted.to - window.to < minute)
+    ? undefined
+    : counted;
+};
+
+/** `widened` in words, for beside the counts. */
+export const widenedWords = (
+  window: { readonly from: number; readonly to: number },
+  now: number,
+  utc: boolean,
+): string | undefined => {
+  const counted = widened(window, now);
+  if (counted === undefined) return undefined;
+  const [kept, days, unit] =
+    counted.res === '1h'
+      ? ['Minute', RESOLUTION_TTL_DAYS['1m'], 'hours']
+      : ['Hourly', RESOLUTION_TTL_DAYS['1h'], 'days'];
+  return `${kept} data is kept for ${days} days, so this counts whole ${unit}: ${describeTime(counted, utc)}.`;
+};
 
 /**
  * The bucket size every query of a view asks for. A moving window's depends on its span alone, so

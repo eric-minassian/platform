@@ -93,6 +93,8 @@ describe('recording a platform app’s deploy', () => {
     resources: [],
   } as unknown as DeployStageResult;
 
+  const steps = [{ name: 'server', ms: 812, note: '1.2 MB of code, 340.5 kB zipped' }];
+
   it('registers the vault in the admin’s org, as the control plane is, and keeps it unlisted', async () => {
     const t = table();
     await registerPlatformApp(
@@ -103,7 +105,7 @@ describe('recording a platform app’s deploy', () => {
       manifest,
       'd1',
       result,
-      { sdk: '0.13.0' },
+      { sdk: '0.13.0', steps },
       'now',
     );
     expect(t.get('APP#vault')).toMatchObject({
@@ -125,7 +127,9 @@ describe('recording a platform app’s deploy', () => {
       status: 'succeeded',
       sdk: '0.13.0',
       version: '3',
+      build: steps,
     });
+    expect(t.get('APP#vault', 'DEP#d1')).not.toHaveProperty('changes');
     expect(t.get('DEP#d1', 'MANIFEST')).toMatchObject({
       app: 'vault',
       manifest: { name: 'vault', listed: false },
@@ -147,11 +151,12 @@ describe('recording a platform app’s deploy', () => {
       config,
       runtime,
       VAULT,
-      manifest,
+      { ...manifest, storage: ['exports'] },
       'd2',
       result,
       {
         sdk: '0.13.0',
+        steps,
         prev: stage as unknown as StageItem,
       },
       'later',
@@ -163,6 +168,10 @@ describe('recording a platform app’s deploy', () => {
       previousRevision: '3',
       createdAt: 'now',
       updatedAt: 'later',
+    });
+    // What the console shows of its config: how it differs from the deployment it replaced.
+    expect(t.get('APP#vault', 'DEP#d2')).toMatchObject({
+      changes: [{ change: 'added', what: 'store', name: 'exports' }],
     });
   });
 
@@ -180,7 +189,7 @@ describe('recording a platform app’s deploy', () => {
       manifest,
       'd1',
       result,
-      { sdk: '0.13.0' },
+      { sdk: '0.13.0', steps },
       'now',
     );
     expect(t.get('APP#vault')).toMatchObject({ org: 'vault' });

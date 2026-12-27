@@ -8,76 +8,76 @@
  */
 import { LogFilters, type LogLine } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { absurd, Effect, Schema } from 'effect';
+import { absurd, Effect, Option, Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Mount, UiSchema } from 'effect/ui';
 import { Html, HtmlSubscription } from 'effect/ui/html';
 import { VirtualList, VirtualListScrollTo } from 'effect/ui/kit';
 import { type ApiFailure, failureOf } from '#domain/errors';
-import { type ListMoment, listDayFormat, listMomentFormat } from '#domain/format';
+import { type ListMoment, listDayFormat } from '#domain/format';
+import { sourceOfStream } from '#domain/logs';
+import { Here, logsHref } from '../../links.ts';
 import { KeyedLine, ListLogs, TailLogs } from '../../queries/logs.ts';
 import { WindowArgs } from '../../queries/window.ts';
 import { ConsoleKey } from '../../shell/ConsoleKey.ts';
+import { PHONE, phoneNow } from '../../shell/viewport.ts';
 import { ErrorState } from '../../ui/ErrorState.ts';
+import { NoMatches } from '../../ui/Filters.ts';
+import { Icon } from '../../ui/Icon.ts';
 import { EmptyState, Skeleton } from '../../ui/parts.ts';
 import { BindVirtualList } from './BindVirtualList.ts';
-import { LEVEL_COLORS } from './levels.ts';
+import { factsOfLine, highlight, RowCells, RowHead, RowSkeletons, rowTime, StaleFlash } from './rows.ts';
 
-/** A row's height: one line of columns. */
-export const ROW = 28;
-/** A phone's row before it's measured: the time, level and stream over the message, which wraps. */
+/** A row's height: a line's, and a live row's, which has Requests' columns. */
+const LINE_ROW = 24;
+const LIVE_ROW = 32;
+/** A phone's row before it's measured: the time over the message, which wraps. */
 const PHONE_ROW = 52;
 /** A day's row, over its lines. */
 const DAY_ROW = 26;
-
-const highlight = <M>(h: Html.H<M>, text: string, q: string | undefined) => {
-  const needle = q?.trim();
-  if (!needle || needle.startsWith('{') || needle.startsWith('"') || needle.startsWith('?')) return text;
-  const i = text.toLowerCase().indexOf(needle.toLowerCase());
-  if (i < 0) return text;
-  return h.span.children(
-    text.slice(0, i),
-    h.mark.class('log-match').children(text.slice(i, i + needle.length)),
-    text.slice(i + needle.length),
-  );
-};
+/** The newest live rows, which light up as they arrive. */
+const FRESH = 4;
 
 /**
- * One row: built again only when its line, the search, its day or the time format change. Its time
- * stands alone: a day's row above says an earlier day's (`entriesOf`), and a screen reader hears it
- * before the time.
+ * One line: built again only when it, the search, its day or the time format change. Its time stands
+ * alone: a day's row above says an earlier day's (`entriesOf`), and a screen reader hears it before
+ * the time.
  */
-const row = <M>(
+const lineRow = <M>(
   h: Html.H<M>,
   line: LogLine,
   q: string | undefined,
   time: (ts: string) => ListMoment,
   day: string | undefined,
+  request: string | undefined,
 ) => {
   const level = line.level ?? 'info';
   const moment = time(line.ts);
   return h.div.class('contents').children(
     h.span
-      .class('log-time')
+      .class('logs-time')
       .attr('title', moment.full)
       .children(day === undefined ? null : h.span.class('sr-only').children(`${day}, `), moment.time),
-    h.span
-      .class('log-level')
-      .attr('data-level', level)
-      .children(
-        h.span
-          .class('log-swatch')
-          .attr('aria-hidden', 'true')
-          .style({ background: LEVEL_COLORS[level] ?? 'var(--text-2)' }),
-        level,
-      ),
-    h.span.class('log-stream').children(line.stream),
+    h.span.class('log-level').attr('data-level', level).children(level),
+    h.span.class('logs-source').children(sourceOfStream(line.stream)),
     h.span
       .class('log-message')
       .attr('data-level', level)
       .children(highlight(h, line.message, q)),
+    // For a pointer: the open line's panel has the same way on, for the keys and a screen reader.
+    request === undefined
+      ? h.span
+      : h.a
+          .class('log-go')
+          .attrs({ href: request, tabindex: '-1', 'aria-hidden': 'true', title: `Open its ${wholeOf(line)}` })
+          // Its own click, not the row's.
+          .on('click', () => undefined)
+          .children(Icon(h, 'corner-down-right', 's')),
   );
 };
+
+const liveRow = <M>(h: Html.H<M>, line: LogLine, q: string | undefined, time: (ts: string) => ListMoment) =>
+  RowCells(h, factsOfLine(line), time(line.ts), q);
 
 /** A row of the list: a line (with its day, unless it's today's), or the day of the lines after it. */
 export type Entry =
@@ -191,16 +191,6 @@ const PushHeldDay = Mount.make('PushHeldDay', { args: {} }, (held: HTMLElement) 
   }),
 );
 
-/** A line's time, made once per setting, so a row isn't built again for a new formatter. */
-const lineTimes = new Map<boolean, (ts: string) => ListMoment>();
-const lineTime = (utc: boolean) => {
-  const known = lineTimes.get(utc);
-  if (known !== undefined) return known;
-  const made = listMomentFormat(utc, 'ms');
-  lineTimes.set(utc, made);
-  return made;
-};
-
 export const Source = Schema.Union([
   Schema.TaggedStruct('Search', {
     app: AppName,
@@ -229,11 +219,14 @@ const LogListMessage = UiSchema.TaggedEnum({
   FocusedList: {},
   /** Retry on the older lines that couldn't be loaded. */
   RetriedMore: {},
+  ClickedClear: {},
 });
 
 export const LogListEvents = UiSchema.TaggedEnum({
   /** A line to open (or the open line moved). */
   Opened: { line: KeyedLine },
+  /** Nothing matched: every condition away. */
+  Cleared: {},
 });
 
 export const LogList = Html.component({
@@ -242,7 +235,11 @@ export const LogList = Html.component({
     source: Source,
     /** The open line's key: marked, and kept in view as it changes. */
     open: Schema.NullOr(Schema.String),
-    /** Errors and warnings on a tint: off when the lines are all one level. */
+    /** What the address keeps, for a line's way to its request. */
+    here: Here,
+    /** What was asked for, in words, for when nothing matches; empty for everything. */
+    asked: Schema.String,
+    /** Errors and warnings stand out: off when the lines are all one level. */
     tinted: Schema.Boolean,
     label: Schema.String,
   }),
@@ -286,13 +283,13 @@ export const LogList = Html.component({
           : undefined,
     },
   },
-  restore: (model) => ({ ...model, scrollTo: null }),
+  restore: (model) => ({ ...model, scrollTo: null, phone: phoneNow() }),
 }).make({
-  init: () => ({ active: null, scrollTo: null, seq: 0, first: 0, phone: false }),
+  init: () => ({ active: null, scrollTo: null, seq: 0, first: 0, phone: phoneNow() }),
   // While a line is open, ↑ and ↓ move it from anywhere but a field; a press the list
   // itself handled is already marked handled, so it doesn't move twice.
   subscriptions: ({ props }) => [
-    HtmlSubscription.onMediaQuery('(max-width: 767px)', (phone) => LogListMessage.ChangedPhone({ phone })),
+    HtmlSubscription.onMediaQuery(PHONE, (phone) => LogListMessage.ChangedPhone({ phone })),
     ...(props.open === null
       ? []
       : [
@@ -329,6 +326,8 @@ export const LogList = Html.component({
         const step = $.evolve({ first: message.first });
         return more ? step.loadMore('pages') : step;
       }
+      case 'ClickedClear':
+        return $.emit(LogListEvents.Cleared());
       case 'ClickedLine':
         return open(indexOf(message.key));
       case 'FocusedList':
@@ -362,176 +361,203 @@ export const LogList = Html.component({
     }
   },
   view: (h, model) => {
-    const { source, tinted } = h.props;
+    const { source, tinted, here, asked } = h.props;
     const utc = h.reads.prefs.utc;
+    const live = source._tag === 'Live';
     const lines = linesOf(source, h.queries);
-    const at = lineTime(utc);
+    const at = rowTime(utc);
     const entries = entriesOf(lines, listDayFormat(utc));
-    const held = dayAt(entries, model.first);
-    const result: AsyncResult.AsyncResult<unknown, ApiFailure> =
-      source._tag === 'Search' ? h.queries.pages : h.queries.tail;
-    const stale = AsyncResult.isSuccess(result) && result.waiting && source._tag === 'Search';
+    // A phone's list scrolls with its page, under the bars, so no day is held over it.
+    const held = model.phone ? undefined : dayAt(entries, model.first);
+    const result: AsyncResult.AsyncResult<unknown, ApiFailure> = live ? h.queries.tail : h.queries.pages;
+    const stale = AsyncResult.isSuccess(result) && result.waiting && !live;
     const q = source.q;
     const active = model.active ?? h.props.open;
     const listId = h.id('lines');
     const rowId = (key: string) => h.id('line', key);
     const pages = h.queries.pages;
-    const more = source._tag === 'Search' && AsyncResult.isSuccess(pages) ? pages.value.more : undefined;
-    // Shaped like the rows it stands for: a time, a level and a stream, then a message of some length.
-    const empty = AsyncResult.isInitial(result)
-      ? h.div
-          .class('log-skeleton')
-          .attr('aria-busy', 'true')
-          .children(
-            Array.from({ length: 14 }, (_, i) =>
-              h.div
-                .key(String(i))
-                .class('log-skeleton-row')
-                .children(
-                  Skeleton(h, 'log-skeleton-time'),
-                  Skeleton(h, 'log-skeleton-level'),
-                  Skeleton(h, 'log-skeleton-stream'),
-                  Skeleton(h, 'log-skeleton-message').style({
-                    width: `${[62, 48, 74, 40, 56, 68, 35][i % 7]}%`,
+    const more = !live && AsyncResult.isSuccess(pages) ? pages.value.more : undefined;
+    const size = model.phone ? PHONE_ROW : live ? LIVE_ROW : LINE_ROW;
+    const head = live
+      ? RowHead(h, 'Request, run or line')
+      : h.div
+          .class('log-row logs-head')
+          .attr('aria-hidden', 'true')
+          .children(h.span('Time'), h.span('Level'), h.span('Source'), h.span('Message'), h.span);
+    // None, held from the search before, says nothing of this one.
+    if (AsyncResult.isInitial(result) || (stale && lines.length === 0))
+      return h.div
+        .class('logs-lines')
+        .children(head, live ? RowSkeletons(h, 'Starting the tail') : lineSkeletons(h));
+    if (lines.length === 0)
+      return h.div.class('logs-lines').children(
+        // A tail's first lines land under the columns; nothing else will.
+        live && !AsyncResult.isFailure(result) ? head : [],
+        h.div.class('logs-empty').children(
+          AsyncResult.isFailure(result)
+            ? ErrorState(h, {
+                key: 'error:result',
+                props: {
+                  title: live ? 'Couldn’t start the tail' : 'Couldn’t load the lines',
+                  inline: true,
+                  failure: failureOf(result),
+                },
+              })
+            : live
+              ? EmptyState(h, {
+                  icon: 'live',
+                  title: asked === '' ? 'No lines yet' : `No lines match ${asked} yet`,
+                  children: ['Lines show here as they arrive. A tail runs for up to 15 minutes.'],
+                })
+              : asked === ''
+                ? EmptyState(h, { icon: 'logs', title: 'No lines in this range' })
+                : NoMatches(h, {
+                    title: `No lines match ${asked}`,
+                    onClear: LogListMessage.ClickedClear(),
                   }),
-                ),
-            ),
-          )
-      : AsyncResult.isFailure(result) && lines.length === 0
-        ? ErrorState(h, {
-            key: 'error:result',
-            props: {
-              title: "Couldn't load the lines",
-              inline: true,
-              ...(failureOf(result) === undefined ? {} : { failure: failureOf(result)! }),
-            },
-          })
-        : source._tag === 'Live'
-          ? EmptyState(h, {
-              icon: 'live',
-              title: 'Waiting for log lines…',
-              children: ['A tail runs for up to 15 minutes.'],
-            })
-          : EmptyState(h, {
-              icon: 'search',
-              title: 'No lines match',
-              children: ['Widen the time range or remove a filter.'],
-            });
+        ),
+      );
     return h.div
-      .class('log-list')
+      .class('logs-lines')
       .attr('data-tinted', tinted ? '' : undefined)
       .children(
-        h.div
-          .class('log-head')
-          .attr('aria-hidden', 'true')
-          .children(
-            h.span('Time'),
-            h.span('Level'),
-            h.span.class('log-stream').children('Stream'),
-            h.span('Message'),
-          ),
-        lines.length === 0
-          ? h.div.class('log-empty').children(empty)
-          : VirtualList(h, {
-              props: {
-                itemSize: model.phone ? PHONE_ROW : ROW,
-                sizes: entries.map((e) => (e._tag === 'Day' ? DAY_ROW : model.phone ? PHONE_ROW : ROW)),
-                measure: model.phone,
-                keys: entries.map((e) => (e._tag === 'Day' ? e.key : e.keyed.key)),
-                overscan: 20,
-                initialCount: 40,
-                ...(model.scrollTo === null ? {} : { scrollTo: model.scrollTo }),
-              },
-              onEmit: {
-                Scrolled: ({ first, last }) =>
-                  LogListMessage.Scrolled({ first, end: last >= entries.length - 1 }),
-              },
-              view: (virtualList) =>
-                virtualList
-                  .viewport(
-                    h.div.class('log-viewport').attrs({
-                      role: 'listbox',
-                      'aria-label': h.props.label,
-                      'aria-busy': stale ? 'true' : undefined,
-                      'aria-activedescendant': active === null ? undefined : rowId(active),
-                      tabindex: '0',
-                    }),
-                  )
-                  .id(listId)
-                  .onMount(BindVirtualList({}))
-                  .on('focus', LogListMessage.FocusedList())
-                  .on(
-                    'keydown',
-                    ({ key }) =>
-                      key === 'ArrowDown' ||
-                      key === 'ArrowUp' ||
-                      key === 'Home' ||
-                      key === 'End' ||
-                      key === 'Enter' ||
-                      key === ' '
-                        ? LogListMessage.PressedKey({ key })
-                        : undefined,
-                    { preventDefault: true },
-                  )
-                  .children(
-                    // The day held at the top is drawn apart from the rows: a row that sticks would be
-                    // the list's anchor at the top, and it would place the view by the day's row, not
-                    // the lines in view.
-                    held === undefined
-                      ? null
-                      : h.div
-                          .class('log-day log-day-held')
-                          .attr('aria-hidden', 'true')
-                          .onMount(PushHeldDay({}))
-                          .children(held),
-                    virtualList.list(h.div.class('log-rows').attr('role', 'presentation')).children(
-                      virtualList.items.map((index) => {
-                        const entry = entries[index]!;
-                        if (entry._tag === 'Day') {
-                          // Each line's time says its day to a screen reader, so the row is only seen.
-                          return virtualList
-                            .item({ element: h.div.key(entry.key), index })
-                            .class('log-day')
-                            .attrs({ role: 'none', 'aria-hidden': 'true' })
-                            .children(entry.label);
-                        }
-                        const { keyed, day } = entry;
-                        return virtualList
-                          .item({ element: h.div.key(keyed.key), index })
-                          .id(rowId(keyed.key))
-                          .class('log-row')
-                          .attrs({
-                            role: 'option',
-                            'aria-selected': keyed.key === h.props.open ? 'true' : 'false',
-                            'data-active': keyed.key === active ? '' : undefined,
-                            'data-level': keyed.line.level ?? 'info',
+        StaleFlash(h, result, { noun: 'lines', utc }),
+        head,
+        VirtualList(h, {
+          props: {
+            itemSize: size,
+            sizes: entries.map((e) => (e._tag === 'Day' ? DAY_ROW : size)),
+            measure: model.phone,
+            keys: entries.map((e) => (e._tag === 'Day' ? e.key : e.keyed.key)),
+            overscan: 20,
+            initialCount: 40,
+            ...(model.scrollTo === null ? {} : { scrollTo: model.scrollTo }),
+          },
+          onEmit: {
+            Scrolled: ({ first, last }) =>
+              LogListMessage.Scrolled({ first, end: last >= entries.length - 1 }),
+          },
+          view: (virtualList) => {
+            const box = h.div.class('log-viewport').attrs({
+              role: 'listbox',
+              'aria-label': h.props.label,
+              'aria-busy': stale ? 'true' : undefined,
+              'aria-activedescendant': active === null ? undefined : rowId(active),
+              // Where focus comes back to as the open line's panel closes: the rows aren't stops.
+              'data-item': active ?? undefined,
+              tabindex: '0',
+            });
+            return (model.phone ? box : virtualList.viewport(box).onMount(BindVirtualList({})))
+              .id(listId)
+              .on('focus', LogListMessage.FocusedList())
+              .on(
+                'keydown',
+                ({ key }) =>
+                  key === 'ArrowDown' ||
+                  key === 'ArrowUp' ||
+                  key === 'Home' ||
+                  key === 'End' ||
+                  key === 'Enter' ||
+                  key === ' '
+                    ? LogListMessage.PressedKey({ key })
+                    : undefined,
+                { preventDefault: true },
+              )
+              .children(
+                // The day held at the top is drawn apart from the rows: a row that sticks would be
+                // the list's anchor at the top, and it would place the view by the day's row, not
+                // the lines in view.
+                // Always there, hidden when every line is today's.
+                h.div
+                  .class('log-day log-day-held')
+                  .attrs({ 'aria-hidden': 'true', hidden: held === undefined ? '' : undefined })
+                  .onMount(PushHeldDay({}))
+                  .children(held ?? ''),
+                virtualList.list(h.div.class('log-rows').attr('role', 'presentation')).children(
+                  virtualList.items.map((index) => {
+                    const entry = entries[index]!;
+                    if (entry._tag === 'Day') {
+                      // Each line's time says its day to a screen reader, so the row is only seen.
+                      return virtualList
+                        .item({ element: h.div.key(entry.key), index })
+                        .class('log-day')
+                        .attrs({ role: 'none', 'aria-hidden': 'true' })
+                        .children(entry.label);
+                    }
+                    const { keyed, day } = entry;
+                    const { line } = keyed;
+                    return virtualList
+                      .item({ element: h.div.key(keyed.key), index })
+                      .id(rowId(keyed.key))
+                      .class(live ? 'logs-row' : 'log-row')
+                      .attrs({
+                        role: 'option',
+                        'aria-selected': keyed.key === h.props.open ? 'true' : 'false',
+                        'data-active': keyed.key === active ? '' : undefined,
+                        'data-level': line.level ?? 'info',
+                        'data-fresh': live && index < FRESH ? '' : undefined,
+                      })
+                      .on('click', LogListMessage.ClickedLine({ key: keyed.key }))
+                      .children(
+                        live
+                          ? h.lazy(liveRow, line, q, at)
+                          : h.lazy(lineRow, line, q, at, day, requestHref(source.app, here, line)),
+                      );
+                  }),
+                ),
+                more !== undefined && more._tag !== 'End'
+                  ? h.div.class('log-more').children(
+                      more._tag === 'Failed'
+                        ? ErrorState(h, {
+                            key: 'error:more',
+                            props: {
+                              title: 'Couldn’t load older lines',
+                              inline: true,
+                              flush: true,
+                              own: true,
+                              failure: more.error,
+                            },
+                            onEmit: { Retried: () => LogListMessage.RetriedMore() },
                           })
-                          .on('click', LogListMessage.ClickedLine({ key: keyed.key }))
-                          .children(h.lazy(row, keyed.line, q, at, day));
-                      }),
-                    ),
-                    more !== undefined && more._tag !== 'End'
-                      ? h.div.class('log-more').children(
-                          more._tag === 'Failed'
-                            ? ErrorState(h, {
-                                key: 'error:more',
-                                props: {
-                                  title: "Couldn't load older lines",
-                                  inline: true,
-                                  flush: true,
-                                  own: true,
-                                  failure: more.error,
-                                },
-                                onEmit: { Retried: () => LogListMessage.RetriedMore() },
-                              })
-                            : 'Loading older lines…',
-                        )
-                      : null,
-                  ),
-            }),
+                        : 'Loading older lines…',
+                    )
+                  : null,
+              );
+          },
+        }),
       );
   },
 });
+
+/** What a line is part of, in a word: jobs run in the worker, and pages in the browser. */
+export const wholeOf = ({ stream, event }: LogLine): string =>
+  stream === 'worker' || event?.t === 'job' ? 'run' : stream === 'browser' ? 'page view' : 'request';
+
+/** The request, run or page view a line is part of, open in Requests. */
+export const requestHref = (app: AppName, here: Here, line: LogLine): string | undefined =>
+  line.trace === undefined
+    ? undefined
+    : logsHref(app, here, { view: 'traces', f: { trace: line.trace }, item: line.trace });
+
+/** Lines on their way, in the lines' own columns. */
+const lineSkeletons = <M>(h: Html.H<M>) =>
+  h.div
+    .class('log-rows')
+    .attrs({ 'aria-busy': 'true', role: 'group', 'aria-label': 'Loading the lines' })
+    .children(
+      Array.from({ length: 24 }, (_, i) =>
+        h.div
+          .key(String(i))
+          .class('log-row')
+          .attr('data-loading', '')
+          .children(
+            Skeleton(h, 'logs-time h-2.5 w-20'),
+            Skeleton(h, 'log-level h-2.5 w-7'),
+            Skeleton(h, 'logs-source h-2.5 w-10'),
+            Skeleton(h, 'h-2.5').style({ width: `${[62, 48, 74, 40, 56, 68, 35][i % 7]}%` }),
+          ),
+      ),
+    );
 
 /** The lines the list shows: a search's pages, or the tail (held still from where the reader paused). */
 export const linesOf = (
@@ -541,8 +567,9 @@ export const linesOf = (
     readonly tail: AsyncResult.AsyncResult<{ readonly lines: ReadonlyArray<KeyedLine> }, unknown>;
   },
 ): ReadonlyArray<KeyedLine> => {
-  if (source._tag === 'Search') return AsyncResult.isSuccess(queries.pages) ? queries.pages.value.items : [];
-  const all = AsyncResult.isSuccess(queries.tail) ? queries.tail.value.lines : [];
+  // Held from an earlier read where a newer one failed.
+  if (source._tag === 'Search') return Option.getOrUndefined(AsyncResult.value(queries.pages))?.items ?? [];
+  const all = Option.getOrUndefined(AsyncResult.value(queries.tail))?.lines ?? [];
   if (source.pausedAt === null) return all;
   const from = all.findIndex((l) => l.key === source.pausedAt);
   return from < 0 ? all : all.slice(from);

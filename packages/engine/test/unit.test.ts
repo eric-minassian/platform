@@ -23,6 +23,7 @@ import { snapRetention } from '../src/drivers/logs.ts';
 import {
   deleteTenant,
   ensureConfigurationSet,
+  ensureMessageEvents,
   ensureTenant,
   ensureTenantResources,
 } from '../src/drivers/ses.ts';
@@ -227,6 +228,7 @@ describe('stage role policy', () => {
     ).toBe(false);
     expect(allows(cp, 'cloudfront:UpdateDistribution', distribution)).toBe(true);
     expect(allows(cp, 'cloudfront:UpdateDistribution', 'arn:aws:cloudfront::1:distribution/E2')).toBe(false);
+    expect(allows(cp, 'cloudfront:CreateInvalidation', distribution)).toBe(true);
     expect(
       allows(cp, 'cloudwatch:DescribeAlarms', 'arn:aws:cloudwatch:us-east-1:1:alarm:platform-edge-floor'),
     ).toBe(true);
@@ -696,12 +698,16 @@ describe('realtime', () => {
   });
 
   describe('channel namespaces', () => {
-    it('lets only IAM publish, and picks the subscribe mode', () => {
+    it('lets only IAM publish, and picks how browsers subscribe beside it', () => {
       expect(namespaceAuthModes('public')).toEqual({
         publishAuthModes: [{ authType: 'AWS_IAM' }],
-        subscribeAuthModes: [{ authType: 'API_KEY' }],
+        subscribeAuthModes: [{ authType: 'API_KEY' }, { authType: 'AWS_IAM' }],
       });
-      expect(namespaceAuthModes('signed-in').subscribeAuthModes).toEqual([{ authType: 'AWS_LAMBDA' }]);
+      // The public key opens no signed-in stage.
+      expect(namespaceAuthModes('signed-in').subscribeAuthModes).toEqual([
+        { authType: 'AWS_LAMBDA' },
+        { authType: 'AWS_IAM' },
+      ]);
     });
 
     it.effect('creates a namespace, then only updates it when the subscribe mode changes', () =>
@@ -718,6 +724,7 @@ describe('realtime', () => {
         yield* f.ctx.run(ensureChannelNamespace({ ...spec, subscribe: 'signed-in' }));
         expect(f.sent('UpdateChannelNamespaceCommand')[0]?.input.subscribeAuthModes).toEqual([
           { authType: 'AWS_LAMBDA' },
+          { authType: 'AWS_IAM' },
         ]);
       }),
     );
@@ -824,7 +831,33 @@ describe('realtime', () => {
         'arn:aws:appsync:us-east-1:1:apis/api1/*',
       ]);
       expect(manage?.Action).toContain('appsync:UpdateApiKey');
-      expect(manage?.Action).not.toContain('appsync:EventPublish');
+    });
+
+    it('lets the control plane listen and publish on stage namespaces, and no stage role listen', () => {
+      const cp = policies.controlPlanePolicy({
+        region: 'us-east-1',
+        accountId: '1',
+        runtime: { artifactsBucket: 'a', sitesBucket: 's', storageBucket: 'st', realtime: { apiId: 'api1' } },
+      });
+      const api = 'arn:aws:appsync:us-east-1:1:apis/api1';
+      expect(allows(cp, 'appsync:EventConnect', api)).toBe(true);
+      for (const action of ['appsync:EventSubscribe', 'appsync:EventPublish']) {
+        expect(allows(cp, action, `${api}/channelNamespace/draw--pr-3`), action).toBe(true);
+        expect(allows(cp, action, 'arn:aws:appsync:us-east-1:1:apis/api2/channelNamespace/draw--pr-3')).toBe(
+          false,
+        );
+      }
+      const stage = stagePolicy(platform({ realtime: rt }));
+      const boundary = policies.boundaryPolicy({
+        region: 'us-east-1',
+        accountId: '1',
+        storageBucket: 's',
+        realtimeApiId: 'api1',
+      });
+      for (const doc of [stage, boundary]) {
+        expect(allows(doc, 'appsync:EventConnect', api)).toBe(false);
+        expect(allows(doc, 'appsync:EventSubscribe', `${api}/channelNamespace/draw--pr-3`)).toBe(false);
+      }
     });
   });
 
@@ -961,12 +994,15 @@ describe('email', () => {
   function fakeSes(
     opts: {
       configurationSets?: Record<string, { metrics: boolean; tags: Tag[] }>;
+      destinations?: Record<string, Record<string, object>>;
       tenants?: Record<string, Partial<FakeTenant>>;
     } = {},
   ) {
     const calls: Array<{ name: string; input: Record<string, unknown> }> = [];
     const logs: Array<{ level: string; msg: string }> = [];
     const configurationSets = new Map(Object.entries(opts.configurationSets ?? {}));
+    /** Each configuration set's event destinations, by name. */
+    const destinations = new Map(Object.entries(opts.destinations ?? {}));
     let ids = 0;
     const tenant = (t: Partial<FakeTenant>): FakeTenant => ({
       id: `tn-${++ids}`,
@@ -991,6 +1027,12 @@ describe('email', () => {
       return t;
     };
     type In = Record<string, unknown>;
+    const putDestination = (i: In) => {
+      const set = i.ConfigurationSetName as string;
+      const name = i.EventDestinationName as string;
+      destinations.set(set, { ...destinations.get(set), [name]: i.EventDestination as object });
+      return {};
+    };
     const handlers: Record<string, (i: In) => unknown> = {
       GetConfigurationSetCommand: (i) => {
         const cs = configurationSets.get(i.ConfigurationSetName as string);
@@ -1015,6 +1057,18 @@ describe('email', () => {
           i.ReputationMetricsEnabled as boolean;
         return {};
       },
+      GetConfigurationSetEventDestinationsCommand: (i) => {
+        const set = i.ConfigurationSetName as string;
+        if (!configurationSets.has(set)) throw notFound();
+        return {
+          EventDestinations: Object.entries(destinations.get(set) ?? {}).map(([Name, d]) => ({
+            Name,
+            ...d,
+          })),
+        };
+      },
+      CreateConfigurationSetEventDestinationCommand: putDestination,
+      UpdateConfigurationSetEventDestinationCommand: putDestination,
       DeleteConfigurationSetCommand: (i) => {
         if (!configurationSets.delete(i.ConfigurationSetName as string)) throw notFound();
         return {};
@@ -1081,7 +1135,7 @@ describe('email', () => {
     });
     const sent = (name: string) => calls.filter((c) => c.name === name);
     const sesCalls = () => calls.filter((c) => c.name in handlers).map((c) => c.name);
-    return { ctx, calls, sent, sesCalls, logs, configurationSets, tenants };
+    return { ctx, calls, sent, sesCalls, logs, configurationSets, destinations, tenants };
   }
 
   describe('policies', () => {
@@ -1131,6 +1185,18 @@ describe('email', () => {
         Resource: `arn:aws:dynamodb:us-east-1:${acct}:table/platform-telemetry`,
         Condition: { 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['mail#todo#pr-3'] } },
       });
+    });
+
+    it('lets a stage write the bodies it keeps, and read none', () => {
+      const storage = platform({ email: mail, storageBucket: 'files' });
+      const web = { server: 'src/server.ts' };
+      const keeps = parseManifestSync({ name: 'todo', web, email: { keepBodies: true } });
+      const doc = stagePolicy('pr-3', storage, keeps);
+      const body = 'arn:aws:s3:::files/_email/todo/pr-3/0100.json';
+      expect(allows(doc, 's3:PutObject', body)).toBe(true);
+      expect(allows(doc, 's3:GetObject', body)).toBe(false);
+      expect(allows(doc, 's3:PutObject', 'arn:aws:s3:::files/_email/todo/prod/0100.json')).toBe(false);
+      expect(allows(stagePolicy('pr-3', storage), 's3:PutObject', body)).toBe(false);
     });
 
     it('grants nothing for email unless the app declares it and the platform has a mail domain', () => {
@@ -1199,9 +1265,13 @@ describe('email', () => {
           'ses:ListTenantResources',
           'ses:CreateConfigurationSet',
           'ses:DeleteConfigurationSet',
+          'ses:GetConfigurationSetEventDestinations',
+          'ses:CreateConfigurationSetEventDestination',
+          'ses:UpdateConfigurationSetEventDestination',
           'ses:GetReputationEntity',
           'ses:UpdateReputationEntityCustomerManagedStatus',
           'ses:ListSuppressedDestinations',
+          'ses:PutSuppressedDestination',
           'ses:DeleteSuppressedDestination',
         ]),
       );
@@ -1209,6 +1279,12 @@ describe('email', () => {
         Sid: 'EmailDomain',
         Effect: 'Allow',
         Action: ['ses:CreateTenantResourceAssociation', 'ses:DeleteTenantResourceAssociation'],
+        Resource: mail.identityArn,
+      });
+      expect(cp.Statement.find((s) => s.Sid === 'EmailDomainRecords')).toEqual({
+        Sid: 'EmailDomainRecords',
+        Effect: 'Allow',
+        Action: 'ses:GetEmailIdentity',
         Resource: mail.identityArn,
       });
       const actions = cp.Statement.flatMap((s) => [s.Action].flat());
@@ -1255,6 +1331,40 @@ describe('email', () => {
           tags: [{ Key: 'x', Value: '1' }, ...tagList(tags)],
         });
         expect(f.sent('CreateConfigurationSetCommand')).toEqual([]);
+      }),
+    );
+
+    it.effect('publishes what becomes of messages to the default bus, once', () =>
+      Effect.gen(function* () {
+        const f = fakeSes({ configurationSets: { 'todo--prod': { metrics: true, tags: [] } } });
+        yield* f.ctx.run(ensureMessageEvents('todo--prod'));
+        const destination = {
+          Enabled: true,
+          MatchingEventTypes: ['SEND', 'DELIVERY', 'DELIVERY_DELAY', 'BOUNCE', 'COMPLAINT', 'REJECT'],
+          EventBridgeDestination: { EventBusArn: `arn:aws:events:us-east-1:${acct}:event-bus/default` },
+        };
+        expect(f.destinations.get('todo--prod')).toEqual({ platform: destination });
+        yield* f.ctx.run(ensureMessageEvents('todo--prod'));
+        expect(f.sesCalls()).toEqual([
+          'GetConfigurationSetEventDestinationsCommand',
+          'CreateConfigurationSetEventDestinationCommand',
+          'GetConfigurationSetEventDestinationsCommand',
+        ]);
+      }),
+    );
+
+    it.effect('corrects a destination that reports less, and leaves others alone', () =>
+      Effect.gen(function* () {
+        const own = { Enabled: true, MatchingEventTypes: ['SEND'], SnsDestination: { TopicArn: 'arn:t' } };
+        const f = fakeSes({
+          configurationSets: { 'todo--prod': { metrics: true, tags: [] } },
+          destinations: {
+            'todo--prod': { own, platform: { Enabled: false, MatchingEventTypes: ['BOUNCE'] } },
+          },
+        });
+        yield* f.ctx.run(ensureMessageEvents('todo--prod'));
+        expect(f.sent('UpdateConfigurationSetEventDestinationCommand')).toHaveLength(1);
+        expect(f.destinations.get('todo--prod')).toMatchObject({ own, platform: { Enabled: true } });
       }),
     );
 
@@ -1365,6 +1475,7 @@ describe('email', () => {
           resources: [mail.identityArn, csArn('todo--prod')],
         });
         expect(f.configurationSets.get('todo--prod')?.metrics).toBe(true);
+        expect(Object.keys(f.destinations.get('todo--prod') ?? {})).toEqual(['platform']);
         expect(resources.map((r) => `${r.type}:${r.name}`)).toEqual([
           'email-tenant:todo--prod',
           'configuration-set:todo--prod',
@@ -1384,9 +1495,10 @@ describe('email', () => {
           tenant: 'todo--pr-3',
           dailyLimit: 50,
         });
-        const local = yield* reconcile(fakeSes(), {
+        const emulated = fakeSes();
+        const local = yield* reconcile(emulated, {
           stage: 'local',
-          email: true,
+          email: { keepBodies: true },
           platform: platform({ target: 'emulator', email: { ...mail, domain: 'mail.localhost' } }),
         });
         expect(local.bindings).toEqual({
@@ -1396,9 +1508,22 @@ describe('email', () => {
           dailyLimit: 50,
           usageTable: 'platform-telemetry',
         });
+        // Its mail never reaches SES, so there's nothing for SES to report.
+        expect(emulated.destinations.size).toBe(0);
         const prod = yield* reconcile(fakeSes(), { email: true });
         expect(prod.bindings?.dailyLimit).toBe(200);
         expect(prod.bindings).not.toHaveProperty('name');
+      }),
+    );
+
+    it.effect('names the bucket for bodies only when the app keeps them', () =>
+      Effect.gen(function* () {
+        const p = platform({ email: mail, storageBucket: 'files' });
+        const kept = yield* reconcile(fakeSes(), { email: { keepBodies: true }, platform: p });
+        expect(kept.bindings?.bodies).toBe('files');
+        expect((yield* reconcile(fakeSes(), { email: true, platform: p })).bindings).not.toHaveProperty(
+          'bodies',
+        );
       }),
     );
 

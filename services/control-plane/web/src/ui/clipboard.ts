@@ -6,13 +6,16 @@
 import { Effect, Schema } from 'effect';
 import { Command } from 'effect/ui';
 
-/** Writes `text` to the clipboard; fails when the browser refuses (no focus, no permission). */
-export const CopyText = Command.make('CopyText', { args: { text: Schema.String } }, ({ text }) =>
+/** Whether `text` went to the clipboard: the browser may refuse (no focus, no permission). */
+export const writeClipboard = (text: string): Effect.Effect<boolean> =>
   Effect.tryPromise({
     try: () => navigator.clipboard.writeText(text),
     catch: () => 'refused' as const,
   }).pipe(
     Effect.as(true),
     Effect.orElseSucceed(() => false),
-  ),
+  );
+
+export const CopyText = Command.make('CopyText', { args: { text: Schema.String } }, ({ text }) =>
+  writeClipboard(text),
 );

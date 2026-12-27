@@ -25,8 +25,8 @@ export const ApiStatus = Schema.Struct({
    * showing what it said (the shell then reports a session it couldn't read in place).
    */
   reached: Schema.Boolean,
-  /** The failing reads by name ("Traffic", "Deployments"), each once, the first to fail first. */
-  reads: Schema.Array(Schema.String),
+  /** The failing reads by name ("Traffic", "Deployments") and why, each once, the first to fail first. */
+  reads: Schema.Array(Schema.Struct({ name: Schema.String, why: Failing })),
 });
 export type ApiStatus = typeof ApiStatus.Type;
 
@@ -52,12 +52,19 @@ const READ_NAMES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\/admin\/overview$/, 'Platform overview'],
   [/^\/admin\/edge$/, 'Edge floor'],
   [/^\/deployments\/[^/]+$/, 'Live deployment'],
+  [/^\/deployments\/[^/]+\/impact$/, 'Deployment impact'],
   [/^\/demo\/replay\//, 'Recording'],
 ];
 
 /** The same, for an app's reads: the path after `/apps/:app`. */
 const APP_READ_NAMES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^stages$/, 'Stages'],
+  [/^domains$/, 'Domains'],
+  [/^activity$/, 'Activity'],
+  [/^issues$/, 'Issues'],
+  [/^issues\/[^/]+$/, 'Issue'],
+  [/^uses$/, 'Resource calls'],
+  [/^board$/, 'Metrics board'],
   [/^deployments$/, 'Deployments'],
   [/^metrics$/, 'Traffic'],
   [/^routes$/, 'Routes'],
@@ -67,7 +74,10 @@ const APP_READ_NAMES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^queues$/, 'Queues'],
   [/^dead-letters$/, 'Dead letters'],
   [/^realtime$/, 'Realtime'],
+  [/^realtime\/tail$/, 'Channel messages'],
   [/^email$/, 'Email'],
+  [/^email\/messages$/, 'Email messages'],
+  [/^email\/messages\/[^/]+\/body$/, 'Email message'],
   [/^email\/suppressed$/, 'Suppressed addresses'],
   [/^limits$/, 'Rate limits'],
   [/^errors$/, 'Errors'],
@@ -86,6 +96,8 @@ const APP_READ_NAMES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^data\/items$/, 'Items'],
   [/^storage$/, 'Storage'],
   [/^storage\/url$/, 'File link'],
+  [/^storage\/object$/, 'File'],
+  [/^storage\/usage$/, 'Storage use'],
   [/^secrets$/, 'Secrets'],
   [/^analytics$/, 'Visitors'],
   [/^analytics\/breakdown$/, 'Visitor breakdown'],
@@ -122,26 +134,33 @@ export type Outcome = 'ok' | 'offline' | 'server' | 'refused' | 'cancelled';
 
 interface State {
   readonly loading: number;
-  /** When each read (by URL) last answered. */
-  readonly answered: ReadonlyMap<string, number>;
-  /** The reads failing now, by URL, and how. */
-  readonly failures: ReadonlyMap<string, Failing>;
+  readonly reached: boolean;
+  /** The reads failing now, by URL: how, and when each last answered. */
+  readonly failures: ReadonlyMap<string, { readonly why: Failing; readonly answered: number | undefined }>;
 }
+
+/** The reads whose last answer is remembered, the newest: more than any page makes. */
+const REMEMBERED = 200;
 
 /** The notice's state from the failing reads: nothing answered beats a 5xx, and the oldest data wins. */
 const statusOf = (state: State): ApiStatus => {
-  const reached = state.answered.size > 0;
+  const { reached } = state;
   if (state.failures.size === 0) {
     return { busy: state.loading > 0, failing: null, dataFrom: null, reached, reads: [] };
   }
-  const kinds = [...state.failures.values()];
-  const last = [...state.failures.keys()].map((key) => state.answered.get(key));
+  const kinds = [...state.failures.values()].map(({ why }) => why);
+  const last = [...state.failures.values()].map(({ answered }) => answered);
   return {
     busy: state.loading > 0,
     failing: kinds.includes('offline') ? 'offline' : 'server',
     dataFrom: last.every((at) => at !== undefined) ? Math.min(...last) : null,
     reached,
-    reads: [...new Set([...state.failures.keys()].map(readName))],
+    reads: [...new Map([...state.failures].map(([url, { why }]) => [readName(url), why]))].map(
+      ([name, why]) => ({
+        name,
+        why,
+      }),
+    ),
   };
 };
 
@@ -150,7 +169,8 @@ const sameStatus = (a: ApiStatus, b: ApiStatus) =>
   a.failing === b.failing &&
   a.dataFrom === b.dataFrom &&
   a.reached === b.reached &&
-  a.reads.join('\n') === b.reads.join('\n');
+  a.reads.length === b.reads.length &&
+  a.reads.every(({ name, why }, i) => name === b.reads[i]?.name && why === b.reads[i]?.why);
 
 export class ApiActivity extends Context.Service<
   ApiActivity,
@@ -176,22 +196,31 @@ export class ApiActivity extends Context.Service<
     Effect.gen(function* () {
       const ref = yield* SubscriptionRef.make<State>({
         loading: 0,
-        answered: new Map(),
+        reached: false,
         failures: new Map(),
       });
+      /** When each read (by URL) last answered, the latest to answer last. */
+      const answered = new Map<string, number>();
+      const remember = (key: string, now: number) => {
+        answered.delete(key);
+        answered.set(key, now);
+        const [oldest] = answered.keys();
+        if (answered.size > REMEMBERED && oldest !== undefined) answered.delete(oldest);
+      };
       const settled = Effect.fnUntraced(function* (key: string, outcome: Outcome) {
-        const now = yield* Clock.currentTimeMillis;
+        const answers = outcome === 'ok' || outcome === 'refused';
+        if (answers) remember(key, yield* Clock.currentTimeMillis);
         yield* SubscriptionRef.update(ref, (state) => {
           const loading = Math.max(0, state.loading - 1);
           if (outcome === 'cancelled') return { ...state, loading };
           if (outcome === 'ok' || outcome === 'refused') {
-            const answered = new Map(state.answered).set(key, now);
             const failures = new Map(
-              [...state.failures].filter(([k, kind]) => k !== key && kind !== 'offline'),
+              [...state.failures].filter(([k, { why }]) => k !== key && why !== 'offline'),
             );
-            return { loading, answered, failures };
+            return { loading, reached: true, failures };
           }
-          return { ...state, loading, failures: new Map(state.failures).set(key, outcome) };
+          const failure = { why: outcome, answered: answered.get(key) };
+          return { ...state, loading, failures: new Map(state.failures).set(key, failure) };
         });
       });
       return ApiActivity.of({

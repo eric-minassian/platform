@@ -16,7 +16,11 @@ export interface Resolver {
 
 const NO_RECORD = new Set(['ENODATA', 'ENOTFOUND', 'NXDOMAIN']);
 
-class LookupFailed extends Data.TaggedError('LookupFailed')<{ readonly code: string | undefined }> {}
+/** Whether a lookup failed because there is no such record, rather than for want of an answer. */
+export const hasNoRecord = (e: unknown): boolean =>
+  NO_RECORD.has((e as NodeJS.ErrnoException | undefined)?.code ?? '');
+
+class LookupFailed extends Data.TaggedError('LookupFailed')<{ readonly cause: unknown }> {}
 
 export class Dns extends Context.Service<
   Dns,
@@ -52,10 +56,10 @@ export class Dns extends Context.Service<
             const lookup = (resolve: (host: string) => Promise<string[]>) =>
               Effect.tryPromise({
                 try: () => resolve(host),
-                catch: (e) => new LookupFailed({ code: (e as NodeJS.ErrnoException).code }),
+                catch: (cause) => new LookupFailed({ cause }),
               }).pipe(
                 Effect.catchIf(
-                  (e) => NO_RECORD.has(e.code ?? ''),
+                  (e) => hasNoRecord(e.cause),
                   () => Effect.succeed<string[]>([]),
                 ),
               );

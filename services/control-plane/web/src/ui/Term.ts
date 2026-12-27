@@ -25,14 +25,24 @@ export const TERMS = {
     definition:
       'The server runs in environments that take many requests at once, billed for their memory while they live.',
   },
+  protected: {
+    name: 'Protected',
+    definition:
+      'Only the people let in can open it: members of the app’s org, platform admins, and the people and addresses in Settings › Access.',
+  },
+  token: {
+    name: 'Access token',
+    definition:
+      'A protected stage’s sign-in cookie, minted for a script that can’t sign in. Nothing stores it: it ends when it expires or when the stage’s keys change.',
+  },
   spans: {
     name: 'Spans',
     definition:
-      "A trace's spans are kept when it fails, runs slow or is sampled. The rest keep their summary and logs.",
+      'A trace’s spans are kept when it fails, runs slow or is sampled. The rest keep their summary and logs.',
   },
 } as const;
 
-export const TermName = Schema.Literals(['request', 'instance', 'spans']);
+export const TermName = Schema.Literals(['request', 'instance', 'protected', 'token', 'spans']);
 export type TermName = typeof TermName.Type;
 
 const TermMessage = UiSchema.TaggedEnum({ RequestedOpen: {}, RequestedClose: {} });

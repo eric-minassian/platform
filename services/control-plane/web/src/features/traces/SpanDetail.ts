@@ -1,18 +1,19 @@
 /**
- * One span of a trace, in the split panel beside (or over) the waterfall:
+ * One span of a trace, in the inspector beside (or over) the waterfall:
  * what it was and how it ended, when it started and how long it took, the
  * calls it made but didn't keep, a page view's facts in words (its page and
  * session, where it came from and on what), every other attribute it
  * carried, and the errors thrown in it with their stacks. While the trace is
  * read, the facts' places.
  */
+import './spans.css';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
 import { Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { UiSchema, type View } from 'effect/ui';
 import { Html } from 'effect/ui/html';
 import { countryFlag } from '#domain/analytics';
-import { fmtMs, fmtNum } from '#domain/format';
+import { fmtMs, fmtNum, plural } from '#domain/format';
 import {
   layoutTrace,
   type SpanEventOf,
@@ -20,13 +21,14 @@ import {
   type TraceLine,
   type TraceSpan,
 } from '#domain/trace';
-import { type Here, sessionHref } from '../../links.ts';
-import { GetTrace } from '../../queries/traces.ts';
-import { KeyValues, Skeleton, SkeletonText, StatusChip } from '../../ui/parts.ts';
-import { SplitPanel } from '../../ui/SplitPanel.ts';
+import { Here, sessionHref } from '../../links.ts';
+import { GetTrace } from '../../queries/trace.ts';
+import { heldSections } from '../../ui/held.ts';
+import { Inspector } from '../../ui/Inspector.ts';
+import { KeyValues, SkeletonText, Status } from '../../ui/parts.ts';
 import { valueLabel } from '../analytics/parts.ts';
 import { stackFrames } from '../logs/StackTrace.ts';
-import { spanColor, statusWord } from './Waterfall.ts';
+import { outcomeOf, spanIcon } from './spans.ts';
 
 /** Fields every event has, or that the span's facts already show. */
 const SHOWN = new Set([
@@ -78,7 +80,7 @@ const SHOWN_BY_KIND: Record<SpanEventOf['t'], readonly string[]> = {
 
 const ROOT_KIND: Record<SpanEventOf['t'], string> = {
   req: 'Request',
-  job: 'Job',
+  job: 'Job run',
   span: 'Call',
   view: 'Page view',
 };
@@ -103,16 +105,11 @@ export const SpanDetail = Html.component({
     at: Schema.optional(Schema.Finite),
     /** The span shown: the trace's root when none is picked. */
     value: Schema.NullOr(Schema.String),
-    /** It stands in for a span to pick (`SplitPanel`'s placeholder): the root, with nothing to close. */
+    /** It stands in for a span to pick (`Inspector`'s placeholder): the root, with nothing to close. */
     placeholder: Schema.optional(Schema.Boolean),
     /** The trace is a page view's, as its title says before it's read: its facts' places are a view's. */
     view: Schema.optional(Schema.Boolean),
-    /** The page's window, which links keep. */
-    time: Schema.Struct({
-      range: Schema.optional(Schema.String),
-      from: Schema.optional(Schema.Finite),
-      to: Schema.optional(Schema.Finite),
-    }),
+    here: Here,
   }),
   model: Schema.Null,
   message: SpanDetailMessage,
@@ -138,28 +135,42 @@ export const SpanDetail = Html.component({
       layout === undefined
         ? undefined
         : ((h.props.value === null ? undefined : layout.byValue.get(h.props.value)) ?? layout.root);
-    return SplitPanel(h, {
+    return Inspector(h, {
       key: 'span',
       props: {
+        item: span?.value ?? '',
+        // The waterfall's own arrow keys step through the spans.
+        still: true,
+        ...(span === undefined ? {} : { icon: spanIcon(span) }),
         title: span === undefined ? '' : `${span.op} ${span.name}`.trim(),
+        mono: true,
         label: 'Span',
         ...(h.props.placeholder ? { placeholder: true } : {}),
       },
       onEmit: { RequestedClose: () => SpanDetailMessage.RequestedClose() },
       slots: {
         actions: null,
+        foot: null,
         body:
           layout === undefined || span === undefined
             ? AsyncResult.isInitial(result)
-              ? rootFrame(h, h.props.view === true, null)
+              ? rootFrame(h, h.props.trace, h.props.view === true, null)
               : h.div
             : h.props.placeholder === true
               ? rootFrame(
                   h,
+                  h.props.trace,
                   span.event.t === 'view',
-                  body(h, h.props.app, { time: h.props.time, stage: h.props.stage }, layout, span),
+                  body(
+                    h,
+                    h.props.app,
+                    h.props.here,
+                    layout,
+                    span,
+                    rootFacts(h.props.trace, span.event.t === 'view'),
+                  ),
                 )
-              : body(h, h.props.app, { time: h.props.time, stage: h.props.stage }, layout, span),
+              : body(h, h.props.app, h.props.here, layout, span),
       },
     });
   },
@@ -185,17 +196,30 @@ const VIEW_FACTS = [
 ];
 
 /**
+ * Which facts a root had are kept for its next load, and for a trace not opened yet, those of the last like
+ * it.
+ */
+const rootFacts = (trace: string, view: boolean) => ({
+  key: `span:${trace}`,
+  like: view ? 'span:view' : 'span:run',
+});
+
+/**
  * A root's facts while the trace is read: its outcome, where it sits, and its rows. Not `busy`, it's
  * the room a read root keeps, unseen.
  */
-const loading = <M>(h: Html.H<M>, view: boolean, busy = true) =>
-  h.div
+const loading = <M>(h: Html.H<M>, trace: string, view: boolean, busy = true) => {
+  const { key, like } = rootFacts(trace, view);
+  const facts =
+    heldSections(`facts:${key}`, `facts:${like}`)?.map(({ title }) => title) ??
+    (view ? VIEW_FACTS : ROOT_FACTS);
+  return h.div
     .class('detail')
     .attr('aria-busy', busy ? 'true' : undefined)
     .children(
       h.div
         .class('detail-meta')
-        .children(Skeleton(h, 'h-5 w-12 rounded-full'), SkeletonText(h, view ? 'Page view' : 'Request')),
+        .children(view ? null : SkeletonText(h, '● 200'), SkeletonText(h, view ? 'Page view' : 'Request')),
       h.div
         .class('span-timeline')
         .attr('aria-hidden', 'true')
@@ -205,11 +229,12 @@ const loading = <M>(h: Html.H<M>, view: boolean, busy = true) =>
         ),
       KeyValues(
         h,
-        (view ? VIEW_FACTS : ROOT_FACTS).map(
+        facts.map(
           (label) => [label, SkeletonText(h, label === 'Span id' ? '0001c8d877030000' : '+0ms')] as const,
         ),
       ).class('detail-facts'),
     );
+};
 
 /**
  * The root's place, the same element loading and read: its facts' places, then, once it's read,
@@ -217,7 +242,12 @@ const loading = <M>(h: Html.H<M>, view: boolean, busy = true) =>
  * without lines has no Logs row). Nothing in it is laid out anew when the trace comes: the root
  * only fills in.
  */
-const rootFrame = <M, B extends View.Children<M>[number]>(h: Html.H<M>, view: boolean, root: B) =>
+const rootFrame = <M, B extends View.Children<M>[number]>(
+  h: Html.H<M>,
+  trace: string,
+  view: boolean,
+  root: B,
+) =>
   h.div
     .key('root')
     .class('grid *:col-start-1 *:row-start-1')
@@ -225,22 +255,30 @@ const rootFrame = <M, B extends View.Children<M>[number]>(h: Html.H<M>, view: bo
       h.div
         .class(root === null ? 'min-w-0' : 'held invisible min-w-0')
         .attr('aria-hidden', root === null ? undefined : 'true')
-        .children(loading(h, view, root === null)),
+        .children(loading(h, trace, view, root === null)),
       root,
     );
 
-const body = <M>(h: Html.H<M>, app: AppName, here: Here, layout: TraceLayout, span: TraceSpan) => {
+const body = <M>(
+  h: Html.H<M>,
+  app: AppName,
+  here: Here,
+  layout: TraceLayout,
+  span: TraceSpan,
+  held?: ReturnType<typeof rootFacts>,
+) => {
   const parent = span.event.parent === undefined ? undefined : layout.byValue.get(span.event.parent);
   const attributes = attributesOf(span);
   const own = layout.lines.filter((l) => l.span === span.value);
   const errors = own.filter((l) => l.event.t === 'err');
   const logs = own.length - errors.length;
   const total = Math.max(layout.total, 1);
+  const ended = outcomeOf(span);
   return h.div.class('detail').children(
     h.div
       .class('detail-meta')
       .children(
-        StatusChip(h, span.failed ? 'bad' : 'ok', statusWord(span)),
+        span.event.t === 'view' ? null : Status(h, ended.tone, ended.word),
         h.span
           .class('min-w-0 truncate')
           .children(span.depth === 0 ? ROOT_KIND[span.event.t] : `In ${parent?.label ?? 'its caller'}`),
@@ -251,39 +289,38 @@ const body = <M>(h: Html.H<M>, app: AppName, here: Here, layout: TraceLayout, sp
       .attr('aria-hidden', 'true')
       .children(
         h.div.class('span-timeline-track').children(
-          h.span.class('span-timeline-bar').style({
-            left: `${(span.start / total) * 100}%`,
-            width: `${(span.duration / total) * 100}%`,
-            background: spanColor(span),
-          }),
+          h.span
+            .class('span-timeline-bar')
+            .attr('data-failed', span.failed ? '' : undefined)
+            .style({
+              left: `${(span.start / total) * 100}%`,
+              width: `${(span.duration / total) * 100}%`,
+            }),
         ),
         h.div.class('span-timeline-ends').children(h.span('0ms'), h.span(fmtMs(layout.total))),
       ),
-    KeyValues(h, [
-      ['Starts', h.span.class('tabular').children(`+${fmtMs(span.start)}`)],
-      ['Duration', h.span.class('tabular').children(fmtMs(span.duration))],
+    KeyValues(
+      h,
       [
-        'Not kept',
-        span.unrecorded === undefined
-          ? null
-          : h.span
-              .class('tabular')
-              .children(
-                `${fmtNum(span.unrecorded.calls)} ${span.unrecorded.calls === 1 ? 'call' : 'calls'}, ${fmtMs(span.unrecorded.ms)}`,
-              ),
+        ['Starts', h.span.class('tabular').children(`+${fmtMs(span.start)}`)],
+        ['Duration', h.span.class('tabular').children(fmtMs(span.duration))],
+        [
+          'Not kept',
+          span.unrecorded === undefined
+            ? null
+            : h.span
+                .class('tabular')
+                .children(`${plural(span.unrecorded.calls, 'call')}, ${fmtMs(span.unrecorded.ms)}`),
+        ],
+        ['Logs', logs > 0 ? h.span.class('tabular').children(plural(logs, 'line')) : null],
+        ...(span.event.t === 'view' ? viewFacts(h, app, here, span.event) : []),
+        [
+          'Span id',
+          span.event.span === undefined ? null : h.span.class('mono t-small').children(span.event.span),
+        ],
       ],
-      [
-        'Logs',
-        logs > 0
-          ? h.span.class('tabular').children(`${fmtNum(logs)} ${logs === 1 ? 'line' : 'lines'}`)
-          : null,
-      ],
-      ...(span.event.t === 'view' ? viewFacts(h, app, here, span.event) : []),
-      [
-        'Span id',
-        span.event.span === undefined ? null : h.span.class('mono t-small').children(span.event.span),
-      ],
-    ]).class('detail-facts'),
+      held === undefined ? {} : { held },
+    ).class('detail-facts'),
     attributes.length === 0
       ? null
       : h.section

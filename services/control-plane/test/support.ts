@@ -8,12 +8,15 @@ import { toFetchHandler } from '@ericminassian/platform';
 import {
   type AlertEvent,
   type AlertRule,
+  type CollectionDefinition,
   definePlatformConfig,
   type PlatformConfig,
   type PlatformRuntimeConfig,
+  type ResolvedManifest,
   type RouteRecord,
   telemetryKeys,
 } from '@ericminassian/platform-core';
+import { parseManifestSync } from '@ericminassian/platform-core/parse-manifest';
 import {
   Authenticated,
   type CiPrincipal,
@@ -38,13 +41,18 @@ import { Tokens } from '../src/auth.ts';
 import type { GithubOidcClaims } from '../src/authz.ts';
 import { Aws, type ClientName, type FakeCommand, type FakeSend } from '../src/aws/clients.ts';
 import { type MemoryDynamo, memoryDynamo } from '../src/aws/memory.ts';
+import { AppChannels } from '../src/channels.ts';
 import { type GithubAppSettings, Settings } from '../src/config.ts';
 import { DataBrowser } from '../src/data.ts';
 import { Dns, type Resolver } from '../src/dns.ts';
+import { Domains } from '../src/domains.ts';
 import { EdgeFloor } from '../src/edge-floor.ts';
+import { EmailDomain } from '../src/email-domain.ts';
 import { AppEmail } from '../src/email.ts';
+import { AppFiles } from '../src/files.ts';
 import { Flags } from '../src/flags.ts';
 import { GitHub } from '../src/github.ts';
+import { Issues } from '../src/issues.ts';
 import { WorkerJobs } from '../src/jobs/call.ts';
 import { AppQueues } from '../src/jobs/queues.ts';
 import { AppRealtime } from '../src/jobs/realtime.ts';
@@ -70,9 +78,11 @@ import {
   type StageItem,
   stageItem,
 } from '../src/records.ts';
+import { Removal } from '../src/removal.ts';
 import { type RowSchema, TelemetryTable } from '../src/repos/telemetry.ts';
 import { AppSecrets } from '../src/secrets.ts';
 import { StageEngine } from '../src/stage-engine.ts';
+import { reportedRow } from '../src/telemetry/definitions.ts';
 import { TelemetryQuery } from '../src/telemetry/query.ts';
 
 export const platform: PlatformConfig = definePlatformConfig({
@@ -147,6 +157,91 @@ export interface SeedState {
   readonly alertEvents?: ReadonlyArray<AlertEvent & { readonly app: string }>;
 }
 
+/** The app most tests are about: bob's. */
+export const shop: SeedApp = {
+  name: 'shop',
+  repo: 'bob/shop',
+  owners: ['bob'],
+  createdBy: 'bob',
+  createdAt: '2026-11-01T00:00:00.000Z',
+};
+
+export const prodStage = (over: Partial<StageItem> = {}): StageItem => ({
+  app: 'shop',
+  stage: 'prod',
+  host: 'shop.example.com',
+  url: 'https://shop.example.com',
+  status: 'active',
+  preview: false,
+  currentDeployment: 'd1',
+  createdAt: '2026-11-01T00:00:00.000Z',
+  updatedAt: '2026-11-01T00:00:00.000Z',
+  route: { v: 1, app: 'shop', stage: 'prod', d: 'd1', o: 'internal.lambda-url.example' },
+  up: true,
+  ...over,
+});
+
+/** The deployment live on shop's prod, with `manifest` fields over an app that declares nothing. */
+export const liveDeployment = (manifest: Partial<ResolvedManifest> = {}): DeploymentItem => ({
+  id: 'd1',
+  app: 'shop',
+  stage: 'prod',
+  status: 'succeeded',
+  actor: 'bob',
+  events: [],
+  createdAt: '2026-11-01T00:00:00.000Z',
+  manifest: {
+    name: 'shop',
+    listed: true,
+    auth: { enabled: false, required: false, account: false, native: [] },
+    flags: {},
+    db: false,
+    queues: {},
+    events: [],
+    eventOptions: {},
+    crons: {},
+    storage: [],
+    storageOptions: {},
+    secrets: [],
+    secretDescriptions: {},
+    env: {},
+    e2ee: false,
+    ...manifest,
+  },
+});
+
+/** A succeeded deployment of shop whose plat.config.ts is `config`. */
+export const configuredDeployment = (
+  id: string,
+  config: Record<string, unknown>,
+  stage = 'prod',
+): DeploymentItem => ({
+  id,
+  app: 'shop',
+  stage,
+  status: 'succeeded',
+  actor: 'bob',
+  events: [],
+  createdAt: '2026-11-01T00:00:00.000Z',
+  manifest: parseManifestSync({ name: 'shop', ...config }),
+});
+
+/** Shop live on prod with the plat.config.ts `config`. */
+export const liveShop = (config: Record<string, unknown> = {}): SeedState => ({
+  apps: [shop],
+  stages: [prodStage()],
+  deployments: [configuredDeployment('d1', config)],
+});
+
+/** A GitHub Actions run of `repository`'s main branch. */
+export const ciRun = (repository: string): CiPrincipal => ({
+  kind: 'ci',
+  repository,
+  repositoryOwner: repository.split('/')[0]!,
+  ref: 'refs/heads/main',
+  eventName: 'push',
+});
+
 /** Writes `seed` into `db`'s state table as the repositories lay it out. */
 export const seedState = (db: MemoryDynamo, seed: SeedState): void => {
   const orgs = new Map((seed.orgs ?? []).map((o) => [o.name, o]));
@@ -204,6 +299,18 @@ export const seedState = (db: MemoryDynamo, seed: SeedState): void => {
     });
 };
 
+/** Shop's prod says how it defines a collection, as its deployment `rev` reported it. */
+export const seedDefinition = (db: MemoryDynamo, def: CollectionDefinition, rev = 'd1'): void => {
+  db.put(
+    runtime.telemetryTable,
+    reportedRow(
+      { pk: telemetryKeys.collections('shop', 'prod'), sk: def.name },
+      { rev, at: 1, def: JSON.stringify(def) },
+      9_999_999_999,
+    ),
+  );
+};
+
 /** Rows as the telemetry table reads them: `items` decoded as `row`. */
 export const decodeRows = <A>(row: RowSchema<A>, items: ReadonlyArray<object>): Array<A> =>
   items.map((item) => Schema.decodeSync(row)(item));
@@ -224,6 +331,19 @@ export const memoryState = (
   seedState(db, seed);
   // Fresh: layers are shared by reference, and each state is its own tables.
   return Layer.fresh(Storage).pipe(Layer.provide([Aws.layerFake({ ddb: wrap(db.send) }), settingsLayer()]));
+};
+
+/**
+ * The data browser over the tables in `db`: the apps' own, the definitions they reported, and the
+ * state's stages (`seedState`), whose live deployment says which definition counts.
+ */
+export const dataOver = (
+  db: MemoryDynamo,
+  /** Wraps its `send`, e.g. to write in between a read and its write. */
+  wrap: (send: FakeSend) => FakeSend = (send) => send,
+): Layer.Layer<DataBrowser> => {
+  const aws = Aws.layerFake({ ddb: wrap(db.send) });
+  return DataBrowser.layer.pipe(Layer.provide(Layer.fresh(Storage)), Layer.provide([aws, settingsLayer()]));
 };
 
 /**
@@ -295,6 +415,7 @@ const GROUPS = [
   'deployments',
   'observe',
   'alerts',
+  'changes',
   'manage',
   'analytics',
   'flags',
@@ -410,7 +531,14 @@ export interface TestServices {
   readonly github?: Partial<GitHub['Service']>;
   readonly telemetry?: Partial<TelemetryQuery['Service']>;
   readonly logs?: Partial<Logs['Service']>;
-  readonly data?: Partial<DataBrowser['Service']>;
+  /** The data browser: some of its methods, or the real one over a test's tables. */
+  readonly data?: Partial<DataBrowser['Service']> | Layer.Layer<DataBrowser>;
+  readonly files?: Partial<AppFiles['Service']>;
+  readonly channels?: Partial<AppChannels['Service']>;
+  readonly domains?: Partial<Domains['Service']>;
+  readonly emailDomain?: Partial<EmailDomain['Service']>;
+  /** Issues put together from the test's own services, rather than none on every app. */
+  readonly issues?: 'assembled';
   readonly secrets?: Partial<AppSecrets['Service']>;
   readonly queues?: Partial<AppQueues['Service']>;
   readonly realtime?: Partial<AppRealtime['Service']>;
@@ -445,7 +573,16 @@ export const dnsResolver = (answers: Partial<Resolver> = {}): Resolver => ({
  */
 export const testServices = (options: TestServices = {}) => {
   const store = options.store ?? memoryState();
-  return Layer.mergeAll(
+  const data: Layer.Layer<DataBrowser> =
+    options.data && Layer.isLayer(options.data)
+      ? (options.data as Layer.Layer<DataBrowser>)
+      : Layer.mock(DataBrowser, (options.data ?? {}) as Partial<DataBrowser['Service']>);
+  const workerJobs = Layer.mock(WorkerJobs, {
+    start: ({ kind, ...payload }) =>
+      options.jobs ? Ref.update(options.jobs, (jobs) => [...jobs, { name: kind, payload }]) : Effect.void,
+    ...(options.call ? { call: options.call } : {}),
+  });
+  const services = Layer.mergeAll(
     store,
     tokensLayer,
     Layer.mock(GitHub, {
@@ -456,7 +593,11 @@ export const testServices = (options: TestServices = {}) => {
     Dns.layerWith(dnsResolver(options.dns)),
     Layer.mock(TelemetryQuery, options.telemetry ?? {}),
     Layer.mock(Logs, options.logs ?? {}),
-    Layer.mock(DataBrowser, options.data ?? {}),
+    data,
+    Layer.mock(AppFiles, options.files ?? {}),
+    Layer.mock(AppChannels, options.channels ?? {}),
+    Layer.mock(Domains, options.domains ?? {}),
+    Layer.mock(EmailDomain, options.emailDomain ?? {}),
     Layer.mock(AppSecrets, options.secrets ?? {}),
     Layer.mock(AppQueues, options.queues ?? {}),
     Layer.mock(AppRealtime, options.realtime ?? {}),
@@ -488,12 +629,14 @@ export const testServices = (options: TestServices = {}) => {
       EndUsers,
       EndUsers.of({ email: Effect.sync(() => Option.fromNullishOr(options.endUser?.())) }),
     ),
-    Layer.mock(WorkerJobs, {
-      start: ({ kind, ...payload }) =>
-        options.jobs ? Ref.update(options.jobs, (jobs) => [...jobs, { name: kind, payload }]) : Effect.void,
-      ...(options.call ? { call: options.call } : {}),
-    }),
-  ).pipe(Layer.provideMerge(settingsLayer(options.settings)));
+    workerJobs,
+    Removal.layer.pipe(Layer.provide([store, workerJobs])),
+  );
+  const issues =
+    options.issues === 'assembled'
+      ? Issues.layer
+      : Layer.mock(Issues, { count: () => Effect.succeed({ open: 0, firing: 0, secrets: 0, stages: {} }) });
+  return issues.pipe(Layer.provideMerge(services), Layer.provideMerge(settingsLayer(options.settings)));
 };
 
 /** The telemetry table over a client whose writes land in `writes` (their `Item`s, or keys of deletes as `{ deleted }`). */

@@ -1,0 +1,1346 @@
+/*
+ * The shared parts pages are made of (`ui/*.ts`): index tables, item headers,
+ * figures, filters, diffs, reviews. Buttons, fields, menus and dialogs, which
+ * these are built from, are in index.css; a page's own rules go in the
+ * `pages` layer.
+ */
+@reference 'tailwindcss';
+
+@layer components {
+  /* ── Parts of a page (`Section`, `Page`) ───────────────────────────────── */
+  .section {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    align-content: start;
+    min-width: 0;
+  }
+  .section-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    min-height: 20px;
+  }
+  /* A section's body before it's known what's in it (`SectionFrames`). */
+  .section-reading {
+    display: grid;
+    gap: 12px;
+    padding-top: 4px;
+  }
+  .section-title {
+    flex: none;
+    max-width: 100%;
+    color: var(--heading);
+    font-size: var(--fs-section);
+    font-weight: 600;
+    line-height: 20px;
+  }
+  .section-title .count {
+    color: var(--text-2);
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+  }
+  /* The title as a menu of what the part lists: its words, and a chevron. */
+  .section-pick .btn[data-variant='link'] {
+    height: 24px;
+    margin: -2px -6px;
+    padding: 0 6px;
+    color: var(--heading);
+    font-size: inherit;
+    font-weight: inherit;
+  }
+  .section-beside {
+    display: inline-grid;
+    flex: none;
+    margin-left: -2px;
+  }
+  .section-note {
+    min-width: 0;
+    margin-left: 4px;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* A question mark that explains the words beside it (`HelpTip`). */
+  .help-tip {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--placeholder);
+    vertical-align: middle;
+    cursor: help;
+  }
+  .help-tip:hover {
+    color: var(--text-2);
+  }
+  .help-tip > .icon {
+    width: 14px;
+    height: 14px;
+  }
+  /* Drawn small, it takes a fingertip's room, and nothing beside it moves. */
+  @media (pointer: coarse) {
+    .help-tip {
+      position: relative;
+    }
+    .help-tip::after {
+      position: absolute;
+      inset: -8px;
+      content: '';
+    }
+    /* A note cuts what doesn't fit it: not its question mark's room. */
+    .section-note:has(.help-tip) {
+      margin: -8px -8px -8px -4px;
+      padding: 8px;
+    }
+  }
+  .section-end,
+  .index-tools-end {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+  }
+  /* A run of a page's children that arrives as one (another component's slot): spaced as the page is. */
+  .page-part {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    min-width: 0;
+  }
+  .page-part:empty {
+    display: none;
+  }
+
+  /* ── An item's page: its name, what it is, what it can do (`ItemHeader`) ── */
+  .item-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+    min-width: 0;
+  }
+  .item-head-main {
+    display: grid;
+    flex: 1;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    min-width: 0;
+  }
+  .item-head-line {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .item-title {
+    min-width: 0;
+    color: var(--heading);
+    font-size: var(--fs-title);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    line-height: 28px;
+    overflow-wrap: anywhere;
+  }
+  .item-head-beside,
+  .item-actions {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+  }
+  .item-head-beside > [data-slot],
+  .item-actions > [data-slot] {
+    display: inline-flex;
+    min-width: 0;
+  }
+  .item-title-held {
+    display: flex;
+    align-items: center;
+    height: 28px;
+  }
+  /* A thing on a line while it's read (`Slots`): the box it had, with a bar where its words were. */
+  [data-slot].slot-held {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    max-width: 100%;
+  }
+  /* Its line's baseline is that of the words to come, so what's beside it is level from the first. */
+  [data-slot].slot-held::before {
+    content: '\200b';
+    width: 0;
+  }
+  .held-width {
+    display: inline-flex;
+    flex: none;
+    max-width: 100%;
+  }
+  .slot-held:has(> .slot-likely) {
+    position: relative;
+  }
+  .slot-likely {
+    display: inline-flex;
+    visibility: hidden;
+  }
+  .slot-likely + .skeleton {
+    position: absolute;
+    inset: 0;
+  }
+  .slot-held > .skeleton {
+    width: 100%;
+    height: 10px;
+  }
+  .slot-held > .skeleton[data-look='buttons'] {
+    height: 100%;
+    border-radius: var(--radius-control);
+  }
+  .item-facts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 12px;
+    min-width: 0;
+    min-height: 18px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    line-height: 18px;
+  }
+  .item-facts > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  /* One line of text, whatever each fact is made of: words, an icon beside them, an avatar. */
+  .item-facts > *,
+  .item-facts > * > :not(.member-avatar) {
+    align-items: baseline;
+  }
+  .item-facts :is(.icon, .dot, .member-avatar, .help-tip) {
+    align-self: center;
+  }
+  /* Geist Mono's baseline sits lower: on the line's own height it would push the line a pixel taller. */
+  .item-facts .mono {
+    line-height: 1;
+  }
+  .item-facts .stage-txt {
+    color: var(--text);
+  }
+  .item-facts .status:not([data-muted]) {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  /* The actions stay at the end of the name's line where they leave it room, else go under the facts. */
+  @container page (max-width: 640px) {
+    .item-head {
+      flex-wrap: wrap;
+      row-gap: 12px;
+    }
+    .item-head-main {
+      flex-basis: 200px;
+    }
+    .item-head-line {
+      flex-wrap: wrap;
+      row-gap: 4px;
+    }
+    .item-actions {
+      flex: 0 1 auto;
+      flex-wrap: wrap;
+    }
+  }
+
+  /* ── Index tables: every row is a page's link (`IndexTable`) ───────────── */
+  .index,
+  .table-frame {
+    min-width: 0;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-container);
+    background: var(--surface);
+    box-shadow: var(--shadow-container);
+    overflow: clip;
+  }
+  .index > *,
+  .table-frame > * {
+    transition: opacity var(--motion-slow) var(--ease-responsive);
+  }
+  .index[data-dimmed] > *,
+  .table-frame[data-dimmed] > * {
+    opacity: 0.55;
+  }
+  .index[data-empty] > .empty {
+    padding-block: 48px;
+  }
+  .index-tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .tbl.index-table td {
+    height: 52px;
+    padding-block: 6px;
+    white-space: nowrap;
+  }
+  /* Until all it says is read (`filling`), a row has the room it last took. */
+  .tbl.index-table > tbody > tr[data-room] {
+    height: var(--room);
+  }
+  .tbl.index-table th {
+    position: static;
+  }
+  @media (min-width: 768px) {
+    .index {
+      container: index / inline-size;
+      /* Only ever a table whose every column has given way and still needs more: it can be reached. */
+      overflow: auto hidden;
+    }
+    .tbl.index-table {
+      min-width: var(--least);
+      table-layout: fixed;
+    }
+    /* A cell cuts its text to its column, wherever it is in the cell. */
+    .tbl.index-table :is(th, td):not([data-card='line']),
+    .tbl.index-table td:not([data-card='line']) > * {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+  .index-name-box {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    min-width: 0;
+  }
+  .index-icon {
+    display: grid;
+    flex: none;
+    place-items: center;
+    height: 18px;
+    color: var(--text-2);
+  }
+  .index-icon[data-tone='bad'] {
+    color: var(--bad);
+  }
+  .index-icon[data-tone='warn'] {
+    color: var(--warn);
+  }
+  .index-icon[data-tone='ok'] {
+    color: var(--ok);
+  }
+  .index-name-text {
+    display: grid;
+    flex: 1;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+    min-width: 0;
+  }
+  .index-name-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    line-height: 18px;
+  }
+  .index-sub {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    line-height: 16px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  @media (min-width: 768px) {
+    .index-name-box[data-wraps] :is(.row-name, .index-sub) {
+      display: -webkit-box;
+      overflow-wrap: anywhere;
+      text-wrap: pretty;
+      white-space: normal;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+    }
+    .index-name-box[data-wraps] .row-name {
+      -webkit-line-clamp: 3;
+    }
+  }
+  @media (min-width: 768px) and (max-width: 859px) {
+    .index-name-box[data-wraps] .index-sub {
+      -webkit-line-clamp: 4;
+    }
+  }
+  .index-table .stage-txt {
+    color: var(--text);
+  }
+  .index-shim-name,
+  .index-shim-sub {
+    display: flex;
+    align-items: center;
+    height: 18px;
+  }
+  .index-shim-sub {
+    height: 16px;
+  }
+  .index-lines {
+    display: none;
+  }
+  @media (min-width: 768px) {
+    .index-icon[data-card-only] {
+      display: none;
+    }
+  }
+  /* A column that's worked in its row: as tall as its control with a line under it, so a line that
+     comes with a change moves nothing. */
+  @media (min-width: 768px) {
+    .tbl.index-table > tbody > tr > td[data-card='line'] {
+      height: 56px;
+      padding-block: 2px;
+    }
+  }
+  .tbl.index-table .index-failed {
+    height: 52px;
+    padding-block: 0;
+  }
+  .index-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 14px;
+    min-height: 36px;
+    padding: 8px 16px;
+    border-top: 1px solid var(--divider-2);
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    line-height: 18px;
+  }
+  .row-name {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--heading);
+    font-weight: 500;
+    text-decoration: none;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .row-name[data-mono] {
+    font-family: var(--font-code);
+    font-size: 13px;
+  }
+  .row-name:hover {
+    text-decoration: underline;
+    text-decoration-color: var(--input-border);
+    text-underline-offset: 3px;
+  }
+  tr[data-done] .row-name {
+    color: var(--text);
+    font-weight: 400;
+  }
+  .tbl [data-tone='bad'] {
+    color: var(--bad);
+  }
+  /* A phone: each row a card of its name, how it stands, and its figures as muted lines. */
+  @media (max-width: 767px) {
+    .index-tools {
+      flex-wrap: wrap;
+    }
+    .index-tools-end {
+      flex: 0 1 auto;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    /* All on one line where they fit, else the filter on its own. */
+    .index-tools > .filter-field {
+      flex: 1 1 100px;
+      width: auto;
+    }
+    .index-tools-wide > .filter-field {
+      flex-basis: 100%;
+    }
+    .index-tools .clear-what {
+      display: none;
+    }
+    /* A count has no control's edge to line up with. */
+    .index-tools-end:not(:has(a, button)) {
+      margin-left: 0;
+    }
+    .index:not([data-empty]) {
+      border: 0;
+      border-radius: 0;
+      background: none;
+      box-shadow: none;
+      overflow: visible;
+    }
+    .tbl.index-table > tbody > tr[data-room] {
+      height: auto;
+      min-height: var(--room);
+    }
+    .tbl.index-table,
+    .tbl.index-table > tbody {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 8px;
+    }
+    .tbl.index-table > thead {
+      @apply sr-only;
+    }
+    /* Its mark, its name and what's at the name's end on one line; what's under them has the card's width. */
+    .tbl.index-table > tbody > tr {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) fit-content(45%);
+      align-content: start;
+      align-items: start;
+      row-gap: 4px;
+      padding: 12px 14px;
+      border: 1px solid var(--divider);
+      border-radius: var(--radius-container);
+      background: var(--surface);
+    }
+    /* A row still read has the height it last had, and may have had less in it than its bars say. */
+    .index[aria-busy='true'] .tbl.index-table > tbody > tr {
+      overflow: clip;
+    }
+    .tbl.index-table > tbody > tr[data-clickable]:active {
+      background: var(--hover);
+    }
+    .tbl.index-table > tbody > tr[data-clickable]:hover td {
+      background: none;
+    }
+    .tbl.index-table > tbody > tr > td {
+      display: none;
+      height: auto;
+      padding: 0;
+      border: 0;
+      line-height: 20px;
+      white-space: normal;
+    }
+    .tbl.index-table > tbody > tr > td.index-name,
+    .index-name > .index-name-box,
+    .index-name > .index-name-box > .index-name-text {
+      display: contents;
+    }
+    .index-name-box > :not(.index-name-text) {
+      grid-area: 1 / 1;
+      margin-right: 12px;
+    }
+    .index-name-text > * {
+      grid-column: 2 / -1;
+    }
+    .index-name-text > :is(.index-name-line, .index-shim-name) {
+      grid-area: 1 / 2;
+    }
+    .tbl.index-table > tbody > tr > td.index-failed {
+      display: block;
+      grid-column: 1 / -1;
+      width: auto;
+      height: auto;
+    }
+    /* The failure's row has its own inset. */
+    .tbl.index-table > tbody > tr:has(> .index-failed) {
+      display: block;
+      padding: 0;
+    }
+    .tbl.index-table > tbody > tr > td[data-card='end'] {
+      display: block;
+      grid-area: 1 / 3;
+      width: auto;
+      margin-left: 12px;
+      color: var(--text-2);
+      font-size: var(--fs-2);
+    }
+    /* A control kept on the card: its column's label, then what's worked. */
+    .tbl.index-table > tbody > tr > td[data-card='line'] {
+      display: flex;
+      grid-column: 1 / -1;
+      align-items: center;
+      gap: 8px;
+      min-height: 40px;
+    }
+    .tbl.index-table > tbody > tr > td[data-card='line']::before {
+      content: attr(data-label);
+      flex: none;
+      width: 56px;
+      overflow: hidden;
+      color: var(--text-2);
+      font-family: var(--font-code);
+      font-size: var(--fs-2);
+      text-overflow: ellipsis;
+    }
+    /* On a line of its own: what's beside it in the table goes under it. */
+    .tbl.index-table .row-name {
+      display: -webkit-box;
+      flex: 1 1 100%;
+      font-size: var(--fs-section);
+      line-height: 20px;
+      overflow-wrap: anywhere;
+      white-space: normal;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+    }
+    .tbl.index-table .index-icon {
+      height: 20px;
+    }
+    .tbl.index-table .index-name-line {
+      flex-wrap: wrap;
+      gap: 4px 12px;
+      line-height: 20px;
+    }
+    .tbl.index-table .index-lines {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 12px;
+      color: var(--text-2);
+      font-size: var(--fs-2);
+      line-height: 18px;
+    }
+    .tbl.index-table .index-lines > div {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .index-shim-name {
+      height: 20px;
+    }
+    .index-shim-sub {
+      height: 18px;
+    }
+    .tbl.index-table .index-sub {
+      line-height: 18px;
+      overflow-wrap: anywhere;
+      white-space: normal;
+    }
+    .index-foot {
+      min-height: 0;
+      padding: 12px 2px 0;
+      border-top: 0;
+    }
+  }
+
+  /* The next page of a list, at its end. */
+  .show-more {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 6px 16px;
+  }
+  .tbl.index-table + .show-more,
+  .tbl + .show-more {
+    border-top: 1px solid var(--divider-2);
+  }
+  .show-more[data-done] {
+    display: none;
+  }
+
+  /* ── What narrows a list (`Filters`) ───────────────────────────────────── */
+  .filter-field {
+    width: 280px;
+    max-width: 100%;
+  }
+  /* A page's filter that isn't typed: a menu (its name, then what it's set to) or an on/off button.
+     Set, it stands on a ground; unset, it's an outline. */
+  .filter-pick {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    height: var(--control-height-s);
+    min-width: 0;
+    max-width: 100%;
+    padding: 0 8px;
+    border: 1px solid var(--input-border);
+    border-radius: var(--radius-control);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-1);
+    white-space: nowrap;
+    transition:
+      background var(--motion-fast) var(--ease-responsive),
+      border-color var(--motion-fast) var(--ease-responsive),
+      color var(--motion-fast) var(--ease-responsive);
+  }
+  .filter-pick > .icon {
+    flex: none;
+    color: var(--text-2);
+  }
+  .filter-pick:hover {
+    border-color: var(--btn-border-hover);
+    color: var(--heading);
+  }
+  .filter-pick[data-on] {
+    background: var(--nav-current);
+    color: var(--heading);
+  }
+  .filter-pick-value {
+    min-width: 0;
+    max-width: 200px;
+    overflow: hidden;
+    color: var(--heading);
+    font-weight: 500;
+    text-overflow: ellipsis;
+  }
+  .filter-pick-value.mono {
+    font-size: var(--fs-2);
+  }
+  .filter-chip {
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    height: 24px;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-badge);
+    background: var(--subtle);
+    font-size: var(--fs-2);
+    line-height: 16px;
+  }
+  .filter-chip-field {
+    flex: none;
+    padding-left: 8px;
+    color: var(--text-2);
+  }
+  .filter-chip-value {
+    min-width: 0;
+    max-width: 260px;
+    padding-left: 5px;
+    overflow: hidden;
+    color: var(--heading);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* Kept from another view, but this one isn't narrowed by it. */
+  .filter-chip[data-idle] {
+    border-style: dashed;
+    background: none;
+  }
+  .filter-chip[data-idle] > .filter-chip-value {
+    color: var(--text-2);
+    text-decoration: line-through;
+  }
+  .filter-chip-remove {
+    position: relative;
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    margin-left: 2px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: none;
+    color: var(--text-2);
+  }
+  .filter-chip-remove:hover {
+    background: var(--hover);
+    color: var(--heading);
+  }
+  .filter-chip-remove:focus-visible {
+    outline-offset: -2px;
+  }
+
+  /* ── Figures (`Kpis`): each may switch the chart under them ───────────── */
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(var(--n, 4), minmax(0, 1fr));
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .kpi-value,
+  .kpi-note {
+    transition: opacity var(--motion-slow) var(--ease-responsive);
+  }
+  .kpis[data-dimmed] :is(.kpi-value, .kpi-note) {
+    opacity: 0.55;
+    transition-delay: 150ms;
+  }
+  /* On their own in a card, whose edge ends them. */
+  .panel > .kpis:only-child {
+    border-bottom: 0;
+  }
+  .kpi {
+    position: relative;
+    display: grid;
+    gap: 2px;
+    align-content: start;
+    justify-items: start;
+    min-width: 0;
+    padding: 14px 16px 13px;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+  }
+  .kpi + .kpi {
+    border-left: 1px solid var(--divider-2);
+  }
+  button.kpi {
+    transition: background var(--motion-fast) var(--ease-responsive);
+  }
+  button.kpi:hover {
+    background: var(--hover);
+  }
+  .kpi[aria-selected='true']::after {
+    content: '';
+    position: absolute;
+    right: 0;
+    bottom: -1px;
+    left: 0;
+    height: 2px;
+    background: var(--tabs-underline);
+  }
+  .kpi:focus-visible {
+    outline-offset: -2px;
+    border-radius: 0;
+  }
+  .kpi-label {
+    max-width: 100%;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-weight: 500;
+    line-height: 16px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .kpi[aria-selected='true'] .kpi-label {
+    color: var(--heading);
+  }
+  .kpi-value {
+    color: var(--heading);
+    font-size: 20px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.015em;
+    line-height: 26px;
+    white-space: nowrap;
+  }
+  .kpi-value > [data-tone='warn'] {
+    color: var(--warn);
+  }
+  .kpi-value > [data-tone='bad'] {
+    color: var(--bad);
+  }
+  .kpi-value > .skeleton {
+    margin-block: calc((1lh - 14px) / 2);
+  }
+  .kpi-note {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+    line-height: 16px;
+    /* Its line stays while what's in it is read, or where one figure of a strip has none. */
+    min-height: 16px;
+  }
+  /* Level with the line, so a change with its arrow takes no more room than words. */
+  .kpi-note > .delta {
+    vertical-align: top;
+  }
+  @media (max-width: 767px) {
+    .kpis {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .kpi:nth-child(odd) {
+      border-left: 0;
+    }
+    .kpi:nth-child(n + 3) {
+      border-top: 1px solid var(--divider-2);
+    }
+    /* An odd one out takes the whole last row. */
+    .kpi:last-child:nth-child(odd) {
+      grid-column: 1 / -1;
+    }
+  }
+
+  /* ── Ranked values (`BarRows`): the bar is behind the name, never over the figure ─ */
+  .bar-rows {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .bar-row {
+    position: relative;
+    isolation: isolate;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 32px;
+    padding: 0 8px;
+    overflow: hidden;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-1);
+    text-align: left;
+  }
+  .bar-row > .icon {
+    color: var(--text-2);
+  }
+  .bar-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: -1;
+    border-radius: var(--radius-control);
+    background: color-mix(in srgb, var(--data) 18%, transparent);
+    transition: width var(--motion-slow) var(--ease-responsive);
+  }
+  button.bar-row:hover {
+    color: var(--heading);
+  }
+  button.bar-row:hover > .bar-fill {
+    background: color-mix(in srgb, var(--data) 28%, transparent);
+  }
+  .bar-row:focus-visible {
+    outline-offset: -2px;
+  }
+  .bar-row[aria-pressed='true'] {
+    border-radius: 0 var(--radius-control) var(--radius-control) 0;
+    background: var(--selected);
+    box-shadow: inset 2px 0 0 var(--accent);
+    color: var(--heading);
+  }
+  .bar-row[aria-pressed='true'] > .bar-fill {
+    border-radius: 0 var(--radius-control) var(--radius-control) 0;
+  }
+  .bar-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bar-note {
+    flex: none;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .bar-figure {
+    flex: none;
+    margin-left: auto;
+    color: var(--heading);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+  .bar-share {
+    flex: none;
+    width: 40px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+  }
+  .bar-heading {
+    margin: 8px 0 2px;
+    padding: 0 8px;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    line-height: 18px;
+  }
+
+  /* ── What a change does, line by line (`Diff`) ─────────────────────────── */
+  .diff {
+    min-width: 0;
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-control);
+    overflow: hidden;
+  }
+  .diff-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 36px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--divider-2);
+    background: var(--subtle);
+  }
+  .diff-head > .icon {
+    color: var(--text-2);
+  }
+  .diff-head > :is(.mono, .diff-name) {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--heading);
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .diff-end {
+    flex: none;
+    margin-left: auto;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .diff-note {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 12px;
+    border-bottom: 1px solid var(--divider-2);
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .diff-foot {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 12px;
+    border-top: 1px solid var(--divider-2);
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  /* The names' column is as wide as the longest of them, up to half the line. */
+  .diff-lines {
+    display: grid;
+    grid-template-columns: 28px fit-content(50%) minmax(0, 1fr);
+    padding: 6px 0;
+    font: 12px/20px var(--font-code);
+  }
+  .diff-line {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+    padding: 0 12px 0 6px;
+  }
+  .diff-sign {
+    color: var(--text-2);
+    text-align: center;
+  }
+  .diff-field {
+    min-width: 120px;
+    padding-right: 12px;
+    overflow: hidden;
+    color: var(--text-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .diff-value {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--heading);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .diff-value[data-prose] {
+    font-family: var(--font-ui);
+    font-size: 13px;
+    /* Words are read whole: a description, who's let in. */
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .diff-line[data-kind='added'] {
+    box-shadow: inset 2px 0 0 var(--ok-edge);
+  }
+  .diff-line[data-kind='added'] > .diff-sign {
+    color: var(--ok);
+  }
+  .diff-line[data-kind='removed'] {
+    box-shadow: inset 2px 0 0 var(--bad-edge);
+  }
+  .diff-line[data-kind='removed'] > .diff-sign {
+    color: var(--bad);
+  }
+  .diff-line:is([data-kind='removed'], [data-kind='same']) > .diff-value {
+    color: var(--text-2);
+  }
+
+  /* ── Queued changes, over the page's foot (`ChangeBar`) ─────────────────── */
+  .changebar-dock {
+    position: absolute;
+    z-index: 9;
+    right: 0;
+    bottom: 20px;
+    left: 0;
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+  }
+  /* A review a bar opens is drawn in the dock: over the page, and pressed, as any other. */
+  .changebar-dock:has(.dlg-viewport) {
+    z-index: 51;
+  }
+  .changebar-dock :is(.dlg-backdrop, .dlg-viewport) {
+    pointer-events: auto;
+  }
+  .changebar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 6px 6px 6px 14px;
+    border: 1px solid var(--popover-border);
+    border-radius: var(--radius-container);
+    background: var(--popover);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    box-shadow: var(--shadow-popover);
+    white-space: nowrap;
+    pointer-events: auto;
+    animation: float-in var(--motion-slow) var(--ease-expand);
+  }
+  .changebar-text {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    margin-right: 10px;
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .changebar-what {
+    min-width: 0;
+    margin-right: 10px;
+    overflow: hidden;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    text-overflow: ellipsis;
+  }
+  .changebar-what[data-tone='bad'] {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--text);
+  }
+  .changebar-what[data-tone='bad'] > .icon {
+    flex: none;
+    color: var(--bad);
+  }
+  .changebar-what[data-tone='bad'] > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* The page keeps the bar's room free, so its last row is never under it. */
+  .page:has(.changebar) {
+    padding-bottom: 96px;
+  }
+  @media (max-width: 767px) {
+    .changebar-dock {
+      position: fixed;
+      z-index: 31;
+      bottom: calc(76px + env(safe-area-inset-bottom));
+      padding: 0 12px;
+    }
+    .changebar {
+      width: 100%;
+      max-width: 400px;
+    }
+    .changebar > .btn {
+      flex: none;
+    }
+    /* The stage under what's changed: side by side, a collection's name pushes Review off the screen. */
+    .changebar-text {
+      flex: 1;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+      min-width: 0;
+      margin-right: 0;
+    }
+    .changebar-text > span:first-child {
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .changebar-what:not([data-tone]) {
+      display: none;
+    }
+    .page:has(.changebar) {
+      padding-bottom: calc(164px + env(safe-area-inset-bottom));
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .changebar {
+      animation: none;
+    }
+  }
+
+  /* ── Code and values (`Code`, `Json`) ──────────────────────────────────── */
+  .code {
+    margin: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--code-border);
+    border-radius: var(--radius-control);
+    background: var(--code);
+    color: var(--text);
+    font: 400 12px/18px var(--font-code);
+    white-space: pre;
+    overflow-x: auto;
+  }
+  .code[data-wrap] {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .code-line {
+    display: block;
+  }
+  .code-line::before {
+    content: attr(data-line);
+    display: inline-block;
+    width: 22px;
+    margin-right: 12px;
+    color: var(--placeholder);
+    text-align: right;
+    user-select: none;
+  }
+  /* A numbered line that wraps goes on under its own text. */
+  .code[data-wrap] > .code-line {
+    padding-left: 34px;
+    text-indent: -34px;
+  }
+  .code[data-wrap] > .code-line::before {
+    text-indent: 0;
+  }
+  .syn[data-kind='word'] {
+    color: var(--syn-key);
+  }
+  .syn[data-kind='key'] {
+    color: var(--heading);
+  }
+  .syn[data-kind='string'] {
+    color: var(--syn-str);
+  }
+  .syn[data-kind='number'] {
+    color: var(--syn-num);
+  }
+  .syn[data-kind='comment'] {
+    color: var(--syn-com);
+  }
+  .syn[data-kind='tag'] {
+    color: var(--syn-tag);
+  }
+
+  /* ── The review every write on prod passes through (`ReviewDialog`) ─────── */
+  .review-band {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    min-height: 34px;
+    padding: 7px 20px;
+    border-bottom: 1px solid var(--warn-flash-border);
+    background: var(--warn-chip);
+    color: var(--text);
+    font-size: var(--fs-2);
+    line-height: 18px;
+  }
+  .review-band > .icon {
+    color: var(--warn);
+  }
+  .review-band b {
+    color: var(--heading);
+    font-weight: 600;
+  }
+  .review-where {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+    color: var(--text-2);
+    font-size: 13px;
+  }
+  .review-foot {
+    flex-wrap: wrap;
+  }
+  .review-typed {
+    display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .review-typed .mono {
+    color: var(--heading);
+  }
+  .review-typed > .ctl {
+    width: 120px;
+  }
+  .review-buttons {
+    display: flex;
+    flex: none;
+    gap: 10px;
+    margin-left: auto;
+  }
+  @media (max-width: 767px) {
+    .review-band {
+      padding-inline: 16px;
+    }
+    /* The typed name on a row of its own, then Cancel and the action as a full-width pair. */
+    .review-typed,
+    .review-typed > .ctl,
+    .review-buttons {
+      flex: 1 0 100%;
+      width: auto;
+    }
+    .review-typed > span {
+      flex: 1 0 100%;
+      white-space: normal;
+    }
+    .review-buttons > .btn {
+      flex: 1;
+      height: 40px;
+    }
+    .diff-value {
+      overflow: visible;
+      overflow-wrap: anywhere;
+      white-space: normal;
+    }
+  }
+
+  /* ── What a link names isn't there (`NotFound`): the page's answer, not a panel ─ */
+  .not-found {
+    display: grid;
+    place-items: center;
+    min-height: min(480px, calc(100dvh - 176px));
+  }
+  .not-found .empty-title {
+    font-size: 16px;
+    line-height: 24px;
+    overflow-wrap: anywhere;
+  }
+  .not-found .empty-title .mono {
+    font-size: 15px;
+  }
+  .not-found .empty-body {
+    max-width: 420px;
+  }
+
+  /* A part of a stage: its kind's icon, its name, what it is (`NodeName`). */
+  .node-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    vertical-align: middle;
+    white-space: nowrap;
+  }
+  .node-name > .icon {
+    color: var(--text-2);
+  }
+  .node-name-text {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--heading);
+    text-overflow: ellipsis;
+  }
+}
+
+@keyframes float-in {
+  from {
+    opacity: 0;
+    scale: 0.98;
+  }
+}

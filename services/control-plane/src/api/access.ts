@@ -22,7 +22,14 @@ import {
 import { Context, Effect, Layer, Option } from 'effect';
 import { canAccessApp, canSeeOrg, checkStageAccess, type StageAction } from '../authz.ts';
 import { Settings } from '../config.ts';
-import type { AppItem, DeploymentItem, DeploymentSummary, OrgItem, StageItem } from '../records.ts';
+import type {
+  AppItem,
+  DeploymentItem,
+  DeploymentSummary,
+  DeploymentWithManifest,
+  OrgItem,
+  StageItem,
+} from '../records.ts';
 import { Apps } from '../repos/apps.ts';
 import { Deployments } from '../repos/deployments.ts';
 import { Orgs } from '../repos/orgs.ts';
@@ -178,3 +185,7 @@ export const publicDeployment = ({
 /** A deployment as lists show it: without its manifest or event log (its own page reads those). */
 export const publicSummary = (deployment: DeploymentSummary): DeploymentRecord =>
   publicDeployment({ ...deployment, events: [] });
+
+/** A live deployment read with its manifest, as a list shows it. */
+export const publicLive = ({ manifest: _m, ...deployment }: DeploymentWithManifest): DeploymentRecord =>
+  publicSummary(deployment);

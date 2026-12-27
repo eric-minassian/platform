@@ -223,6 +223,14 @@ export function stageRolePolicy(input: StagePolicyInput): PolicyDocument {
         },
       },
     );
+    // `email.keepBodies`: written after a send, read only by the control plane.
+    if (manifest.email.keepBodies)
+      statements.push({
+        Sid: 'EmailBodies',
+        Effect: 'Allow',
+        Action: 's3:PutObject',
+        Resource: `arn:aws:s3:::${input.platform.storageBucket}/${names.emailBodyPrefix(app, stage)}*`,
+      });
   }
 
   // Flags (core flags.ts): the stage's rules, as the control plane writes them for the SDK. One row
@@ -580,6 +588,13 @@ export function controlPlanePolicy(input: {
         Resource: runtime.distributionArn,
       },
       {
+        // Files the console replaces or deletes in public stores, which edges may still hold.
+        Sid: 'EdgeInvalidation',
+        Effect: 'Allow',
+        Action: 'cloudfront:CreateInvalidation',
+        Resource: runtime.distributionArn,
+      },
+      {
         // GetWebACL is also what CloudFront checks when a distribution is pointed at a web ACL.
         Sid: 'EdgeFloorWebAcl',
         Effect: 'Allow',
@@ -642,6 +657,21 @@ export function controlPlanePolicy(input: {
       ],
       Resource: [api, `${api}/*`],
     });
+    statements.push(
+      {
+        // The console's live view of a stage's channels, and the test events it publishes.
+        Sid: 'RealtimeConnect',
+        Effect: 'Allow',
+        Action: 'appsync:EventConnect',
+        Resource: api,
+      },
+      {
+        Sid: 'RealtimeEvents',
+        Effect: 'Allow',
+        Action: ['appsync:EventSubscribe', 'appsync:EventPublish'],
+        Resource: channelNamespaceArn(region, acct, runtime.realtime.apiId, '*--*'),
+      },
+    );
     statements.push({
       // listStageResources finds the API by name, like every other resource.
       Sid: 'RealtimeLookup',
@@ -664,6 +694,9 @@ export function controlPlanePolicy(input: {
           'ses:GetConfigurationSet',
           'ses:DeleteConfigurationSet',
           'ses:PutConfigurationSetReputationOptions',
+          'ses:GetConfigurationSetEventDestinations',
+          'ses:CreateConfigurationSetEventDestination',
+          'ses:UpdateConfigurationSetEventDestination',
           'ses:CreateTenant',
           'ses:GetTenant',
           'ses:DeleteTenant',
@@ -677,6 +710,7 @@ export function controlPlanePolicy(input: {
           'ses:UpdateReputationEntityCustomerManagedStatus',
           'ses:ListSuppressedDestinations',
           'ses:GetSuppressedDestination',
+          'ses:PutSuppressedDestination',
           'ses:DeleteSuppressedDestination',
         ],
         Resource: [`${ses}:tenant/*--*`, `${ses}:configuration-set/*--*`],
@@ -686,6 +720,13 @@ export function controlPlanePolicy(input: {
         Sid: 'EmailDomain',
         Effect: 'Allow',
         Action: ['ses:CreateTenantResourceAssociation', 'ses:DeleteTenantResourceAssociation'],
+        Resource: runtime.email.identityArn,
+      },
+      {
+        // The console's list of the domain's records: only SES knows its DKIM names.
+        Sid: 'EmailDomainRecords',
+        Effect: 'Allow',
+        Action: 'ses:GetEmailIdentity',
         Resource: runtime.email.identityArn,
       },
       {

@@ -5,21 +5,18 @@
  * (`features/flags/commands.ts`) invalidate `FlagsTag`.
  */
 import { ExperimentResults, ExperimentsResponse, FlagsResponse } from '@ericminassian/platform-core';
-import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { AsyncResult } from 'effect/reactivity';
 import { Query } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
-import { ConsoleTag } from './window.ts';
+import { ConsoleTag, stageArgs } from './window.ts';
 
 /** Every flag and experiment read: a write to one refreshes them all. */
 export const FlagsTag = Query.Tag('flags');
 
-const scope = { app: AppName, stage: StageName };
-
 export class ListFlags extends Query.Service<ListFlags>()('console/flags/ListFlags', {
-  args: scope,
+  args: stageArgs,
   success: FlagsResponse,
   error: ApiFailure,
   staleTime: '15 seconds',
@@ -38,7 +35,7 @@ export class ListFlags extends Query.Service<ListFlags>()('console/flags/ListFla
 
 /** The stage's experiments, the running ones with their results: read again while one runs, as often as its results. */
 export class ListExperiments extends Query.Service<ListExperiments>()('console/flags/ListExperiments', {
-  args: scope,
+  args: stageArgs,
   success: ExperimentsResponse,
   error: ApiFailure,
   staleTime: '1 minute',
@@ -60,7 +57,7 @@ export class ListExperiments extends Query.Service<ListExperiments>()('console/f
 
 /** An experiment's results (Logs Insights); a running one's are read again while it runs. */
 export class GetExperiment extends Query.Service<GetExperiment>()('console/flags/GetExperiment', {
-  args: { ...scope, id: Schema.String },
+  args: { ...stageArgs, id: Schema.String },
   success: ExperimentResults,
   error: ApiFailure,
   staleTime: '1 minute',
@@ -77,3 +74,5 @@ export class GetExperiment extends Query.Service<GetExperiment>()('console/flags
     ),
   );
 }
+
+export const FlagsLive = Layer.mergeAll(ListFlags.layer, ListExperiments.layer, GetExperiment.layer);

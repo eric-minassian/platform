@@ -12,11 +12,11 @@ import {
   QueryResolution,
 } from '@ericminassian/platform-core';
 import { AppName, StageName, StageStream, TailEvent } from '@ericminassian/platform-core/platform-api';
-import { Clock, Effect, Option, Schema, Stream } from 'effect';
+import { Clock, Duration, Effect, Layer, Option, Schema, Stream } from 'effect';
 import { Query } from 'effect/ui';
 import { ApiFailure, toApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
-import { apiWindow, ConsoleTag, followLive, WindowArgs, WindowTag } from './window.ts';
+import { apiWindow, ConsoleTag, followLive, WindowArgs } from './window.ts';
 
 export const LogsTag = Query.Tag('logs');
 
@@ -72,7 +72,7 @@ export class ListLogs extends Query.InfiniteService<ListLogs>()('console/logs/Li
   cursor: Schema.String,
   next: (last) => Option.fromNullishOr(last.nextToken),
   staleTime: '1 minute',
-  tags: [ConsoleTag, WindowTag, LogsTag],
+  tags: [ConsoleTag, LogsTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -116,7 +116,7 @@ export class GetLogStats extends Query.Service<GetLogStats>()('console/logs/GetL
   error: ApiFailure,
   staleTime: '30 seconds',
   refetchInterval: followLive,
-  tags: [ConsoleTag, WindowTag, LogsTag],
+  tags: [ConsoleTag, LogsTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
@@ -161,12 +161,24 @@ export class GetLogContext extends Query.Service<GetLogContext>()('console/logs/
 }
 
 /**
+ * An answer, the query it's to (one is held while the next is read), when it was asked and how long it
+ * took to come, in ms.
+ */
+export const InsightsRead = Schema.Struct({
+  query: Schema.String,
+  now: Schema.Finite,
+  took: Schema.Finite,
+  value: InsightsResponse,
+});
+export type InsightsRead = typeof InsightsRead.Type;
+
+/**
  * A Logs Insights query over the window, run when the page asks (Run, ⌘↵, or a link that carries
  * it). `run` counts the presses, so asking again reads again rather than answering from the cache.
  */
 export class RunInsights extends Query.Service<RunInsights>()('console/logs/RunInsights', {
   args: { app: AppName, stage: StageName, window: WindowArgs, query: Schema.String, run: Schema.Finite },
-  success: InsightsResponse,
+  success: InsightsRead,
   error: ApiFailure,
   // It costs per GB scanned: it runs again only when asked.
   staleTime: 'Infinity',
@@ -177,7 +189,15 @@ export class RunInsights extends Query.Service<RunInsights>()('console/logs/RunI
       ConsoleClient,
       ({ api, call }) =>
         ({ app, stage, window, query }) =>
-          call(api.observe.insights({ params: { app }, payload: { stage, query, ...apiWindow(window) } })),
+          Effect.zipWith(
+            Clock.currentTimeMillis,
+            Effect.timed(
+              call(
+                api.observe.insights({ params: { app }, payload: { stage, query, ...apiWindow(window) } }),
+              ),
+            ),
+            (now, [took, value]) => ({ query, now, took: Duration.toMillis(took), value }),
+          ),
     ),
   );
 }
@@ -192,6 +212,8 @@ export const Tail = Schema.Struct({
   error: Schema.NullOr(Schema.String),
   /** Lines received so far, for keys that stay unique as old lines drop off. */
   received: Schema.Finite,
+  /** When it started listening. */
+  since: Schema.Finite,
 });
 export type Tail = typeof Tail.Type;
 
@@ -212,28 +234,44 @@ export class TailLogs extends Query.StreamService<TailLogs>()('console/logs/Tail
       ConsoleClient,
       ({ api }) =>
         ({ app, stage, q, f }) =>
-          Stream.unwrap(api.observe.tail({ params: { app }, query: { stage, ...search(q, f) } })).pipe(
-            Stream.mapError(toApiFailure),
-            Stream.mapAccum(
-              (): Tail => ({ lines: [], error: null, received: 0 }),
-              (tail, event: typeof TailEvent.Type) => {
-                const next: Tail =
-                  event.event === 'line'
-                    ? {
-                        lines: [
-                          { key: `${tail.received}`, line: event.data },
-                          ...tail.lines.slice(0, TAIL_LIMIT - 1),
-                        ],
-                        error: tail.error,
-                        received: tail.received + 1,
-                      }
-                    : { ...tail, error: event.data };
-                return [next, [next]] as const;
-              },
-            ),
-            // The tail shows at once, empty, before its first line.
-            Stream.prepend([{ lines: [], error: null, received: 0 }]),
+          Stream.unwrap(
+            Effect.map(Clock.currentTimeMillis, (since) => {
+              const none: Tail = { lines: [], error: null, received: 0, since };
+              return Stream.unwrap(
+                api.observe.tail({ params: { app }, query: { stage, ...search(q, f) } }),
+              ).pipe(
+                Stream.mapError(toApiFailure),
+                Stream.mapAccum(
+                  () => none,
+                  (tail, event: typeof TailEvent.Type) => {
+                    const next: Tail =
+                      event.event === 'line'
+                        ? {
+                            lines: [
+                              { key: `${tail.received}`, line: event.data },
+                              ...tail.lines.slice(0, TAIL_LIMIT - 1),
+                            ],
+                            error: tail.error,
+                            received: tail.received + 1,
+                            since: tail.since,
+                          }
+                        : { ...tail, error: event.data };
+                    return [next, [next]] as const;
+                  },
+                ),
+                // The tail shows at once, empty, before its first line.
+                Stream.prepend([none]),
+              );
+            }),
           ),
     ),
   );
 }
+
+export const LogsLive = Layer.mergeAll(
+  ListLogs.layer,
+  GetLogStats.layer,
+  GetLogContext.layer,
+  RunInsights.layer,
+  TailLogs.layer,
+);

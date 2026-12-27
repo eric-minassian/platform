@@ -1,6 +1,11 @@
 import { gzipSync } from 'node:zlib';
 import { assert, describe, it } from '@effect/vitest';
-import { invokePayload, type TelemetryEvent } from '@ericminassian/platform-core';
+import {
+  invokePayload,
+  JOB_PAYLOAD_LOG_CHARS,
+  type JobBindings,
+  type TelemetryEvent,
+} from '@ericminassian/platform-core';
 import { DateTime, Effect, Fiber, Layer, Schema } from 'effect';
 import { TestClock } from 'effect/testing';
 import { defineApp, queue } from '../src/config.ts';
@@ -49,12 +54,15 @@ const bindings = {
 };
 
 /** A worker run as Lambda delivers to it, on test bindings with fake AWS clients. */
-function harness(aws: Fakes = {}) {
+function harness(aws: Fakes = {}, jobs: Partial<JobBindings> = {}) {
   const tel = captureTelemetry({ bindings });
   const scheduler = recorder();
   const sqs = recorder();
   const services = Layer.mergeAll(
-    stage({ bindings, aws: { scheduler: scheduler.fake, sqs: sqs.fake, ...aws } }),
+    stage({
+      bindings: { ...bindings, jobs: { ...bindings.jobs, ...jobs } },
+      aws: { scheduler: scheduler.fake, sqs: sqs.fake, ...aws },
+    }),
     observability,
     tel.layer,
   );
@@ -177,6 +185,65 @@ describe('worker dispatch', () => {
       assert.deepInclude(JSON.parse(h.dead()[0]!.MessageBody as string), {
         error: { name: 'PermanentFailure', message: 'the account is gone' },
       });
+    }),
+  );
+
+  it.effect('says on a run’s line what it was given, and how it ended', () =>
+    Effect.gen(function* () {
+      const h = harness({}, { unlogged: ['event:user.joined'] });
+      const worker = defineWorker({
+        layer: Layer.empty,
+        queues: {
+          emails: ({ body }: QueueMessage<{ to: string; fail?: boolean }>) =>
+            Effect.gen(function* () {
+              yield* Effect.logInfo('looking up');
+              yield* Effect.logWarning(`sent to\n  ${body.to}`);
+              // The line says what it was given, whatever becomes of it since.
+              body.to = 'changed';
+              if (body.fail) return yield* new Bounced({ message: 'mailbox full' });
+              return yield* Effect.void;
+            }),
+        },
+        events: { 'user.joined': () => Effect.void },
+        crons: { digest: () => Effect.void },
+        invoke: { reindex: () => Effect.void },
+      });
+      yield* h.deliver(worker, job('queue', 'emails', 1, { body: { to: 'a' } }));
+      yield* h.deliver(worker, job('queue', 'emails', 1, { body: { to: 'a', fail: true } }));
+      yield* h.deliver(worker, job('event', 'user.joined', 1, { detail: { email: 'a' } }));
+      yield* h.deliver(worker, job('cron', 'digest', 1));
+      yield* h.deliver(worker, invokePayload('reindex', { all: 'x'.repeat(3_000) }, 'a'.repeat(32)));
+      assert.deepStrictEqual(
+        h.jobLines().map(({ said, payload, payloadCut }) => ({ said, payload, payloadCut })),
+        [
+          { said: 'sent to a', payload: '{"to":"a"}', payloadCut: undefined },
+          { said: 'Bounced: mailbox full', payload: '{"to":"a","fail":true}', payloadCut: undefined },
+          { said: undefined, payload: undefined, payloadCut: undefined },
+          { said: undefined, payload: undefined, payloadCut: undefined },
+          {
+            said: undefined,
+            payload: JSON.stringify({ all: 'x'.repeat(3_000) }).slice(0, JOB_PAYLOAD_LOG_CHARS),
+            payloadCut: true,
+          },
+        ],
+      );
+    }),
+  );
+
+  it.effect('writes no payload where the config says so, or the stage can’t say', () =>
+    Effect.gen(function* () {
+      const worker = defineWorker({
+        layer: Layer.empty,
+        queues: { emails: () => Effect.void },
+        invoke: { reindex: () => Effect.void },
+      });
+      // Bindings from an engine that doesn't know `logPayload` say nothing of what the config says.
+      for (const jobs of [{ unlogged: ['queue:emails', 'invoke'] }, {}]) {
+        const h = harness({}, jobs);
+        yield* h.deliver(worker, job('queue', 'emails', 1, { body: { to: 'a' } }));
+        yield* h.deliver(worker, invokePayload('reindex', {}, 'a'.repeat(32)));
+        for (const line of h.jobLines()) assert.notProperty(line, 'payload');
+      }
     }),
   );
 

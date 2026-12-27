@@ -21,7 +21,7 @@ const app = defineApp({
   events: { 'todo.created': event(TodoCreated) },
   crons: { cleanup: '0 3 * * *' },
   storage: { uploads: {}, snapshots: { public: true, expireAfterDays: 7 } },
-  secrets: ['STRIPE_KEY'],
+  secrets: { STRIPE_KEY: { description: 'Charges cards' } },
   web: { server: 'src/server.ts' },
   auth: true,
   email: { name: 'Todo', dailyLimit: 500 },

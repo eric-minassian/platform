@@ -5,18 +5,19 @@
  */
 import {
   ReplayResponse,
+  SESSION_MAX_MS,
   SessionFilters,
   SessionResponse,
   SessionsResponse,
 } from '@ericminassian/platform-core';
 import { AppName, StageName } from '@ericminassian/platform-core/platform-api';
-import { Effect, Schema } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { Command, Query } from 'effect/ui';
 import { ApiFailure } from '#domain/errors';
 import { ConsoleClient } from '../api/ConsoleClient.ts';
 import { AnalyticsTag } from './analytics.ts';
 import { stageMemory } from './remembered.ts';
-import { apiWindow, ConsoleTag, followLive, WindowArgs, WindowTag } from './window.ts';
+import { apiWindow, ConsoleTag, followLive, WindowArgs } from './window.ts';
 
 /** Sessions one read lists (the API's most). */
 export const SESSIONS_LIMIT = 100;
@@ -30,8 +31,17 @@ export const SESSIONS_LIMIT = 100;
 export const SessionShape = Schema.Struct({
   replay: Schema.Boolean,
   recorded: Schema.NullOr(Schema.Struct({ width: Schema.Finite, height: Schema.Finite })),
-  /** Every row is one line, whatever it shows, so their count is the timeline's height. */
-  timeline: Schema.NullOr(Schema.Struct({ rows: Schema.Finite })),
+  timeline: Schema.NullOr(
+    Schema.Struct({
+      rows: Schema.Finite,
+      /**
+       * What only the recording says, which is read last: when there were clicks, each a row of the
+       * timeline between the others, and the idle time the journey has.
+       */
+      clicks: Schema.optional(Schema.Array(Schema.Finite)),
+      idle: Schema.optional(Schema.Array(Schema.Struct({ from: Schema.Finite, to: Schema.Finite }))),
+    }),
+  ),
 });
 export type SessionShape = typeof SessionShape.Type;
 export const sessionShapes = stageMemory('session', SessionShape);
@@ -57,30 +67,48 @@ export const RememberReplays = Command.make(
 export const hasSessionFilters = (f: SessionFilters | undefined): f is SessionFilters =>
   f !== undefined && Object.values(f).some((v) => v !== undefined && v !== '' && v !== false);
 
+const SessionsRead = Schema.Struct({
+  ...SessionsResponse.fields,
+  /** The window and filters it answers (`sessionsAsked`): one is held while the next is read. */
+  asked: Schema.String,
+});
+
+export const sessionsAsked = (args: {
+  readonly window: WindowArgs;
+  readonly f?: SessionFilters | undefined;
+}): string =>
+  JSON.stringify([
+    apiWindow(args.window),
+    hasSessionFilters(args.f) ? Object.entries(args.f).toSorted(([a], [b]) => a.localeCompare(b)) : [],
+  ]);
+
 /** The newest sessions in the window that match the filters (Logs Insights). */
 export class ListSessions extends Query.Service<ListSessions>()('console/sessions/ListSessions', {
   args: { app: AppName, stage: StageName, window: WindowArgs, f: Schema.optional(SessionFilters) },
-  success: SessionsResponse,
+  success: SessionsRead,
   error: ApiFailure,
   staleTime: '1 minute',
   refetchInterval: followLive,
-  tags: [ConsoleTag, WindowTag, AnalyticsTag],
+  tags: [ConsoleTag, AnalyticsTag],
 }) {
   static readonly layer = this.toLayer(
     Effect.map(
       ConsoleClient,
       ({ api, call }) =>
         ({ app, stage, window, f }) =>
-          call(
-            api.analytics.sessions({
-              params: { app },
-              query: {
-                stage,
-                ...apiWindow(window),
-                ...(hasSessionFilters(f) ? { f } : {}),
-                limit: SESSIONS_LIMIT,
-              },
-            }),
+          Effect.map(
+            call(
+              api.analytics.sessions({
+                params: { app },
+                query: {
+                  stage,
+                  ...apiWindow(window),
+                  ...(hasSessionFilters(f) ? { f } : {}),
+                  limit: SESSIONS_LIMIT,
+                },
+              }),
+            ),
+            (answer) => ({ ...answer, asked: sessionsAsked({ window, f }) }),
           ),
     ),
   );
@@ -88,6 +116,12 @@ export class ListSessions extends Query.Service<ListSessions>()('console/session
 
 /** A session's range: epoch ms that cover it. */
 export const SessionWindow = { from: Schema.Finite, to: Schema.Finite };
+
+/** How far either side of a moment of it a session's lines are read: a session lasts a day at most. */
+const AROUND = SESSION_MAX_MS + 3_600_000;
+
+/** The range that covers a session, from a moment of it. */
+export const sessionAround = (at: number) => ({ from: at - AROUND, to: at + AROUND });
 
 const session = { app: AppName, stage: StageName, sid: Schema.String, ...SessionWindow };
 
@@ -140,3 +174,5 @@ export class GetReplay extends Query.Service<GetReplay>()('console/sessions/GetR
     ),
   );
 }
+
+export const SessionsLive = Layer.mergeAll(ListSessions.layer, GetSession.layer, GetReplay.layer);

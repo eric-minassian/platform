@@ -1,0 +1,168 @@
+/* A titled box of a few rows (`features/overview/Card.ts`), for the overview, Traffic and an event. */
+@layer components {
+  /* ── A card (`features/overview/Card.ts`) ────────────────────────────────── */
+  .ov-card {
+    overflow: hidden;
+  }
+  .ov-card-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 46px;
+    padding: 8px 12px 8px 14px;
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .ov-card-head > .panel-title {
+    flex: none;
+  }
+  .ov-count {
+    color: var(--text-2);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+  .ov-note {
+    overflow: hidden;
+    min-width: 0;
+    color: var(--text-2);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ov-beside {
+    display: inline-grid;
+    flex: none;
+    margin-left: -2px;
+  }
+  .ov-card-end {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 14px;
+    margin-left: auto;
+  }
+
+  /* ── The rail's rows: what it is, a line about it, how long ago ──────────── */
+  .ov-list {
+    overflow: hidden;
+  }
+  /* Rows still being read can be shorter than they were: what the list leaves out keeps to its foot. */
+  .ov-reading {
+    display: flex;
+    flex-direction: column;
+  }
+  .ov-reading > .ov-more {
+    margin-top: auto;
+  }
+  .ov-row {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 10px;
+    padding: 10px 14px;
+    color: var(--text);
+    font-size: 13px;
+    line-height: 17px;
+    transition: background var(--motion-fast) var(--ease-responsive);
+  }
+  .ov-row + .ov-row {
+    box-shadow: inset 0 1px 0 var(--divider-2);
+  }
+  a.ov-row:hover {
+    background: var(--hover);
+  }
+  a.ov-row:focus-visible,
+  .ov-res:focus-visible,
+  .ov-more:focus-visible {
+    border-radius: 4px;
+    outline-offset: -2px;
+  }
+  .ov-row-mark {
+    display: grid;
+    height: 17px;
+    place-items: center;
+    overflow: hidden;
+    color: var(--text-2);
+  }
+  .ov-row[data-firing] > .ov-row-mark {
+    color: var(--bad);
+  }
+  .ov-row-text {
+    display: grid;
+    gap: 1px;
+    min-width: 0;
+  }
+  .ov-row-line,
+  .ov-row-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ov-row-line > b {
+    color: var(--heading);
+    font-weight: 500;
+  }
+  .ov-row-sub {
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .ov-row-sub .mono {
+    font-size: 11.5px;
+  }
+
+  /* What was done: who did it, as the Activity page says it, on two lines. */
+  .ov-card[data-part='activity'] .ov-row {
+    grid-template-columns: 22px minmax(0, 1fr) auto;
+    padding-block: 9px;
+  }
+  .ov-card[data-part='activity'] .ov-row-mark {
+    height: 22px;
+    margin-top: -2px;
+    overflow: visible;
+  }
+
+  /* ── The live deployment: its facts in two columns, its source under both ── */
+  .ov-card[data-part='live'] {
+    container: ov-live / inline-size;
+  }
+
+  /* ── The last day: its figures are the chart's tabs ──────────────────────── */
+  .ov-card[data-part='day'] .ov-failed {
+    border-bottom: 1px solid var(--divider-2);
+  }
+  .ov-chart {
+    padding: 12px 16px 14px 12px;
+  }
+
+  /* ── The parts: what each holds and how it was used ──────────────────────── */
+  .ov-card[data-part='resources'] {
+    container: ov-res / inline-size;
+  }
+  @media (max-width: 767px) {
+    .ov-card[data-part='live'] {
+      order: 1;
+    }
+    .ov-card[data-part='issues'] {
+      order: 2;
+    }
+    .ov-card[data-part='day'] {
+      order: 3;
+    }
+    .ov-card[data-part='stages'] {
+      order: 4;
+    }
+    .ov-card[data-part='resources'] {
+      order: 5;
+    }
+    .ov-card[data-part='activity'] {
+      order: 6;
+    }
+    .ov-card[data-part='cost'] {
+      order: 7;
+    }
+    .ov-card-head > .ov-note,
+    .ov-chart-note,
+    .ov-live-more {
+      display: none;
+    }
+  }
+}

@@ -2,7 +2,8 @@ import { execFile } from 'node:child_process';
 import { cpSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
 import { unzipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import { buildApp, ENTRY_SHIM } from '../src/build.ts';
@@ -13,7 +14,25 @@ import { copyFixture, SDK_STUBS, tempDir } from './helpers.ts';
 describe('buildApp', () => {
   it('produces server, worker, static and manifest artifacts', async () => {
     const root = copyFixture('basic-app');
-    const { manifest, files } = await buildApp({ cwd: root, resolveOverrides: SDK_STUBS, quiet: true });
+    const { manifest, files, steps } = await buildApp({
+      cwd: root,
+      resolveOverrides: SDK_STUBS,
+      quiet: true,
+    });
+
+    // What the deployment says about its build, in this order whichever part finished first.
+    const size = String.raw`\d+(\.\d)? k?B`;
+    const code = expect.stringMatching(new RegExp(`^${size} of code, ${size} zipped$`)) as unknown;
+    const ms = expect.any(Number) as unknown;
+    expect(steps).toEqual([
+      { name: 'server', ms, note: code },
+      { name: 'worker', ms, note: code },
+      {
+        name: 'static',
+        ms,
+        note: expect.stringMatching(new RegExp(`^2 files, ${size} zipped$`)) as unknown,
+      },
+    ]);
 
     expect(manifest.name).toBe('basic-app');
     expect(Object.keys(files).toSorted()).toEqual([
@@ -293,6 +312,29 @@ describe('buildApp', () => {
     const first = readFileSync(a.files['static.zip']!);
     const b = await buildApp({ cwd: root, resolveOverrides: SDK_STUBS, quiet: true });
     expect(Buffer.compare(first, readFileSync(b.files['static.zip']!))).toBe(0);
+  });
+
+  it('leaves the control plane’s API out of an app, which would evaluate it on every cold start', async () => {
+    const { metafile } = await build({
+      absWorkingDir: fileURLToPath(new URL('../../../templates/app/', import.meta.url)),
+      entryPoints: ['src/server.ts', 'src/worker.ts'],
+      outdir: 'out',
+      bundle: true,
+      splitting: true,
+      format: 'esm',
+      platform: 'node',
+      write: false,
+      metafile: true,
+      external: ['@aws-sdk/*', '@smithy/*'],
+    });
+    const bundled = Object.values(metafile.outputs).flatMap(({ inputs }) =>
+      Object.entries(inputs).flatMap(([file, { bytesInOutput }]) => (bytesInOutput > 0 ? [file] : [])),
+    );
+    const core = (module: string) =>
+      expect.stringMatching(new RegExp(`/core/src/${module}\\.ts$`)) as unknown;
+    expect(bundled).toContainEqual(core('manifest'));
+    for (const module of ['api', 'platform-api', 'analytics-api'])
+      expect(bundled).not.toContainEqual(core(module));
   });
 
   it('explains missing entries', async () => {
