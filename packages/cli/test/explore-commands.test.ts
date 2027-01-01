@@ -10,7 +10,7 @@ import {
   lineTime,
   logFilters,
 } from '../src/commands/observe.ts';
-import { fakePlat, type Sent } from './helpers.ts';
+import { fakePlat, refusal, type Sent } from './helpers.ts';
 
 const plain = stripVTControlCharacters;
 
@@ -167,6 +167,30 @@ describe('requests', () => {
       'POST https://api.test/v1/apps/shop/insights {"stage":"prod","query":"fields @message","from":"…","to":"…"}',
       'GET https://api.test/v1/apps/shop/errors/0a1b2c3d/occurrences?stage=prod&from=…&to=…',
     ]);
+  });
+});
+
+describe('plat data', () => {
+  const options = ['--app', 'shop', '--api-url', 'https://api.test'];
+
+  it('asks for a partition by its key’s fields', async () => {
+    const plat = fakePlat(() => Response.json({ items: [{ id: '1' }] }));
+    await plat.run('data', 'todos', '--partition', 'userId=u 1', 'kind.of=a=b', ...options);
+    expect(plat.exitCode).toBeUndefined();
+    expect(plat.sent[0]?.url.pathname).toBe('/v1/apps/shop/data/items');
+    expect(plat.sent[0]?.url.searchParams.get('partition')).toBe('userId=u+1&kind.of=a%3Db');
+    expect(plat.io.out).toContain('{"id":"1"}');
+
+    await plat.run('data', 'todos', ...options);
+    expect(plat.sent[0]?.url.searchParams.has('partition')).toBe(false);
+  });
+
+  it('fails with what the API says of a field that isn’t the key’s', async () => {
+    const message = 'a query of todos takes a value for userId, and none for owner';
+    const plat = fakePlat(() => refusal(400, 'bad_request', message));
+    await plat.run('data', 'todos', '--partition', 'owner=u1', ...options);
+    expect(plat.exitCode).toBeGreaterThan(0);
+    expect(plat.io.err).toContain(message);
   });
 });
 

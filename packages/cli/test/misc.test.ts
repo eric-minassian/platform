@@ -69,9 +69,13 @@ describe('time and output helpers', () => {
     expect(table([{ a: 1, bb: 'x' }]).split('\n')[1]).toBe('1  x ');
   });
 
-  it('encodes partition filters', () => {
-    expect(Effect.runSync(parsePartition(['userId=u 1', 'kind=a=b']))).toBe('userId=u+1&kind=a%3Db');
+  it('reads a partition’s values', () => {
+    expect(Effect.runSync(parsePartition(['userId=u 1', 'kind=a=b']))).toEqual({
+      userId: 'u 1',
+      kind: 'a=b',
+    });
     expect(() => Effect.runSync(parsePartition(['oops']))).toThrow(/key=value/);
+    expect(() => Effect.runSync(parsePartition(['a=1', 'a=2']))).toThrow(/takes one value for a/);
   });
 
   it('tells a stage without a database from an empty one', () => {

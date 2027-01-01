@@ -1,18 +1,28 @@
 import { assert, describe, it } from '@effect/vitest';
-import { type AppRecord, type AppSummary, type LogLine, MIN_SDK_VERSION } from '@ericminassian/platform-core';
+import {
+  type AppRecord,
+  type AppSummary,
+  documentMapper,
+  type LogLine,
+  MIN_SDK_VERSION,
+  names,
+} from '@ericminassian/platform-core';
 import { captureTelemetry } from '@ericminassian/platform/testing';
 import { Effect, Stream } from 'effect';
 import { SignJWT } from 'jose';
 import { beforeEach } from 'vitest';
 import { AwsError } from '../src/aws/error.ts';
+import { memoryDynamo } from '../src/aws/memory.ts';
 import {
   api,
   ciToken,
+  dataOver,
   githubApp,
   liveDeployment,
   memoryState,
   platform,
   prodStage,
+  seedDefinition,
   shop,
   type TestServices,
   testServices,
@@ -280,6 +290,49 @@ describe('authentication', () => {
         down: ['shop'],
         cost: { total: null, shared: null },
       });
+    }),
+  );
+});
+
+describe('documents', () => {
+  it.effect('takes a partition’s values as URL-encoded pairs, as published CLIs send them', () =>
+    Effect.gen(function* () {
+      const notes = { name: 'notes', partition: ['owner', 'kind.of'], sort: ['id'], indexes: [] };
+      const db = memoryDynamo();
+      const note = (owner: string, id: string) => ({ owner, 'kind.of': 'a=b', id });
+      for (const n of [note('u 1', '1'), note('u 1', '2'), note('u2', '3')])
+        db.put(names.table('shop', 'prod'), documentMapper(notes).toItem(n));
+      seedDefinition(db, notes);
+      const { request, signIn } = yield* setup({
+        data: dataOver(db),
+        store: memoryState({ apps: [shop], stages: [prodStage()] }, db),
+      });
+      const headers = yield* signIn('bob');
+      const read = (pairs: string) =>
+        request(`/v1/apps/shop/data/items?collection=notes&partition=${encodeURIComponent(pairs)}`, {
+          headers,
+        });
+
+      const found = yield* read('owner=u+1&kind.of=a%3Db');
+      assert.strictEqual(found.status, 200);
+      const { items } = (yield* json(found)) as { items: ReadonlyArray<{ id: string; _key: unknown }> };
+      assert.deepStrictEqual(
+        items.map((i) => [i.id, i._key]),
+        [
+          ['1', { pk: 'notes#u 1#a=b', sk: '1' }],
+          ['2', { pk: 'notes#u 1#a=b', sk: '2' }],
+        ],
+      );
+
+      for (const [pairs, message] of [
+        ['owner=u2', 'a query of notes takes a value for owner, kind.of'],
+        ['owner=u2&kind.of=a&id=3', 'a query of notes takes a value for owner, kind.of, and none for id'],
+        ['owner=u2&owner=u3', 'partition has more than one value for owner'],
+      ] as const) {
+        const refused = yield* read(pairs);
+        assert.strictEqual(refused.status, 400, pairs);
+        assert.deepStrictEqual(yield* json(refused), { error: { code: 'bad_request', message } });
+      }
     }),
   );
 });

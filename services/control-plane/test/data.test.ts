@@ -129,6 +129,7 @@ const using = (db: MemoryDynamo, wrap?: (send: FakeSend) => FakeSend) => {
 const documents = (page: { readonly documents: ReadonlyArray<{ readonly document: Doc }> }) =>
   page.documents.map((d) => d.document);
 const key = (at: string, sourceId = 's1') => ({ pk: `items#${sourceId}`, sk: at });
+const partitions = (...all: ReadonlyArray<DataQueryRequest['partition']>) => all;
 const messageOf = <A, E extends { readonly message: string }>(call: Effect.Effect<A, E>) =>
   Effect.map(Effect.flip(call), (e) => e.message);
 
@@ -141,7 +142,7 @@ describe('a stage without a table', () => {
         collections: [],
       });
       assert.strictEqual(sent[0]?.input.TableName, 'todo--prod');
-      for (const partition of [undefined, 'userId=1']) {
+      for (const partition of partitions(undefined, { pk: '1' }, { userId: '1' })) {
         const error = yield* Effect.flip(
           use((d) => d.items({ app: 'todo', stage: 'pr-3', collection: 'todos', partition })),
         );
@@ -249,13 +250,34 @@ describe('items', () => {
         LastEvaluatedKey: { pk: 'todos#u1', sk: '1' },
       }));
       const page = yield* use((d) =>
-        d.items({ app: 'todo', stage: 'prod', collection: 'todos', partition: 'u1', limit: 1 }),
+        d.items({ app: 'todo', stage: 'prod', collection: 'todos', partition: { pk: 'u1' }, limit: 1 }),
       );
       assert.deepStrictEqual(page.items, [{ title: 'milk', _key: { pk: 'todos#u1', sk: '1' } }]);
       yield* use((d) =>
         d.items({ app: 'todo', stage: 'prod', collection: 'todos', cursor: page.cursor, limit: 1 }),
       );
       assert.deepStrictEqual(sent[1]?.input.ExclusiveStartKey, { pk: 'todos#u1', sk: '1' });
+    }),
+  );
+
+  it.effect('reads a partition by its fields, and refuses others than its key’s', () =>
+    Effect.gen(function* () {
+      const { run } = using(table([item('1'), item('2'), item('9', { sourceId: 's2' })]));
+      const items = (partition: DataQueryRequest['partition'], cursor?: string) =>
+        run((d) => d.items({ app: 'shop', stage: 'prod', collection: 'items', partition, cursor, limit: 1 }));
+      const first = yield* items({ sourceId: 's1' });
+      const second = yield* items({ sourceId: 's1' }, first.cursor);
+      assert.deepStrictEqual(
+        [...first.items, ...second.items].map((i) => i._key),
+        [key('1'), key('2')],
+      );
+      assert.deepStrictEqual((yield* items({ sourceId: 'none' })).items, []);
+      assert.strictEqual(
+        yield* messageOf(items({ sourceId: 's1', tag: 'web' })),
+        'a query of items takes a value for sourceId, and none for tag',
+      );
+      for (const partition of partitions({}, { sourceId: '' }))
+        assert.strictEqual(yield* messageOf(items(partition)), 'a query of items takes a value for sourceId');
     }),
   );
 });
@@ -309,8 +331,14 @@ describe('query', () => {
         filters: [{ field: 'tag', op: 'eq', value: 'web' }],
       });
       assert.deepStrictEqual([page.read.mode, documents(page).map((d) => d.at)], ['query', ['5', '3', '1']]);
-      const e = yield* Effect.flip(query({ partition: { sourceId: 's1' } }));
-      assert.strictEqual(e._tag, 'BadRequest');
+      for (const partition of partitions({ sourceId: 's1' }, { pk: '' })) {
+        const e = yield* Effect.flip(query({ partition }));
+        assert.strictEqual(e._tag, 'BadRequest');
+        assert.include(
+          e.message,
+          "until then a partition is read by its key's values joined by #, given as pk",
+        );
+      }
     }),
   );
 
@@ -430,7 +458,7 @@ describe('query', () => {
       const partition = { sourceId: 's1' };
       assert.strictEqual(
         yield* messageOf(query({ partition: { tag: 'web' } })),
-        'a query of items takes a value for sourceId',
+        'a query of items takes a value for sourceId, and none for tag',
       );
       assert.strictEqual(
         yield* messageOf(query({ index: 'byScore', partition })),
