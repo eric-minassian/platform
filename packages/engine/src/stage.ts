@@ -34,6 +34,7 @@ import {
   IAM_APP_PATH,
   injectAgentTag,
   isJobSchedule,
+  isPreviewStage,
   JOB_MARKER,
   LOCAL_STAGE,
   LOG_RETENTION_DAYS,
@@ -850,6 +851,8 @@ const setUpStage = Effect.fn('setUpStage')(function* (p: {
         clientId,
         name: names.userPoolClient(app, stage),
         branding: loginBranding({ app, domain: platform.domain }),
+        // A preview is still worth having with its sign-in page down; any other stage isn't.
+        optional: isPreviewStage(stage),
       });
     return {
       mode: platform.target === 'emulator' ? 'local' : 'cognito',

@@ -2,8 +2,9 @@ import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
 import { ensureLoginBranding } from '../src/drivers/cognito.ts';
+import { DeployRejected } from '../src/errors.ts';
 import { type LoginBranding, loginBranding } from '../src/login-branding.ts';
-import { asCommand, fakeAws as testAws } from './support.ts';
+import { asCommand, awsError, fakeAws as testAws, rejection } from './support.ts';
 
 const branding = loginBranding({ app: 'encore', domain: 'ericminassian.com' });
 const text = (b: LoginBranding, category: string, mode: string) => {
@@ -158,6 +159,7 @@ describe('ensureLoginBranding', () => {
     const calls: Array<{ name: string; input: In }> = [];
     const logs: string[] = [];
     let ids = 0;
+    const pool = { full: false };
     // Like Cognito: what comes back is a copy of what was sent, never the same objects.
     const copy = (s: Style): Style => ({
       ...s,
@@ -189,6 +191,11 @@ describe('ensureLoginBranding', () => {
       },
       CreateManagedLoginBrandingCommand: (i) => {
         if (style) throw Object.assign(new Error('exists'), { name: 'ManagedLoginBrandingExistsException' });
+        if (pool.full)
+          throw awsError(
+            'LimitExceededException',
+            'The number of ManagedLoginBrandings in User Pool pool has reached the maximum quota of 20',
+          );
         style = fromInput(i, `style-${++ids}`);
         return {};
       },
@@ -216,10 +223,18 @@ describe('ensureLoginBranding', () => {
       },
     };
     const ctx = testAws((call) => client.send(asCommand(call)), { onLog: (e) => logs.push(e.msg) });
-    const ensure = (b: LoginBranding = branding) =>
-      ctx.run(ensureLoginBranding({ userPoolId: 'pool', clientId: 'c1', name: 'encore--prod', branding: b }));
+    const ensure = (b: LoginBranding = branding, optional = false) =>
+      ctx.run(
+        ensureLoginBranding({
+          userPoolId: 'pool',
+          clientId: 'c1',
+          name: 'encore--prod',
+          branding: b,
+          optional,
+        }),
+      );
     const writes = () => calls.map((c) => c.name).filter((n) => !n.startsWith('Describe'));
-    return { ensure, calls, writes, logs, style: () => style };
+    return { ensure, calls, writes, logs, pool, style: () => style };
   }
 
   it.effect('creates a style for a client without one', () =>
@@ -288,6 +303,39 @@ describe('ensureLoginBranding', () => {
       expect(f.style()?.assets.map((a) => a.Category)).not.toContain('PAGE_BACKGROUND');
       yield* f.ensure();
       expect(f.writes()).toHaveLength(2);
+    }),
+  );
+
+  it.effect('refuses a style the full pool has no room for, or goes on without an optional one', () =>
+    Effect.gen(function* () {
+      const f = fakeCognito();
+      f.pool.full = true;
+      const refusal = yield* rejection(f.ensure());
+      expect(refusal).toThrow(/sign-in page can't open.*the 20 Cognito allows.*Destroy unused previews/);
+      expect(refusal).toThrow(DeployRejected);
+      expect(f.logs).toEqual([]);
+
+      yield* f.ensure(branding, true);
+      expect(f.logs).toEqual([expect.stringMatching(/sign-in page can't open.*Destroy unused previews/)]);
+      expect(f.style()).toBeUndefined();
+
+      // The next deploy styles it, once another stage's style has gone.
+      f.pool.full = false;
+      yield* f.ensure(branding, true);
+      expect(f.style()).toMatchObject({ settings: branding.settings });
+      expect(f.logs.at(-1)).toBe('styled managed login');
+    }),
+  );
+
+  it.effect('fails on any other error, for an optional style too', () =>
+    Effect.gen(function* () {
+      const ctx = testAws(({ name }) => {
+        throw awsError(
+          name.startsWith('Describe') ? 'ResourceNotFoundException' : 'InvalidParameterException',
+        );
+      });
+      const spec = { userPoolId: 'pool', clientId: 'c1', name: 'encore--pr-7', branding, optional: true };
+      expect(yield* rejection(ctx.run(ensureLoginBranding(spec)))).toThrow('InvalidParameterException');
     }),
   );
 });
