@@ -1,12 +1,11 @@
 import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from '@effect/vitest';
 import { Effect } from 'effect';
-import { ensureLoginBranding } from '../src/drivers/cognito.ts';
-import { DeployRejected } from '../src/errors.ts';
+import { convergeLoginStyles, ensureLoginStyle } from '../src/drivers/cognito.ts';
 import { type LoginBranding, loginBranding } from '../src/login-branding.ts';
-import { asCommand, awsError, fakeAws as testAws, rejection } from './support.ts';
+import { awsError, fakeAws as testAws, rejection } from './support.ts';
 
-const branding = loginBranding({ app: 'encore', domain: 'ericminassian.com' });
+const branding = loginBranding({ domain: 'ericminassian.com' });
 const text = (b: LoginBranding, category: string, mode: string) => {
   const asset = b.assets.find((a) => a.Category === category && a.ColorMode === mode);
   if (!asset) throw new Error(`no ${category} ${mode}`);
@@ -19,33 +18,31 @@ const svgSize = (svg: string) => {
 };
 
 describe('login branding', () => {
-  it('has a favicon, header logo and form logo for each color mode', () => {
+  it('has a favicon and header logo for each color mode, and nothing of an app’s own', () => {
     expect(branding.assets.map((a) => `${a.Category} ${a.ColorMode} ${a.Extension}`).toSorted()).toEqual([
       'FAVICON_ICO DARK ICO',
       'FAVICON_ICO LIGHT ICO',
       'FAVICON_SVG DARK SVG',
       'FAVICON_SVG LIGHT SVG',
-      'FORM_LOGO DARK SVG',
-      'FORM_LOGO LIGHT SVG',
       'PAGE_HEADER_LOGO DARK SVG',
       'PAGE_HEADER_LOGO LIGHT SVG',
     ]);
-    expect(text(branding, 'FORM_LOGO', 'LIGHT')).toContain('fill="#171717"');
-    expect(text(branding, 'FORM_LOGO', 'DARK')).toContain('fill="#ededed"');
+    expect(text(branding, 'PAGE_HEADER_LOGO', 'LIGHT')).toContain('fill="#171717"');
+    expect(text(branding, 'PAGE_HEADER_LOGO', 'DARK')).toContain('fill="#ededed"');
   });
 
-  it('keeps every logo within the 1:1 to 4:1 Cognito accepts, for short and long names', () => {
-    for (const app of ['abc', 'encore', 'a-thirty-character-app-name-xy']) {
-      const b = loginBranding({ app, domain: 'ericminassian.com' });
-      for (const category of ['FORM_LOGO', 'PAGE_HEADER_LOGO', 'FAVICON_SVG']) {
+  it('keeps every logo within the 1:1 to 4:1 Cognito accepts, for short and long domains', () => {
+    for (const domain of ['a.co', 'ericminassian.com', 'apps.a-rather-long-company-name.example.com']) {
+      const b = loginBranding({ domain });
+      for (const category of ['PAGE_HEADER_LOGO', 'FAVICON_SVG']) {
         const { width, height } = svgSize(text(b, category, 'LIGHT'));
-        expect(width / height, `${category} for ${app}`).toBeGreaterThanOrEqual(1);
-        expect(width / height, `${category} for ${app}`).toBeLessThanOrEqual(4);
+        expect(width / height, `${category} for ${domain}`).toBeGreaterThanOrEqual(1);
+        expect(width / height, `${category} for ${domain}`).toBeLessThanOrEqual(4);
       }
     }
   });
 
-  it('draws names as paths, with nothing outside the SVG elements Cognito allows', () => {
+  it('draws the domain as paths, with nothing outside the SVG elements Cognito allows', () => {
     for (const a of branding.assets.filter((x) => x.Extension === 'SVG')) {
       const elements = new Set(
         [
@@ -60,21 +57,18 @@ describe('login branding', () => {
       ).toBe(true);
     }
     // One path per letter.
-    expect(text(branding, 'FORM_LOGO', 'LIGHT').match(/<path /g)).toHaveLength('encore'.length);
     expect(text(branding, 'PAGE_HEADER_LOGO', 'LIGHT').match(/<path /g)).toHaveLength(
       'ericminassian.com'.length,
     );
   });
 
   it('lowercases the domain and refuses a character it has no outline for', () => {
-    expect(loginBranding({ app: 'encore', domain: 'EricMinassian.com' })).toEqual(branding);
-    expect(() => loginBranding({ app: 'Encore', domain: 'ericminassian.com' })).toThrow(
-      'no outline for "E" in "Encore"',
-    );
+    expect(loginBranding({ domain: 'EricMinassian.com' })).toEqual(branding);
+    expect(() => loginBranding({ domain: 'münchen.de' })).toThrow('no outline for "ü" in "münchen.de"');
   });
 
   it('is the same every time, so an unchanged style costs nothing', () => {
-    expect(loginBranding({ app: 'encore', domain: 'ericminassian.com' })).toEqual(branding);
+    expect(loginBranding({ domain: 'ericminassian.com' })).toEqual(branding);
   });
 
   it("follows the device's color mode, with a header and no card", () => {
@@ -86,7 +80,7 @@ describe('login branding', () => {
     });
     expect(s.components?.pageHeader).toMatchObject({ logo: { enabled: true, location: 'START' } });
     expect(s.components?.form).toMatchObject({
-      logo: { enabled: true },
+      logo: { enabled: false },
       lightMode: { backgroundColor: 'ffffffff', borderColor: 'ffffff00' },
       darkMode: { backgroundColor: '0a0a0aff', borderColor: '0a0a0a00' },
     });
@@ -145,197 +139,255 @@ function decodePng(png: Buffer, size: number) {
   };
 }
 
-describe('ensureLoginBranding', () => {
-  type In = Record<string, unknown>;
+describe('the pool’s login styles', () => {
   interface Style {
-    id: string;
+    name?: string;
     cognito: boolean;
     settings: unknown;
     assets: Array<{ Category: string; ColorMode: string; Extension: string; Bytes: Uint8Array }>;
+    clients: Set<string>;
+    created: number;
   }
-
-  /** A pool with one client, `c1`, and the style it starts with. */
-  function fakeCognito(initial?: Partial<Style>) {
-    const calls: Array<{ name: string; input: In }> = [];
-    const logs: string[] = [];
-    let ids = 0;
-    const pool = { full: false };
-    // Like Cognito: what comes back is a copy of what was sent, never the same objects.
-    const copy = (s: Style): Style => ({
-      ...s,
-      settings: JSON.parse(JSON.stringify(s.settings ?? null)) as unknown,
-      assets: s.assets.map((a) => ({ ...a, Bytes: new Uint8Array(a.Bytes) })),
-    });
-    let style: Style | undefined = initial
-      ? copy({ id: `style-${++ids}`, cognito: false, settings: null, assets: [], ...initial })
-      : undefined;
-    const fromInput = (i: In, id: string): Style =>
-      copy({
-        id,
-        cognito: Boolean(i.UseCognitoProvidedValues),
-        settings: i.Settings ?? null,
-        assets: (i.Assets ?? []) as Style['assets'],
-      });
-    const handlers: Record<string, (i: In) => unknown> = {
-      DescribeManagedLoginBrandingByClientCommand: () => {
-        if (!style) throw Object.assign(new Error('no style'), { name: 'ResourceNotFoundException' });
-        const s = copy(style);
-        return {
-          ManagedLoginBranding: {
-            ManagedLoginBrandingId: s.id,
-            UseCognitoProvidedValues: s.cognito,
-            ...(s.settings === null ? {} : { Settings: s.settings }),
-            Assets: s.assets,
-          },
-        };
-      },
-      CreateManagedLoginBrandingCommand: (i) => {
-        if (style) throw Object.assign(new Error('exists'), { name: 'ManagedLoginBrandingExistsException' });
-        if (pool.full)
-          throw awsError(
-            'LimitExceededException',
-            'The number of ManagedLoginBrandings in User Pool pool has reached the maximum quota of 20',
-          );
-        style = fromInput(i, `style-${++ids}`);
-        return {};
-      },
-      UpdateManagedLoginBrandingCommand: (i) => {
-        if (!style || i.ManagedLoginBrandingId !== style.id) throw new Error('no such style');
-        // Settings are replaced; assets merge by category and color mode.
-        const sent = fromInput(i, style.id);
-        const key = (a: Style['assets'][number]) => `${a.Category}/${a.ColorMode}`;
-        const kept = style.assets.filter((a) => !sent.assets.some((b) => key(a) === key(b)));
-        style = { ...sent, assets: [...kept, ...sent.assets] };
-        return {};
-      },
-      DeleteManagedLoginBrandingCommand: (i) => {
-        if (!style || i.ManagedLoginBrandingId !== style.id) throw new Error('no such style');
-        style = undefined;
-        return {};
-      },
-    };
-    const client = {
-      send: async (cmd: { constructor: { name: string }; input: In }) => {
-        calls.push({ name: cmd.constructor.name, input: cmd.input });
-        const handler = handlers[cmd.constructor.name];
-        if (!handler) throw new Error(`unexpected ${cmd.constructor.name}`);
-        return handler(cmd.input);
-      },
-    };
-    const ctx = testAws((call) => client.send(asCommand(call)), { onLog: (e) => logs.push(e.msg) });
-    const ensure = (b: LoginBranding = branding, optional = false) =>
-      ctx.run(
-        ensureLoginBranding({
-          userPoolId: 'pool',
-          clientId: 'c1',
-          name: 'encore--prod',
-          branding: b,
-          optional,
-        }),
-      );
-    const writes = () => calls.map((c) => c.name).filter((n) => !n.startsWith('Describe'));
-    return { ensure, calls, writes, logs, pool, style: () => style };
-  }
-
-  it.effect('creates a style for a client without one', () =>
-    Effect.gen(function* () {
-      const f = fakeCognito();
-      yield* f.ensure();
-      expect(f.writes()).toEqual(['CreateManagedLoginBrandingCommand']);
-      expect(f.calls[1]?.input).toMatchObject({
-        UserPoolId: 'pool',
-        ClientId: 'c1',
-        UseCognitoProvidedValues: false,
-      });
-      expect(f.logs).toEqual(['styled managed login']);
-    }),
-  );
-
-  it.effect('leaves a style that already matches alone', () =>
-    Effect.gen(function* () {
-      const f = fakeCognito();
-      yield* f.ensure();
-      yield* f.ensure();
-      expect(f.writes()).toEqual(['CreateManagedLoginBrandingCommand']);
-    }),
-  );
-
-  it.effect("restyles a client on Cognito's own style in place", () =>
-    Effect.gen(function* () {
-      const f = fakeCognito({ cognito: true });
-      yield* f.ensure();
-      expect(f.writes()).toEqual(['UpdateManagedLoginBrandingCommand']);
-      expect(f.calls[1]?.input).toMatchObject({
-        ManagedLoginBrandingId: 'style-1',
-        UseCognitoProvidedValues: false,
-      });
-      expect(f.style()).toMatchObject({ id: 'style-1', cognito: false, settings: branding.settings });
-      expect(f.logs).toEqual(['restyled managed login']);
-    }),
-  );
-
-  it.effect('updates changed settings or a changed asset', () =>
-    Effect.gen(function* () {
-      const f = fakeCognito();
-      yield* f.ensure();
-      yield* f.ensure({ ...branding, settings: { categories: { global: { colorSchemeMode: 'LIGHT' } } } });
-      yield* f.ensure(loginBranding({ app: 'encore', domain: 'example.com' }));
-      expect(f.writes()).toEqual([
-        'CreateManagedLoginBrandingCommand',
-        'UpdateManagedLoginBrandingCommand',
-        'UpdateManagedLoginBrandingCommand',
-      ]);
-      expect(f.style()?.settings).toEqual(branding.settings);
-    }),
-  );
-
-  it.effect('recreates a style holding an asset it no longer has, since an update would keep it', () =>
-    Effect.gen(function* () {
-      const stray = {
-        Category: 'PAGE_BACKGROUND',
+  const shared = {
+    settings: branding.settings as Record<string, unknown>,
+    // As the fake (and Cognito) gives them back.
+    assets: branding.assets.map((a) => ({ ...a, Bytes: new Uint8Array(a.Bytes) })),
+  };
+  /** What a stage's own style was, before they shared one: the app's name over the form. */
+  const own = (app: string) => ({
+    settings: { ...shared.settings, app },
+    assets: [
+      ...shared.assets,
+      {
+        Category: 'FORM_LOGO',
         ColorMode: 'LIGHT',
         Extension: 'SVG',
-        Bytes: Buffer.from('<svg/>'),
-      };
-      const f = fakeCognito({ settings: branding.settings, assets: [...branding.assets, stray] });
-      yield* f.ensure();
-      expect(f.writes()).toEqual(['DeleteManagedLoginBrandingCommand', 'CreateManagedLoginBrandingCommand']);
-      expect(f.style()?.assets.map((a) => a.Category)).not.toContain('PAGE_BACKGROUND');
-      yield* f.ensure();
-      expect(f.writes()).toHaveLength(2);
-    }),
-  );
+        Bytes: Buffer.from(`<svg>${app}</svg>`),
+      },
+    ],
+  });
 
-  it.effect('refuses a style the full pool has no room for, or goes on without an optional one', () =>
-    Effect.gen(function* () {
-      const f = fakeCognito();
-      f.pool.full = true;
-      const refusal = yield* rejection(f.ensure());
-      expect(refusal).toThrow(/sign-in page can't open.*the 20 Cognito allows.*Destroy unused previews/);
-      expect(refusal).toThrow(DeployRejected);
-      expect(f.logs).toEqual([]);
-
-      yield* f.ensure(branding, true);
-      expect(f.logs).toEqual([expect.stringMatching(/sign-in page can't open.*Destroy unused previews/)]);
-      expect(f.style()).toBeUndefined();
-
-      // The next deploy styles it, once another stage's style has gone.
-      f.pool.full = false;
-      yield* f.ensure(branding, true);
-      expect(f.style()).toMatchObject({ settings: branding.settings });
-      expect(f.logs.at(-1)).toBe('styled managed login');
-    }),
-  );
-
-  it.effect('fails on any other error, for an optional style too', () =>
-    Effect.gen(function* () {
-      const ctx = testAws(({ name }) => {
-        throw awsError(
-          name.startsWith('Describe') ? 'ResourceNotFoundException' : 'InvalidParameterException',
-        );
+  /**
+   * A pool's styles as Cognito keeps them: each on any number of clients up to `room`, a client on
+   * one at a time, and a style on several clients can't be deleted. `busy` assignments are refused
+   * first, as when another is under way.
+   */
+  function fakePool(
+    initial: Array<Partial<Omit<Style, 'clients'>> & { on?: string[] }> = [],
+    { room = 100, busy = 0, gone = [] as string[] } = {},
+  ) {
+    const styles = new Map<string, Style>();
+    const calls: string[] = [];
+    let clock = 0;
+    const add = (style: Partial<Style>) => {
+      const id = `style-${styles.size + 1}`;
+      // Like Cognito: what comes back is a copy of what was sent, never the same objects.
+      styles.set(id, {
+        cognito: false,
+        ...style,
+        settings: JSON.parse(JSON.stringify(style.settings ?? null)) as unknown,
+        assets: (style.assets ?? []).map((a) => ({ ...a, Bytes: new Uint8Array(a.Bytes) })),
+        clients: style.clients ?? new Set(),
+        created: style.created ?? ++clock,
       });
-      const spec = { userPoolId: 'pool', clientId: 'c1', name: 'encore--pr-7', branding, optional: true };
-      expect(yield* rejection(ctx.run(ensureLoginBranding(spec)))).toThrow('InvalidParameterException');
+      return id;
+    };
+    for (const { on = [], ...style } of initial) add({ ...style, clients: new Set(on) });
+    let refusals = busy;
+    const find = (id: unknown) => {
+      const style = styles.get(String(id));
+      if (!style) throw awsError('ResourceNotFoundException');
+      return style;
+    };
+    const described = (id: string, s: Style) => ({
+      ManagedLoginBranding: {
+        ManagedLoginBrandingId: id,
+        UseCognitoProvidedValues: s.cognito,
+        ...(s.settings === null ? {} : { Settings: s.settings }),
+        Assets: s.assets,
+      },
+    });
+    /** Pages of one, so that reading only the first shows. */
+    const page = <T>(all: T[], token: unknown) => {
+      const at = Number(token ?? 0);
+      return { items: all.slice(at, at + 1), ...(at + 1 < all.length ? { NextToken: String(at + 1) } : {}) };
+    };
+    const ctx = testAws(({ name, input: i }) => {
+      calls.push(name.replace(/Command$/, ''));
+      switch (name) {
+        case 'DescribeManagedLoginBrandingByClientCommand': {
+          const held = [...styles].find(([, s]) => s.clients.has(String(i.ClientId)));
+          if (!held) throw awsError('ResourceNotFoundException');
+          return described(...held);
+        }
+        case 'DescribeManagedLoginBrandingCommand':
+          return described(String(i.ManagedLoginBrandingId), find(i.ManagedLoginBrandingId));
+        case 'ListManagedLoginBrandingsCommand': {
+          // Newest first: the order isn't promised.
+          const { items, ...next } = page([...styles].toReversed(), i.NextToken);
+          return {
+            ...next,
+            ManagedLoginBrandings: items.map(([id, s]) => ({
+              ManagedLoginBrandingId: id,
+              CreationDate: new Date(s.created),
+            })),
+          };
+        }
+        case 'ListManagedLoginBrandingAssociationsCommand': {
+          const { items, ...next } = page([...find(i.ManagedLoginBrandingId).clients], i.NextToken);
+          return { ...next, ManagedLoginBrandingAssociations: items.map((ClientId) => ({ ClientId })) };
+        }
+        case 'CreateManagedLoginBrandingCommand': {
+          const id = add({
+            name: i.ManagedLoginBrandingName as string,
+            cognito: Boolean(i.UseCognitoProvidedValues),
+            settings: i.Settings,
+            assets: i.Assets as Style['assets'],
+          });
+          return { ManagedLoginBranding: { ManagedLoginBrandingId: id } };
+        }
+        case 'AssociateManagedLoginBrandingCommand': {
+          const client = String(i.ClientId);
+          const style = find(i.ManagedLoginBrandingId);
+          if (gone.includes(client)) throw awsError('ResourceNotFoundException');
+          if (refusals-- > 0) throw awsError('ConcurrentModificationException');
+          if (style.clients.size >= room)
+            throw awsError(
+              'InvalidParameterException',
+              `Cannot associate branding x with client ${client} because it is already associated with the maximum of ${room} clients.`,
+            );
+          for (const s of styles.values()) s.clients.delete(client);
+          style.clients.add(client);
+          return {};
+        }
+        case 'DeleteManagedLoginBrandingCommand': {
+          const left = [...find(i.ManagedLoginBrandingId).clients].filter((c) => !gone.includes(c));
+          if (left.length) throw new Error(`deleted the style ${left.join()} shows`);
+          styles.delete(String(i.ManagedLoginBrandingId));
+          return {};
+        }
+        default:
+          throw new Error(`unexpected ${name}`);
+      }
+    });
+    const ensure = (clientId: string) =>
+      ctx.run(ensureLoginStyle({ userPoolId: 'pool', clientId, name: 'encore--prod', branding }));
+    const converge = () => ctx.run(convergeLoginStyles('pool', branding));
+    /** Each style's clients, by its id. */
+    const held = () => Object.fromEntries([...styles].map(([id, s]) => [id, [...s.clients].toSorted()]));
+    return { ensure, converge, held, styles, calls, logs: ctx.logs };
+  }
+
+  it.effect('makes the platform’s style for the first client, and shares it with the next', () =>
+    Effect.gen(function* () {
+      const f = fakePool();
+      yield* f.ensure('c1');
+      expect(f.styles.get('style-1')).toMatchObject({ name: 'platform', cognito: false, ...shared });
+      yield* f.ensure('c2');
+      expect(f.held()).toEqual({ 'style-1': ['c1', 'c2'] });
+      expect(f.calls.filter((c) => c.startsWith('Create'))).toHaveLength(1);
+    }),
+  );
+
+  it.effect('costs one read for a client that shows it already', () =>
+    Effect.gen(function* () {
+      const f = fakePool([{ ...shared, on: ['c1'] }]);
+      yield* f.ensure('c1');
+      expect(f.calls).toEqual(['DescribeManagedLoginBrandingByClient']);
+      expect(f.logs).toEqual([]);
+    }),
+  );
+
+  it.effect('moves a client off anything else: its own style, Cognito’s, or a changed one', () =>
+    Effect.gen(function* () {
+      const [logo, ...rest] = shared.assets;
+      for (const other of [
+        own('encore'),
+        { cognito: true },
+        { ...shared, settings: { categories: { global: { colorSchemeMode: 'LIGHT' } } } },
+        { ...shared, assets: [{ ...logo!, Bytes: Buffer.from('<svg/>') }, ...rest] },
+        { ...shared, assets: rest },
+      ]) {
+        const f = fakePool([
+          { ...other, on: ['c1'] },
+          { ...shared, on: ['c2'] },
+        ]);
+        yield* f.ensure('c1');
+        expect(f.held()).toEqual({ 'style-1': [], 'style-2': ['c1', 'c2'] });
+      }
+    }),
+  );
+
+  it.effect('tries again while another stage is being put on the style', () =>
+    Effect.gen(function* () {
+      const f = fakePool([{ ...shared, on: ['c1'] }], { busy: 3 });
+      yield* f.ensure('c2');
+      expect(f.held()).toEqual({ 'style-1': ['c1', 'c2'] });
+    }),
+  );
+
+  it.effect('fills the oldest style with room, and makes a twin once all are full', () =>
+    Effect.gen(function* () {
+      const f = fakePool(
+        [
+          { ...shared, on: ['c1', 'c2'] },
+          { ...shared, on: ['c3'] },
+        ],
+        { room: 2 },
+      );
+      yield* f.ensure('c4');
+      expect(f.held()).toEqual({ 'style-1': ['c1', 'c2'], 'style-2': ['c3', 'c4'] });
+      yield* f.ensure('c5');
+      expect(f.held()).toMatchObject({ 'style-3': ['c5'] });
+      expect(f.styles.get('style-3')).toMatchObject(shared);
+    }),
+  );
+
+  it.effect('fails when a style can’t be assigned for any other reason', () =>
+    Effect.gen(function* () {
+      const f = fakePool([shared], { gone: ['c1'] });
+      expect(yield* rejection(f.ensure('c1'))).toThrow('ResourceNotFoundException');
+    }),
+  );
+
+  it.effect('converges: every client on the platform’s style, and the others deleted', () =>
+    Effect.gen(function* () {
+      const f = fakePool([
+        { ...own('encore'), on: ['c1'] },
+        { ...own('orbit'), on: ['c2', 'c3'] },
+        // A destroyed stage's, from when Cognito began to keep them.
+        own('orbit'),
+      ]);
+      expect(yield* f.converge()).toEqual({ moved: 3, deleted: 3 });
+      expect([...f.styles.values()].map((s) => [...s.clients].toSorted())).toEqual([['c1', 'c2', 'c3']]);
+      f.calls.length = 0;
+      expect(yield* f.converge()).toEqual({ moved: 0, deleted: 0 });
+      expect(f.calls).toEqual(['ListManagedLoginBrandings', 'DescribeManagedLoginBranding']);
+    }),
+  );
+
+  it.effect('converges across full styles, and past a client deleted meanwhile', () =>
+    Effect.gen(function* () {
+      const f = fakePool(
+        [
+          { ...shared, on: ['c1'] },
+          { ...own('orbit'), on: ['c2', 'c3', 'c4', 'c5'] },
+        ],
+        { room: 2, gone: ['c3'] },
+      );
+      yield* f.converge();
+      expect([...f.styles.values()].map((s) => [...s.clients].toSorted())).toEqual([
+        ['c1', 'c2'],
+        ['c4', 'c5'],
+      ]);
+    }),
+  );
+
+  it.effect('leaves a pool without styles alone', () =>
+    Effect.gen(function* () {
+      const f = fakePool();
+      expect(yield* f.converge()).toEqual({ moved: 0, deleted: 0 });
+      expect(f.styles.size).toBe(0);
     }),
   );
 });

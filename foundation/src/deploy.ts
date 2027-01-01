@@ -8,8 +8,9 @@
  *  2. control-plane  services/control-plane as the `platform` app, through
  *                    the engine like any other app; then realtime's public
  *                    subscribe key and route-store entry, the route-store
- *                    entries of `hosts`, and the edge floor alarm's
- *                    permission to invoke the worker
+ *                    entries of `hosts`, every app client's sign-in page
+ *                    style, and the edge floor alarm's permission to invoke
+ *                    the worker
  *  3. vault          services/vault as the `vault` app, through the engine
  *                    like any other app, with a stage role of its own; the
  *                    API refuses to deploy it, so its code comes from here alone
@@ -236,6 +237,11 @@ const main = Effect.gen(function* () {
     // platform.config.ts `hosts`: each is an entry in the route store, which no app deploy writes.
     const hosts = yield* engine.ensureHosts(runtime);
     yield* say(`    hosts: ${hosts.length ? `updated ${hosts.join(', ')}` : 'current'}`);
+    // After the control plane: until it's replaced, its deploys style clients the way it knows.
+    const styles = yield* engine.convergeLoginStyles(runtime);
+    yield* say(
+      `    sign-in pages: ${styles.deleted ? `${styles.moved} stages moved to the platform's style, ${styles.deleted} old styles deleted` : 'current'}`,
+    );
   }
 
   if (phases.includes('vault')) {

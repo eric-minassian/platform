@@ -1,5 +1,5 @@
-// Writes src/login-glyphs.ts: Geist SemiBold outlines for the characters app
-// names and domains use, so the engine can draw managed login logos as paths.
+// Writes src/login-glyphs.ts: Geist SemiBold outlines for the characters
+// domains use, so the engine can draw managed login's header logo as paths.
 // Cognito takes logos only as images, and an SVG image can't load a web font.
 //
 //   pnpm --filter @ericminassian/platform-engine gen:login-glyphs

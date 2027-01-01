@@ -27,10 +27,12 @@ import { Context, Effect, Layer, Logger, ManagedRuntime, References } from 'effe
 import { toStringUnknown } from 'effect/Inspectable';
 import { Aws, type AwsCredentials, type EmulatorTarget } from './aws.ts';
 import { ensureRealtimePlatform } from './drivers/appsync.ts';
+import { convergeLoginStyles } from './drivers/cognito.ts';
 import { ensureHostRecords, syncPlatformEntry } from './drivers/kvs.ts';
 import { putObject } from './drivers/s3.ts';
 import type { AwsError, EngineError } from './errors.ts';
 import { ensureLocal } from './local.ts';
+import { loginBranding } from './login-branding.ts';
 import {
   deployStage,
   destroyStage,
@@ -284,6 +286,15 @@ export interface StageEngineService {
    */
   ensureHosts(platform: PlatformRuntimeConfig): Effect.Effect<string[], EngineError>;
   /**
+   * Put every app client in the user pool on the platform's managed login style, and delete the
+   * styles nothing shows any more. Stage deploys do it for their own client, so this is for a
+   * style that changed: the foundation's deploy runs it once the control plane, whose engine
+   * styles clients from then on, has the new one. Nothing on the emulator, or without a pool.
+   */
+  convergeLoginStyles(
+    platform: PlatformRuntimeConfig,
+  ): Effect.Effect<{ moved: number; deleted: number }, EngineError>;
+  /**
    * Shared resources `plat dev` needs inside a fresh emulator (buckets, tables,
    * user pool, realtime API, mail domain) and the matching runtime config
    * (`target: 'emulator'`).
@@ -314,6 +325,10 @@ export class StageEngine extends Context.Service<StageEngine, StageEngineService
           withAws(putObject({ bucket: platform.artifactsBucket, key, body })),
         ensureRealtimePlatform: (platform) => withAws(ensureRealtimePlatform(platform)),
         ensureHosts: (platform) => withAws(ensureHosts(platform)),
+        convergeLoginStyles: ({ userPoolId, domain }) =>
+          aws.target === 'aws' && userPoolId
+            ? withAws(convergeLoginStyles(userPoolId, loginBranding({ domain })))
+            : Effect.succeed({ moved: 0, deleted: 0 }),
         ensureLocalPlatform: (options) => withAws(ensureLocal(options)),
       });
     }),
