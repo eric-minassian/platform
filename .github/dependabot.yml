@@ -1,0 +1,11 @@
+# Workflows pin each action to a commit, so that a moved tag can't change what runs with this repo's
+# tokens; this moves the pins. npm packages get security updates only (a repository setting).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']

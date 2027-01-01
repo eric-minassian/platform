@@ -174,6 +174,7 @@ export class FoundationStack extends Stack {
       bucketName: platformNames.artifactsBucket(this.account, this.region),
       versioned: true,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
       lifecycleRules: [
         {
           id: 'expire-old-artifacts',
@@ -202,6 +203,7 @@ export class FoundationStack extends Stack {
     const sites = new s3.Bucket(this, 'SitesBucket', {
       bucketName: platformNames.sitesBucket(this.account, this.region),
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
       removalPolicy: RemovalPolicy.RETAIN,
     });
     tag(sites, 'sites');
@@ -210,6 +212,7 @@ export class FoundationStack extends Stack {
     const storage = new s3.Bucket(this, 'StorageBucket', {
       bucketName: platformNames.storageBucket(this.account, this.region),
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
       cors: [
         {
           allowedOrigins: [`https://*.${config.domain}`],

@@ -35,10 +35,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: aws-actions/configure-aws-credentials@v6
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/platform/platform-ci
           aws-region: us-east-1
@@ -48,7 +48,7 @@ jobs:
         id: changes
         env:
           # Paths no phase of the deploy reads.
-          NOT_DEPLOYED: '^(docs|templates)/|^\.github/workflows/(app|ci|claude|release|vault-check)\.yml$|\.md$|(^|/)test/|\.test\.tsx?$|(^|/)vitest[^/]*\.config\.ts$'
+          NOT_DEPLOYED: '^(docs|templates)/|^\.github/dependabot\.yml$|^\.github/workflows/(app|ci|claude|codeql|dependency-review|release|vault-check)\.yml$|\.md$|(^|/)test/|\.test\.tsx?$|(^|/)vitest[^/]*\.config\.ts$'
         run: |
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             echo "deploy=true" >> "$GITHUB_OUTPUT"
@@ -68,7 +68,7 @@ jobs:
           else
             echo "nothing deployed changed since ${deployed:0:7}; skipping the deploy"
           fi
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.changes.outputs.deploy == 'true'
         with:
           node-version: '24'

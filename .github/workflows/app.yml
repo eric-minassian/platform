@@ -67,8 +67,8 @@ jobs:
     outputs:
       e2e: ${{ steps.e2e.outputs.present }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
       # Node 25 and later ship without corepack (which installs the pnpm `packageManager` names), so
@@ -89,7 +89,7 @@ jobs:
       - name: Restore the pnpm store
         if: steps.pnpm-store.outputs.kept != 'true'
         id: pnpm-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/pnpm-lock.yaml') }}
@@ -98,7 +98,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Save the pnpm store
         if: steps.pnpm-store.outputs.kept != 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
@@ -137,7 +137,7 @@ jobs:
       - name: Restore the AWS Emulator
         if: steps.integration.outputs.present == 'true'
         id: emulator-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/aws-emulator
           key: ${{ steps.emulator.outputs.key }}
@@ -165,7 +165,7 @@ jobs:
           ' "$URL" ~/.cache/aws-emulator/"$FILE"
       - name: Save the AWS Emulator
         if: steps.integration.outputs.present == 'true' && steps.emulator-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/aws-emulator
           key: ${{ steps.emulator.outputs.key }}
@@ -220,8 +220,8 @@ jobs:
       pinned: ${{ steps.deploy.outputs.pinned || (steps.deploy.outputs.deployment-header != '' && 'true') || '' }}
       deployment-header: ${{ steps.deploy.outputs.deployment-header }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
       - name: Enable pnpm (corepack)
@@ -239,7 +239,7 @@ jobs:
       - name: Restore the pnpm store
         if: steps.pnpm-store.outputs.kept != 'true'
         id: pnpm-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/pnpm-lock.yaml') }}
@@ -248,7 +248,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Save the pnpm store
         if: steps.pnpm-store.outputs.kept != 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
@@ -279,7 +279,7 @@ jobs:
         env:
           BASE_URL: ${{ needs.deploy-preview.outputs.url }}
           DEPLOYMENT: ${{ needs.deploy-preview.outputs.deployment }}
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           # In the runner's own Node (no curl or jq on a plain self-hosted runner).
           script: |
@@ -299,7 +299,7 @@ jobs:
             }
             core.info(`served ${deployment} after ${Math.round((Date.now() - started) / 1000)}s`);
       - name: Comment the preview URL
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           URL: ${{ needs.deploy-preview.outputs.url }}
           SHA: ${{ github.event.pull_request.head.sha }}
@@ -336,8 +336,8 @@ jobs:
     env:
       E2E: ${{ needs.check.outputs.e2e }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
       - name: Enable pnpm (corepack)
@@ -355,7 +355,7 @@ jobs:
       - name: Restore the pnpm store
         if: steps.pnpm-store.outputs.kept != 'true'
         id: pnpm-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/pnpm-lock.yaml') }}
@@ -364,7 +364,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Save the pnpm store
         if: steps.pnpm-store.outputs.kept != 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
@@ -380,7 +380,7 @@ jobs:
       - name: Restore Chromium
         if: env.E2E == 'true'
         id: chromium
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
@@ -419,7 +419,7 @@ jobs:
       # Saved here rather than at the end of the job, which a failing test would skip.
       - name: Save Chromium
         if: env.E2E == 'true' && steps.chromium.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.chromium.outputs.cache-primary-key }}
@@ -447,7 +447,7 @@ jobs:
         env:
           BASE_URL: ${{ steps.deploy.outputs.url }}
           DEPLOYMENT: ${{ steps.deploy.outputs.deployment }}
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           # In the runner's own Node (no curl or jq on a plain self-hosted runner).
           script: |
@@ -468,7 +468,7 @@ jobs:
             core.info(`served ${deployment} after ${Math.round((Date.now() - started) / 1000)}s`);
       - name: Upload traces
         if: failure() && env.E2E == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-traces
           path: |
@@ -495,8 +495,8 @@ jobs:
       group: preview-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
       - name: Enable pnpm (corepack)
@@ -514,7 +514,7 @@ jobs:
       - name: Restore the pnpm store
         if: steps.pnpm-store.outputs.kept != 'true'
         id: pnpm-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/pnpm-lock.yaml') }}
@@ -523,7 +523,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Save the pnpm store
         if: steps.pnpm-store.outputs.kept != 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
@@ -537,7 +537,7 @@ jobs:
           echo "version=${version#Version }" >> "$GITHUB_OUTPUT"
       - name: Restore Chromium
         id: chromium
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
@@ -570,7 +570,7 @@ jobs:
           BASE_URL: ${{ needs.deploy-preview.outputs.url }}
           DEPLOYMENT: ${{ needs.deploy-preview.outputs.deployment }}
           PIN: ${{ needs.deploy-preview.outputs.deployment-header || env.PLATFORM_DEPLOYMENT_HEADER }}
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           # In the runner's own Node (no curl or jq on a plain self-hosted runner).
           script: |
@@ -598,7 +598,7 @@ jobs:
       # Saved here rather than at the end of the job, which a failing test would skip.
       - name: Save Chromium
         if: steps.chromium.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.chromium.outputs.cache-primary-key }}
@@ -618,7 +618,7 @@ jobs:
         run: pnpm run test:e2e
       - name: Upload traces
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-traces
           path: |
@@ -636,8 +636,8 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
       - name: Enable pnpm (corepack)
@@ -655,7 +655,7 @@ jobs:
       - name: Restore the pnpm store
         if: steps.pnpm-store.outputs.kept != 'true'
         id: pnpm-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/pnpm-lock.yaml') }}
@@ -664,7 +664,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Save the pnpm store
         if: steps.pnpm-store.outputs.kept != 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
