@@ -1017,6 +1017,55 @@ describe('the stage’s user pool client', () => {
       expect(result.bindings.auth).toMatchObject({ account: true, native: urls });
     }),
   );
+
+  it.effect('deploys a preview without a login style when the pool is full, and no other stage', () =>
+    Effect.gen(function* () {
+      const handlers = {
+        CreateManagedLoginBrandingCommand: () => {
+          throw Object.assign(new Error('maximum quota of 20'), { name: 'LimitExceededException' });
+        },
+      };
+      const preview = fakeAccount({ params: remembered('e1'), handlers });
+      const result = yield* deploy(preview, { auth: true }, { stage: 'pr-7', liveRoute: null, ...pooled });
+      expect(result.route?.d).toBe('d2');
+      expect(result.bindings.auth?.clientId).toBe('client-1');
+      expect(preview.logs).toContainEqual(expect.stringMatching(/^warn .*sign-in page can't open/));
+
+      const prod = fakeAccount({ route: route('d1'), params: remembered('e1'), handlers });
+      expect(yield* rejection(deploy(prod, { auth: true }, { liveRoute: route('d1'), ...pooled }))).toThrow(
+        /sign-in page can't open/,
+      );
+      // What was live still is.
+      expect(JSON.parse(prod.kvs.keys.get('shop.example.com')!)).toMatchObject({ d: 'd1' });
+    }),
+  );
+
+  it.effect('goes with the stage, its login style first', () =>
+    Effect.gen(function* () {
+      const aws = fakeAccount({
+        handlers: {
+          ListUserPoolClientsCommand: () => ({
+            UserPoolClients: [
+              { ClientName: 'shop--prod', ClientId: 'c1' },
+              { ClientName: 'shop--pr-7', ClientId: 'c2' },
+            ],
+          }),
+          DescribeManagedLoginBrandingByClientCommand: ({ ClientId }) => ({
+            ManagedLoginBranding: { ManagedLoginBrandingId: `style-of-${String(ClientId)}` },
+          }),
+        },
+      });
+      yield* aws.ctx.run(destroyStage({ app: 'shop', stage: 'pr-7', ...pooled }));
+      const pool = { UserPoolId: 'us-east-1_pool' };
+      expect(aws.calls.filter((c) => /^Delete(ManagedLogin|UserPool)/.test(c.name))).toEqual([
+        {
+          name: 'DeleteManagedLoginBrandingCommand',
+          input: { ...pool, ManagedLoginBrandingId: 'style-of-c2' },
+        },
+        { name: 'DeleteUserPoolClientCommand', input: { ...pool, ClientId: 'c2' } },
+      ]);
+    }),
+  );
 });
 
 describe('an `e2ee` stage', () => {

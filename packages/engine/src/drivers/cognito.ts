@@ -17,7 +17,7 @@ import {
 import { authScopes, CLIENT_WRITE_ATTRIBUTES } from '@ericminassian/platform-core';
 import { Effect } from 'effect';
 import { Aws, send } from '../aws.ts';
-import { ignoreNotFound } from '../errors.ts';
+import { DeployRejected, ignoreNotFound } from '../errors.ts';
 import type { LoginBranding } from '../login-branding.ts';
 
 /**
@@ -169,6 +169,16 @@ export const ensureUserPoolClient = Effect.fn('ensureUserPoolClient')(
   (effect, spec) => Effect.annotateLogs(effect, { resource: `user-pool-client ${spec.name}` }),
 );
 
+const findLoginBranding = Effect.fnUntraced(function* (userPoolId: string, clientId: string) {
+  const res = yield* ignoreNotFound(
+    send(
+      'cognito',
+      new DescribeManagedLoginBrandingByClientCommand({ UserPoolId: userPoolId, ClientId: clientId }),
+    ),
+  );
+  return res?.ManagedLoginBranding;
+});
+
 /**
  * Gives a client's managed login pages `branding`, on every deploy, so a
  * changed style reaches clients made before it. Managed login (v2) renders a
@@ -179,26 +189,49 @@ export const ensureUserPoolClient = Effect.fn('ensureUserPoolClient')(
  * An update replaces the settings but merges the assets: an asset the new
  * style no longer has can only go with the style, so then it's recreated.
  * Either way the pages pick it up a minute or two later.
+ *
+ * A pool holds 20 styles, a quota AWS doesn't raise. Without one a client's
+ * sign-in page answers "Login pages unavailable", so a full pool refuses the
+ * deploy unless the style is `optional`: then it's a warning, and the next
+ * deploy tries again.
  */
 export const ensureLoginBranding = Effect.fn('ensureLoginBranding')(
-  function* (spec: { userPoolId: string; clientId: string; name: string; branding: LoginBranding }) {
-    const { userPoolId, clientId, branding } = spec;
-    const current = (yield* ignoreNotFound(
-      send(
-        'cognito',
-        new DescribeManagedLoginBrandingByClientCommand({ UserPoolId: userPoolId, ClientId: clientId }),
-      ),
-    ))?.ManagedLoginBranding;
+  function* (spec: {
+    userPoolId: string;
+    clientId: string;
+    name: string;
+    branding: LoginBranding;
+    optional: boolean;
+  }) {
+    const { userPoolId, clientId, branding, optional } = spec;
+    const current = yield* findLoginBranding(userPoolId, clientId);
     const style = {
       UserPoolId: userPoolId,
       UseCognitoProvidedValues: false,
       Settings: branding.settings,
       Assets: branding.assets,
     };
-    const create = send('cognito', new CreateManagedLoginBrandingCommand({ ...style, ClientId: clientId }));
+    /** Answers whether the client got its style. */
+    const create = send(
+      'cognito',
+      new CreateManagedLoginBrandingCommand({ ...style, ClientId: clientId }),
+    ).pipe(
+      Effect.as(true),
+      Effect.catchIf(
+        (e) => e.code === 'LimitExceededException',
+        (e) => {
+          const message =
+            "The stage's sign-in page can't open: it needs a managed login style, and the platform's user " +
+            'pool has the 20 Cognito allows, one for every stage with `auth` (preview stages too). Destroy ' +
+            'unused previews, then deploy again.';
+          return optional
+            ? Effect.as(Effect.logWarning(message), false)
+            : Effect.fail(new DeployRejected({ message, cause: e }));
+        },
+      ),
+    );
     if (!current?.ManagedLoginBrandingId) {
-      yield* create;
-      yield* Effect.logInfo('styled managed login');
+      if (yield* create) yield* Effect.logInfo('styled managed login');
       return;
     }
     const key = (a: AssetType) => `${a.Category}/${a.ColorMode}`;
@@ -229,7 +262,7 @@ export const ensureLoginBranding = Effect.fn('ensureLoginBranding')(
           ManagedLoginBrandingId: current.ManagedLoginBrandingId,
         }),
       );
-      yield* create;
+      if (!(yield* create)) return;
     } else {
       yield* send(
         'cognito',
@@ -244,10 +277,30 @@ export const ensureLoginBranding = Effect.fn('ensureLoginBranding')(
   (effect, spec) => Effect.annotateLogs(effect, { resource: `user-pool-client ${spec.name}` }),
 );
 
+/**
+ * Deletes a client, its managed login style first. Cognito keeps a deleted
+ * client's style, which still counts toward the pool's 20, and styles are
+ * found only by client: no call lists a pool's. So a style that can't be
+ * deleted fails this with the client still there, for the next try to find
+ * the style by.
+ */
 export const deleteUserPoolClient = Effect.fn('deleteUserPoolClient')(
   function* (userPoolId: string, name: string) {
+    const { target } = yield* Aws;
     const id = yield* findUserPoolClient(userPoolId, name);
     if (!id) return false;
+    // AWS only, as ensureLoginBranding.
+    const style = target === 'aws' ? yield* findLoginBranding(userPoolId, id) : undefined;
+    if (style?.ManagedLoginBrandingId)
+      yield* ignoreNotFound(
+        send(
+          'cognito',
+          new DeleteManagedLoginBrandingCommand({
+            UserPoolId: userPoolId,
+            ManagedLoginBrandingId: style.ManagedLoginBrandingId,
+          }),
+        ),
+      );
     yield* ignoreNotFound(
       send('cognito', new DeleteUserPoolClientCommand({ UserPoolId: userPoolId, ClientId: id })),
     );
