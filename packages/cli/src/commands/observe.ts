@@ -254,7 +254,8 @@ export function registerObserve(program: Command): void {
       .option('--status <class>', 'only lines with a 2xx, 3xx, 4xx or 5xx status (repeatable)', collectList)
       .option('--rev <deployment>', 'only lines from this deployment (repeatable)', collect)
       .option('--trace <id>', 'only lines of this trace')
-      .option('--limit <n>', 'max lines', '200')
+      .option('--limit <n>', 'max lines, the newest ones (up to 1000)', '200')
+      .option('--cursor <cursor>', 'continue from a previous page, with the same options')
       .option('-f, --follow', 'stream new lines (live tail)')
       .option('--around <time>', 'the lines around the one at this time (ISO or epoch ms; needs --stream)')
       .option('--context <n>', 'lines on each side with --around (default 50, up to 200)')
@@ -269,6 +270,7 @@ export function registerObserve(program: Command): void {
             filter?: string;
             stream?: string;
             limit: string;
+            cursor?: string;
             follow?: boolean;
             around?: string;
             context?: string;
@@ -351,12 +353,13 @@ export function registerObserve(program: Command): void {
             ...(opts.filter ? { q: opts.filter } : {}),
             ...(stream ? { stream } : {}),
             f,
+            ...(opts.cursor ? { next: opts.cursor } : {}),
+            // Left out there, they don't take up the page; `keep` is for control planes that don't know this.
+            ...(runtime ? {} : { hideRuntime: '1' as const }),
           },
         });
         const shown = { ...res, lines: res.lines.filter(keep) };
-        return yield* out.encoded(LogsResponse, shown, (r) =>
-          r.lines.length ? r.lines.map(formatLogLine).join('\n') : pc.dim('(no log lines)'),
-        );
+        return yield* out.encoded(LogsResponse, shown, formatLogs);
       }),
     ),
   );
@@ -720,6 +723,17 @@ export function formatLogLine(l: LogLine): string {
       l.message)
     : l.message;
   return `${ts} ${streamLabel(l.stream)} ${body}`;
+}
+
+/** `plat logs`' lines, and how to go on when the search has more or stopped early. */
+export function formatLogs(r: LogsResponse): string {
+  const out = r.lines.map(formatLogLine);
+  if (r.nextToken === undefined) return out.length ? out.join('\n') : pc.dim('(no log lines)');
+  // Control planes from before `incomplete` answer no lines and a token when they stop early.
+  if (r.incomplete || out.length === 0)
+    out.push(pc.yellow('the search is incomplete: part of the range is still to be searched'));
+  out.push(pc.dim(`more: the same command with --cursor ${r.nextToken}`));
+  return out.join('\n');
 }
 
 function streamLabel(stream: string): string {

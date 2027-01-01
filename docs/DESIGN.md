@@ -1238,7 +1238,12 @@ writing any instrumentation:
     buckets' requests, so the console draws one on too few as a dot rather
     than a trend (every one, when most buckets are that quiet). Grouped queries keep the top 10 groups. Realtime series come from AppSync's
     CloudWatch metrics.
-  - _Log search:_ text or a filter pattern runs on FilterLogEvents. Any
+  - _Log search:_ text or a filter pattern runs on FilterLogEvents, each
+    stream read back from the newest line, page after page, until what's left
+    can't be among the lines asked for. CloudWatch answers a part of the range
+    without a match with an empty page, so a page says nothing of the rest. A
+    search stops after 20 seconds and says so (`incomplete`); its cursor holds
+    each stream's place, before the lines a page cut off. Any
     structured filter but streams (level, route, status class, deployment,
     trace) runs on Logs Insights over the stage's log groups, newest first,
     paged by the oldest millisecond returned and the lines already returned

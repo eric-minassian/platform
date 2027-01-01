@@ -772,7 +772,7 @@ export class ObserveApi extends HttpApiGroup.make('observe')
       success: CostResponse,
       error: NotFoundError,
     }),
-    /** Logs Insights search; `next` pages on. */
+    /** Log search, newest first; `next` (an answer's `nextToken`) continues one with the same query. */
     HttpApiEndpoint.get('logs', '/apps/:app/logs', {
       params: app,
       query: {
@@ -783,6 +783,8 @@ export class ObserveApi extends HttpApiGroup.make('observe')
         f: Schema.optional(Schema.fromJsonString(LogFilters)),
         limit,
         next: Schema.optional(Schema.String),
+        /** Leaves the Lambda runtime's own records out. */
+        hideRuntime: Schema.optional(Schema.Literal('1')),
       },
       success: LogsResponse,
       error: NotFoundError,

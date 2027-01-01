@@ -671,6 +671,7 @@ describe('logs', () => {
 
   effect.effect('searches the stage’s web and worker log groups, and filters by stream', () =>
     Effect.gen(function* () {
+      const now = Date.parse('2026-11-15T12:00:00Z');
       const filtered: string[] = [];
       const logs = {
         send: (command: { constructor: { name: string }; input: Record<string, unknown> }) => {
@@ -685,15 +686,14 @@ describe('logs', () => {
           }
           const group = String(command.input.logGroupName);
           filtered.push(group);
-          const ts = group.endsWith('/worker') ? 2000 : 1000;
-          return Promise.resolve({
-            events: [{ timestamp: ts, message: `from ${group.split('/').at(-1)}` }],
-            ...(group.endsWith('/worker') ? { nextToken: 'more' } : {}),
-          });
+          const timestamp = group.endsWith('/worker') ? now - 1000 : now - 2000;
+          return Promise.resolve({ events: [{ timestamp, message: `from ${group.split('/').at(-1)}` }] });
         },
       } as unknown as CloudWatchLogsClient;
-      const search = (options: { stream?: string; nextToken?: string }) =>
-        Logs.use((l) => l.search({ app: 'shop', stage: 'prod', from: 0, to: 10_000, ...options })).pipe(
+      const search = (options: { stream?: string }) =>
+        Logs.use((l) =>
+          l.search({ app: 'shop', stage: 'prod', from: now - 10_000, to: now, ...options }),
+        ).pipe(
           Effect.provide(
             Logs.layer.pipe(
               Layer.provide(Layer.fresh(TelemetryTable.layer)),
@@ -710,11 +710,6 @@ describe('logs', () => {
           ['web', 'from web'],
         ],
       );
-      // The next page only reads the streams that had more.
-      filtered.length = 0;
-      yield* search({ nextToken: all.nextToken ?? '' });
-      assert.deepStrictEqual(filtered, ['/platform/apps/shop/prod/worker']);
-
       filtered.length = 0;
       const one = yield* search({ stream: 'web' });
       assert.deepStrictEqual(filtered, ['/platform/apps/shop/prod/web']);
@@ -722,8 +717,6 @@ describe('logs', () => {
 
       const bad = yield* Effect.flip(search({ stream: 'service:ais' }));
       assert.strictEqual(bad.message, 'stream must be web, worker or browser');
-      const forged = Buffer.from(JSON.stringify({ '../../other': 'x' })).toString('base64url');
-      assert.strictEqual((yield* Effect.flip(search({ nextToken: forged }))).message, 'invalid next token');
     }),
   );
 });

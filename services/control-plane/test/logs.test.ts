@@ -256,6 +256,254 @@ describe('filtered log search', () => {
   );
 });
 
+describe('filter pattern search', () => {
+  interface Stored {
+    readonly timestamp: number;
+    readonly message: string;
+    readonly eventId: string;
+  }
+  const FROM = T0 - 24 * 3_600_000;
+  const stored = (stream: string, n: number, ago: (i: number) => number, text = 'hit') =>
+    Array.from({ length: n }, (_, i): Stored => ({
+      timestamp: T0 - ago(i),
+      message: `${text} ${stream}${i}`,
+      eventId: `${stream}${text}${i}`,
+    }));
+
+  /**
+   * Log groups in memory, read as FilterLogEvents reads them: newest first
+   * with `startFromHead: false`, a page being the matches among the next
+   * `scan` events, so one can be empty and still have a token after it. A
+   * token is only good for the range and pattern it came with.
+   */
+  const cloudWatch = (groups: Record<string, ReadonlyArray<Stored>>, scan: number) => (command: Command) => {
+    assert.strictEqual(command.constructor.name, 'FilterLogEventsCommand');
+    const input = command.input as {
+      logGroupName: string;
+      startTime: number;
+      endTime: number;
+      startFromHead?: boolean;
+      limit: number;
+      filterPattern?: string;
+      nextToken?: string;
+    };
+    const events = groups[input.logGroupName.slice(PREFIX.length)];
+    if (!events) throw awsError('ResourceNotFoundException', 'no such log group');
+    const request = `${input.startTime} ${input.endTime} ${input.filterPattern ?? ''}`;
+    const [at = 0, madeBy = request] = input.nextToken
+      ? (JSON.parse(input.nextToken) as [number, string])
+      : [];
+    if (madeBy !== request)
+      throw awsError('InvalidParameterException', 'The specified nextToken is invalid.');
+    const order = input.startFromHead === false ? -1 : 1;
+    const inRange = events
+      .filter((e) => e.timestamp >= input.startTime && e.timestamp <= input.endTime)
+      .toSorted((a, b) => order * (a.timestamp - b.timestamp));
+    const text = input.filterPattern?.replaceAll('"', '') ?? '';
+    const page: Stored[] = [];
+    let i = at;
+    for (; i < inRange.length && i < at + scan && page.length < input.limit; i++)
+      if (inRange[i]!.message.includes(text)) page.push(inRange[i]!);
+    return { events: page, ...(i < inRange.length ? { nextToken: JSON.stringify([i, request]) } : {}) };
+  };
+
+  type Options = Partial<Parameters<Logs['Service']['search']>[0]>;
+  const searching = (answer: (command: Command) => unknown, groups: string[]) => {
+    const logs = logsWith(answer, groups);
+    const search = (options: Options = {}) =>
+      logs.use((l) => l.search({ app: 'shop', stage: 'prod', from: FROM, to: T0, ...options }));
+    return {
+      search,
+      reads: () => logs.sent.filter((c) => c.constructor.name === 'FilterLogEventsCommand'),
+      /** Every page of the search. */
+      pages: (options: Options = {}) =>
+        Effect.gen(function* () {
+          const pages = [yield* search(options)];
+          while (pages.at(-1)?.nextToken && pages.length < 100)
+            pages.push(yield* search({ ...options, nextToken: pages.at(-1)?.nextToken }));
+          return pages;
+        }),
+    };
+  };
+  const messages = (r: { readonly lines: ReadonlyArray<{ readonly message: string }> }) =>
+    r.lines.map((l) => l.message);
+
+  it.effect('reads on past pages without a match, however wide the range', () =>
+    Effect.gen(function* () {
+      // Two matches at the start of the day, and 500 other lines after them: 50 pages of 10.
+      const web = [
+        ...stored('web', 2, (i) => 23 * 3_600_000 + i),
+        ...stored('web', 500, (i) => i * 60_000, 'miss'),
+      ];
+      const logs = searching(cloudWatch({ web }, 10), ['web']);
+      for (const from of [FROM, T0 - 840 * 3_600_000, 0])
+        assert.deepStrictEqual(yield* logs.search({ q: 'hit', from }), {
+          lines: [
+            { ts: new Date(T0 - 23 * 3_600_000).toISOString(), stream: 'web', message: 'hit web0' },
+            { ts: new Date(T0 - 23 * 3_600_000 - 1).toISOString(), stream: 'web', message: 'hit web1' },
+          ],
+        });
+      // CloudWatch refuses to read newest first from before 2024.
+      assert.strictEqual(logs.reads().at(-1)?.input.startTime, Date.UTC(2024, 0, 1));
+      assert.deepStrictEqual(yield* logs.search({ from: 0, to: 1 }), { lines: [] });
+    }),
+  );
+
+  it.effect('answers the newest lines of the range, across streams', () =>
+    Effect.gen(function* () {
+      const web = stored('web', 300, (i) => i * 1_000);
+      const worker = stored('worker', 300, (i) => 500 + i * 2_000);
+      const logs = searching(cloudWatch({ web, worker }, 1_000), ['web', 'worker']);
+      const page = yield* logs.search({ limit: 5 });
+      assert.deepStrictEqual(messages(page), [
+        'hit web0',
+        'hit worker0',
+        'hit web1',
+        'hit web2',
+        'hit worker1',
+      ]);
+      assert.isString(page.nextToken);
+      assert.notProperty(page, 'incomplete');
+    }),
+  );
+
+  it.effect('stops reading a stream once its next lines can’t be on the page', () =>
+    Effect.gen(function* () {
+      const web = stored('web', 300, (i) => i);
+      const worker = stored('worker', 300, (i) => 1_000 + i * 60_000);
+      const logs = searching(cloudWatch({ web, worker }, 10), ['web', 'worker']);
+      assert.strictEqual((yield* logs.search({ limit: 100 })).lines.length, 100);
+      const workerReads = logs.reads().filter((c) => c.input.logGroupName === `${PREFIX}worker`);
+      // 10 pages fill the page with web's; the worker's are all older, and its 30 pages aren't read.
+      assert.isAtMost(workerReads.length, 11);
+    }),
+  );
+
+  it.effect('pages through every line once, newest first, whatever a page cuts off', () =>
+    Effect.gen(function* () {
+      const web = stored('web', 137, (i) => i * 700);
+      // 7 lines a millisecond, more than a page holds.
+      const worker = stored('worker', 90, (i) => 10_000 + Math.floor(i / 7));
+      const browser = stored('browser', 3, (i) => 40_000 * i);
+      const all = [...web, ...worker, ...browser];
+      for (const [limit, scan] of [
+        [5, 1_000],
+        [5, 3],
+        [50, 20],
+      ] as const) {
+        const logs = searching(cloudWatch({ web, worker, browser }, scan), ['web', 'worker', 'browser']);
+        const pages = yield* logs.pages({ limit });
+        const lines = pages.flatMap((p) => p.lines);
+        assert.deepStrictEqual(lines.map((l) => l.message).toSorted(), all.map((e) => e.message).toSorted());
+        assert.deepStrictEqual(
+          lines.map((l) => l.ts),
+          lines.map((l) => l.ts).toSorted((a, b) => b.localeCompare(a)),
+        );
+        assert.ok(pages.slice(0, -1).every((p) => p.lines.length === limit));
+      }
+    }),
+  );
+
+  it.effect('continues over the range the search began with, and only the streams that had more', () =>
+    Effect.gen(function* () {
+      const web = stored('web', 20, (i) => i * 1_000);
+      const worker = stored('worker', 1, () => 0);
+      const logs = searching(cloudWatch({ web, worker }, 4), ['web', 'worker']);
+      const first = yield* logs.search({ limit: 5 });
+      const before = logs.reads().length;
+      // A window of "the last day" has moved on by then.
+      const second = yield* logs.search({
+        limit: 5,
+        from: FROM + 60_000,
+        to: T0 + 60_000,
+        nextToken: first.nextToken,
+      });
+      assert.deepStrictEqual(messages(second), ['hit web4', 'hit web5', 'hit web6', 'hit web7', 'hit web8']);
+      for (const { input } of logs.reads().slice(before)) {
+        assert.strictEqual(input.logGroupName, `${PREFIX}web`);
+        assert.strictEqual(input.startTime, FROM);
+      }
+    }),
+  );
+
+  it.effect('says when it ran out of time, with what it found, and goes on from there', () =>
+    Effect.gen(function* () {
+      const web = stored('web', 3, (i) => i);
+      const worker = [
+        ...stored('worker', 1, () => 20 * 3_600_000),
+        ...stored('worker', 400, (i) => 1 + i * 60_000, 'miss'),
+      ];
+      const answer = cloudWatch({ web, worker }, 10);
+      let reads = 0;
+      // The worker's sixth page doesn't come in time.
+      const logs = searching(
+        (command) =>
+          command.input.logGroupName === `${PREFIX}worker` && ++reads === 6
+            ? new Promise(() => undefined)
+            : answer(command),
+        ['web', 'worker'],
+      );
+      const first = yield* settle(logs.search({ q: 'hit' }));
+      assert.deepStrictEqual(messages(first), ['hit web0', 'hit web1', 'hit web2']);
+      assert.strictEqual(first.incomplete, true);
+      const second = yield* logs.search({ q: 'hit', nextToken: first.nextToken });
+      assert.deepStrictEqual(messages(second), ['hit worker0']);
+      assert.notProperty(second, 'incomplete');
+      assert.notProperty(second, 'nextToken');
+      // It went on from the sixth page: 41 in all, and the one asked for twice.
+      assert.strictEqual(reads, 42);
+    }),
+  );
+
+  it.effect('leaves the runtime’s records out on request, without counting them', () =>
+    Effect.gen(function* () {
+      const report = (i: number): Stored => ({
+        timestamp: T0 - i * 1_000,
+        message: JSON.stringify({ type: 'platform.report', record: { metrics: { durationMs: i } } }),
+        eventId: `r${i}`,
+      });
+      const web = [
+        ...Array.from({ length: 40 }, (_, i) => report(i)),
+        ...stored('web', 3, (i) => 60_000 + i),
+      ];
+      const logs = searching(cloudWatch({ web }, 10), ['web']);
+      assert.deepStrictEqual(messages(yield* logs.search({ limit: 2, hideRuntime: true })), [
+        'hit web0',
+        'hit web1',
+      ]);
+      const all = yield* logs.search({ limit: 2 });
+      assert.deepStrictEqual(
+        all.lines.map((l) => l.level),
+        ['system', 'system'],
+      );
+    }),
+  );
+
+  it.effect('passes on why CloudWatch refused a pattern or a cursor, and refuses a made-up cursor', () =>
+    Effect.gen(function* () {
+      const refused = searching(() => {
+        throw awsError('InvalidParameterException', 'Invalid filter pattern');
+      }, ['web']);
+      const error = yield* Effect.flip(refused.search({ q: '{ $.status = ' }));
+      assert.deepStrictEqual([error._tag, error.message], ['BadRequest', 'Invalid filter pattern']);
+
+      const logs = searching(cloudWatch({ web: [] }, 10), ['web']);
+      const cursor = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+      for (const nextToken of [
+        'nope',
+        cursor({ web: 'token' }),
+        cursor({ from: FROM, streams: { '../../other': { to: T0, seen: [] } } }),
+      ])
+        assert.strictEqual(
+          (yield* Effect.flip(logs.search({ nextToken }))).message,
+          'invalid next token',
+          nextToken,
+        );
+      assert.deepStrictEqual(logs.reads(), []);
+    }),
+  );
+});
+
 describe('log stats', () => {
   it.effect('runs its queries side by side and counts what they found', () =>
     Effect.gen(function* () {
