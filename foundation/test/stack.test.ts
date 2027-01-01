@@ -625,6 +625,25 @@ describe('foundation stack', () => {
     for (const id of retained) expect(resources[id]?.DeletionPolicy, id).toBe('Retain');
   });
 
+  it('refuses plain HTTP to every bucket', () => {
+    const buckets = Object.keys(template.findResources('AWS::S3::Bucket'));
+    expect(buckets.length).toBeGreaterThan(0);
+    for (const bucket of buckets)
+      template.hasResourceProperties('AWS::S3::BucketPolicy', {
+        Bucket: { Ref: bucket },
+        PolicyDocument: {
+          Statement: Match.arrayWith([
+            Match.objectLike({
+              Effect: 'Deny',
+              Action: 's3:*',
+              Principal: { AWS: '*' },
+              Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+            }),
+          ]),
+        },
+      });
+  });
+
   it('delegates the zone through the role the parent zone account grants', () => {
     template.hasResourceProperties('Custom::CrossAccountZoneDelegation', {
       AssumeRoleArn: delegationRole,
