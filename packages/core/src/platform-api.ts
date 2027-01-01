@@ -440,6 +440,23 @@ const OverParam = Schema.FiniteFromString.pipe(
   ),
 );
 
+/**
+ * `?partition=`: a value for every field of a collection's partition key, as URL-encoded pairs
+ * (`userId=u1&kind=a`). They're flat: a field's name may have a dot or a bracket in it.
+ */
+const PartitionParam = Schema.String.check(
+  Schema.makeFilter((pairs) => {
+    const fields = [...new URLSearchParams(pairs).keys()];
+    const twice = fields.find((f, i) => fields.indexOf(f) !== i);
+    return twice === undefined ? undefined : `partition has more than one value for ${twice}`;
+  }),
+).pipe(
+  Schema.decodeTo(Schema.Record(Schema.String, Schema.String), {
+    decode: SchemaGetter.transform((pairs) => Object.fromEntries(new URLSearchParams(pairs))),
+    encode: SchemaGetter.transform((values) => new URLSearchParams(values).toString()),
+  }),
+);
+
 const app = { app: AppName };
 const appStage = { app: AppName, stage: StageName };
 /** `?stage=` defaults to prod. */
@@ -1027,12 +1044,13 @@ export class ManageApi extends HttpApiGroup.make('manage')
       success: DataCollections,
       error: NotFoundError,
     }),
+    /** A page of a collection, or of one partition of it: `partition` is as `DataQueryRequest`'s. */
     HttpApiEndpoint.get('items', '/apps/:app/data/items', {
       params: app,
       query: {
         ...stageQuery,
         collection: Schema.String,
-        partition: Schema.optional(Schema.String),
+        partition: Schema.optional(PartitionParam),
         cursor: Schema.optional(Schema.String),
         limit,
       },

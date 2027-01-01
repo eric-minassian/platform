@@ -699,15 +699,17 @@ export function formatCollections(d: DataCollections, stage: string): string {
   return d.collections.length ? d.collections.map((c) => c.name).join('\n') : pc.dim('(no collections yet)');
 }
 
-/** `["userId=1", "kind=a"]` → `"userId=1&kind=a"` (URL-encoded pairs, as the API expects). */
-export function parsePartition(pairs: string[]): Effect.Effect<string, CliError> {
-  const params = new URLSearchParams();
+/** `["userId=1", "kind=a"]` → `{ userId: '1', kind: 'a' }`. */
+export function parsePartition(pairs: string[]): Effect.Effect<Record<string, string>, CliError> {
+  const values = new Map<string, string>();
   for (const p of pairs) {
     const i = p.indexOf('=');
     if (i <= 0) return Effect.fail(usage(`--partition expects key=value, got "${p}"`));
-    params.append(p.slice(0, i), p.slice(i + 1));
+    const field = p.slice(0, i);
+    if (values.has(field)) return Effect.fail(usage(`--partition takes one value for ${field}`));
+    values.set(field, p.slice(i + 1));
   }
-  return Effect.succeed(params.toString());
+  return Effect.succeed(Object.fromEntries(values));
 }
 
 export function logStream(name: string): Effect.Effect<StageStream, CliError> {

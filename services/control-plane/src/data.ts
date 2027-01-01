@@ -58,11 +58,6 @@ const LIMIT_MAX = 200;
 /** Items read at a time once the first page has found that most don't match. */
 const PAGE_ITEMS_MAX = 1_000;
 
-/** An item as `items` shows it: internal attributes dropped, its key kept under `_key`. */
-export function cleanItem(item: Item): Record<string, unknown> {
-  return { ...stripInternal(item), _key: { pk: item.pk, sk: item.sk } };
-}
-
 const toDocument = (item: Item): DataDocument => ({
   key: { pk: String(item.pk), sk: String(item.sk) },
   document: stripInternal(item) ?? {},
@@ -251,12 +246,12 @@ export class DataBrowser extends Context.Service<
      * app reported, with how it defines them.
      */
     collections(app: string, stage: string): Effect.Effect<DataCollections>;
-    /** A page of one collection, or of the partition whose key's values are `partition` (joined by `#`). */
+    /** `query`'s page of a collection or a partition of it, as items: each one's key is its `_key`. */
     items(options: {
       readonly app: string;
       readonly stage: string;
       readonly collection: string;
-      readonly partition?: string | undefined;
+      readonly partition?: DataQueryRequest['partition'];
       readonly cursor?: string | undefined;
       readonly limit?: number | undefined;
     }): Effect.Effect<DataPage, BadRequest | NotFound>;
@@ -295,6 +290,13 @@ export class DataBrowser extends Context.Service<
 
       const liveDeployment = (app: string, stage: string) =>
         Effect.map(stages.get(app, stage), (s) => Option.getOrUndefined(s)?.currentDeployment);
+
+      /** What `read` finds in the stage's table; 404 when it has none. */
+      const inTable = <A, E extends { readonly _tag: string }>(
+        app: string,
+        stage: string,
+        read: Effect.Effect<A, E>,
+      ) => Effect.catchIf(read, isNoTable, () => Effect.fail(databaseMissing(app, stage)));
 
       /** How each collection is defined, by name. */
       const definitions = Effect.fnUntraced(function* (app: string, stage: string) {
@@ -486,25 +488,6 @@ export class DataBrowser extends Context.Service<
         };
       };
 
-      const items = Effect.fn('DataBrowser.items')(
-        function* (options: Parameters<DataBrowser['Service']['items']>[0]) {
-          const { app, stage, collection, partition } = options;
-          const read: Read =
-            partition === undefined ? scanOf(collection, []) : partitionOf(collection, partition, []);
-          const page = yield* readPage(
-            tableOf(app, stage),
-            read,
-            options.cursor,
-            Math.max(1, Math.min(options.limit ?? DEFAULT_LIMIT, LIMIT_MAX)),
-          ).pipe(Effect.catchIf(isNoTable, () => Effect.fail(databaseMissing(app, stage))));
-          return {
-            items: page.items.map(cleanItem),
-            ...(page.cursor ? { cursor: page.cursor } : {}),
-          } satisfies DataPage;
-        },
-        Effect.catchTag('AwsError', readFailed),
-      );
-
       /** The collection's key as a query's input: the values it's given fit the key or index named. */
       const queryOf = Effect.fnUntraced(function* (
         request: DataQueryRequest,
@@ -522,7 +505,7 @@ export class DataBrowser extends Context.Service<
         const extra = Object.keys(partition).filter((f) => !key.partition.includes(f));
         if (missing.length || extra.length)
           return yield* BadRequest.of(
-            `a query of ${index ? `${def.name}'s index ${index.name}` : def.name} takes a value for ${quoted(key.partition)}`,
+            `a query of ${index ? `${def.name}'s index ${index.name}` : def.name} takes a value for ${quoted(key.partition)}${extra.length ? `, and none for ${quoted(extra)}` : ''}`,
           );
         if (request.sort && key.sort.length === 0)
           return yield* BadRequest.of(`${index ? `index ${index.name}` : def.name} has no sort key`);
@@ -566,9 +549,14 @@ export class DataBrowser extends Context.Service<
             const known = yield* definition(app, stage, request.collection);
             if (known) read = yield* queryOf(request, request.partition, known.def, filters);
             else {
-              const { pk, ...rest } = request.partition;
-              if (pk === undefined || Object.keys(rest).length || request.index !== undefined || request.sort)
-                return yield* BadRequest.of(unknownKey(request.collection));
+              const { pk = '', ...rest } = request.partition;
+              if (pk === '' || Object.keys(rest).length || request.index !== undefined || request.sort) {
+                // Without a table there's no key to know, and that's the answer.
+                yield* inTable(app, stage, tableOf(app, stage).scanPage({ Limit: 1 }));
+                return yield* BadRequest.of(
+                  `${unknownKey(request.collection)}; until then a partition is read by its key's values joined by #, given as pk`,
+                );
+              }
               read = partitionOf(request.collection, pk, filters, request.reverse);
             }
           } else {
@@ -576,12 +564,11 @@ export class DataBrowser extends Context.Service<
               return yield* BadRequest.of('an index, a sort condition and an order need a partition');
             read = scanOf(request.collection, filters);
           }
-          const page = yield* readPage(
-            tableOf(app, stage),
-            read,
-            request.cursor,
-            request.limit ?? DEFAULT_LIMIT,
-          ).pipe(Effect.catchIf(isNoTable, () => Effect.fail(databaseMissing(app, stage))));
+          const page = yield* inTable(
+            app,
+            stage,
+            readPage(tableOf(app, stage), read, request.cursor, request.limit ?? DEFAULT_LIMIT),
+          );
           return {
             documents: page.items.map(toDocument),
             ...(page.cursor ? { cursor: page.cursor } : {}),
@@ -590,6 +577,22 @@ export class DataBrowser extends Context.Service<
         },
         Effect.catchTag('AwsError', readFailed),
       );
+
+      const items = Effect.fn('DataBrowser.items')(function* ({
+        app,
+        stage,
+        limit = DEFAULT_LIMIT,
+        ...request
+      }: Parameters<DataBrowser['Service']['items']>[0]) {
+        const page = yield* query(app, stage, {
+          ...request,
+          limit: Math.max(1, Math.min(limit, LIMIT_MAX)),
+        });
+        return {
+          items: page.documents.map(({ key, document }) => ({ ...document, _key: key })),
+          ...(page.cursor ? { cursor: page.cursor } : {}),
+        } satisfies DataPage;
+      });
 
       /** A document as its item, or why it can't be one: a key field is missing. */
       const itemOf = (mapper: KeyMapper, document: Record<string, unknown>) =>
