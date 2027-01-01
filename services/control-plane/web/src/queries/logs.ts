@@ -8,6 +8,7 @@ import {
   LogContextResponse,
   LogFilters,
   LogLine,
+  type LogsResponse,
   LogStatsResponse,
   QueryResolution,
 } from '@ericminassian/platform-core';
@@ -60,6 +61,20 @@ export const keyLines = (lines: ReadonlyArray<LogLine>, prefix = ''): ReadonlyAr
 };
 
 /**
+ * The first page from `cursor` on that has lines, or the search's last. A search of a busy stage can
+ * run out of time before it finds any: that page is empty, and the search goes on from its token.
+ */
+export const pageWithLines = <E, R>(
+  read: (cursor: string | undefined) => Effect.Effect<LogsResponse, E, R>,
+  cursor: string | undefined,
+): Effect.Effect<LogsResponse, E, R> =>
+  Effect.filterOrElse(
+    read(cursor),
+    (page) => page.lines.length > 0 || page.nextToken === undefined,
+    (page) => pageWithLines(read, page.nextToken),
+  );
+
+/**
  * A search's lines, newest first, 200 a page; the next page loads as the end of the list comes
  * into view. Not refreshed on its own: a refresh starts again from the first page, losing the place.
  */
@@ -80,17 +95,21 @@ export class ListLogs extends Query.InfiniteService<ListLogs>()('console/logs/Li
       ({ api, call }) =>
         ({ app, stage, window, q, f }, cursor) =>
           Effect.map(
-            call(
-              api.observe.logs({
-                params: { app },
-                query: {
-                  stage,
-                  ...apiWindow(window),
-                  ...search(q, f),
-                  limit: 200,
-                  ...Option.match(cursor, { onNone: () => ({}), onSome: (next) => ({ next }) }),
-                },
-              }),
+            pageWithLines(
+              (next) =>
+                call(
+                  api.observe.logs({
+                    params: { app },
+                    query: {
+                      stage,
+                      ...apiWindow(window),
+                      ...search(q, f),
+                      limit: 200,
+                      ...(next === undefined ? {} : { next }),
+                    },
+                  }),
+                ),
+              Option.getOrUndefined(cursor),
             ),
             // A page's keys carry its cursor, so a line on two pages is two rows, as it was read.
             (page) => ({

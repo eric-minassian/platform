@@ -14,6 +14,7 @@ import {
   autoQueryResolution,
   type ErrorGroup,
   type ErrorOccurrencesResponse,
+  fingerprint,
   type InsightsResponse,
   type LogContextResponse,
   type LogFilters,
@@ -227,12 +228,96 @@ export function toFilterPattern(q: string | undefined): string | undefined {
   return `"${s.replace(/"/g, '\\"')}"`;
 }
 
-/** Each stream's token for the next page of a filter pattern search (`next` is this, as base64url JSON). */
-const Cursor = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
-type Cursor = typeof Cursor.Type;
+// ---------------------------------------------------------------------------
+// Filter pattern search
+// ---------------------------------------------------------------------------
 
-const encodeCursor = (c: Cursor) => Buffer.from(JSON.stringify(c)).toString('base64url');
+/** Where a filter pattern search goes on in one stream. It reads back in time, from the newest line. */
+const StreamPlace = Schema.Struct({
+  /** The events at or before this time (epoch ms) are left, */
+  to: Schema.Finite,
+  /** but for those at that very time already answered (`LoggedEvent.key`), */
+  seen: Schema.Array(Schema.String),
+  /** from this CloudWatch page on: after pages with no match, only its token says how far the search got. */
+  token: Schema.optional(Schema.String),
+});
+type StreamPlace = typeof StreamPlace.Type;
+
+/**
+ * Where a filter pattern search's next page starts (`next`, as base64url
+ * JSON): the start of the range it began with, as a CloudWatch token is only
+ * good for the request that made it, and the streams with more to read.
+ */
+const Cursor = Schema.fromJsonString(
+  Schema.Struct({ from: Schema.Finite, streams: Schema.Record(Schema.String, StreamPlace) }),
+);
+
+const encodeCursor = (c: typeof Cursor.Type) => Buffer.from(JSON.stringify(c)).toString('base64url');
 const decodeCursor = Schema.decodeUnknownEffect(Cursor);
+
+interface LoggedEvent {
+  readonly ts: number;
+  readonly message: string;
+  /** Tells it from the other events of its stream at the same millisecond. */
+  readonly key: string;
+}
+
+/** How far a search has read one stream. */
+interface StreamReading {
+  readonly stream: LogStream;
+  readonly group: string;
+  /** Where this search began. */
+  readonly start: StreamPlace;
+  /** Where its next read goes on; undefined once the range is read to its start. */
+  next: StreamPlace | undefined;
+  /** The time it has read back to. */
+  reached: number;
+  /** The matches read, newest first. */
+  readonly events: LoggedEvent[];
+}
+
+/** Whether what a stream has left to read can't be among the newest `limit` matches (pure). */
+const isSettled = (reading: StreamReading, all: ReadonlyArray<StreamReading>, limit: number): boolean =>
+  reading.next === undefined ||
+  all.reduce((n, r) => n + r.events.filter((e) => e.ts >= reading.reached).length, 0) >= limit;
+
+/**
+ * The newest `limit` matches the streams have read, and each stream's place
+ * after them: at its first match that didn't fit, else where its reading
+ * stopped. No place for a stream with nothing left (pure).
+ */
+const pageOf = (readings: ReadonlyArray<StreamReading>, limit: number) => {
+  const page = readings
+    .flatMap((reading) => reading.events.map((event) => ({ reading, event })))
+    .toSorted((a, b) => b.event.ts - a.event.ts)
+    .slice(0, limit);
+  const places: Record<LogStream, StreamPlace> = {};
+  for (const reading of readings) {
+    const answered = page.filter((p) => p.reading === reading).map((p) => p.event);
+    const cut = reading.events[answered.length];
+    const place = cut
+      ? {
+          to: cut.ts,
+          seen: [
+            ...(cut.ts === reading.start.to ? reading.start.seen : []),
+            ...answered.filter((e) => e.ts === cut.ts).map((e) => e.key),
+          ],
+        }
+      : reading.next;
+    if (place) places[reading.stream] = place;
+  }
+  return { page, places };
+};
+
+/**
+ * How long a filter pattern search reads on for lines. CloudWatch reads a
+ * busy stage's range a part at a time, and answers a part without a match
+ * with an empty page. CloudFront gives an origin 30 seconds to answer.
+ */
+const SEARCH_BUDGET = '20 seconds';
+
+/** FilterLogEvents reads newest first only in ranges that start here or later. */
+const NEWEST_FIRST_FROM = Date.UTC(2024, 0, 1);
 
 // ---------------------------------------------------------------------------
 // Context
@@ -260,8 +345,8 @@ export const CONTEXT_WINDOWS_MS = [60_000, 600_000, 3_600_000, 6 * 3_600_000, 24
 export const CONTEXT_READ_CAP = 1_000;
 
 /**
- * The last `n` events before `end`, oldest first. FilterLogEvents only reads
- * forward, so it reads widening windows back from `end` (`CONTEXT_WINDOWS_MS`)
+ * The last `n` events before `end`, oldest first. `read` answers a window's
+ * oldest events first, so it reads widening windows back from `end` (`CONTEXT_WINDOWS_MS`)
  * until it has `n`, and a window too busy to read in one go
  * (`CONTEXT_READ_CAP`) is split in halves, later half first.
  */
@@ -330,11 +415,12 @@ const NEXT_POLLS = Schedule.min([Schedule.exponential('150 millis', 1.5), Schedu
   Schedule.jittered,
 );
 /**
- * GetQueryResults allows 10 calls a second for the whole account, which a
- * search's five facet queries polling at once can go over: a throttled poll
- * waits and asks again.
+ * GetQueryResults and FilterLogEvents each allow few calls a second for the
+ * whole account, which a search's five facet queries polling at once, or its
+ * streams read page after page, can go over: a throttled call waits and asks
+ * again.
  */
-const THROTTLED_POLL_RETRIES = 6;
+const THROTTLED_RETRIES = 6;
 
 /** When an error group was first and last seen (epoch ms), as its row in the telemetry table says. */
 export interface Seen {
@@ -487,11 +573,15 @@ export class Logs extends Context.Service<
     /**
      * Newest first, across the stage's log groups (or those `stream` and
      * `filters.streams` name). Structured filters run it on Logs Insights.
+     * Without them it may run out of time (`incomplete`): the lines are then
+     * those found so far, and `nextToken` goes on from there.
      */
     search(
       options: SearchOptions & {
         readonly limit?: number | undefined;
         readonly nextToken?: string | undefined;
+        /** Leaves out the Lambda runtime's records, which then don't count towards `limit`. */
+        readonly hideRuntime?: boolean | undefined;
       },
     ): Effect.Effect<LogsResponse, BadRequest>;
     /** Lines per bucket by level and the commonest field values, for the same search (Logs Insights). */
@@ -675,7 +765,7 @@ export class Logs extends Context.Service<
         );
         if (!queryId) return empty;
         const poll = aws.logs.send((m) => new m.GetQueryResultsCommand({ queryId }), {
-          retries: THROTTLED_POLL_RETRIES,
+          retries: THROTTLED_RETRIES,
         });
         const done = yield* Effect.sleep(FIRST_POLL).pipe(
           Effect.andThen(poll),
@@ -750,75 +840,110 @@ export class Logs extends Context.Service<
         Effect.catchTag('AwsError', (e) => BadRequest.of(e.message)),
       );
 
-      /** A search CloudWatch filter patterns can express: FilterLogEvents on each log group. */
+      /**
+       * A search CloudWatch filter patterns can express: FilterLogEvents on
+       * each log group, page after page until the newest `limit` matches are
+       * known, or its time is up (`SEARCH_BUDGET`).
+       */
       const patternSearch = Effect.fn('Logs.patternSearch')(
         function* (
-          options: SearchOptions & { readonly limit: number; readonly nextToken?: string | undefined },
+          options: SearchOptions & {
+            readonly limit: number;
+            readonly nextToken?: string | undefined;
+            readonly hideRuntime?: boolean | undefined;
+          },
         ) {
-          const { app, stage, nextToken, limit } = options;
+          const { app, stage, limit } = options;
           const selected = selectedStreams(options.stream, options.filters);
           const invalidToken = () => BadRequest.of('invalid next token');
-          const cursor: Cursor = nextToken
-            ? yield* decodeCursor(Buffer.from(nextToken, 'base64url').toString()).pipe(
+          const cursor = options.nextToken
+            ? yield* decodeCursor(Buffer.from(options.nextToken, 'base64url').toString()).pipe(
                 Effect.mapError(invalidToken),
               )
-            : {};
-          const targets = nextToken
+            : undefined;
+          const targets = cursor
             ? // A continued search only reads the streams that had more.
               yield* withGroups(
                 app,
                 stage,
-                Object.keys(cursor).filter((stream) => !selected || selected.includes(stream)),
+                Object.keys(cursor.streams).filter((stream) => !selected || selected.includes(stream)),
                 invalidToken,
               )
             : selected
               ? yield* withGroups(app, stage, selected, invalidStream)
               : yield* stageStreams(app, stage);
+          const from = cursor?.from ?? Math.max(options.from, NEWEST_FIRST_FROM);
+          // No line is older than that.
+          if (!cursor && options.to < from) return { lines: [] } satisfies LogsResponse;
           const pattern = toFilterPattern(options.q);
-          const pages = yield* Effect.forEach(
-            targets,
-            ({ stream, group }) =>
-              aws.logs
-                .send(
-                  (m) =>
-                    new m.FilterLogEventsCommand({
-                      logGroupName: group,
-                      startTime: options.from,
-                      endTime: options.to,
-                      limit,
-                      ...(pattern ? { filterPattern: pattern } : {}),
-                      ...(cursor[stream] ? { nextToken: cursor[stream] } : {}),
-                    }),
-                )
-                .pipe(
-                  // A stage that never logged on this stream has no log group (yet, or any more).
-                  Effect.catchIf(AwsError.is('ResourceNotFoundException'), () =>
-                    Effect.succeed({ events: [], nextToken: undefined }),
-                  ),
-                  Effect.map((res) => ({ stream, res })),
+          const readings = targets.map(({ stream, group }): StreamReading => {
+            const start = cursor?.streams[stream] ?? { to: options.to, seen: [] };
+            return { stream, group, start, next: start, reached: Number.POSITIVE_INFINITY, events: [] };
+          });
+
+          /** Reads a stream's next page into `reading`, whole or, when interrupted, not at all. */
+          const readPage = Effect.fnUntraced(function* (reading: StreamReading, place: StreamPlace) {
+            const res = yield* aws.logs
+              .send(
+                (m) =>
+                  new m.FilterLogEventsCommand({
+                    logGroupName: reading.group,
+                    startTime: from,
+                    endTime: place.to,
+                    startFromHead: false,
+                    limit: limit + place.seen.length,
+                    ...(pattern ? { filterPattern: pattern } : {}),
+                    ...(place.token ? { nextToken: place.token } : {}),
+                  }),
+                { retries: THROTTLED_RETRIES },
+              )
+              .pipe(
+                // A stage that never logged on this stream has no log group (yet, or any more).
+                Effect.catchIf(AwsError.is('ResourceNotFoundException'), () =>
+                  Effect.succeed({ events: [] as FilteredLogEvent[], nextToken: undefined }),
                 ),
-            { concurrency: 'unbounded' },
+              );
+            for (const { timestamp: ts = 0, message = '', eventId } of res.events ?? []) {
+              reading.reached = ts;
+              const key = fingerprint([eventId ?? message]);
+              if (ts === place.to && place.seen.includes(key)) continue;
+              if (options.hideRuntime && runtimeRecord(message) !== undefined) continue;
+              reading.events.push({ ts, message, key });
+            }
+            reading.next = res.nextToken ? { ...place, token: res.nextToken } : undefined;
+          });
+
+          const finished = yield* Effect.forEach(
+            readings,
+            Effect.fnUntraced(function* (reading) {
+              while (reading.next && !isSettled(reading, readings, limit))
+                yield* readPage(reading, reading.next);
+            }),
+            { concurrency: 'unbounded', discard: true },
+          ).pipe(
+            Effect.as(true),
+            Effect.timeoutOrElse({ duration: SEARCH_BUDGET, orElse: () => Effect.succeed(false) }),
           );
-          const next: Record<LogStream, string> = {};
-          const lines: LogLine[] = [];
-          for (const { stream, res } of pages) {
-            for (const e of res.events ?? [])
-              lines.push(toLogLine(stream, e.timestamp ?? 0, e.message ?? ''));
-            if (res.nextToken) next[stream] = res.nextToken;
-          }
-          lines.sort((a, b) => b.ts.localeCompare(a.ts));
+          const { page, places } = pageOf(readings, limit);
           return {
-            lines: lines.slice(0, limit),
-            ...(Object.keys(next).length > 0 ? { nextToken: encodeCursor(next) } : {}),
+            lines: page
+              .map(({ reading, event }) => toLogLine(reading.stream, event.ts, event.message))
+              .toSorted((a, b) => b.ts.localeCompare(a.ts)),
+            ...(Object.keys(places).length > 0 ? { nextToken: encodeCursor({ from, streams: places }) } : {}),
+            ...(finished ? {} : { incomplete: true }),
           } satisfies LogsResponse;
         },
-        Effect.catchTag('AwsError', Effect.die),
+        Effect.catchTag('AwsError', (e) =>
+          // A filter pattern it can't read, or a cursor from over a day ago; the caller gets its reason.
+          e.code === 'InvalidParameterException' ? BadRequest.of(e.message) : Effect.die(e),
+        ),
       );
 
       const search = Effect.fn('Logs.search')(function* (
         options: SearchOptions & {
           readonly limit?: number | undefined;
           readonly nextToken?: string | undefined;
+          readonly hideRuntime?: boolean | undefined;
         },
       ) {
         const limit = Math.max(1, Math.min(options.limit ?? 200, 1000));

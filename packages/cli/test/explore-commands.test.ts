@@ -160,8 +160,8 @@ describe('requests', () => {
     await run('logs', '--insights', 'fields @message');
     await run('errors', '0a1b2c3d', '--occurrences');
     expect(calls).toEqual([
-      'GET https://api.test/v1/apps/shop/logs?stage=prod&from=…&to=…&f={"levels":["error"]}&limit=200',
-      'GET https://api.test/v1/apps/shop/logs?stage=prod&from=…&to=…&limit=200',
+      'GET https://api.test/v1/apps/shop/logs?stage=prod&from=…&to=…&f={"levels":["error"]}&limit=200&hideRuntime=1',
+      'GET https://api.test/v1/apps/shop/logs?stage=prod&from=…&to=…&limit=200&hideRuntime=1',
       'GET https://api.test/v1/apps/shop/traces?stage=prod&from=…&to=…&f={"outcome":"error"}&limit=5',
       'GET https://api.test/v1/apps/shop/logs/context?stage=prod&stream=web&ts=5&before=2&after=2',
       'POST https://api.test/v1/apps/shop/insights {"stage":"prod","query":"fields @message","from":"…","to":"…"}',
@@ -251,6 +251,35 @@ describe('commands', () => {
     }
     await run('data', 'todos', '--limit', '25', '--app', 'shop');
     expect(plat.sent[0]?.url.searchParams.get('limit')).toBe('25');
+  });
+
+  it('says how to go on with a log search that has more or stopped early, never that there is nothing', async () => {
+    const line = (message: string, level = 'info') => ({ ts: at, stream: 'web', level, message });
+    const logs = async (answer: object, ...args: string[]) => {
+      const answering = fakePlat(() => Response.json(answer));
+      await answering.run('logs', '--app', 'shop', '--api-url', 'https://api.test', ...args);
+      expect(answering.exitCode).toBeUndefined();
+      return { out: plain(answering.io.out), sent: answering.sent[0]?.url.searchParams };
+    };
+    const shown = '2026-11-16 10:00:00Z web     a';
+    const incomplete = 'the search is incomplete: part of the range is still to be searched';
+    const more = 'more: the same command with --cursor next1';
+    expect((await logs({ lines: [] })).out).toBe('(no log lines)\n');
+    expect((await logs({ lines: [line('a')] })).out).toBe(`${shown}\n`);
+    expect((await logs({ lines: [line('a')], nextToken: 'next1' })).out).toBe(`${shown}\n${more}\n`);
+    expect((await logs({ lines: [line('a')], nextToken: 'next1', incomplete: true })).out).toBe(
+      `${shown}\n${incomplete}\n${more}\n`,
+    );
+    // A control plane from before `incomplete`, which also answers the runtime's records.
+    for (const lines of [[], [line('runtime: init', 'system')]])
+      expect((await logs({ lines, nextToken: 'next1' })).out).toBe(`${incomplete}\n${more}\n`);
+
+    const json = await logs({ lines: [], nextToken: 'next1', incomplete: true }, '--json');
+    expect(JSON.parse(json.out)).toEqual({ lines: [], nextToken: 'next1', incomplete: true });
+
+    const next = await logs({ lines: [] }, '--filter', 'x', '--cursor', 'next1', '--runtime');
+    expect(next.sent?.get('next')).toBe('next1');
+    expect(next.sent?.has('hideRuntime')).toBe(false);
   });
 
   it('lists traces with filters, or shows one', async () => {

@@ -989,8 +989,12 @@ export const LogLine = Schema.Struct({
 export type LogLine = typeof LogLine.Type;
 
 export const LogsResponse = Schema.Struct({
+  /** Newest first. */
   lines: Schema.Array(LogLine),
+  /** Continues the search (`next`); without one, every match in the range was answered. */
   nextToken: optional(Schema.String),
+  /** The search ran out of time: newer lines than these may be left, too, and `nextToken` finds them. */
+  incomplete: optional(Schema.Boolean),
 });
 export type LogsResponse = typeof LogsResponse.Type;
 

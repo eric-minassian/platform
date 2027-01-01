@@ -352,6 +352,7 @@ export const ObserveLive = HttpApiBuilder.group(
           filters: query.f,
           limit: query.limit,
           nextToken: query.next,
+          hideRuntime: query.hideRuntime === '1',
         });
       }),
 

@@ -578,6 +578,7 @@ Browser tests need Chromium once: `pnpm exec playwright install chromium`.
 
 ```sh
 plat logs --since 30m [--stage pr-12] [--filter "error"] [--follow]
+                                    # newest first; `more:` or `nextToken` means go on with --cursor
 plat errors                         # grouped errors with sample stack + trace id
 plat traces <traceId>               # one request across server → queue → worker
 plat metrics --since 6h             # requests, 5xx, p95, cold starts, per-route, per-job and rate-limit stats
