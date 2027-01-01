@@ -160,6 +160,9 @@ function fakeAccount(
     DescribeContinuousBackupsCommand: () => ({}),
     // Identity, messaging
     CreateUserPoolClientCommand: () => ({ UserPoolClient: { ClientId: 'client-1' } }),
+    CreateManagedLoginBrandingCommand: () => ({
+      ManagedLoginBranding: { ManagedLoginBrandingId: 'style-1' },
+    }),
     CreateRoleCommand: ({ RoleName }) => ({ Role: { Arn: `arn:aws:iam::${ACCT}:role/${String(RoleName)}` } }),
     CreateQueueCommand: ({ QueueName }) => ({ QueueUrl: `https://sqs/${String(QueueName)}` }),
     GetQueueAttributesCommand: () => ({ Attributes: { QueueArn: 'arn:aws:sqs:dead' } }),
@@ -1018,52 +1021,31 @@ describe('the stage’s user pool client', () => {
     }),
   );
 
-  it.effect('deploys a preview without a login style when the pool is full, and no other stage', () =>
+  it.effect('shares the platform’s login style, which stays when the stage goes', () =>
     Effect.gen(function* () {
-      const handlers = {
-        CreateManagedLoginBrandingCommand: () => {
-          throw Object.assign(new Error('maximum quota of 20'), { name: 'LimitExceededException' });
-        },
-      };
-      const preview = fakeAccount({ params: remembered('e1'), handlers });
-      const result = yield* deploy(preview, { auth: true }, { stage: 'pr-7', liveRoute: null, ...pooled });
-      expect(result.route?.d).toBe('d2');
-      expect(result.bindings.auth?.clientId).toBe('client-1');
-      expect(preview.logs).toContainEqual(expect.stringMatching(/^warn .*sign-in page can't open/));
-
-      const prod = fakeAccount({ route: route('d1'), params: remembered('e1'), handlers });
-      expect(yield* rejection(deploy(prod, { auth: true }, { liveRoute: route('d1'), ...pooled }))).toThrow(
-        /sign-in page can't open/,
-      );
-      // What was live still is.
-      expect(JSON.parse(prod.kvs.keys.get('shop.example.com')!)).toMatchObject({ d: 'd1' });
-    }),
-  );
-
-  it.effect('goes with the stage, its login style first', () =>
-    Effect.gen(function* () {
+      const clients: Array<{ ClientName: string; ClientId: string }> = [];
       const aws = fakeAccount({
+        params: remembered('e1'),
         handlers: {
-          ListUserPoolClientsCommand: () => ({
-            UserPoolClients: [
-              { ClientName: 'shop--prod', ClientId: 'c1' },
-              { ClientName: 'shop--pr-7', ClientId: 'c2' },
-            ],
-          }),
-          DescribeManagedLoginBrandingByClientCommand: ({ ClientId }) => ({
-            ManagedLoginBranding: { ManagedLoginBrandingId: `style-of-${String(ClientId)}` },
-          }),
+          ListUserPoolClientsCommand: () => ({ UserPoolClients: clients }),
+          CreateUserPoolClientCommand: ({ ClientName }) => {
+            clients.push({ ClientName: String(ClientName), ClientId: 'client-7' });
+            return { UserPoolClient: { ClientId: 'client-7' } };
+          },
         },
       });
-      yield* aws.ctx.run(destroyStage({ app: 'shop', stage: 'pr-7', ...pooled }));
       const pool = { UserPoolId: 'us-east-1_pool' };
-      expect(aws.calls.filter((c) => /^Delete(ManagedLogin|UserPool)/.test(c.name))).toEqual([
-        {
-          name: 'DeleteManagedLoginBrandingCommand',
-          input: { ...pool, ManagedLoginBrandingId: 'style-of-c2' },
-        },
-        { name: 'DeleteUserPoolClientCommand', input: { ...pool, ClientId: 'c2' } },
+      yield* deploy(aws, { auth: true }, { stage: 'pr-7', liveRoute: null, ...pooled });
+      expect(aws.sent('CreateManagedLoginBrandingCommand')).toHaveLength(1);
+      // The style is nobody's own: made without a client, then assigned.
+      expect(aws.sent('CreateManagedLoginBrandingCommand')[0]).not.toHaveProperty('ClientId');
+      expect(aws.sent('AssociateManagedLoginBrandingCommand')).toEqual([
+        { ...pool, ClientId: 'client-7', ManagedLoginBrandingId: 'style-1' },
       ]);
+
+      yield* aws.ctx.run(destroyStage({ app: 'shop', stage: 'pr-7', ...pooled }));
+      expect(aws.sent('DeleteUserPoolClientCommand')).toEqual([{ ...pool, ClientId: 'client-7' }]);
+      expect(aws.count('DeleteManagedLoginBrandingCommand')).toBe(0);
     }),
   );
 });

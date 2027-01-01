@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
+  AssociateManagedLoginBrandingCommand,
   type AssetType,
   CreateManagedLoginBrandingCommand,
   CreateUserPoolClientCommand,
@@ -7,18 +8,23 @@ import {
   DeleteManagedLoginBrandingCommand,
   DeleteUserPoolClientCommand,
   DescribeManagedLoginBrandingByClientCommand,
+  DescribeManagedLoginBrandingCommand,
   type ExplicitAuthFlowsType,
+  ListManagedLoginBrandingAssociationsCommand,
+  ListManagedLoginBrandingsCommand,
   ListUserPoolClientsCommand,
   ListUserPoolsCommand,
+  type ManagedLoginBrandingsDescriptionType,
+  type ManagedLoginBrandingType,
   SetUserPoolMfaConfigCommand,
-  UpdateManagedLoginBrandingCommand,
   UpdateUserPoolClientCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
 import { authScopes, CLIENT_WRITE_ATTRIBUTES } from '@ericminassian/platform-core';
 import { Effect } from 'effect';
 import { Aws, send } from '../aws.ts';
-import { DeployRejected, ignoreNotFound } from '../errors.ts';
+import { type AwsError, ignoreNotFound } from '../errors.ts';
 import type { LoginBranding } from '../login-branding.ts';
+import { backoff } from '../util.ts';
 
 /**
  * Shared user pool for app end users: email sign-in, self sign-up, Essentials
@@ -169,138 +175,183 @@ export const ensureUserPoolClient = Effect.fn('ensureUserPoolClient')(
   (effect, spec) => Effect.annotateLogs(effect, { resource: `user-pool-client ${spec.name}` }),
 );
 
-const findLoginBranding = Effect.fnUntraced(function* (userPoolId: string, clientId: string) {
-  const res = yield* ignoreNotFound(
-    send(
-      'cognito',
-      new DescribeManagedLoginBrandingByClientCommand({ UserPoolId: userPoolId, ClientId: clientId }),
-    ),
+// --------------------------------------------------------------- managed login's style
+
+/** Whether `style` is `branding` exactly: Cognito stores what it's sent. */
+function shows(style: ManagedLoginBrandingType | undefined, branding: LoginBranding): boolean {
+  const key = (a: AssetType) => `${a.Category}/${a.ColorMode}`;
+  const wanted = new Map(branding.assets.map((a) => [key(a), a]));
+  const stored = style?.Assets ?? [];
+  return (
+    style !== undefined &&
+    !style.UseCognitoProvidedValues &&
+    stored.length === wanted.size &&
+    stored.every((a) => {
+      const w = wanted.get(key(a));
+      return (
+        w !== undefined &&
+        w.Extension === a.Extension &&
+        a.Bytes !== undefined &&
+        Buffer.from(w.Bytes).equals(a.Bytes)
+      );
+    }) &&
+    isDeepStrictEqual(style.Settings, branding.settings)
   );
-  return res?.ManagedLoginBranding;
+}
+
+/** The pool's styles, oldest first, by whether they show `branding`. */
+const loginStyles = Effect.fnUntraced(function* (userPoolId: string, branding: LoginBranding) {
+  const listed: ManagedLoginBrandingsDescriptionType[] = [];
+  let NextToken: string | undefined;
+  do {
+    const res = yield* send(
+      'cognito',
+      new ListManagedLoginBrandingsCommand({ UserPoolId: userPoolId, MaxResults: 60, NextToken }),
+    );
+    listed.push(...(res.ManagedLoginBrandings ?? []));
+    NextToken = res.NextToken;
+  } while (NextToken);
+  const current: string[] = [];
+  const outdated: string[] = [];
+  const created = (s: ManagedLoginBrandingsDescriptionType) => s.CreationDate?.getTime() ?? 0;
+  for (const { ManagedLoginBrandingId: id } of listed.toSorted((a, b) => created(a) - created(b))) {
+    if (!id) continue;
+    // The list leaves out what a style looks like.
+    const res = yield* ignoreNotFound(
+      send(
+        'cognito',
+        new DescribeManagedLoginBrandingCommand({ UserPoolId: userPoolId, ManagedLoginBrandingId: id }),
+      ),
+    );
+    if (res) (shows(res.ManagedLoginBranding, branding) ? current : outdated).push(id);
+  }
+  return { current, outdated };
 });
 
+/** A style is on as many clients as it can be: "already associated with the maximum of 100 clients". */
+const isStyleFull = (e: AwsError) =>
+  e.code === 'InvalidParameterException' && /maximum of \d+ clients/.test(e.message);
+
 /**
- * Gives a client's managed login pages `branding`, on every deploy, so a
- * changed style reaches clients made before it. Managed login (v2) renders a
- * client's pages only once it has a style. AWS only: the emulator has no
- * managed login (and mis-serializes these responses).
- *
- * Cognito stores exactly what it's sent, so an unchanged style costs one read.
- * An update replaces the settings but merges the assets: an asset the new
- * style no longer has can only go with the style, so then it's recreated.
- * Either way the pages pick it up a minute or two later.
- *
- * A pool holds 20 styles, a quota AWS doesn't raise. Without one a client's
- * sign-in page answers "Login pages unavailable", so a full pool refuses the
- * deploy unless the style is `optional`: then it's a warning, and the next
- * deploy tries again.
+ * Cognito changes a style's clients one request at a time and refuses the
+ * others, which the SDK doesn't retry: stages deploying at once share one.
  */
-export const ensureLoginBranding = Effect.fn('ensureLoginBranding')(
-  function* (spec: {
-    userPoolId: string;
-    clientId: string;
-    name: string;
-    branding: LoginBranding;
-    optional: boolean;
-  }) {
-    const { userPoolId, clientId, branding, optional } = spec;
-    const current = yield* findLoginBranding(userPoolId, clientId);
-    const style = {
+const STYLE_BUSY = {
+  while: (e: AwsError) => e.code === 'ConcurrentModificationException',
+  schedule: backoff({ attempts: 20, delay: '300 millis', maxDelay: '3 seconds' }),
+};
+
+/**
+ * Puts a client on the first of the styles `current` with room, or on a new
+ * one, which `current` then has too. A client keeps the style it has until
+ * the moment it's on the other.
+ */
+const assignLoginStyle = Effect.fnUntraced(function* (spec: {
+  userPoolId: string;
+  clientId: string;
+  branding: LoginBranding;
+  current: string[];
+}) {
+  const { userPoolId, clientId, branding, current } = spec;
+  const assign = (id: string) =>
+    send(
+      'cognito',
+      new AssociateManagedLoginBrandingCommand({
+        UserPoolId: userPoolId,
+        ClientId: clientId,
+        ManagedLoginBrandingId: id,
+      }),
+    ).pipe(Effect.retry(STYLE_BUSY));
+  while (current[0]) {
+    const assigned = yield* assign(current[0]).pipe(
+      Effect.as(true),
+      Effect.catchIf(isStyleFull, () => Effect.succeed(false)),
+    );
+    if (assigned) return;
+    current.shift();
+  }
+  const res = yield* send(
+    'cognito',
+    new CreateManagedLoginBrandingCommand({
       UserPoolId: userPoolId,
+      ManagedLoginBrandingName: 'platform',
       UseCognitoProvidedValues: false,
       Settings: branding.settings,
       Assets: branding.assets,
-    };
-    /** Answers whether the client got its style. */
-    const create = send(
-      'cognito',
-      new CreateManagedLoginBrandingCommand({ ...style, ClientId: clientId }),
-    ).pipe(
-      Effect.as(true),
-      Effect.catchIf(
-        (e) => e.code === 'LimitExceededException',
-        (e) => {
-          const message =
-            "The stage's sign-in page can't open: it needs a managed login style, and the platform's user " +
-            'pool has the 20 Cognito allows, one for every stage with `auth` (preview stages too). Destroy ' +
-            'unused previews, then deploy again.';
-          return optional
-            ? Effect.as(Effect.logWarning(message), false)
-            : Effect.fail(new DeployRejected({ message, cause: e }));
-        },
+    }),
+  );
+  const id = res.ManagedLoginBranding!.ManagedLoginBrandingId!;
+  yield* Effect.logInfo('created a managed login style');
+  current.unshift(id);
+  yield* assign(id);
+});
+
+/**
+ * Has a client's managed login pages show `branding`, on every deploy. Managed
+ * login (v2) renders a client's pages only once it has a style: until then
+ * they answer "Login pages unavailable". AWS only: the emulator has no managed
+ * login (and mis-serializes these responses).
+ *
+ * Every client shares the platform's style. A pool holds 20, a quota AWS
+ * doesn't raise, and each can be on 100 clients; a full one gets a twin. A
+ * client already showing `branding` costs one read. The pages pick a style up
+ * a minute or two later.
+ */
+export const ensureLoginStyle = Effect.fn('ensureLoginStyle')(
+  function* (spec: { userPoolId: string; clientId: string; name: string; branding: LoginBranding }) {
+    const { userPoolId, clientId, branding } = spec;
+    const res = yield* ignoreNotFound(
+      send(
+        'cognito',
+        new DescribeManagedLoginBrandingByClientCommand({ UserPoolId: userPoolId, ClientId: clientId }),
       ),
     );
-    if (!current?.ManagedLoginBrandingId) {
-      if (yield* create) yield* Effect.logInfo('styled managed login');
-      return;
-    }
-    const key = (a: AssetType) => `${a.Category}/${a.ColorMode}`;
-    const wanted = new Map(branding.assets.map((a) => [key(a), a]));
-    const stored = current.Assets ?? [];
-    const sameAssets =
-      stored.length === wanted.size &&
-      stored.every((a) => {
-        const w = wanted.get(key(a));
-        return (
-          w !== undefined &&
-          w.Extension === a.Extension &&
-          a.Bytes !== undefined &&
-          Buffer.from(w.Bytes).equals(a.Bytes)
-        );
-      });
-    if (
-      !current.UseCognitoProvidedValues &&
-      sameAssets &&
-      isDeepStrictEqual(current.Settings, branding.settings)
-    )
-      return;
-    if (stored.some((a) => !wanted.has(key(a)))) {
-      yield* send(
-        'cognito',
-        new DeleteManagedLoginBrandingCommand({
-          UserPoolId: userPoolId,
-          ManagedLoginBrandingId: current.ManagedLoginBrandingId,
-        }),
-      );
-      if (!(yield* create)) return;
-    } else {
-      yield* send(
-        'cognito',
-        new UpdateManagedLoginBrandingCommand({
-          ...style,
-          ManagedLoginBrandingId: current.ManagedLoginBrandingId,
-        }),
-      );
-    }
-    yield* Effect.logInfo('restyled managed login');
+    if (shows(res?.ManagedLoginBranding, branding)) return;
+    const { current } = yield* loginStyles(userPoolId, branding);
+    yield* assignLoginStyle({ userPoolId, clientId, branding, current });
+    yield* Effect.logInfo('styled managed login');
   },
   (effect, spec) => Effect.annotateLogs(effect, { resource: `user-pool-client ${spec.name}` }),
 );
 
 /**
- * Deletes a client, its managed login style first. Cognito keeps a deleted
- * client's style, which still counts toward the pool's 20, and styles are
- * found only by client: no call lists a pool's. So a style that can't be
- * deleted fails this with the client still there, for the next try to find
- * the style by.
+ * Moves every client in the pool that shows anything else to `branding`, and
+ * deletes the styles that leaves unused, whatever made them: the pool's styles
+ * are the platform's alone. Answers how many of each.
  */
+export const convergeLoginStyles = Effect.fn('convergeLoginStyles')(function* (
+  userPoolId: string,
+  branding: LoginBranding,
+) {
+  const { current, outdated } = yield* loginStyles(userPoolId, branding);
+  let moved = 0;
+  for (const id of outdated) {
+    const style = { UserPoolId: userPoolId, ManagedLoginBrandingId: id };
+    // All of them before the first moves, which would shift the pages.
+    const clients: string[] = [];
+    let NextToken: string | undefined;
+    do {
+      const res = yield* send(
+        'cognito',
+        new ListManagedLoginBrandingAssociationsCommand({ ...style, MaxResults: 60, NextToken }),
+      );
+      for (const a of res.ManagedLoginBrandingAssociations ?? []) if (a.ClientId) clients.push(a.ClientId);
+      NextToken = res.NextToken;
+    } while (NextToken);
+    // A client whose stage was destroyed meanwhile has nothing to move.
+    for (const clientId of clients)
+      yield* ignoreNotFound(assignLoginStyle({ userPoolId, clientId, branding, current }));
+    moved += clients.length;
+    yield* ignoreNotFound(send('cognito', new DeleteManagedLoginBrandingCommand(style)));
+  }
+  return { moved, deleted: outdated.length };
+});
+
+/** Deletes a client. The managed login style it showed stays in the pool, for the clients sharing it. */
 export const deleteUserPoolClient = Effect.fn('deleteUserPoolClient')(
   function* (userPoolId: string, name: string) {
-    const { target } = yield* Aws;
     const id = yield* findUserPoolClient(userPoolId, name);
     if (!id) return false;
-    // AWS only, as ensureLoginBranding.
-    const style = target === 'aws' ? yield* findLoginBranding(userPoolId, id) : undefined;
-    if (style?.ManagedLoginBrandingId)
-      yield* ignoreNotFound(
-        send(
-          'cognito',
-          new DeleteManagedLoginBrandingCommand({
-            UserPoolId: userPoolId,
-            ManagedLoginBrandingId: style.ManagedLoginBrandingId,
-          }),
-        ),
-      );
     yield* ignoreNotFound(
       send('cognito', new DeleteUserPoolClientCommand({ UserPoolId: userPoolId, ClientId: id })),
     );

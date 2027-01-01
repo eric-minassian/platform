@@ -503,9 +503,9 @@ interface LoginStep {
 
 /**
  * `plat dev`'s stand-in for managed login, in the same style (the engine's
- * `login-branding.ts`): the app's name over a form without a card, the
- * console's greys, and the device's light or dark mode. A user with an
- * authenticator app on is asked for its code next, as managed login does.
+ * `login-branding.ts`): a form without a card, the console's greys, and the
+ * device's light or dark mode. A user with an authenticator app on is asked
+ * for its code next, as managed login does.
  */
 function loginPage(b: StageBindings, step: LoginStep, error?: string): string {
   const app = escapeHtml(b.app);
@@ -522,7 +522,7 @@ ${error ? `<p class="err" role="alert">${escapeHtml(error)}</p>` : ''}
   return page(
     `Sign in · ${app} (local)`,
     `<form method="post" action="${AUTH_ROUTES.login}">
-<div class="app">${app}</div>${fields}
+${fields}
 <input type="hidden" name="redirect" value="${escapeHtml(step.back)}">
 <button type="submit">${step.session ? 'Continue' : 'Sign in'}</button></form>`,
   );
@@ -533,7 +533,7 @@ function passkeysUnavailablePage(b: StageBindings, back: string): string {
   const app = escapeHtml(b.app);
   return page(
     `Passkeys · ${app} (local)`,
-    `<form><div class="app">${app}</div><h1>Passkeys aren't available locally</h1>
+    `<form><h1>Passkeys aren't available locally</h1>
 <p>Passkeys are added through managed login, which plat dev doesn't have. Deploy a preview to add one.</p>
 <a class="button" href="${escapeHtml(back)}">Back</a></form>`,
   );
@@ -545,7 +545,6 @@ function page(title: string, body: string): string {
 <style>:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0a0a);--fg:light-dark(#171717,#ededed);--muted:light-dark(#5f5f5f,#a1a1a1);--input:light-dark(#00000029,#ffffff2e);--ring:light-dark(#0068d6,#52a8ff);--bad:light-dark(#cd2b31,#ff6166)}
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
 form{display:grid;gap:1rem;width:min(22rem,100vw - 2rem)}
-.app{margin:0 0 1rem;text-align:center;font-size:2.25rem;font-weight:600;letter-spacing:-.02em;line-height:1.2}
 h1{margin:0;font-size:1.5rem;line-height:1.2}p{margin:-.5rem 0 0;color:var(--muted)}.err{margin:0;color:var(--bad)}
 label{display:grid;gap:.25rem;font-weight:600;font-size:.9375rem}
 input{font:inherit;font-weight:400;padding:.375rem .75rem;border:1px solid var(--input);border-radius:6px;background:var(--bg);color:inherit}

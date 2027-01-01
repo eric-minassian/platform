@@ -34,7 +34,6 @@ import {
   IAM_APP_PATH,
   injectAgentTag,
   isJobSchedule,
-  isPreviewStage,
   JOB_MARKER,
   LOCAL_STAGE,
   LOG_RETENTION_DAYS,
@@ -75,7 +74,7 @@ import {
   findEventApi,
   getChannelNamespace,
 } from './drivers/appsync.ts';
-import { deleteUserPoolClient, ensureLoginBranding, ensureUserPoolClient } from './drivers/cognito.ts';
+import { deleteUserPoolClient, ensureLoginStyle, ensureUserPoolClient } from './drivers/cognito.ts';
 import { deleteTable, describeTable, ensureTable, stageTableSpec } from './drivers/dynamodb.ts';
 import { deleteEventBus, deleteRule, ensureEventBus, ensureRule, listRules } from './drivers/events.ts';
 import { deleteRole, ensureRole } from './drivers/iam.ts';
@@ -846,13 +845,11 @@ const setUpStage = Effect.fn('setUpStage')(function* (p: {
       account: m.auth.account,
     });
     if (target === 'aws')
-      yield* ensureLoginBranding({
+      yield* ensureLoginStyle({
         userPoolId: platform.userPoolId,
         clientId,
         name: names.userPoolClient(app, stage),
-        branding: loginBranding({ app, domain: platform.domain }),
-        // A preview is still worth having with its sign-in page down; any other stage isn't.
-        optional: isPreviewStage(stage),
+        branding: loginBranding({ domain: platform.domain }),
       });
     return {
       mode: platform.target === 'emulator' ? 'local' : 'cognito',

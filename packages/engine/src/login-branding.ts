@@ -8,12 +8,13 @@ import type {
 import { GEIST_SEMIBOLD, type GlyphSet } from './login-glyphs.ts';
 
 /**
- * The managed login style every app client gets, after the console and
+ * The managed login style every app client shows, after the console and
  * Vercel's login page: a header with the platform's mark and domain (one
- * account across every app), the app's name over a form without a card, the
- * console's neutral greys, and the device's light or dark mode.
+ * account across every app), a form without a card, the console's neutral
+ * greys, and the device's light or dark mode. Nothing in it is an app's own,
+ * so that clients share it: a pool holds 20 styles (`ensureLoginStyle`).
  *
- * Cognito takes colors and images, but no fonts or copy, so the names are
+ * Cognito takes colors and images, but no fonts or copy, so the domain is
  * drawn as Geist outlines. Its page font (Open Sans), its copy and its italic
  * placeholders stay as they are.
  */
@@ -30,18 +31,17 @@ export interface LoginBranding {
 
 type Settings = NonNullable<CreateManagedLoginBrandingRequest['Settings']>;
 
-export function loginBranding(spec: { app: string; domain: string }): LoginBranding {
+export function loginBranding(spec: { domain: string }): LoginBranding {
   const assets: LoginBranding['assets'] = [];
   for (const [mode, p] of [
     ['LIGHT', LIGHT],
     ['DARK', DARK],
   ] as const) {
-    const svg = (Category: 'FAVICON_SVG' | 'PAGE_HEADER_LOGO' | 'FORM_LOGO', body: string) =>
+    const svg = (Category: 'FAVICON_SVG' | 'PAGE_HEADER_LOGO', body: string) =>
       assets.push({ Category, ColorMode: mode, Extension: 'SVG', Bytes: Buffer.from(body) });
     svg('FAVICON_SVG', markSvg(p));
     assets.push({ Category: 'FAVICON_ICO', ColorMode: mode, Extension: 'ICO', Bytes: markIco(p) });
     svg('PAGE_HEADER_LOGO', domainLockup(spec.domain.toLowerCase(), p));
-    svg('FORM_LOGO', appWordmark(spec.app, p));
   }
   return { settings: SETTINGS, assets };
 }
@@ -170,7 +170,7 @@ const SETTINGS: Settings = {
     form: {
       borderRadius: 0,
       backgroundImage: { enabled: false },
-      logo: { enabled: true, location: 'CENTER', position: 'TOP', formInclusion: 'IN' },
+      logo: { enabled: false },
       ...modes((p) => ({ backgroundColor: rgba(p.page), borderColor: `${rgba(p.page).slice(0, 6)}00` })),
     },
     pageText: modes((p) => ({
@@ -240,7 +240,11 @@ const num = (n: number) => String(Math.round(n * 100) / 100);
 function logo(width: number, height: number, body: string): string {
   let w = width;
   let h = height;
-  if (w > 4 * h) h = w / 4;
+  // Rounded up, as `num` would round the height down to just past 4:1.
+  if (w > 4 * h) {
+    w = Math.ceil(w * 100) / 100;
+    h = Math.ceil(w * 25) / 100;
+  }
   if (w < h) w = h;
   const dx = (w - width) / 2;
   const dy = (h - height) / 2;
@@ -257,7 +261,7 @@ function outlineText(
   opts: { size: number; x: number; y: number; fill: string; tracking: number },
 ): { svg: string; width: number } {
   const font: GlyphSet = GEIST_SEMIBOLD;
-  // App names and domains are ASCII; anything else has no outline and throws below.
+  // Domains are ASCII; anything else has no outline and throws below.
   const chars = text.split('');
   let advance = 0;
   const paths: string[] = [];
@@ -298,19 +302,6 @@ function domainLockup(domain: string, p: Palette): string {
   const capHeight = (GEIST_SEMIBOLD.capHeight * size) / GEIST_SEMIBOLD.unitsPerEm;
   const text = outlineText(domain, { size, x, y: (height + capHeight) / 2, fill: p.fg, tracking: -0.01 });
   return logo(x + text.width, height, mark(0, height, p) + text.svg);
-}
-
-/**
- * The app's name over the form. Cognito scales a form logo to a fixed height
- * (about 58px), so the room around the name sets its size: about 36px here,
- * smaller for names long enough to need padding.
- */
-function appWordmark(app: string, p: Palette): string {
-  const size = 30;
-  const height = size * 1.6;
-  const capHeight = (GEIST_SEMIBOLD.capHeight * size) / GEIST_SEMIBOLD.unitsPerEm;
-  const text = outlineText(app, { size, x: 0, y: (height + capHeight) / 2, fill: p.fg, tracking: -0.02 });
-  return logo(text.width, height, text.svg);
 }
 
 // ------------------------------------------------------------------- favicon
